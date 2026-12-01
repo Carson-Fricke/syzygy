@@ -6,5 +6,6 @@ rust-version.workspace = true
 
 [dependencies]
 indexmap.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+serde = { workspace = true, features = ["rc"] }
+# Session results keep their key order and exact numbers, as FCA wrote them.
+serde_json = { workspace = true, features = ["arbitrary_precision", "preserve_order"] }

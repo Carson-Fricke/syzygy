@@ -1,7 +1,7 @@
 //! Conversation messages: what a conversation's history holds, plus the
 //! direction rules that FCA's session envelopes still use.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::{ToolCorrelation, model::ModelReply};
 
@@ -87,5 +87,18 @@ impl MessageDirection {
             return Err("only incoming messages may contain correlations");
         }
         Ok(())
+    }
+}
+
+impl Serialize for MessageDirection {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for MessageDirection {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::from_name(&name).map_err(D::Error::custom)
     }
 }

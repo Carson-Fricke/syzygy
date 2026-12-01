@@ -2,6 +2,7 @@
 
 pub mod message;
 pub mod model;
+pub mod session;
 mod settlement;
 
 pub use message::MessageDirection;
