@@ -10,8 +10,8 @@ use runtime::{
     contracts::OutputChannel,
     conversation::{OutputDelta, ProviderError, Status, Timeline, ToolCall, ToolOutput, TurnHost},
     sqlite::SqliteStore,
-    workspace::{self, Approval},
 };
+use syzygy_agent::workspace::{self, Approval};
 use uuid::Uuid;
 
 use super::{AccountStore, Binding, Result, approval_preview, printable};

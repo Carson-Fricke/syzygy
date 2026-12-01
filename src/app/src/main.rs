@@ -6,14 +6,13 @@ mod providers;
 mod terminal;
 
 use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser};
-use providers::Profile;
+use providers::{Agent, Profile};
 use runtime::{
     config::{AgentCatalog, ModelProfile},
     contracts::model::{Provider, ToolOutput},
     conversation::{Event, Timeline},
     responses::{AccountStore, ChatGpt},
     sqlite::SqliteStore,
-    workspace::Approval,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,9 +21,14 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
+use syzygy_agent::workspace::Approval;
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// The catalog agent a chat runs when none is named. Its profile also serves
+/// any agent the catalog does not map.
+const DEFAULT_AGENT: &str = "primary";
 
 #[derive(Parser)]
 #[command(
@@ -113,6 +117,16 @@ struct Binding {
     agent: Option<String>,
 }
 
+/// Open a provider that serves the app's coding agent.
+fn open_provider(profile: &Profile<'_>, accounts: &AccountStore) -> Result<Box<dyn Provider>> {
+    let tools = syzygy_agent::tools();
+    let agent = Agent {
+        instructions: syzygy_agent::INSTRUCTIONS,
+        tools: &tools,
+    };
+    Ok(providers::open(profile, &agent, accounts)?)
+}
+
 impl Binding {
     /// Open this chat's provider, still signed in as the account or key it was bound to.
     fn provider(&self, accounts: &AccountStore) -> Result<Box<dyn Provider>> {
@@ -121,7 +135,7 @@ impl Binding {
             model: &self.model,
             reasoning_effort: self.reasoning_effort.as_deref(),
         };
-        let provider = providers::open(&profile, accounts)?;
+        let provider = open_provider(&profile, accounts)?;
         if provider.connection() != self.connection {
             let name = &self.provider;
             return Err(format!("this chat belongs to a different {name} account or key").into());
@@ -287,7 +301,7 @@ impl ChatOptions {
             agent,
             ..
         } = self;
-        let chosen = agent.as_deref().unwrap_or("primary");
+        let chosen = agent.as_deref().unwrap_or(DEFAULT_AGENT);
         let profile = if let Some(model) = model {
             ModelProfile {
                 provider: provider.unwrap_or_else(|| "chatgpt".into()),
@@ -296,13 +310,13 @@ impl ChatOptions {
             }
         } else {
             let path = config.unwrap_or_else(|| accounts.directory().join("agents.json"));
-            let catalog =
-                AgentCatalog::from_json(&std::fs::read_to_string(&path).map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        format!("could not read agent catalog {}: {e}", path.display()),
-                    )
-                })?)?;
+            let encoded = std::fs::read_to_string(&path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("could not read agent catalog {}: {e}", path.display()),
+                )
+            })?;
+            let catalog = AgentCatalog::from_json(&encoded, DEFAULT_AGENT)?;
             catalog.profile(chosen, None)?.clone()
         };
         let selected = Profile {
@@ -310,9 +324,7 @@ impl ChatOptions {
             model: &profile.model,
             reasoning_effort: profile.reasoning_effort.as_deref(),
         };
-        let connection = providers::open(&selected, accounts)?
-            .connection()
-            .to_owned();
+        let connection = open_provider(&selected, accounts)?.connection().to_owned();
         Ok(Binding {
             provider: profile.provider,
             workspace: path,

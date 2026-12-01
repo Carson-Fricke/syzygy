@@ -5360,7 +5360,6 @@ dependencies = [
  "syzygy-adapter-openai-responses",
  "syzygy-adapter-openrouter",
  "syzygy-adapter-sqlite",
- "syzygy-adapter-workspace",
  "syzygy-agent-config",
  "syzygy-conversation",
  "syzygy-provider-projection",
@@ -6475,6 +6474,7 @@ dependencies = [
  "runtime",
  "serde",
  "serde_json",
+ "syzygy-agent",
  "tempfile",
  "uuid",
 ]
@@ -6536,11 +6536,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "syzygy-adapter-workspace"
+name = "syzygy-agent"
 version = "0.1.0"
 dependencies = [
+ "runtime",
  "serde_json",
- "syzygy-runtime-contracts",
  "tempfile",
 ]
 

@@ -1,12 +1,11 @@
-//! Exact UTF-8 continuation on the original cl100k_base token stream.
+//! Exact UTF-8 continuation on the original cl100k_base token stream. Callers
+//! choose their own budgets and word these errors for their own tools.
 
-use std::fmt;
+use std::{error::Error, fmt};
 
 pub const TOKENIZER: &str = "cl100k_base";
-pub const DEFAULT_READ_TOKENS: usize = 16_384;
-pub const MAX_READ_TOKENS: usize = 65_536;
 
-pub fn encode(text: &str) -> Vec<u32> {
+fn encode(text: &str) -> Vec<u32> {
     tiktoken_rs::cl100k_base_singleton().encode_ordinary(text)
 }
 
@@ -14,32 +13,31 @@ pub fn count_tokens(text: &str) -> usize {
     encode(text).len()
 }
 
+/// Why a page could not be cut.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageError {
-    Budget,
-    Offset(usize),
+    /// The offset lies past the end of the text's `total` tokens.
+    Offset { total: usize },
+    /// The offset falls inside a character that spans several tokens.
     Split,
+    /// The budget cannot fit the next character.
     Character,
 }
 
 impl fmt::Display for PageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Budget => write!(
-                f,
-                "max_tokens must be an integer from 32 to {MAX_READ_TOKENS}"
-            ),
-            Self::Offset(total) => write!(
-                f,
-                "token_offset must be between 0 and {total}; use nextArguments"
-            ),
-            Self::Split => f.write_str("token_offset splits a UTF-8 character; use nextArguments"),
-            Self::Character => {
-                f.write_str("max_tokens cannot fit the next character; increase the budget")
-            }
+            Self::Offset { total } => write!(f, "the token offset must be between 0 and {total}"),
+            Self::Split => f.write_str("the token offset splits a UTF-8 character"),
+            Self::Character => f.write_str("the token budget cannot fit the next character"),
         }
     }
 }
 
+impl Error for PageError {}
+
+/// One page of text and where the next page starts.
+#[derive(Debug)]
 pub struct TextPage {
     pub content: String,
     pub offset: usize,
@@ -53,20 +51,15 @@ fn quoted_cost(text: &str) -> usize {
     count_tokens(&quoted)
 }
 
-pub fn text_page(
-    text: &str,
-    offset: Option<usize>,
-    budget: Option<usize>,
-) -> Result<TextPage, PageError> {
-    let budget = budget
-        .filter(|budget| (32..=MAX_READ_TOKENS).contains(budget))
-        .ok_or(PageError::Budget)?;
+/// Cut the page that starts `offset` tokens into `text` and whose JSON-quoted
+/// form costs at most `budget` tokens.
+pub fn text_page(text: &str, offset: usize, budget: usize) -> Result<TextPage, PageError> {
     let codec = tiktoken_rs::cl100k_base_singleton();
     let tokens = codec.encode_ordinary(text);
     let total = tokens.len();
-    let offset = offset
-        .filter(|offset| *offset <= total)
-        .ok_or(PageError::Offset(total))?;
+    if offset > total {
+        return Err(PageError::Offset { total });
+    }
     if codec.decode(&tokens[..offset]).is_err() {
         return Err(PageError::Split);
     }
@@ -76,7 +69,7 @@ pub fn text_page(
         .map_err(|_| PageError::Split)?;
     let mut cost = quoted_cost(&content);
     if cost > budget {
-        end = end.min(offset + budget * 3 / 4);
+        end = end.min(offset.saturating_add(budget.saturating_mul(3) / 4));
         loop {
             if end <= offset {
                 return Err(PageError::Character);

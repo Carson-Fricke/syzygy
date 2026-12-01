@@ -1,5 +1,9 @@
-//! Local coding tools. The host supplies approval for each edit and command.
+//! The agent's workspace tools: list, read and edit files and run commands
+//! inside the chat's workspace. The host approves each edit and command.
 
+use runtime::contracts::model::{
+    FunctionTool, Tool, ToolCall, ToolInput, ToolNamespace, ToolOutput,
+};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -8,9 +12,6 @@ use std::{
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
-};
-use syzygy_runtime_contracts::model::{
-    FunctionTool, Tool, ToolCall, ToolInput, ToolNamespace, ToolOutput,
 };
 use tempfile::NamedTempFile;
 

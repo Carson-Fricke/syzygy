@@ -38,11 +38,17 @@ struct Config {
     agents: BTreeMap<String, Agent>,
 }
 
-pub struct AgentCatalog(Config);
+/// Model profiles for each agent. The host names its default agent, whose
+/// profile serves any agent the catalog does not map.
+pub struct AgentCatalog {
+    config: Config,
+    default_agent: String,
+}
 
 impl AgentCatalog {
     /// Validate all agent links at load time, including currently unused roles.
-    pub fn from_json(encoded: &str) -> Result<Self, ConfigError> {
+    pub fn from_json(encoded: &str, default_agent: &str) -> Result<Self, ConfigError> {
+        check_name("default agent", default_agent)?;
         let config: Config = serde_json::from_str(encoded)
             .map_err(|e| ConfigError(format!("invalid agent catalog: {e}")))?;
         if config.profiles.is_empty() {
@@ -66,34 +72,38 @@ impl AgentCatalog {
                 )));
             }
         }
-        Ok(Self(config))
+        Ok(Self {
+            config,
+            default_agent: default_agent.into(),
+        })
     }
 
     pub fn profiles(&self) -> &BTreeMap<String, ModelProfile> {
-        &self.0.profiles
+        &self.config.profiles
     }
 
     /// An explicit profile must resolve precisely. Otherwise prefer the role's
-    /// configured profile, falling back to the primary agent for unmapped roles.
+    /// configured profile, falling back to the default agent's for unmapped roles.
     pub fn profile_id_for(&self, agent: &str, explicit: Option<&str>) -> Result<&str, ConfigError> {
         check_name("agent role", agent)?;
         let id = match explicit {
             Some(id) => id,
             None => {
+                let default = &self.default_agent;
                 &self
-                    .0
+                    .config
                     .agents
                     .get(agent)
-                    .or_else(|| self.0.agents.get("primary"))
+                    .or_else(|| self.config.agents.get(default))
                     .ok_or_else(|| {
                         ConfigError(format!(
-                            "agent {agent:?} has no selected profile and no primary fallback"
+                            "agent {agent:?} has no selected profile and no {default} fallback"
                         ))
                     })?
                     .model_profile
             }
         };
-        self.0
+        self.config
             .profiles
             .get_key_value(id)
             .map(|(key, _)| key.as_str())
@@ -105,7 +115,7 @@ impl AgentCatalog {
         agent: &str,
         explicit: Option<&str>,
     ) -> Result<&ModelProfile, ConfigError> {
-        Ok(&self.0.profiles[self.profile_id_for(agent, explicit)?])
+        Ok(&self.config.profiles[self.profile_id_for(agent, explicit)?])
     }
 }
 

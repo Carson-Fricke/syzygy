@@ -4,7 +4,6 @@ use runtime::conversation::{
     Error, Event, OutputDelta, ProviderError, Record, RunOutcome, SqliteStore, Status, Store,
     Timeline, ToolCall, ToolOutput, TurnHost,
 };
-use runtime::workspace;
 use std::{
     io,
     path::PathBuf,
@@ -15,6 +14,7 @@ use std::{
     },
     time::Duration,
 };
+use syzygy_agent::workspace;
 
 pub(super) enum Update {
     Saved(Record),

@@ -89,7 +89,9 @@ and the research agent uses OpenRouter. The coding agent uses Claude Code.
 ```
 
 Use model slugs available to your account. Start the selected agent with
-`syzygy chat --agent research --workspace .`. OpenRouter profiles read
+`syzygy chat --agent research --workspace .`. Without `--agent`, the chat runs
+the primary agent, and an agent the catalog does not list uses the primary
+agent's profile. OpenRouter profiles read
 `OPENROUTER_API_KEY` from the environment. A new chat records its provider,
 model, and workspace. A resumed chat checks its original subscription account or
 OpenRouter key before executing pending work. After rotating an OpenRouter key,
@@ -101,17 +103,19 @@ or job system and record the verified result with
 
 ## Embed the runtime
 
-The terminal app lives in `src/app/`. The [runtime](src/runtime/core/) exposes
-the shared execution APIs. Its core groups the model contracts, agent
-configuration, turn engine, and workflow policies. Concrete model providers,
-SQLite, and workspace tools live together in
-[`src/runtime/adapters/`](src/runtime/adapters/).
+The terminal app lives in `src/app/`. The coding agent it runs, with its
+workspace tools, lives in [`src/agent/`](src/agent/). The
+[runtime](src/runtime/core/) exposes the shared execution APIs and defines no
+agents or tools of its own. Its core groups the model contracts, agent
+configuration, turn engine, and workflow policies. Concrete model providers and
+SQLite live in [`src/runtime/adapters/`](src/runtime/adapters/).
 
 The workflow callback contract supports Rust callables and local executable
 commands. See the [runtime documentation](src/runtime/core/README.md) for the JSON
 protocol, invocation retention, and timeout behavior.
 
-Use `runtime::config::AgentCatalog` to resolve agent model profiles.
+Use `runtime::config::AgentCatalog` to resolve agent model profiles. The host
+names the default agent whose profile serves any agent the catalog does not map.
 `runtime::contracts::model` defines the provider contract every adapter
 implements: a credential-free `connection`, its `capabilities`, and a `stream`
 of reasoning and text deltas that ends in one checked reply. Failures carry a
@@ -122,9 +126,6 @@ that executes tools, receives output, and can stop a turn.
 Features `responses`, `claude-code`, and `openrouter` expose their provider crates
 through `runtime::responses`, `runtime::claude_code`, and `runtime::openrouter`.
 The `sqlite` feature exposes the local conversation store in `runtime::sqlite`.
-The `workspace-tools` feature exposes file listing,
-reading, editing, and command execution through `runtime::workspace`, with
-approval supplied by the host.
 
 Run the workspace checks from this repository root.
 

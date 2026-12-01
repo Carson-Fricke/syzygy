@@ -9,7 +9,6 @@ claude-code = ["dep:syzygy-adapter-claude-code"]
 responses = ["dep:syzygy-adapter-openai-responses"]
 sqlite = ["dep:syzygy-adapter-sqlite"]
 openrouter = ["dep:syzygy-adapter-openrouter"]
-workspace-tools = ["dep:syzygy-adapter-workspace"]
 
 [dependencies]
 serde.workspace = true
@@ -18,7 +17,6 @@ syzygy-adapter-claude-code = { workspace = true, optional = true }
 syzygy-adapter-openai-responses = { workspace = true, optional = true }
 syzygy-adapter-openrouter = { workspace = true, optional = true }
 syzygy-adapter-sqlite = { workspace = true, optional = true }
-syzygy-adapter-workspace = { workspace = true, optional = true }
 syzygy-agent-config.workspace = true
 syzygy-conversation.workspace = true
 syzygy-provider-projection.workspace = true

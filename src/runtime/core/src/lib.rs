@@ -22,8 +22,6 @@ pub use syzygy_adapter_openai_responses as responses;
 pub use syzygy_adapter_openrouter as openrouter;
 #[cfg(feature = "sqlite")]
 pub use syzygy_adapter_sqlite as sqlite;
-#[cfg(feature = "workspace-tools")]
-pub use syzygy_adapter_workspace as workspace;
 pub use syzygy_agent_config as config;
 pub use syzygy_provider_projection as projection;
 pub use syzygy_runtime_contracts as contracts;

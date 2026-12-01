@@ -5,7 +5,9 @@ mod turn_selector;
 mod view;
 mod worker;
 
-use super::{AccountStore, Binding, ChatOptions, Result, load_binding, open_timeline};
+use super::{
+    AccountStore, Binding, ChatOptions, DEFAULT_AGENT, Result, load_binding, open_timeline,
+};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Root, Theme, ThemeMode,
@@ -53,7 +55,7 @@ impl Chat {
                 .model
                 .clone()
                 .or_else(|| options.agent.clone())
-                .unwrap_or_else(|| "primary".into()),
+                .unwrap_or_else(|| DEFAULT_AGENT.into()),
             saved: false,
             transcript: Transcript::default(),
             draft: String::new(),

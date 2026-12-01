@@ -11,7 +11,7 @@ mod json_recovery;
 mod reading;
 
 pub use json_recovery::{balanced_objects, first_document};
-pub use reading::{DEFAULT_READ_TOKENS, MAX_READ_TOKENS, TOKENIZER, count_tokens, text_page};
+pub use reading::{PageError, TOKENIZER, TextPage, count_tokens, text_page};
 
 pub struct Catalog<T> {
     entries: IndexMap<String, T>,

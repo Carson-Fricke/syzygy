@@ -1,12 +1,12 @@
 [workspace]
 members = [
+    "src/agent",
     "src/app",
     "src/runtime/adapters/claude-code",
     "src/runtime/adapters/openai-responses",
     "src/runtime/adapters/openrouter",
     "src/runtime/adapters/shared/projection",
     "src/runtime/adapters/sqlite",
-    "src/runtime/adapters/workspace",
     "src/runtime/core",
     "src/runtime/core/config",
     "src/runtime/core/contracts",
@@ -35,7 +35,7 @@ syzygy-adapter-claude-code = { path = "src/runtime/adapters/claude-code" }
 syzygy-adapter-openai-responses = { path = "src/runtime/adapters/openai-responses" }
 syzygy-adapter-openrouter = { path = "src/runtime/adapters/openrouter" }
 syzygy-adapter-sqlite = { path = "src/runtime/adapters/sqlite" }
-syzygy-adapter-workspace = { path = "src/runtime/adapters/workspace" }
+syzygy-agent = { path = "src/agent" }
 syzygy-agent-config = { path = "src/runtime/core/config" }
 syzygy-conversation = { path = "src/runtime/core/turns" }
 syzygy-provider-projection = { path = "src/runtime/adapters/shared/projection" }
