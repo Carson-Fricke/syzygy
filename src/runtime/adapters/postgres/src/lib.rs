@@ -1,6 +1,9 @@
-//! PostgreSQL storage for conversation logs. Each append locks its
+//! PostgreSQL storage: conversation logs, and the document tables in
+//! `documents` for hosts that keep records. Each log append locks its
 //! conversation's counter row, so concurrent appends take turns and the
 //! expected-position check sees the true last entry.
+
+pub mod documents;
 
 use std::{cell::RefCell, error::Error as StdError};
 

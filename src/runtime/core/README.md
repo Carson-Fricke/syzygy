@@ -8,7 +8,7 @@ tool types, with the checks every completed reply passes. The `conversation`
 module drives turns over the conversation log and leases that `storage`
 defines. The provider adapters use the model contracts and the shared provider
 projection code for replay and streaming.
-Enable the `postgres` feature for the PostgreSQL conversation store, `responses` for
+Enable the `postgres` feature for the PostgreSQL conversation and document stores, `responses` for
 ChatGPT subscriptions, `claude-code` for Claude Code subscriptions, and
 `openrouter` for OpenRouter. Hosts can select a profile independently for each agent.
 

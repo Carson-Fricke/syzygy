@@ -6731,8 +6731,10 @@ dependencies = [
 name = "syzygy-adapter-postgres"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "postgres",
  "serde_json",
+ "sha2 0.10.9",
  "syzygy-conversation",
  "syzygy-runtime-storage",
  "tempfile",

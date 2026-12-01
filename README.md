@@ -142,7 +142,8 @@ implements `runtime::storage::ConversationLog`, and a `TurnHost` that executes
 tools, receives output, and can stop a turn.
 Features `responses`, `claude-code`, and `openrouter` expose their provider crates
 through `runtime::responses`, `runtime::claude_code`, and `runtime::openrouter`.
-The `postgres` feature exposes the PostgreSQL store in `runtime::postgres`.
+The `postgres` feature exposes the PostgreSQL stores in `runtime::postgres`: the
+conversation log, and `documents` for hosts that keep records, such as FCA.
 `runtime::storage::MemoryLog` keeps a log in memory for tests and short-lived
 hosts.
 

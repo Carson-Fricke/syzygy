@@ -5,8 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bytes = "1"
 postgres = "0.19"
 serde_json.workspace = true
+sha2.workspace = true
 syzygy-runtime-storage.workspace = true
 
 [dev-dependencies]
