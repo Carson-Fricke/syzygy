@@ -5,6 +5,29 @@ app keeps chats in SQLite and supports ChatGPT and Claude Code subscriptions
 as well as OpenRouter profiles. FCA embeds the same runtime and supplies its
 application persistence.
 
+## Open the desktop app
+
+The GPUI desktop app opens the saved chats for a workspace and uses the same
+SQLite history, agent profiles, and provider sign-ins as the terminal.
+
+```text
+cargo run --locked -p syzygy --features desktop -- ui --workspace .
+```
+
+Use `--agent NAME` to select a configured agent, or pass an ad hoc model such
+as `--provider claude-code --model sonnet`. To open a specific conversation,
+pass `--chat ID`. To install the desktop command, run
+`cargo install --locked --path src/app --features desktop`.
+
+While a turn runs, its prompt, assistant text, and tool activity stay visible.
+On completion the turn folds to its final reply. **Show work** reopens the
+prompt, tool arguments, and results in order. Each tick beside the left sidebar
+represents one turn. Hover to preview its prompt and reply, then click to jump.
+You can also tab to the ticks, browse with the arrow keys, and press Enter to jump.
+Enter adds a line in the composer and Ctrl+Enter sends
+(Cmd+Enter on macOS). Workspace edits and commands show an approval preview
+in the conversation.
+
 ## Run the coding app
 
 ```text
