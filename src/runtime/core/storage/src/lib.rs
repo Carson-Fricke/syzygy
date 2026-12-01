@@ -20,8 +20,7 @@ pub use local_projection::{
 pub use log::{Appended, ConversationLog, Entry, LogError, MemoryLog, NewEntry};
 pub use notifications::{CommitVersions, ConversationKey};
 pub use timeline::{
-    AppendFailure, EventConflict, EventIntent, TimelineAppend, append, append_transaction,
-    reconcile_event,
+    AppendFailure, EventConflict, TimelineAppend, append, append_transaction, reconcile_event,
 };
 
 pub fn document_identity(prefix: &str, value: &str) -> String {
