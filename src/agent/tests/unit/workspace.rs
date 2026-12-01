@@ -158,3 +158,31 @@ fn executable_and_arguments_require_approval_and_record_exit_status() {
     );
     assert!(missing["error"].is_string());
 }
+
+#[test]
+fn calls_that_break_a_tool_schema_are_refused_with_the_reason() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let refused = |name: &str, arguments: Value| {
+        invoke(&root, name, arguments, |_| {
+            panic!("a refused call never asks")
+        })["error"]
+            .clone()
+    };
+    assert_eq!(
+        refused("read", json!({"path": "notes.md"})),
+        "invalid arguments: start_line: required property is missing"
+    );
+    assert_eq!(
+        refused("read", json!({"path": "notes.md", "start_line": 0})),
+        "invalid arguments: start_line: constraint minimum requires 1; received 0"
+    );
+    assert_eq!(
+        refused(
+            "command",
+            json!({"program": "ls", "args": "-la", "shell": true})
+        ),
+        "invalid arguments: shell: additional property is not allowed; args: expected array; received string"
+    );
+    assert_eq!(refused("erase", json!({})), "unknown tool: erase");
+}

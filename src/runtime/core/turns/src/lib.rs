@@ -12,8 +12,9 @@ use syzygy_runtime_storage::{Entry, LogError};
 
 pub use message::{Body, Incoming, Message, Outgoing, Source};
 pub use model::{
-    Capabilities, ErrorKind, Frame, FrameStream, ModelItem, ModelReply, OutputDelta, Provider,
-    ProviderError, ToolCall, ToolInput, ToolOutput, ToolResult,
+    Capabilities, ErrorKind, Frame, FrameStream, ModelItem, ModelReply, OutputDelta, OutputFormat,
+    Provider, ProviderError, RequestOptions, ToolCall, ToolChoice, ToolInput, ToolOutput,
+    ToolResult,
 };
 pub use syzygy_runtime_storage::{ConversationLog, MemoryLog};
 pub use timeline::{Status, Timeline};

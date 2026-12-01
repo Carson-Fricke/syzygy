@@ -20,8 +20,8 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    /// Serve the catalogue's function tools. `ClaudeCode::new` rejects any
-    /// other kind of tool once the provider is built.
+    /// Serve the request's function tools. The request's options were checked
+    /// against the provider's capabilities, so there are no other kinds.
     pub(crate) fn new(groups: &[ToolNamespace]) -> Result<Self, ProviderError> {
         let mut schemas = HashMap::new();
         let mut names = HashMap::new();
@@ -32,7 +32,7 @@ impl Catalog {
                 Tool::Custom { .. } => None,
             });
             for function in functions {
-                let name = format!("mcp__{}__{}", group.name, function.name);
+                let name = native_name(&group.name, &function.name);
                 if name.len() > 128 || names.contains_key(&name) {
                     return Err(ProviderError::invalid(
                         "invalid or ambiguous Claude Code tool name",
@@ -92,6 +92,11 @@ impl Catalog {
             .get(name)
             .map(|(namespace, tool)| (namespace.as_str(), tool.as_str()))
     }
+}
+
+/// The name Claude Code gives a tool served by the local MCP catalogue.
+pub(crate) fn native_name(namespace: &str, name: &str) -> String {
+    format!("mcp__{namespace}__{name}")
 }
 
 impl Drop for Catalog {

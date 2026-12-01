@@ -5,5 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+httpdate = "1.0.3"
 serde_json = { workspace = true, features = ["arbitrary_precision", "preserve_order"] }
 syzygy-runtime-contracts.workspace = true

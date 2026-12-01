@@ -13,10 +13,31 @@ fn event_streams_are_recognised_with_or_without_parameters() {
 }
 
 #[test]
+fn retry_after_reads_seconds_and_dates_and_never_waits_for_the_past() {
+    assert_eq!(retry_after(Some(" 12 ")), Some(Duration::from_secs(12)));
+    assert_eq!(retry_after(Some("1.5")), Some(Duration::from_millis(1500)));
+    assert_eq!(retry_after(Some("-3")), Some(Duration::ZERO));
+    assert_eq!(
+        retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+        Some(Duration::ZERO)
+    );
+    let future = retry_after(Some("Fri, 01 Jan 2100 00:00:00 GMT")).unwrap();
+    assert!(future > Duration::from_secs(365 * 24 * 3600));
+    for unusable in [
+        None,
+        Some(""),
+        Some("soon"),
+        Some("NaN"),
+        Some("inf"),
+        Some("1e400"),
+    ] {
+        assert_eq!(retry_after(unusable), None, "{unusable:?}");
+    }
+}
+
+#[test]
 fn statuses_classify_into_retryable_auth_and_rejected_failures() {
     let delay = retry_after(Some(" 12 "));
-    assert_eq!(delay, Some(Duration::from_secs(12)));
-    assert_eq!(retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
     let limited = http_failure(429, delay, "slow down");
     assert_eq!(limited.kind, ErrorKind::Transient { retry_after: delay });
     assert_eq!(limited.status, Some(429));

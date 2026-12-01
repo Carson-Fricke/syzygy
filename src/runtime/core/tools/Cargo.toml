@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 indexmap.workspace = true
+jsonschema = { version = "0.64", default-features = false }
 regex = "1"
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision", "preserve_order"] }
 tiktoken-rs = "0.12.1"

@@ -1,6 +1,7 @@
 //! Project the settled timeline into a temporary Claude Code resume transcript.
 
 use std::{
+    collections::HashMap,
     fs::File,
     io::Write,
     path::{Path, PathBuf},
@@ -13,14 +14,19 @@ use syzygy_runtime_contracts::model::{
 };
 use uuid::Uuid;
 
-use crate::{ClaudeCode, PROVIDER, catalog::Catalog, local};
+use crate::{
+    PROVIDER,
+    catalog::{Catalog, native_name},
+    local,
+};
 
 fn invalid(message: &str) -> ProviderError {
     ProviderError::invalid(message)
 }
 
-/// What reading and replaying native messages needs. Shared with running
-/// responses so the tool catalogue outlives them.
+/// One request's model, connection and tool catalogue: what reading and
+/// replaying native messages needs. Shared with the running response so the
+/// catalogue outlives it.
 pub(crate) struct Context {
     pub(crate) connection: String,
     pub(crate) model: String,
@@ -42,7 +48,22 @@ impl Context {
         }
     }
 
+    /// Read a new reply. Its tool calls must name tools this request advertised.
     pub(crate) fn reply(&self, message: Value) -> Result<ModelReply, ProviderError> {
+        self.project(message, |name| {
+            self.catalog
+                .lookup(name)
+                .map(|(namespace, tool)| (namespace.to_owned(), tool.to_owned()))
+        })
+    }
+
+    /// Read a native assistant message. `tool` names the tool behind each
+    /// native tool name.
+    fn project(
+        &self,
+        message: Value,
+        tool: impl Fn(&str) -> Option<(String, String)>,
+    ) -> Result<ModelReply, ProviderError> {
         if message["role"] != "assistant" {
             return Err(invalid("expected a native Claude assistant message"));
         }
@@ -60,7 +81,7 @@ impl Context {
                         .ok_or_else(|| invalid("invalid Claude text"))?,
                 ),
                 Some("thinking" | "redacted_thinking") => {}
-                Some("tool_use") => calls.push(self.call(block)?),
+                Some("tool_use") => calls.push(call(block, &tool)?),
                 _ => return Err(invalid("unsupported Claude content block")),
             }
         }
@@ -73,22 +94,9 @@ impl Context {
         })
     }
 
-    fn call(&self, block: &Value) -> Result<ToolCall, ProviderError> {
-        let (namespace, name) = self
-            .catalog
-            .lookup(field(block, "name")?)
-            .ok_or_else(|| invalid("Claude requested an unadvertised tool"))?;
-        Ok(ToolCall {
-            call_id: field(block, "id")?.to_owned(),
-            namespace: Some(namespace.into()),
-            name: name.into(),
-            input: ToolInput::Function {
-                arguments: block["input"].to_string(),
-            },
-        })
-    }
-
-    /// The retained native message, which must still project to the settled reply.
+    /// The retained native message, which must still project to the settled
+    /// reply. The settled calls name their tools, so replay does not depend on
+    /// which tools the current request advertises.
     fn native(&self, reply: &ModelReply) -> Result<Value, ProviderError> {
         if reply.replay.is_null() && reply.calls.is_empty() {
             return Ok(json!({"type":"message","role":"assistant","id":reply.id,
@@ -101,7 +109,16 @@ impl Context {
             .get("message")
             .cloned()
             .ok_or_else(|| invalid("Claude replay has no native message"))?;
-        let projected = self.reply(native.clone())?;
+        let settled: HashMap<String, (String, String)> = reply
+            .calls
+            .iter()
+            .filter_map(|call| {
+                let namespace = call.namespace.as_ref()?;
+                let name = native_name(namespace, &call.name);
+                Some((name, (namespace.clone(), call.name.clone())))
+            })
+            .collect();
+        let projected = self.project(native.clone(), |name| settled.get(name).cloned())?;
         if projected.id != reply.id
             || projected.calls != reply.calls
             || projected.text != reply.text
@@ -110,12 +127,17 @@ impl Context {
         }
         Ok(native)
     }
-}
 
-impl ClaudeCode {
-    pub(crate) fn input(&self, history: &[ModelItem], dir: &Path) -> Result<Input, ProviderError> {
+    /// The resume transcript, the new prompt and the system prompt for a
+    /// response to `history`.
+    pub(crate) fn input(
+        &self,
+        history: &[ModelItem],
+        instructions: Option<&str>,
+        dir: &Path,
+    ) -> Result<Input, ProviderError> {
         let mut messages = Vec::new();
-        let mut system = self.instructions.clone();
+        let mut system = instructions.unwrap_or_default().to_owned();
         for item in history {
             match item {
                 ModelItem::Developer(text) => {
@@ -126,7 +148,7 @@ impl ClaudeCode {
                 }
                 ModelItem::User(text) => messages.push(json!({"role":"user","content":text})),
                 ModelItem::Assistant { reply, results } => {
-                    messages.push(self.context.native(reply)?);
+                    messages.push(self.native(reply)?);
                     let blocks: Vec<_> = settled_calls(reply, results)?
                         .into_iter()
                         .map(|(call, result)| {
@@ -165,6 +187,22 @@ impl ClaudeCode {
             system,
         })
     }
+}
+
+fn call(
+    block: &Value,
+    tool: impl Fn(&str) -> Option<(String, String)>,
+) -> Result<ToolCall, ProviderError> {
+    let (namespace, name) = tool(field(block, "name")?)
+        .ok_or_else(|| invalid("Claude requested an unadvertised tool"))?;
+    Ok(ToolCall {
+        call_id: field(block, "id")?.to_owned(),
+        namespace: Some(namespace),
+        name,
+        input: ToolInput::Function {
+            arguments: block["input"].to_string(),
+        },
+    })
 }
 
 fn write_transcript(messages: Vec<Value>, dir: &Path) -> std::io::Result<PathBuf> {

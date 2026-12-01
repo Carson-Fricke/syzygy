@@ -10,8 +10,8 @@ use serde_json::Value;
 
 pub use crate::OutputDelta;
 pub use provider::{
-    Capabilities, ErrorKind, Frame, FrameStream, Provider, ProviderError, ReplayScope,
-    checked_stream, settled_calls,
+    Capabilities, ErrorKind, Frame, FrameStream, OutputFormat, Provider, ProviderError,
+    ReplayScope, RequestOptions, ToolChoice, checked_stream, settled_calls,
 };
 pub use tools::{FunctionTool, Tool, ToolNamespace, valid_tool_name, validate_tools};
 

@@ -4,9 +4,9 @@ use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     OutputChannel, OutputDelta,
     model::{
-        Capabilities, ErrorKind, Frame, FunctionTool, ModelItem, ModelReply, ProviderError,
-        ReplayScope, Tool, ToolCall, ToolInput, ToolNamespace, ToolOutput, ToolResult,
-        checked_stream, settled_calls,
+        Capabilities, ErrorKind, Frame, FunctionTool, ModelItem, ModelReply, OutputFormat,
+        ProviderError, ReplayScope, RequestOptions, Tool, ToolCall, ToolChoice, ToolInput,
+        ToolNamespace, ToolOutput, ToolResult, checked_stream, settled_calls,
     },
 };
 
@@ -45,7 +45,7 @@ fn outcomes(
 }
 
 #[test]
-fn completed_replies_need_fresh_call_identities_and_object_arguments() {
+fn completed_replies_need_an_identity_and_fresh_call_identities() {
     let history = [ModelItem::Assistant {
         reply: reply("r1", vec![call("used", "{}")]),
         results: Vec::new(),
@@ -53,16 +53,32 @@ fn completed_replies_need_fresh_call_identities_and_object_arguments() {
     for invalid in [
         reply("r2", vec![call("used", "{}")]),
         reply("r2", vec![call("a", "{}"), call("a", "{}")]),
-        reply("r2", vec![call("a", "[1]")]),
         reply(" ", Vec::new()),
     ] {
         let checked = outcomes(&history, vec![delta(), Ok(Frame::Completed(invalid))]);
         assert!(matches!(checked[0], Ok(Frame::Delta(_))));
         assert_eq!(checked[1].as_ref().unwrap_err().kind, ErrorKind::Invalid);
     }
-    let valid = reply("r2", vec![call("fresh", r#"{"path":"a.rs"}"#)]);
+    // Arguments reach the tool layer as the model wrote them, malformed or
+    // not, so it can report the problem back to the model.
+    let valid = reply(
+        "r2",
+        vec![
+            call("fresh", r#"{"path":"a.rs"}"#),
+            call("list", "[1]"),
+            call("cut", r#"{"path":"#),
+        ],
+    );
     let checked = outcomes(&history, vec![Ok(Frame::Completed(valid.clone()))]);
     assert_eq!(checked, [Ok(Frame::Completed(valid))]);
+}
+
+#[test]
+fn a_lost_connection_is_transient_and_says_its_outcome_is_unknown() {
+    let lost = ProviderError::disconnected("connection reset");
+    assert!(lost.is_transient() && lost.disconnected);
+    assert!(!ProviderError::transient("rate limited").disconnected);
+    assert_eq!(lost.status, None);
 }
 
 #[test]
@@ -119,13 +135,14 @@ fn settled_results_pair_with_their_calls_in_order() {
 }
 
 #[test]
-fn capabilities_reject_tools_a_provider_cannot_advertise() {
-    let catalogue = |tool: Tool| {
-        vec![ToolNamespace {
+fn capabilities_reject_options_a_provider_cannot_honour() {
+    let catalogue = |tool: Tool| RequestOptions {
+        tools: vec![ToolNamespace {
             name: "workspace".into(),
             description: String::new(),
             tools: vec![tool],
-        }]
+        }],
+        ..RequestOptions::default()
     };
     let function = catalogue(Tool::Function(FunctionTool {
         name: "read".into(),
@@ -138,12 +155,39 @@ fn capabilities_reject_tools_a_provider_cannot_advertise() {
         description: String::new(),
         format: None,
     });
-    let functions_only = Capabilities::default();
-    let with_custom = Capabilities { custom_tools: true };
-    assert!(functions_only.check(&function).is_ok());
-    assert_eq!(
-        functions_only.check(&custom).unwrap_err().kind,
-        ErrorKind::Invalid
-    );
-    assert!(with_custom.check(&custom).is_ok());
+    let restricted = RequestOptions {
+        tool_choice: ToolChoice::None,
+        ..RequestOptions::default()
+    };
+    let limited = RequestOptions {
+        max_output_tokens: Some(512),
+        ..RequestOptions::default()
+    };
+    let json_only = RequestOptions {
+        output_format: Some(OutputFormat::JsonObject),
+        ..RequestOptions::default()
+    };
+    let plain_text = RequestOptions {
+        output_format: Some(OutputFormat::Text),
+        ..RequestOptions::default()
+    };
+    let basic = Capabilities::default();
+    for supported in [&function, &plain_text, &RequestOptions::default()] {
+        assert!(basic.check(supported).is_ok());
+    }
+    for unsupported in [&custom, &restricted, &limited, &json_only] {
+        assert_eq!(
+            basic.check(unsupported).unwrap_err().kind,
+            ErrorKind::Invalid
+        );
+    }
+    let full = Capabilities {
+        custom_tools: true,
+        tool_choice: true,
+        max_output_tokens: true,
+        json_output: true,
+    };
+    for options in [&custom, &restricted, &limited, &json_only] {
+        assert!(full.check(options).is_ok());
+    }
 }

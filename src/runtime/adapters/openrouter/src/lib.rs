@@ -1,112 +1,183 @@
 //! OpenRouter chat completions for the portable conversation runtime.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    io::Read,
-    sync::Arc,
-    time::Duration,
-};
+mod family;
+mod wire;
+
+use std::{collections::VecDeque, io::Read, net::IpAddr, sync::Arc, thread, time::Duration};
 
 use reqwest::{
+    Url,
     blocking::{Client, Response},
     header,
 };
-use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use syzygy_provider_projection::{
-    CompletionStream, REASONING_DETAILS, SCALAR_REASONING_FIELDS, SseDecoder, StreamCompletion,
-    http_failure, is_event_stream, retry_after,
+    CompletionStream, SseDecoder, http_failure, is_event_stream, retry_after,
 };
 use syzygy_runtime_contracts::model::{
-    Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError, ReplayScope,
-    Tool, ToolCall, ToolInput, ToolNamespace, ToolOutput, ToolResult, checked_stream,
-    settled_calls,
+    Capabilities, Frame, FrameStream, ModelItem, Provider, ProviderError, RequestOptions,
+    checked_stream,
 };
 
-const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
+use wire::Catalog;
+
 const PROVIDER: &str = "openrouter";
 const STREAM_LIMIT: usize = 32 * 1024 * 1024;
+/// Attempts for a request that never reached OpenRouter, and the pause before
+/// the second; each later pause doubles.
+const ATTEMPTS: u32 = 3;
+const BACKOFF: Duration = Duration::from_millis(250);
 const CAPABILITIES: Capabilities = Capabilities {
     custom_tools: false,
+    tool_choice: true,
+    max_output_tokens: true,
+    json_output: true,
 };
 
+/// How tool names appear on the wire, which has no namespaces.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ToolNames {
+    /// `namespace__name`, or a stable digest when that would be ambiguous or
+    /// longer than 64 characters.
+    #[default]
+    Namespaced,
+    /// The tool's own name. Names must then be unique across namespaces.
+    Flat,
+}
+
+/// Settings that stay the same for every request an `OpenRouter` sends.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// The API root. Requests go to `{base_url}/chat/completions`. Plain HTTP
+    /// is accepted only for a loopback host.
+    pub base_url: String,
+    /// The app OpenRouter credits, sent as `HTTP-Referer`.
+    pub referer: Option<String>,
+    /// The app's display name, sent as `X-Title`.
+    pub title: Option<String>,
+    /// Serve every request from this upstream provider only, with no fallbacks.
+    pub upstream: Option<String>,
+    pub tool_names: ToolNames,
+    /// The identity replay evidence is bound to. By default a digest of the
+    /// API key, so a conversation resumes only with the key it began with. A
+    /// host that rotates keys within one conversation names a fixed identity.
+    pub connection: Option<String>,
+    /// Return every reply OpenRouter finishes, including one cut short at the
+    /// length limit, withheld by a content filter, or empty, and let the host
+    /// judge it by the `finish_reason` in its replay evidence. Such a host must
+    /// never run the calls of a reply cut short. By default a cut-short or
+    /// empty reply fails as transient and a withheld one as rejected.
+    pub return_incomplete: bool,
+    /// How long to wait for a connection.
+    pub connect_timeout: Duration,
+    /// How long to wait for the response to start, and then for each part of it.
+    pub timeout: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            referer: None,
+            title: None,
+            upstream: None,
+            tool_names: ToolNames::Namespaced,
+            connection: None,
+            return_incomplete: false,
+            connect_timeout: Duration::from_secs(15),
+            timeout: Duration::from_secs(600),
+        }
+    }
+}
+
+/// OpenRouter chat completions for one API key and model. Each request brings
+/// its own instructions, tools and reasoning effort.
 pub struct OpenRouter {
     http: Client,
-    endpoint: String,
-    instructions: String,
-    reasoning_effort: Option<String>,
-    tools: Vec<Value>,
-    catalog: Arc<Catalog>,
-}
-
-/// What reading a completion needs: the model and connection that scope its
-/// replay evidence, and the advertised tools by wire name.
-struct Catalog {
+    endpoint: Url,
     model: String,
     connection: String,
-    names: HashMap<String, (String, String)>,
+    settings: Settings,
 }
 
-/// Map namespaces onto chat completions' single function name. Preserve readable
-/// names when unambiguous; keep longer or ambiguous names stable across runs.
-fn wire_name(namespace: &str, name: &str) -> String {
-    let readable = format!("{namespace}__{name}");
-    if readable.len() <= 64
-        && !namespace.contains("__")
-        && !name.contains("__")
-        && !namespace.ends_with('_')
-        && !name.starts_with('_')
-    {
-        return readable;
-    }
-    let digest = format!("{:x}", Sha256::digest(format!("{namespace}/{name}")));
-    format!("tool_{}", &digest[..59])
-}
-
-/// A local, credential-free binding for resumable chats. Rotating the key
-/// changes the binding even if both keys belong to the same account.
-fn connection(api_key: &str) -> String {
+/// The credential-free identity of an API key, which replay evidence is bound
+/// to. Rotating the key changes it, even when both keys belong to one account.
+pub fn connection(api_key: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(b"syzygy:openrouter:api-key:v1\0");
     digest.update(api_key.as_bytes());
     format!("{:x}", digest.finalize())
 }
 
+/// The exact body `OpenRouter` sends for this history. It is rendered without
+/// a key or network access, so a host can audit a request before it is sent.
+pub fn request_body(
+    model: &str,
+    connection: &str,
+    settings: &Settings,
+    history: &[ModelItem],
+    options: &RequestOptions,
+) -> Result<String, ProviderError> {
+    CAPABILITIES.check(options)?;
+    wire::prepare(model, connection, settings, history, options).map(|(_, body)| body)
+}
+
+/// `{base_url}/chat/completions`. The key never crosses a network in clear text.
+fn endpoint(base_url: &str) -> Result<Url, ProviderError> {
+    let refused =
+        || ProviderError::invalid("OpenRouter needs an https base URL, or http on a loopback host");
+    let url = Url::parse(&format!(
+        "{}/chat/completions",
+        base_url.trim_end_matches('/')
+    ))
+    .map_err(|_| refused())?;
+    let host = url.host_str().unwrap_or_default();
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if loopback => Ok(url),
+        _ => Err(refused()),
+    }
+}
+
+/// A request that failed below HTTP. The transport's own text stays out of
+/// the message.
+fn transport_error(error: &reqwest::Error) -> ProviderError {
+    if error.is_builder() {
+        return ProviderError::invalid("could not build the OpenRouter request");
+    }
+    ProviderError::disconnected(if error.is_connect() {
+        "OpenRouter is unreachable"
+    } else if error.is_timeout() {
+        "OpenRouter did not respond in time"
+    } else {
+        "the connection to OpenRouter failed"
+    })
+}
+
 impl OpenRouter {
-    pub fn new(
-        api_key: &str,
-        model: &str,
-        tools: &[ToolNamespace],
-        instructions: &str,
-        reasoning_effort: Option<&str>,
-    ) -> Result<Self, ProviderError> {
+    pub fn new(api_key: &str, model: &str, settings: Settings) -> Result<Self, ProviderError> {
         if api_key.trim().is_empty() {
             return Err(ProviderError::auth("OpenRouter needs an API key"));
         }
         if model.trim().is_empty() {
             return Err(ProviderError::invalid("OpenRouter needs a model"));
         }
-        let functions = tools.iter().flat_map(|group| {
-            group.tools.iter().filter_map(move |tool| match tool {
-                Tool::Function(function) => Some((group, function)),
-                Tool::Custom { .. } => None,
-            })
-        });
-        let mut schemas = Vec::new();
-        let mut names = HashMap::new();
-        for (group, function) in functions {
-            let alias = wire_name(&group.name, &function.name);
-            if names
-                .insert(alias.clone(), (group.name.clone(), function.name.clone()))
-                .is_some()
-            {
-                return Err(ProviderError::invalid("OpenRouter tool names conflict"));
+        let endpoint = endpoint(&settings.base_url)?;
+        let connection = match &settings.connection {
+            Some(identity) if identity.trim().is_empty() => {
+                return Err(ProviderError::invalid(
+                    "an empty OpenRouter replay identity",
+                ));
             }
-            schemas.push(json!({"type":"function","function":{
-                "name":alias,"description":function.description,
-                "parameters":function.parameters,"strict":function.strict
-            }}));
-        }
+            Some(identity) => identity.clone(),
+            None => connection(api_key),
+        };
         let mut authorization = header::HeaderValue::from_str(&format!("Bearer {api_key}"))
             .map_err(|_| ProviderError::auth("invalid OpenRouter API key"))?;
         authorization.set_sensitive(true);
@@ -116,204 +187,92 @@ impl OpenRouter {
             header::ACCEPT,
             header::HeaderValue::from_static("text/event-stream"),
         );
+        headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+        for (name, value) in [
+            ("http-referer", &settings.referer),
+            ("x-title", &settings.title),
+        ] {
+            if let Some(value) = value {
+                let value = header::HeaderValue::from_str(value)
+                    .map_err(|_| ProviderError::invalid(format!("invalid OpenRouter {name}")))?;
+                headers.insert(header::HeaderName::from_static(name), value);
+            }
+        }
         let http = Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(600))
+            .connect_timeout(settings.connect_timeout)
+            .timeout(settings.timeout)
             .build()
-            .map_err(|error| ProviderError::invalid(format!("OpenRouter client: {error}")))?;
-        let provider = Self {
+            .map_err(|_| ProviderError::invalid("could not build the OpenRouter client"))?;
+        Ok(Self {
             http,
-            endpoint: ENDPOINT.into(),
-            instructions: instructions.into(),
-            reasoning_effort: reasoning_effort.map(str::to_owned),
-            tools: schemas,
-            catalog: Arc::new(Catalog {
-                model: model.into(),
-                connection: connection(api_key),
-                names,
-            }),
-        };
-        provider.capabilities().check(tools)?;
-        Ok(provider)
+            endpoint,
+            model: model.into(),
+            connection,
+            settings,
+        })
     }
 
-    fn request(&self, history: &[ModelItem]) -> Result<Value, ProviderError> {
-        if history.is_empty() {
-            return Err(ProviderError::invalid("empty conversation"));
-        }
-        let mut messages = Vec::new();
-        if !self.instructions.is_empty() {
-            messages.push(json!({"role":"system","content":self.instructions}));
-        }
-        for item in history {
-            match item {
-                ModelItem::Developer(text) => {
-                    messages.push(json!({"role":"system","content":text}))
-                }
-                ModelItem::User(text) => messages.push(json!({"role":"user","content":text})),
-                ModelItem::Assistant { reply, results } => {
-                    self.catalog.assistant(reply, results, &mut messages)?
-                }
-            }
-        }
-        let mut request = json!({"model":self.catalog.model,"messages":messages,"stream":true});
-        if !self.tools.is_empty() {
-            request["tools"] = json!(self.tools);
-        }
-        if let Some(effort) = &self.reasoning_effort {
-            request["reasoning"] = json!({"effort":effort});
-        }
-        Ok(request)
+    /// Send a request body. Only a request known never to have reached
+    /// OpenRouter is sent again.
+    fn send(&self, body: &str) -> Result<Response, ProviderError> {
+        let send = || {
+            self.http
+                .post(self.endpoint.clone())
+                .body(body.to_owned())
+                .send()
+        };
+        retrying(send, reqwest::Error::is_connect, thread::sleep)
+            .map_err(|error| transport_error(&error))
     }
 }
 
-impl Catalog {
-    fn scope(&self) -> ReplayScope<'_> {
-        ReplayScope {
-            provider: PROVIDER,
-            model: &self.model,
-            connection: &self.connection,
-        }
-    }
-
-    /// Render a settled reply with its native reasoning, then its results.
-    fn assistant(
-        &self,
-        reply: &ModelReply,
-        results: &[ToolResult],
-        messages: &mut Vec<Value>,
-    ) -> Result<(), ProviderError> {
-        let mut message = json!({"role":"assistant","content":reply.text});
-        if !reply.replay.is_null() {
-            let native = self.scope().open(&reply.replay)?;
-            if native.get("id").and_then(Value::as_str) != Some(reply.id.as_str()) {
-                return Err(ProviderError::invalid(
-                    "OpenRouter replay belongs to another reply",
-                ));
+/// Run `send` until it succeeds, fails in a way that may have reached the
+/// server, or has made `ATTEMPTS` attempts, pausing between attempts.
+fn retrying<T, E>(
+    mut send: impl FnMut() -> Result<T, E>,
+    unsent: impl Fn(&E) -> bool,
+    mut pause: impl FnMut(Duration),
+) -> Result<T, E> {
+    let mut attempt = 1;
+    loop {
+        match send() {
+            Err(error) if unsent(&error) && attempt < ATTEMPTS => {
+                pause(BACKOFF * 2u32.pow(attempt - 1));
+                attempt += 1;
             }
-            for key in SCALAR_REASONING_FIELDS
-                .into_iter()
-                .chain([REASONING_DETAILS])
-            {
-                if let Some(value) = native.get(key) {
-                    message[key] = value.clone();
-                }
-            }
-        } else if !reply.calls.is_empty() {
-            return Err(ProviderError::invalid(
-                "tool calls require native OpenRouter replay evidence",
-            ));
+            outcome => return outcome,
         }
-        let mut wire_calls = Vec::new();
-        let mut outputs = Vec::new();
-        for (call, result) in settled_calls(reply, results)? {
-            let ToolInput::Function { arguments } = &call.input else {
-                return Err(ProviderError::invalid("unsupported OpenRouter tool input"));
-            };
-            let namespace = call
-                .namespace
-                .as_deref()
-                .ok_or_else(|| ProviderError::invalid("missing OpenRouter tool namespace"))?;
-            wire_calls.push(json!({"type":"function","id":call.call_id,
-                "function":{"name":wire_name(namespace, &call.name),"arguments":arguments}}));
-            let content = match &result.output {
-                ToolOutput::Text(text) => text.clone(),
-                ToolOutput::Content(parts) => Value::Array(parts.clone()).to_string(),
-            };
-            outputs.push(json!({"role":"tool","tool_call_id":call.call_id,"content":content}));
-        }
-        if !wire_calls.is_empty() {
-            message["tool_calls"] = wire_calls.into();
-        }
-        messages.push(message);
-        messages.extend(outputs);
-        Ok(())
-    }
-
-    fn reply(&self, completion: StreamCompletion) -> Result<ModelReply, ProviderError> {
-        let invalid = ProviderError::invalid;
-        let body = completion.body;
-        let id = body["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| invalid("missing OpenRouter completion identity"))?;
-        let choice = &body["choices"][0];
-        let native = &choice["message"];
-        let text = native["content"].as_str().unwrap_or_default();
-        let field = |value: &Value, key| {
-            value[key]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| invalid("incomplete OpenRouter tool call"))
-        };
-        let mut calls = Vec::new();
-        for call in native["tool_calls"]
-            .as_array()
-            .ok_or_else(|| invalid("invalid OpenRouter tool calls"))?
-        {
-            let function = &call["function"];
-            let (namespace, name) = self
-                .names
-                .get(&field(function, "name")?)
-                .ok_or_else(|| invalid("OpenRouter requested an unadvertised tool"))?;
-            calls.push(ToolCall {
-                call_id: field(call, "id")?,
-                namespace: Some(namespace.clone()),
-                name: name.clone(),
-                input: ToolInput::Function {
-                    arguments: field(function, "arguments")?,
-                },
-            });
-        }
-        match choice["finish_reason"].as_str() {
-            Some("stop") if !text.is_empty() || !calls.is_empty() => (),
-            Some("tool_calls") if !calls.is_empty() => (),
-            _ => {
-                return Err(ProviderError::rejected(
-                    "OpenRouter ended without a complete answer or tool call",
-                ));
-            }
-        }
-        let mut fields = Map::from_iter([("id".into(), json!(id))]);
-        if let Some(usage) = body.get("usage") {
-            fields.insert("usage".into(), usage.clone());
-        }
-        for key in SCALAR_REASONING_FIELDS
-            .into_iter()
-            .chain([REASONING_DETAILS])
-        {
-            if let Some(value) = native.get(key) {
-                fields.insert(key.into(), value.clone());
-            }
-        }
-        Ok(ModelReply {
-            id: id.to_owned(),
-            text: text.to_owned(),
-            calls,
-            replay: self.scope().seal(fields),
-        })
     }
 }
 
 impl Provider for OpenRouter {
     fn connection(&self) -> &str {
-        &self.catalog.connection
+        &self.connection
     }
 
     fn capabilities(&self) -> Capabilities {
         CAPABILITIES
     }
 
-    fn stream(&mut self, history: &[ModelItem]) -> Result<FrameStream, ProviderError> {
-        let request = self.request(history)?;
-        let response = self
-            .http
-            .post(&self.endpoint)
-            .json(&request)
-            .send()
-            .map_err(|error| ProviderError::transient(format!("OpenRouter: {error}")))?;
+    fn stream(
+        &self,
+        history: &[ModelItem],
+        options: &RequestOptions,
+    ) -> Result<FrameStream, ProviderError> {
+        self.capabilities().check(options)?;
+        let (catalog, body) = wire::prepare(
+            &self.model,
+            &self.connection,
+            &self.settings,
+            history,
+            options,
+        )?;
+        let response = self.send(&body)?;
         let status = response.status();
         if !status.is_success() {
             let header = response
@@ -337,7 +296,7 @@ impl Provider for OpenRouter {
         }
         let frames = Frames {
             response,
-            catalog: Arc::clone(&self.catalog),
+            catalog: Arc::new(catalog),
             decoder: SseDecoder::default(),
             completion: CompletionStream::default(),
             pending: VecDeque::new(),
@@ -408,7 +367,7 @@ impl Frames {
         let count = self
             .response
             .read(&mut buffer)
-            .map_err(|error| ProviderError::transient(format!("OpenRouter stream: {error}")))?;
+            .map_err(|_| ProviderError::disconnected("the OpenRouter stream broke off"))?;
         self.received += count;
         if self.received > STREAM_LIMIT {
             return Err(ProviderError::invalid(

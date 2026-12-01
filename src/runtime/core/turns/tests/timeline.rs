@@ -1,16 +1,12 @@
 //! Turn execution over an in-memory log with scripted provider responses.
 
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::VecDeque, sync::Mutex, time::Duration};
 
 use serde_json::Value;
 use syzygy_conversation::{
     Body, Capabilities, Error, ErrorKind, Frame, FrameStream, Item, MemoryLog, Message, ModelItem,
-    ModelReply, Outgoing, OutputDelta, Provider, ProviderError, RunOutcome, Status, Timeline,
-    ToolCall, ToolInput, ToolOutput, ToolResult, TurnHost,
+    ModelReply, Outgoing, OutputDelta, Provider, ProviderError, RequestOptions, RunOutcome, Status,
+    Timeline, ToolCall, ToolInput, ToolOutput, ToolResult, TurnHost,
 };
 use syzygy_runtime_contracts::OutputChannel;
 
@@ -20,22 +16,30 @@ enum Step {
     Frames(Vec<Result<Frame, ProviderError>>),
 }
 
-/// Plays scripted steps in order and records each history it was given.
+/// The history and options of one model request.
+type Request = (Vec<ModelItem>, RequestOptions);
+
+/// Plays scripted steps in order and records each request it was given.
 struct Script {
-    steps: VecDeque<Step>,
-    seen: Arc<Mutex<Vec<Vec<ModelItem>>>>,
+    steps: Mutex<VecDeque<Step>>,
+    seen: Mutex<Vec<Request>>,
 }
 
 impl Script {
     fn new(steps: impl IntoIterator<Item = Step>) -> Self {
         Self {
-            steps: steps.into_iter().collect(),
-            seen: Arc::default(),
+            steps: Mutex::new(steps.into_iter().collect()),
+            seen: Mutex::default(),
         }
     }
 
     fn last_history(&self) -> Vec<ModelItem> {
-        self.seen.lock().unwrap().last().cloned().unwrap()
+        self.seen.lock().unwrap().last().cloned().unwrap().0
+    }
+
+    fn options(&self) -> Vec<RequestOptions> {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().map(|(_, options)| options.clone()).collect()
     }
 }
 
@@ -48,9 +52,15 @@ impl Provider for Script {
         Capabilities::default()
     }
 
-    fn stream(&mut self, history: &[ModelItem]) -> Result<FrameStream, ProviderError> {
-        self.seen.lock().unwrap().push(history.to_vec());
-        match self.steps.pop_front().expect("unexpected model step") {
+    fn stream(
+        &self,
+        history: &[ModelItem],
+        options: &RequestOptions,
+    ) -> Result<FrameStream, ProviderError> {
+        let request = (history.to_vec(), options.clone());
+        self.seen.lock().unwrap().push(request);
+        let step = self.steps.lock().unwrap().pop_front();
+        match step.expect("unexpected model step") {
             Step::Refuse(error) => Err(error),
             Step::Frames(frames) => Ok(Box::new(frames.into_iter())),
         }
@@ -134,7 +144,7 @@ fn stopping_mid_stream_keeps_the_partial_reply_and_ends_the_turn() {
     timeline
         .start("chat", "first", "Explain the parser")
         .unwrap();
-    let mut provider = Script::new([
+    let provider = Script::new([
         Step::Frames(vec![text("It reads "), text("tokens"), text(" and")]),
         Step::Frames(vec![reply("r2", "Continuing.", &[])]),
     ]);
@@ -142,14 +152,21 @@ fn stopping_mid_stream_keeps_the_partial_reply_and_ends_the_turn() {
         stop_after_deltas: Some(2),
         ..Host::default()
     };
-    let outcome = timeline.run("chat", &mut provider, &mut host).unwrap();
+    let outcome = timeline
+        .run("chat", &provider, &RequestOptions::default(), &mut host)
+        .unwrap();
     assert_eq!(outcome, RunOutcome::Stopped);
     assert_eq!(last_item(&timeline), stopped("first", "It reads tokens"));
     assert_eq!(timeline.status("chat").unwrap(), Status::Complete);
 
     timeline.start("chat", "second", "Go on").unwrap();
     let outcome = timeline
-        .run("chat", &mut provider, &mut Host::default())
+        .run(
+            "chat",
+            &provider,
+            &RequestOptions::default(),
+            &mut Host::default(),
+        )
         .unwrap();
     assert_eq!(outcome, RunOutcome::Complete);
     let history = provider.last_history();
@@ -168,7 +185,7 @@ fn stopping_mid_stream_keeps_the_partial_reply_and_ends_the_turn() {
 fn stopping_between_tools_settles_the_unstarted_calls_as_not_run() {
     let mut timeline = Timeline::new(MemoryLog::default());
     timeline.start("chat", "first", "Read two files").unwrap();
-    let mut provider = Script::new([
+    let provider = Script::new([
         Step::Frames(vec![reply("r1", "Reading both.", &["c1", "c2"])]),
         Step::Frames(vec![reply("r2", "Done.", &[])]),
     ]);
@@ -176,14 +193,21 @@ fn stopping_between_tools_settles_the_unstarted_calls_as_not_run() {
         stop_after_calls: Some(1),
         ..Host::default()
     };
-    let outcome = timeline.run("chat", &mut provider, &mut host).unwrap();
+    let outcome = timeline
+        .run("chat", &provider, &RequestOptions::default(), &mut host)
+        .unwrap();
     assert_eq!(outcome, RunOutcome::Stopped);
     assert_eq!(host.executed, ["c1"]);
     assert_eq!(last_item(&timeline), stopped("first", ""));
 
     timeline.start("chat", "second", "Summarize").unwrap();
     timeline
-        .run("chat", &mut provider, &mut Host::default())
+        .run(
+            "chat",
+            &provider,
+            &RequestOptions::default(),
+            &mut Host::default(),
+        )
         .unwrap();
     let history = provider.last_history();
     let ModelItem::Assistant { results, .. } = &history[1] else {
@@ -204,7 +228,7 @@ fn stopping_between_tools_settles_the_unstarted_calls_as_not_run() {
 fn transient_failures_retry_while_rejections_leave_the_turn_runnable() {
     let mut timeline = Timeline::new(MemoryLog::default());
     timeline.start("chat", "first", "Hello").unwrap();
-    let mut provider = Script::new([
+    let provider = Script::new([
         Step::Frames(vec![
             text("Hel"),
             Err(ProviderError::transient("connection reset")),
@@ -212,17 +236,30 @@ fn transient_failures_retry_while_rejections_leave_the_turn_runnable() {
         Step::Frames(vec![text("Hello"), reply("r1", "Hello", &[])]),
     ]);
     let mut host = Host::default();
-    let outcome = timeline.run("chat", &mut provider, &mut host).unwrap();
+    let options = RequestOptions {
+        instructions: Some("Answer briefly.".into()),
+        reasoning_effort: Some("low".into()),
+        ..RequestOptions::default()
+    };
+    let outcome = timeline
+        .run("chat", &provider, &options, &mut host)
+        .unwrap();
     assert_eq!(outcome, RunOutcome::Complete);
     assert_eq!(host.retries.len(), 1);
     assert!(host.retries[0] >= Duration::from_secs(1));
+    assert_eq!(provider.options(), [options.clone(), options]);
 
     timeline.start("chat", "second", "Again").unwrap();
-    let mut refusing = Script::new([Step::Refuse(
+    let refusing = Script::new([Step::Refuse(
         ProviderError::rejected("prompt too long").with_status(400),
     )]);
     let error = timeline
-        .run("chat", &mut refusing, &mut Host::default())
+        .run(
+            "chat",
+            &refusing,
+            &RequestOptions::default(),
+            &mut Host::default(),
+        )
         .unwrap_err();
     assert!(matches!(error, Error::Provider(ref error) if error.kind == ErrorKind::Rejected));
     assert_eq!(timeline.status("chat").unwrap(), Status::Runnable);
@@ -232,9 +269,11 @@ fn transient_failures_retry_while_rejections_leave_the_turn_runnable() {
 fn a_reply_whose_text_never_streamed_is_shown_whole() {
     let mut timeline = Timeline::new(MemoryLog::default());
     timeline.start("chat", "first", "Hello").unwrap();
-    let mut provider = Script::new([Step::Frames(vec![reply("r1", "Hi there.", &[])])]);
+    let provider = Script::new([Step::Frames(vec![reply("r1", "Hi there.", &[])])]);
     let mut host = Host::default();
-    timeline.run("chat", &mut provider, &mut host).unwrap();
+    timeline
+        .run("chat", &provider, &RequestOptions::default(), &mut host)
+        .unwrap();
     assert_eq!(host.deltas.len(), 1);
     assert_eq!(host.deltas[0].text, "Hi there.");
 }

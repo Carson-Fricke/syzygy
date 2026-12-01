@@ -2,7 +2,10 @@ use super::*;
 use crate::stream::{Parser, Step};
 use syzygy_runtime_contracts::{
     OutputChannel, OutputDelta,
-    model::{ErrorKind, Frame, FunctionTool, ModelReply, Tool, ToolInput, ToolOutput, ToolResult},
+    model::{
+        ErrorKind, Frame, FunctionTool, ModelReply, Tool, ToolInput, ToolNamespace, ToolOutput,
+        ToolResult,
+    },
 };
 
 fn research_tools() -> [ToolNamespace; 1] {
@@ -19,15 +22,11 @@ fn research_tools() -> [ToolNamespace; 1] {
     }]
 }
 
-fn provider(connection: &str) -> ClaudeCode {
-    ClaudeCode {
-        context: Arc::new(Context {
-            connection: connection.into(),
-            model: "claude-sonnet-4-6".into(),
-            catalog: Catalog::new(&research_tools()).unwrap(),
-        }),
-        instructions: String::new(),
-        effort: None,
+fn context(connection: &str, tools: &[ToolNamespace]) -> Context {
+    Context {
+        connection: connection.into(),
+        model: "claude-sonnet-4-6".into(),
+        catalog: Catalog::new(tools).unwrap(),
     }
 }
 
@@ -61,7 +60,7 @@ fn subscription_binding_uses_account_and_organization() {
 #[test]
 fn projects_captured_claude_code_messages_and_deltas() {
     let fixture: Value = serde_json::from_str(include_str!("../claude_wire.json")).unwrap();
-    let provider = provider("fixture");
+    let context = context("fixture", &research_tools());
     let mut replies = Vec::new();
     let mut text = Vec::new();
     let mut reasoning = Vec::new();
@@ -71,7 +70,7 @@ fn projects_captured_claude_code_messages_and_deltas() {
             OutputChannel::Reasoning => reasoning.push(delta.text),
         })
         .unwrap();
-        replies.push(provider.context.reply(message).unwrap());
+        replies.push(context.reply(message).unwrap());
     }
     let wire = &fixture["requests"][1]["body"]["messages"];
     assert_eq!(reasoning.concat(), "Look up the trial.");
@@ -107,13 +106,16 @@ fn incomplete_response_cannot_authorize_a_call() {
 
 #[test]
 fn replay_validates_native_blocks_and_tool_results() {
-    let fixture = provider("fixture");
-    let other_account = provider("other");
+    let fixture = context("fixture", &research_tools());
+    let other_account = context("other", &research_tools());
+    // A later request may advertise other tools, or none.
+    let without_tools = context("fixture", &[]);
     let dir = tempfile::tempdir().unwrap();
     let message = json!({"id":"msg_1","type":"message","role":"assistant","stop_reason":"tool_use","content":[
         {"type":"thinking","thinking":"Look up the trial","signature":"fixture"},
         {"type":"tool_use","name":"mcp__research__read_trial","id":"toolu_fixture","input":{"trial":"trial-7"}}]});
-    let reply = fixture.context.reply(message.clone()).unwrap();
+    let reply = fixture.reply(message.clone()).unwrap();
+    assert!(without_tools.reply(message.clone()).is_err());
     let mut history = vec![
         ModelItem::User("Read the trial".into()),
         ModelItem::Assistant {
@@ -124,8 +126,11 @@ fn replay_validates_native_blocks_and_tool_results() {
             }],
         },
     ];
-    let input = fixture.input(&history, dir.path()).unwrap();
+    let input = fixture
+        .input(&history, Some("Answer briefly."), dir.path())
+        .unwrap();
     assert!(input.prompt.is_none());
+    assert_eq!(input.system, "Answer briefly.");
     let records = std::fs::read_to_string(input.transcript.unwrap()).unwrap();
     let records: Vec<Value> = records
         .lines()
@@ -137,9 +142,16 @@ fn replay_validates_native_blocks_and_tool_results() {
         "toolu_fixture"
     );
 
+    let replayed = without_tools.input(&history, None, dir.path()).unwrap();
+    let replayed = std::fs::read_to_string(replayed.transcript.unwrap()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(replayed.lines().nth(1).unwrap()).unwrap()["message"],
+        message
+    );
+
     assert_eq!(
         other_account
-            .input(&history, dir.path())
+            .input(&history, None, dir.path())
             .err()
             .unwrap()
             .kind,
@@ -149,16 +161,23 @@ fn replay_validates_native_blocks_and_tool_results() {
         unreachable!()
     };
     reply.calls[0].call_id = "changed".into();
-    assert!(fixture.input(&history, dir.path()).is_err());
+    assert!(fixture.input(&history, None, dir.path()).is_err());
+    let ModelItem::Assistant { reply, .. } = &mut history[1] else {
+        unreachable!()
+    };
+    reply.calls[0].call_id = "toolu_fixture".into();
+    reply.calls[0].name = "read_other_trial".into();
+    assert!(without_tools.input(&history, None, dir.path()).is_err());
 }
 
 /// Drain one response into its reply and its streamed text.
 fn complete(
-    provider: &mut ClaudeCode,
+    provider: &ClaudeCode,
     history: &[ModelItem],
+    options: &RequestOptions,
 ) -> Result<(ModelReply, Vec<String>), ProviderError> {
     let mut text = Vec::new();
-    for frame in provider.stream(history)? {
+    for frame in provider.stream(history, options)? {
         match frame? {
             Frame::Delta(delta) if delta.channel == OutputChannel::Text => text.push(delta.text),
             Frame::Delta(_) => {}
@@ -179,21 +198,19 @@ fn wire_exchange() {
             .is_some_and(|port| port.trim_end_matches('/').parse::<u16>().is_ok())
     );
     let mut history = vec![ModelItem::User("Read the result for trial-7.".into())];
-    let connect = || {
-        ClaudeCode::new(
-            "claude-sonnet-4-6",
-            &research_tools(),
-            "Use the research tools for trial results.",
-            Some("medium"),
-        )
-        .unwrap()
+    let connect = || ClaudeCode::new("claude-sonnet-4-6").unwrap();
+    let options = RequestOptions {
+        instructions: Some("Use the research tools for trial results.".into()),
+        tools: research_tools().into(),
+        reasoning_effort: Some("medium".into()),
+        ..RequestOptions::default()
     };
     let expected = scope(&json!({"loggedIn":true,"authMethod":"claude.ai",
         "orgId":"1b3a9795-ad61-4052-96e2-ee40e5193e4c","email":"fixture@example.invalid"}))
     .unwrap();
-    let mut first = connect();
+    let first = connect();
     assert_eq!(first.connection(), expected);
-    let (reply, _) = complete(&mut first, &history).unwrap();
+    let (reply, _) = complete(&first, &history, &options).unwrap();
     assert_eq!(reply.calls.len(), 1);
     let call = &reply.calls[0];
     assert_eq!(call.namespace.as_deref(), Some("research"));
@@ -213,7 +230,7 @@ fn wire_exchange() {
             output: ToolOutput::Text(r#"{"passed":true}"#.into()),
         }],
     });
-    let (final_reply, deltas) = complete(&mut connect(), &history).unwrap();
+    let (final_reply, deltas) = complete(&connect(), &history, &options).unwrap();
     assert!(final_reply.calls.is_empty());
     assert_eq!(final_reply.text, "Trial seven passed.");
     assert_eq!(deltas, ["Trial seven ", "passed."]);

@@ -212,13 +212,14 @@ impl Request {
                 Status::Uncertain { call_id } => return Err(uncertain(chat, &call_id).into()),
                 Status::Runnable => {}
             }
-            let mut provider = binding.provider(accounts)?;
+            let provider = binding.provider(accounts)?;
+            let options = binding.options();
             let mut window = Window {
                 workspace: binding.workspace.clone(),
                 updates,
                 controls: &self.controls,
             };
-            match timeline.run(chat, provider.as_mut(), &mut window)? {
+            match timeline.run(chat, provider.as_ref(), &options, &mut window)? {
                 RunOutcome::Uncertain { call_id } => return Err(uncertain(chat, &call_id).into()),
                 RunOutcome::Complete | RunOutcome::Stopped => next = self.controls.take_next(),
             }

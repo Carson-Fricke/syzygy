@@ -3,11 +3,12 @@
 
 use std::{collections::HashSet, error::Error as StdError, fmt, time::Duration};
 
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{
-    ModelItem, ModelReply, OutputDelta, Tool, ToolCall, ToolInput, ToolNamespace, ToolResult,
-    validate_calls, validate_tools,
+    ModelItem, ModelReply, OutputDelta, Tool, ToolCall, ToolNamespace, ToolResult, validate_calls,
+    validate_tools,
 };
 
 /// One step of a streamed response.
@@ -22,21 +23,68 @@ pub enum Frame {
 /// Response frames pulled by the host. Dropping the stream cancels the request.
 pub type FrameStream = Box<dyn Iterator<Item = Result<Frame, ProviderError>> + Send>;
 
-/// A model provider. Every host drives every provider the same way.
-pub trait Provider: Send {
+/// A model provider. Every host drives every provider the same way, and one
+/// provider can serve requests from several threads and agents at once.
+pub trait Provider: Send + Sync {
     /// Credential-free identity of the account or key that this provider's
     /// native replay evidence is bound to. Hosts store it with a conversation
     /// and compare it before resuming one.
     fn connection(&self) -> &str;
 
-    /// What this provider supports. Its constructor checks the provider's tools
-    /// against this value, so a provider never holds tools it cannot advertise.
+    /// What this provider supports. Each request's options are checked against
+    /// this value before anything is sent.
     fn capabilities(&self) -> Capabilities;
 
     /// Start a response to the settled history. An error returned here means
     /// the request was refused or never sent. An error from the stream means
     /// the response broke off after it started.
-    fn stream(&mut self, history: &[ModelItem]) -> Result<FrameStream, ProviderError>;
+    fn stream(
+        &self,
+        history: &[ModelItem],
+        options: &RequestOptions,
+    ) -> Result<FrameStream, ProviderError>;
+}
+
+/// What one request asks of the model besides the history: the agent's
+/// instructions and tools, and the shape of the reply.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RequestOptions {
+    /// Instructions the model follows for this request.
+    pub instructions: Option<String>,
+    /// Tools the model may call.
+    pub tools: Vec<ToolNamespace>,
+    /// Whether the model may, must or must not call a tool.
+    pub tool_choice: ToolChoice,
+    /// The longest reply the model may produce, in tokens.
+    pub max_output_tokens: Option<u32>,
+    /// The shape the reply's text must take. `None` leaves it to the provider.
+    pub output_format: Option<OutputFormat>,
+    /// How hard the model should reason, in the provider's own terms.
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    None,
+    Required,
+}
+
+/// The shape a reply's text must take.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutputFormat {
+    Text,
+    /// Any JSON object.
+    JsonObject,
+    /// JSON that matches `schema`.
+    JsonSchema {
+        name: String,
+        description: Option<String>,
+        schema: Value,
+        strict: Option<bool>,
+    },
 }
 
 /// Features that differ between providers.
@@ -44,22 +92,39 @@ pub trait Provider: Send {
 pub struct Capabilities {
     /// Accepts free-form custom tools as well as JSON function tools.
     pub custom_tools: bool,
+    /// Honours a tool choice other than `Auto`.
+    pub tool_choice: bool,
+    /// Honours a limit on the reply's length.
+    pub max_output_tokens: bool,
+    /// Holds the reply to a JSON output format.
+    pub json_output: bool,
 }
 
 impl Capabilities {
-    /// Reject a tool catalogue this provider cannot advertise.
-    pub fn check(self, tools: &[ToolNamespace]) -> Result<(), ProviderError> {
-        validate_tools(tools).map_err(ProviderError::invalid)?;
-        let custom = tools
+    /// Reject request options this provider cannot honour.
+    pub fn check(self, options: &RequestOptions) -> Result<(), ProviderError> {
+        validate_tools(&options.tools).map_err(ProviderError::invalid)?;
+        let custom = options
+            .tools
             .iter()
             .flat_map(|namespace| &namespace.tools)
             .any(|tool| matches!(tool, Tool::Custom { .. }));
-        if custom && !self.custom_tools {
-            return Err(ProviderError::invalid(
-                "this provider supports only JSON function tools",
-            ));
-        }
-        Ok(())
+        let unsupported = if custom && !self.custom_tools {
+            Some("this provider supports only JSON function tools")
+        } else if options.tool_choice != ToolChoice::Auto && !self.tool_choice {
+            Some("this provider cannot restrict which tools the model calls")
+        } else if options.max_output_tokens.is_some() && !self.max_output_tokens {
+            Some("this provider cannot limit the reply's length")
+        } else if matches!(
+            options.output_format,
+            Some(OutputFormat::JsonObject | OutputFormat::JsonSchema { .. })
+        ) && !self.json_output
+        {
+            Some("this provider cannot hold the reply to a JSON format")
+        } else {
+            None
+        };
+        unsupported.map_or(Ok(()), |message| Err(ProviderError::invalid(message)))
     }
 }
 
@@ -83,6 +148,9 @@ pub struct ProviderError {
     pub kind: ErrorKind,
     /// The provider's HTTP status, when the failure had one.
     pub status: Option<u16>,
+    /// The connection failed before the provider gave a definite answer, so
+    /// whether it acted on the request is unknown. Such failures are transient.
+    pub disconnected: bool,
     pub message: String,
 }
 
@@ -91,7 +159,16 @@ impl ProviderError {
         Self {
             kind,
             status: None,
+            disconnected: false,
             message: message.into(),
+        }
+    }
+
+    /// A failure of the connection itself, before a definite answer.
+    pub fn disconnected(message: impl Into<String>) -> Self {
+        Self {
+            disconnected: true,
+            ..Self::transient(message)
         }
     }
 
@@ -230,6 +307,9 @@ pub fn checked_stream(
     }))
 }
 
+/// A reply needs an identity and fresh, distinct call identities. Arguments
+/// are not checked here: the tool layer validates them against the tool's
+/// schema and reports problems to the model, which can then correct itself.
 fn check_reply(reply: &ModelReply, previous: &HashSet<String>) -> Result<(), ProviderError> {
     if reply.id.trim().is_empty() {
         return Err(ProviderError::invalid(
@@ -237,17 +317,5 @@ fn check_reply(reply: &ModelReply, previous: &HashSet<String>) -> Result<(), Pro
         ));
     }
     validate_calls(&reply.calls, previous.iter().map(String::as_str))
-        .map_err(|error| ProviderError::invalid(error.to_string()))?;
-    let object_arguments = reply.calls.iter().all(|call| match &call.input {
-        ToolInput::Function { arguments } => {
-            serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object())
-        }
-        ToolInput::Custom { .. } => true,
-    });
-    if !object_arguments {
-        return Err(ProviderError::invalid(
-            "function call arguments must encode a JSON object",
-        ));
-    }
-    Ok(())
+        .map_err(|error| ProviderError::invalid(error.to_string()))
 }

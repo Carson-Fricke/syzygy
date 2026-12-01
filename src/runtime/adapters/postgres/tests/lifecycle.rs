@@ -20,15 +20,15 @@ use support::{Schema, log_in};
 use syzygy_adapter_postgres::PostgresLog;
 use syzygy_conversation::{
     Body, Capabilities, ConversationLog, Error, Frame, FrameStream, Incoming, Item, Message,
-    ModelItem, ModelReply, OutputDelta, Provider, ProviderError, RunOutcome, Source, Status,
-    Timeline, ToolCall, ToolInput, ToolOutput, TurnHost,
+    ModelItem, ModelReply, OutputDelta, Provider, ProviderError, RequestOptions, RunOutcome,
+    Source, Status, Timeline, ToolCall, ToolInput, ToolOutput, TurnHost,
 };
 use syzygy_runtime_storage::{Appended, Entry, LogError, NewEntry};
 
 /// A scripted provider. Its replies go straight to the timeline's own checks.
 struct Model<F>(F);
 
-impl<F: FnMut(&[ModelItem]) -> ModelReply + Send> Provider for Model<F> {
+impl<F: Fn(&[ModelItem]) -> ModelReply + Send + Sync> Provider for Model<F> {
     fn connection(&self) -> &str {
         "scripted"
     }
@@ -37,7 +37,11 @@ impl<F: FnMut(&[ModelItem]) -> ModelReply + Send> Provider for Model<F> {
         Capabilities::default()
     }
 
-    fn stream(&mut self, history: &[ModelItem]) -> Result<FrameStream, ProviderError> {
+    fn stream(
+        &self,
+        history: &[ModelItem],
+        _: &RequestOptions,
+    ) -> Result<FrameStream, ProviderError> {
         let reply = self.0(history);
         Ok(Box::new(std::iter::once(Ok(Frame::Completed(reply)))))
     }
@@ -157,11 +161,12 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
         lost: |entry| entry.id.starts_with("started:"),
     });
     timeline.start("chat", "turn-1", "do two things").unwrap();
-    let mut provider = Model(|_: &[ModelItem]| reply("r1", &["c1", "c2"]));
+    let provider = Model(|_: &[ModelItem]| reply("r1", &["c1", "c2"]));
     assert!(matches!(
         timeline.run(
             "chat",
-            &mut provider,
+            &provider,
+            &RequestOptions::default(),
             &mut tools(|_| panic!("claim acknowledgement was lost"))
         ),
         Err(Error::Store(_))
@@ -178,7 +183,8 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
         reopened
             .run(
                 "chat",
-                &mut provider,
+                &provider,
+                &RequestOptions::default(),
                 &mut tools(|_| panic!("cannot repeat tool"))
             )
             .unwrap(),
@@ -198,7 +204,7 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
         reopened.resolve("chat", "c1", ToolOutput::Text("changed".into())),
         Err(Error::Conflict)
     ));
-    let mut follow_up = Model(|history: &[ModelItem]| {
+    let follow_up = Model(|history: &[ModelItem]| {
         let [
             ModelItem::User(_),
             ModelItem::Assistant {
@@ -218,7 +224,8 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
     let result = reopened
         .run(
             "chat",
-            &mut follow_up,
+            &follow_up,
+            &RequestOptions::default(),
             &mut tools(|call| {
                 assert_eq!(call.call_id, "c2");
                 Ok(ToolOutput::Text("second result".into()))
@@ -231,7 +238,7 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
     assert_eq!(final_open.status("chat").unwrap(), Status::Complete);
     assert_eq!(final_open.chats().unwrap(), vec!["chat"]);
     final_open.start("chat", "turn-2", "what next?").unwrap();
-    let mut last = Model(|history: &[ModelItem]| {
+    let last = Model(|history: &[ModelItem]| {
         assert!(matches!(
             history,
             [
@@ -246,7 +253,8 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
     assert!(matches!(
         final_open.run(
             "chat",
-            &mut last,
+            &last,
+            &RequestOptions::default(),
             &mut tools(|_| panic!("all calls must be validated first"))
         ),
         Err(Error::Invalid(_))
@@ -265,7 +273,7 @@ fn competing_sessions_never_run_the_same_call_twice() {
             let mut worker = Timeline::new(schema.log());
             let effects = effects.clone();
             thread::spawn(move || {
-                let mut provider = Model(|history: &[ModelItem]| {
+                let provider = Model(|history: &[ModelItem]| {
                     if matches!(history.last(), Some(ModelItem::User(_))) {
                         reply("r1", &["call"])
                     } else {
@@ -274,7 +282,8 @@ fn competing_sessions_never_run_the_same_call_twice() {
                 });
                 let outcome = worker.run(
                     "chat",
-                    &mut provider,
+                    &provider,
+                    &RequestOptions::default(),
                     &mut tools(|_| {
                         effects.fetch_add(1, Ordering::SeqCst);
                         thread::sleep(Duration::from_millis(50));
@@ -306,11 +315,12 @@ fn process_exit_after_an_external_effect_preserves_the_claim() {
     const RECEIPT: &str = "SYZYGY_TEST_INTERRUPTED_TOOL_RECEIPT";
     if let (Ok(schema), Ok(receipt)) = (env::var(SCHEMA), env::var(RECEIPT)) {
         let mut worker = Timeline::new(log_in(&schema));
-        let mut provider = Model(|_: &[ModelItem]| reply("r1", &["write"]));
+        let provider = Model(|_: &[ModelItem]| reply("r1", &["write"]));
         worker
             .run(
                 "chat",
-                &mut provider,
+                &provider,
+                &RequestOptions::default(),
                 &mut tools(|_| {
                     std::fs::write(&receipt, "done").unwrap();
                     std::process::exit(47);
@@ -341,12 +351,13 @@ fn process_exit_after_an_external_effect_preserves_the_claim() {
         String::from_utf8_lossy(&status.stderr)
     );
     let mut resumed = Timeline::new(schema.log());
-    let mut provider = Model(|_: &[ModelItem]| reply("r2", &[]));
+    let provider = Model(|_: &[ModelItem]| reply("r2", &[]));
     assert_eq!(
         resumed
             .run(
                 "chat",
-                &mut provider,
+                &provider,
+                &RequestOptions::default(),
                 &mut tools(|_| panic!("must not repeat"))
             )
             .unwrap(),
@@ -362,7 +373,8 @@ fn process_exit_after_an_external_effect_preserves_the_claim() {
         resumed
             .run(
                 "chat",
-                &mut provider,
+                &provider,
+                &RequestOptions::default(),
                 &mut tools(|_| panic!("already complete"))
             )
             .unwrap(),

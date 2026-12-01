@@ -6,10 +6,10 @@ mod providers;
 mod terminal;
 
 use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser};
-use providers::{Agent, Profile};
+use providers::Profile;
 use runtime::{
     config::{AgentCatalog, ModelProfile},
-    contracts::model::{Provider, ToolOutput},
+    contracts::model::{Provider, RequestOptions, ToolOutput},
     conversation::{
         Body, ConversationLog, Event, Incoming, Item, Message, Outgoing, Source, Timeline,
     },
@@ -119,25 +119,40 @@ struct Binding {
     agent: Option<String>,
 }
 
-/// Open a provider that serves the app's coding agent.
-fn open_provider(profile: &Profile<'_>, accounts: &AccountStore) -> Result<Box<dyn Provider>> {
-    let tools = syzygy_agent::tools();
-    let agent = Agent {
-        instructions: syzygy_agent::INSTRUCTIONS,
-        tools: &tools,
-    };
-    Ok(providers::open(profile, &agent, accounts)?)
+/// What every request from the app's coding agent carries.
+fn agent_options(reasoning_effort: Option<&str>) -> RequestOptions {
+    RequestOptions {
+        instructions: Some(syzygy_agent::INSTRUCTIONS.into()),
+        tools: syzygy_agent::tools(),
+        reasoning_effort: reasoning_effort.map(str::to_owned),
+        ..RequestOptions::default()
+    }
+}
+
+/// Open a provider that can serve every request in `options`.
+fn open_provider(
+    profile: &Profile<'_>,
+    options: &RequestOptions,
+    accounts: &AccountStore,
+) -> Result<Box<dyn Provider>> {
+    let provider = providers::open(profile, accounts)?;
+    provider.capabilities().check(options)?;
+    Ok(provider)
 }
 
 impl Binding {
+    /// What every request in this chat carries.
+    fn options(&self) -> RequestOptions {
+        agent_options(self.reasoning_effort.as_deref())
+    }
+
     /// Open this chat's provider, still signed in as the account or key it was bound to.
     fn provider(&self, accounts: &AccountStore) -> Result<Box<dyn Provider>> {
         let profile = Profile {
             provider: &self.provider,
             model: &self.model,
-            reasoning_effort: self.reasoning_effort.as_deref(),
         };
-        let provider = open_provider(&profile, accounts)?;
+        let provider = open_provider(&profile, &self.options(), accounts)?;
         if provider.connection() != self.connection {
             let name = &self.provider;
             return Err(format!("this chat belongs to a different {name} account or key").into());
@@ -338,9 +353,11 @@ impl ChatOptions {
         let selected = Profile {
             provider: &profile.provider,
             model: &profile.model,
-            reasoning_effort: profile.reasoning_effort.as_deref(),
         };
-        let connection = open_provider(&selected, accounts)?.connection().to_owned();
+        let options = agent_options(profile.reasoning_effort.as_deref());
+        let connection = open_provider(&selected, &options, accounts)?
+            .connection()
+            .to_owned();
         Ok(Binding {
             provider: profile.provider,
             workspace: path,

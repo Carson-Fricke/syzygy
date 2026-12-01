@@ -1,0 +1,1578 @@
+{
+  "violations": [
+    {
+      "name": "type_string",
+      "schema": "{\"type\": \"string\"}",
+      "value": "5",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "expected string; received integer"
+        }
+      ],
+      "rendered": "expected string; received integer"
+    },
+    {
+      "name": "type_list",
+      "schema": "{\"type\": [\"string\", \"number\", \"boolean\"]}",
+      "value": "{}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "expected ['string', 'number', 'boolean']; received object"
+        }
+      ],
+      "rendered": "expected ['string', 'number', 'boolean']; received object"
+    },
+    {
+      "name": "type_integer_rejects_bool",
+      "schema": "{\"type\": \"integer\"}",
+      "value": "true",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "expected integer; received boolean"
+        }
+      ],
+      "rendered": "expected integer; received boolean"
+    },
+    {
+      "name": "type_integer_rejects_fraction",
+      "schema": "{\"type\": \"integer\"}",
+      "value": "1.5",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "expected integer; received number"
+        }
+      ],
+      "rendered": "expected integer; received number"
+    },
+    {
+      "name": "type_integer_accepts_whole_float",
+      "schema": "{\"type\": \"integer\"}",
+      "value": "2.0",
+      "base": null,
+      "violations": [],
+      "rendered": ""
+    },
+    {
+      "name": "type_null",
+      "schema": "{\"type\": \"null\"}",
+      "value": "0",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "expected null; received integer"
+        }
+      ],
+      "rendered": "expected null; received integer"
+    },
+    {
+      "name": "type_array_received_null",
+      "schema": "{\"type\": \"array\"}",
+      "value": "null",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "expected array; received null"
+        }
+      ],
+      "rendered": "expected array; received null"
+    },
+    {
+      "name": "type_big_integer",
+      "schema": "{\"type\": \"string\"}",
+      "value": "123456789012345678901234567890",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "expected string; received integer"
+        }
+      ],
+      "rendered": "expected string; received integer"
+    },
+    {
+      "name": "required_nested",
+      "schema": "{\"type\": \"object\", \"required\": [\"model\"], \"properties\": {\"model\": {\"type\": \"object\", \"required\": [\"version\", \"name\"]}}}",
+      "value": "{\"model\": {\"name\": \"x\"}}",
+      "base": null,
+      "violations": [
+        {
+          "path": "model.version",
+          "message": "required property is missing"
+        }
+      ],
+      "rendered": "model.version: required property is missing"
+    },
+    {
+      "name": "required_several",
+      "schema": "{\"required\": [\"b\", \"a\"]}",
+      "value": "{}",
+      "base": null,
+      "violations": [
+        {
+          "path": "b",
+          "message": "required property is missing"
+        },
+        {
+          "path": "a",
+          "message": "required property is missing"
+        }
+      ],
+      "rendered": "b: required property is missing; a: required property is missing"
+    },
+    {
+      "name": "required_with_base",
+      "schema": "{\"properties\": {\"model\": {\"required\": [\"version\"]}}}",
+      "value": "{\"model\": {}}",
+      "base": "hypothesis",
+      "violations": [
+        {
+          "path": "hypothesis.model.version",
+          "message": "required property is missing"
+        }
+      ],
+      "rendered": "hypothesis.model.version: required property is missing"
+    },
+    {
+      "name": "additional_false",
+      "schema": "{\"properties\": {\"a\": {}}, \"additionalProperties\": false}",
+      "value": "{\"a\": 1, \"z\": 2, \"b\": 3}",
+      "base": null,
+      "violations": [
+        {
+          "path": "z",
+          "message": "additional property is not allowed"
+        },
+        {
+          "path": "b",
+          "message": "additional property is not allowed"
+        }
+      ],
+      "rendered": "z: additional property is not allowed; b: additional property is not allowed"
+    },
+    {
+      "name": "additional_false_with_patterns",
+      "schema": "{\"properties\": {\"a\": {}}, \"patternProperties\": {\"^x_\": {}}, \"additionalProperties\": false}",
+      "value": "{\"a\": 1, \"x_ok\": 2, \"y\": 3}",
+      "base": null,
+      "violations": [
+        {
+          "path": "y",
+          "message": "additional property is not allowed"
+        }
+      ],
+      "rendered": "y: additional property is not allowed"
+    },
+    {
+      "name": "additional_schema",
+      "schema": "{\"additionalProperties\": {\"type\": \"string\"}}",
+      "value": "{\"a\": \"x\", \"b\": 2}",
+      "base": null,
+      "violations": [
+        {
+          "path": "b",
+          "message": "expected string; received integer"
+        }
+      ],
+      "rendered": "b: expected string; received integer"
+    },
+    {
+      "name": "enum_strings",
+      "schema": "{\"enum\": [\"above\", \"equal\"]}",
+      "value": "\"below\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "'below' is not one of [\"above\", \"equal\"] (enum)"
+        }
+      ],
+      "rendered": "'below' is not one of [\"above\", \"equal\"] (enum)"
+    },
+    {
+      "name": "enum_mixed",
+      "schema": "{\"enum\": [1, \"two\", null, true, {\"k\": [1.5]}]}",
+      "value": "{\"z\": 1, \"a\": [true, null, 2.5]}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "{'z': 1, 'a': [True, None, 2.5]} is not one of [1, \"two\", null, true, {\"k\": [1.5]}] (enum)"
+        }
+      ],
+      "rendered": "{'z': 1, 'a': [True, None, 2.5]} is not one of [1, \"two\", null, true, {\"k\": [1.5]}] (enum)"
+    },
+    {
+      "name": "enum_long_list",
+      "schema": "{\"enum\": [\"option-000\", \"option-001\", \"option-002\", \"option-003\", \"option-004\", \"option-005\", \"option-006\", \"option-007\", \"option-008\", \"option-009\", \"option-010\", \"option-011\", \"option-012\", \"option-013\", \"option-014\", \"option-015\", \"option-016\", \"option-017\", \"option-018\", \"option-019\", \"option-020\", \"option-021\", \"option-022\", \"option-023\", \"option-024\", \"option-025\", \"option-026\", \"option-027\", \"option-028\", \"option-029\", \"option-030\", \"option-031\", \"option-032\", \"option-033\", \"option-034\", \"option-035\", \"option-036\", \"option-037\", \"option-038\", \"option-039\", \"option-040\", \"option-041\", \"option-042\", \"option-043\", \"option-044\", \"option-045\", \"option-046\", \"option-047\", \"option-048\", \"option-049\", \"option-050\", \"option-051\", \"option-052\", \"option-053\", \"option-054\", \"option-055\", \"option-056\", \"option-057\", \"option-058\", \"option-059\"]}",
+      "value": "\"nope\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "'nope' is not one of [\"option-000\", \"option-001\", \"option-002\", \"option-003\", \"option-004\", \"option-005\", \"option-006\", \"option-007\", \"option-008\", \"option-009\", \"option-010\", \"option-011\", \"option-012\", \"option-013\", \"option-014\", \"option-015\", \"option-016\", \"option-017\", \"op (enum)"
+        }
+      ],
+      "rendered": "'nope' is not one of [\"option-000\", \"option-001\", \"option-002\", \"option-003\", \"option-004\", \"option-005\", \"option-006\", \"option-007\", \"option-008\", \"option-009\", \"option-010\", \"option-011\", \"option-012\", \"option-013\", \"option-014\", \"option-015\", \"option-016\", \"option-017\", \"op (enum)"
+    },
+    {
+      "name": "enum_long_actual",
+      "schema": "{\"enum\": [\"a\"]}",
+      "value": "\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx is not one of [\"a\"] (enum)"
+        }
+      ],
+      "rendered": "'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx is not one of [\"a\"] (enum)"
+    },
+    {
+      "name": "enum_bool_is_not_one",
+      "schema": "{\"enum\": [1]}",
+      "value": "true",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "True is not one of [1] (enum)"
+        }
+      ],
+      "rendered": "True is not one of [1] (enum)"
+    },
+    {
+      "name": "const_object_sorted",
+      "schema": "{\"const\": {\"b\": 1, \"a\": [1, 2]}}",
+      "value": "{\"a\": [1, 2]}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires {\"a\": [1, 2], \"b\": 1}; received dict of length 1"
+        }
+      ],
+      "rendered": "constraint const requires {\"a\": [1, 2], \"b\": 1}; received dict of length 1"
+    },
+    {
+      "name": "const_string",
+      "schema": "{\"const\": \"fixed\"}",
+      "value": "\"other\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires \"fixed\"; received string of length 5: 'other'"
+        }
+      ],
+      "rendered": "constraint const requires \"fixed\"; received string of length 5: 'other'"
+    },
+    {
+      "name": "const_unicode",
+      "schema": "{\"const\": \"caf\\u00e9 \\u2713\"}",
+      "value": "\"cafe\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires \"café ✓\"; received string of length 4: 'cafe'"
+        }
+      ],
+      "rendered": "constraint const requires \"café ✓\"; received string of length 4: 'cafe'"
+    },
+    {
+      "name": "const_accepts_equal_float",
+      "schema": "{\"const\": 1}",
+      "value": "1.0",
+      "base": null,
+      "violations": [],
+      "rendered": ""
+    },
+    {
+      "name": "const_received_bool",
+      "schema": "{\"const\": false}",
+      "value": "true",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires false; received True"
+        }
+      ],
+      "rendered": "constraint const requires false; received True"
+    },
+    {
+      "name": "const_received_null",
+      "schema": "{\"const\": 1}",
+      "value": "null",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires 1; received None"
+        }
+      ],
+      "rendered": "constraint const requires 1; received None"
+    },
+    {
+      "name": "const_received_float",
+      "schema": "{\"const\": 1}",
+      "value": "2.5",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires 1; received 2.5"
+        }
+      ],
+      "rendered": "constraint const requires 1; received 2.5"
+    },
+    {
+      "name": "const_received_large_float",
+      "schema": "{\"const\": 1}",
+      "value": "1e300",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires 1; received 1e+300"
+        }
+      ],
+      "rendered": "constraint const requires 1; received 1e+300"
+    },
+    {
+      "name": "max_length",
+      "schema": "{\"maxLength\": 4000}",
+      "value": "\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "maxLength is 4000; received length 4001"
+        }
+      ],
+      "rendered": "maxLength is 4000; received length 4001"
+    },
+    {
+      "name": "min_length_code_points",
+      "schema": "{\"minLength\": 3}",
+      "value": "\"\\ud83d\\ude00\\u00e9\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "minLength is 3; received length 2"
+        }
+      ],
+      "rendered": "minLength is 3; received length 2"
+    },
+    {
+      "name": "max_length_nested",
+      "schema": "{\"type\": \"object\", \"properties\": {\"completion\": {\"type\": \"object\", \"properties\": {\"reason\": {\"maxLength\": 4096}}}}}",
+      "value": "{\"completion\": {\"reason\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}",
+      "base": null,
+      "violations": [
+        {
+          "path": "completion.reason",
+          "message": "maxLength is 4096; received length 5000"
+        }
+      ],
+      "rendered": "completion.reason: maxLength is 4096; received length 5000"
+    },
+    {
+      "name": "min_items_one",
+      "schema": "{\"minItems\": 1}",
+      "value": "[]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "array should be non-empty; minItems is 1; received length 0"
+        }
+      ],
+      "rendered": "array should be non-empty; minItems is 1; received length 0"
+    },
+    {
+      "name": "min_items_two",
+      "schema": "{\"minItems\": 2}",
+      "value": "[1]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "minItems is 2; received length 1"
+        }
+      ],
+      "rendered": "minItems is 2; received length 1"
+    },
+    {
+      "name": "max_items",
+      "schema": "{\"maxItems\": 1}",
+      "value": "[1, 2, 3]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint maxItems requires 1; received list of length 3"
+        }
+      ],
+      "rendered": "constraint maxItems requires 1; received list of length 3"
+    },
+    {
+      "name": "unique_items",
+      "schema": "{\"uniqueItems\": true}",
+      "value": "[1, 2, 1]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint uniqueItems requires true; received list of length 3"
+        }
+      ],
+      "rendered": "constraint uniqueItems requires true; received list of length 3"
+    },
+    {
+      "name": "items_through_ref",
+      "schema": "{\"$defs\": {\"bounded\": {\"type\": \"integer\", \"minimum\": 1}}, \"type\": \"object\", \"properties\": {\"items\": {\"type\": \"array\", \"items\": {\"$ref\": \"#/$defs/bounded\"}}}}",
+      "value": "{\"items\": [0, 5, -2]}",
+      "base": null,
+      "violations": [
+        {
+          "path": "items[0]",
+          "message": "constraint minimum requires 1; received 0"
+        },
+        {
+          "path": "items[2]",
+          "message": "constraint minimum requires 1; received -2"
+        }
+      ],
+      "rendered": "items[0]: constraint minimum requires 1; received 0; items[2]: constraint minimum requires 1; received -2"
+    },
+    {
+      "name": "prefix_items_then_none",
+      "schema": "{\"prefixItems\": [{\"type\": \"string\"}], \"items\": false}",
+      "value": "[\"a\", 1, 2]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint items requires false; received list of length 3"
+        }
+      ],
+      "rendered": "constraint items requires false; received list of length 3"
+    },
+    {
+      "name": "contains_none",
+      "schema": "{\"contains\": {\"type\": \"string\"}}",
+      "value": "[1, 2]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint contains requires {\"type\": \"string\"}; received list of length 2"
+        }
+      ],
+      "rendered": "constraint contains requires {\"type\": \"string\"}; received list of length 2"
+    },
+    {
+      "name": "min_contains",
+      "schema": "{\"contains\": {\"type\": \"string\"}, \"minContains\": 2}",
+      "value": "[\"a\", 1]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint minContains requires 2; received list of length 2"
+        }
+      ],
+      "rendered": "constraint minContains requires 2; received list of length 2"
+    },
+    {
+      "name": "max_contains",
+      "schema": "{\"contains\": {\"type\": \"string\"}, \"maxContains\": 1}",
+      "value": "[\"a\", \"b\"]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint maxContains requires 1; received list of length 2"
+        }
+      ],
+      "rendered": "constraint maxContains requires 1; received list of length 2"
+    },
+    {
+      "name": "minimum_integer",
+      "schema": "{\"minimum\": 1}",
+      "value": "0",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint minimum requires 1; received 0"
+        }
+      ],
+      "rendered": "constraint minimum requires 1; received 0"
+    },
+    {
+      "name": "maximum_float",
+      "schema": "{\"maximum\": 0.1}",
+      "value": "0.30000000000000004",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint maximum requires 0.1; received 0.30000000000000004"
+        }
+      ],
+      "rendered": "constraint maximum requires 0.1; received 0.30000000000000004"
+    },
+    {
+      "name": "exclusive_minimum_exponent",
+      "schema": "{\"exclusiveMinimum\": 1e16}",
+      "value": "1e15",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint exclusiveMinimum requires 1e+16; received 1000000000000000.0"
+        }
+      ],
+      "rendered": "constraint exclusiveMinimum requires 1e+16; received 1000000000000000.0"
+    },
+    {
+      "name": "exclusive_maximum",
+      "schema": "{\"exclusiveMaximum\": 3}",
+      "value": "3",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint exclusiveMaximum requires 3; received 3"
+        }
+      ],
+      "rendered": "constraint exclusiveMaximum requires 3; received 3"
+    },
+    {
+      "name": "multiple_of",
+      "schema": "{\"multipleOf\": 0.5}",
+      "value": "0.75",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint multipleOf requires 0.5; received 0.75"
+        }
+      ],
+      "rendered": "constraint multipleOf requires 0.5; received 0.75"
+    },
+    {
+      "name": "minimum_tiny",
+      "schema": "{\"minimum\": 1.5e-7}",
+      "value": "1e-8",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint minimum requires 1.5e-07; received 1e-08"
+        }
+      ],
+      "rendered": "constraint minimum requires 1.5e-07; received 1e-08"
+    },
+    {
+      "name": "maximum_big_integer",
+      "schema": "{\"maximum\": 10}",
+      "value": "123456789012345678901234567890",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint maximum requires 10; received 123456789012345678901234567890"
+        }
+      ],
+      "rendered": "constraint maximum requires 10; received 123456789012345678901234567890"
+    },
+    {
+      "name": "pattern",
+      "schema": "{\"pattern\": \"^[a-z]+$\"}",
+      "value": "\"INVALID\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint pattern requires \"^[a-z]+$\"; received string of length 7: 'INVALID'"
+        }
+      ],
+      "rendered": "constraint pattern requires \"^[a-z]+$\"; received string of length 7: 'INVALID'"
+    },
+    {
+      "name": "pattern_escapes",
+      "schema": "{\"pattern\": \"^\\\\d+$\"}",
+      "value": "\"it's \\\"quoted\\\"\\n\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint pattern requires \"^\\\\d+$\"; received string of length 14: 'it\\'s \"quoted\"\\n'"
+        }
+      ],
+      "rendered": "constraint pattern requires \"^\\\\d+$\"; received string of length 14: 'it\\'s \"quoted\"\\n'"
+    },
+    {
+      "name": "pattern_long_value",
+      "schema": "{\"pattern\": \"^a$\"}",
+      "value": "\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint pattern requires \"^a$\"; received string of length 300: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'"
+        }
+      ],
+      "rendered": "constraint pattern requires \"^a$\"; received string of length 300: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'"
+    },
+    {
+      "name": "repr_prefers_double_quotes",
+      "schema": "{\"const\": \"z\"}",
+      "value": "\"it's\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires \"z\"; received string of length 4: \"it's\""
+        }
+      ],
+      "rendered": "constraint const requires \"z\"; received string of length 4: \"it's\""
+    },
+    {
+      "name": "repr_escapes_unprintable",
+      "schema": "{\"const\": \"z\"}",
+      "value": "\"a\\u0001b\\u00a0c\\u200bd\\te\\\\f\\u007f\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires \"z\"; received string of length 12: 'a\\x01b\\xa0c\\u200bd\\te\\\\f\\x7f'"
+        }
+      ],
+      "rendered": "constraint const requires \"z\"; received string of length 12: 'a\\x01b\\xa0c\\u200bd\\te\\\\f\\x7f'"
+    },
+    {
+      "name": "repr_keeps_printable_unicode",
+      "schema": "{\"const\": \"z\"}",
+      "value": "\"\\u65e5\\u672c\\u8a9e \\u00e9\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires \"z\"; received string of length 5: '日本語 é'"
+        }
+      ],
+      "rendered": "constraint const requires \"z\"; received string of length 5: '日本語 é'"
+    },
+    {
+      "name": "repr_nested_quotes",
+      "schema": "{\"enum\": [1]}",
+      "value": "{\"q\": [\"it's\", \"say \\\"hi\\\"\", \"both ' and \\\"\"]}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "{'q': [\"it's\", 'say \"hi\"', 'both \\' and \"']} is not one of [1] (enum)"
+        }
+      ],
+      "rendered": "{'q': [\"it's\", 'say \"hi\"', 'both \\' and \"']} is not one of [1] (enum)"
+    },
+    {
+      "name": "received_whole_float",
+      "schema": "{\"const\": 1}",
+      "value": "2.0",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires 1; received 2.0"
+        }
+      ],
+      "rendered": "constraint const requires 1; received 2.0"
+    },
+    {
+      "name": "schema_whole_float",
+      "schema": "{\"maximum\": 1.0}",
+      "value": "2",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint maximum requires 1.0; received 2"
+        }
+      ],
+      "rendered": "constraint maximum requires 1.0; received 2"
+    },
+    {
+      "name": "min_items_one_as_float",
+      "schema": "{\"minItems\": 1.0}",
+      "value": "[]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "array should be non-empty; minItems is 1.0; received length 0"
+        }
+      ],
+      "rendered": "array should be non-empty; minItems is 1.0; received length 0"
+    },
+    {
+      "name": "const_long_text",
+      "schema": "{\"const\": \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"}",
+      "value": "\"n\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy; received string of length 1: 'n'"
+        }
+      ],
+      "rendered": "constraint const requires \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy; received string of length 1: 'n'"
+    },
+    {
+      "name": "negative_zero",
+      "schema": "{\"const\": 1}",
+      "value": "-0",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint const requires 1; received 0"
+        }
+      ],
+      "rendered": "constraint const requires 1; received 0"
+    },
+    {
+      "name": "exponent_spellings",
+      "schema": "{\"enum\": [1E2, 2.50, -0.0, 1e-5, 123456789.0, 1e22]}",
+      "value": "7",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "7 is not one of [100.0, 2.5, -0.0, 1e-05, 123456789.0, 1e+22] (enum)"
+        }
+      ],
+      "rendered": "7 is not one of [100.0, 2.5, -0.0, 1e-05, 123456789.0, 1e+22] (enum)"
+    },
+    {
+      "name": "one_of_several_match",
+      "schema": "{\"oneOf\": [{\"type\": \"integer\"}, {\"minimum\": 0}]}",
+      "value": "1",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "arguments must satisfy oneOf constraints"
+        }
+      ],
+      "rendered": "arguments must satisfy oneOf constraints"
+    },
+    {
+      "name": "one_of_none_match",
+      "schema": "{\"oneOf\": [{\"type\": \"string\"}, {\"type\": \"boolean\"}]}",
+      "value": "1",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "expected string; received integer"
+        },
+        {
+          "path": "",
+          "message": "expected boolean; received integer"
+        }
+      ],
+      "rendered": "expected string; received integer; expected boolean; received integer"
+    },
+    {
+      "name": "any_of_reports_branches",
+      "schema": "{\"anyOf\": [{\"type\": \"string\", \"maxLength\": 2}, {\"type\": \"integer\"}]}",
+      "value": "\"long\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "maxLength is 2; received length 4"
+        },
+        {
+          "path": "",
+          "message": "expected integer; received string"
+        }
+      ],
+      "rendered": "maxLength is 2; received length 4; expected integer; received string"
+    },
+    {
+      "name": "any_of_duplicates_merge",
+      "schema": "{\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"string\", \"minLength\": 1}]}",
+      "value": "5",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "expected string; received integer"
+        }
+      ],
+      "rendered": "expected string; received integer"
+    },
+    {
+      "name": "all_of",
+      "schema": "{\"allOf\": [{\"type\": \"integer\"}, {\"maximum\": 2}]}",
+      "value": "3",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint maximum requires 2; received 3"
+        }
+      ],
+      "rendered": "constraint maximum requires 2; received 3"
+    },
+    {
+      "name": "not",
+      "schema": "{\"not\": {\"type\": \"string\"}}",
+      "value": "\"x\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint not requires {\"type\": \"string\"}; received string of length 1: 'x'"
+        }
+      ],
+      "rendered": "constraint not requires {\"type\": \"string\"}; received string of length 1: 'x'"
+    },
+    {
+      "name": "if_then",
+      "schema": "{\"if\": {\"properties\": {\"kind\": {\"const\": \"a\"}}}, \"then\": {\"required\": [\"a\"]}, \"else\": {\"required\": [\"b\"]}}",
+      "value": "{\"kind\": \"a\"}",
+      "base": null,
+      "violations": [
+        {
+          "path": "a",
+          "message": "required property is missing"
+        }
+      ],
+      "rendered": "a: required property is missing"
+    },
+    {
+      "name": "if_else",
+      "schema": "{\"if\": {\"properties\": {\"kind\": {\"const\": \"a\"}}}, \"then\": {\"required\": [\"a\"]}, \"else\": {\"required\": [\"b\"]}}",
+      "value": "{\"kind\": \"z\"}",
+      "base": null,
+      "violations": [
+        {
+          "path": "b",
+          "message": "required property is missing"
+        }
+      ],
+      "rendered": "b: required property is missing"
+    },
+    {
+      "name": "property_names_pattern",
+      "schema": "{\"propertyNames\": {\"pattern\": \"^[a-z]+$\"}}",
+      "value": "{\"ok\": 1, \"Bad\": 2}",
+      "base": null,
+      "violations": [
+        {
+          "path": "Bad",
+          "message": "constraint pattern requires \"^[a-z]+$\"; received string of length 3: 'Bad'"
+        }
+      ],
+      "rendered": "Bad: constraint pattern requires \"^[a-z]+$\"; received string of length 3: 'Bad'"
+    },
+    {
+      "name": "property_names_nested",
+      "schema": "{\"properties\": {\"m\": {\"propertyNames\": {\"maxLength\": 2}}}}",
+      "value": "{\"m\": {\"abc\": 1}}",
+      "base": null,
+      "violations": [
+        {
+          "path": "m.abc",
+          "message": "maxLength is 2; received length 3"
+        }
+      ],
+      "rendered": "m.abc: maxLength is 2; received length 3"
+    },
+    {
+      "name": "dependent_required",
+      "schema": "{\"dependentRequired\": {\"a\": [\"b\", \"c\"]}}",
+      "value": "{\"a\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint dependentRequired requires {\"a\": [\"b\", \"c\"]}; received dict of length 1"
+        }
+      ],
+      "rendered": "constraint dependentRequired requires {\"a\": [\"b\", \"c\"]}; received dict of length 1"
+    },
+    {
+      "name": "dependent_schemas",
+      "schema": "{\"dependentSchemas\": {\"a\": {\"required\": [\"b\"]}}}",
+      "value": "{\"a\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "b",
+          "message": "required property is missing"
+        }
+      ],
+      "rendered": "b: required property is missing"
+    },
+    {
+      "name": "min_properties",
+      "schema": "{\"minProperties\": 2}",
+      "value": "{\"a\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint minProperties requires 2; received dict of length 1"
+        }
+      ],
+      "rendered": "constraint minProperties requires 2; received dict of length 1"
+    },
+    {
+      "name": "max_properties",
+      "schema": "{\"maxProperties\": 0}",
+      "value": "{\"a\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint maxProperties requires 0; received dict of length 1"
+        }
+      ],
+      "rendered": "constraint maxProperties requires 0; received dict of length 1"
+    },
+    {
+      "name": "unevaluated_properties",
+      "schema": "{\"properties\": {\"a\": {}}, \"unevaluatedProperties\": false}",
+      "value": "{\"a\": 1, \"b\": 2}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint unevaluatedProperties requires false; received dict of length 2"
+        }
+      ],
+      "rendered": "constraint unevaluatedProperties requires false; received dict of length 2"
+    },
+    {
+      "name": "false_root",
+      "schema": "false",
+      "value": "{}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint None requires null; received dict of length 0"
+        }
+      ],
+      "rendered": "constraint None requires null; received dict of length 0"
+    },
+    {
+      "name": "false_property",
+      "schema": "{\"properties\": {\"x\": false}}",
+      "value": "{\"x\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint None requires null; received 1"
+        }
+      ],
+      "rendered": "constraint None requires null; received 1"
+    },
+    {
+      "name": "false_nested_property",
+      "schema": "{\"properties\": {\"a\": {\"properties\": {\"x\": false}}}}",
+      "value": "{\"a\": {\"x\": 1}}",
+      "base": null,
+      "violations": [
+        {
+          "path": "a",
+          "message": "constraint None requires null; received 1"
+        }
+      ],
+      "rendered": "a: constraint None requires null; received 1"
+    },
+    {
+      "name": "false_pattern_property",
+      "schema": "{\"patternProperties\": {\"^x\": false}}",
+      "value": "{\"xa\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint None requires null; received 1"
+        }
+      ],
+      "rendered": "constraint None requires null; received 1"
+    },
+    {
+      "name": "false_prefix_item",
+      "schema": "{\"prefixItems\": [{\"type\": \"string\"}, false]}",
+      "value": "[\"a\", 1]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint None requires null; received 1"
+        }
+      ],
+      "rendered": "constraint None requires null; received 1"
+    },
+    {
+      "name": "false_through_reference",
+      "schema": "{\"$defs\": {\"never\": false}, \"properties\": {\"x\": {\"$ref\": \"#/$defs/never\"}}}",
+      "value": "{\"x\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "x",
+          "message": "constraint None requires null; received 1"
+        }
+      ],
+      "rendered": "x: constraint None requires null; received 1"
+    },
+    {
+      "name": "false_property_names",
+      "schema": "{\"propertyNames\": false}",
+      "value": "{\"k\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "k",
+          "message": "constraint None requires null; received string of length 1: 'k'"
+        }
+      ],
+      "rendered": "k: constraint None requires null; received string of length 1: 'k'"
+    },
+    {
+      "name": "false_dependent_schema",
+      "schema": "{\"dependentSchemas\": {\"a\": false}}",
+      "value": "{\"a\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint None requires null; received dict of length 1"
+        }
+      ],
+      "rendered": "constraint None requires null; received dict of length 1"
+    },
+    {
+      "name": "false_items_nested",
+      "schema": "{\"items\": {\"items\": false}}",
+      "value": "[[1]]",
+      "base": null,
+      "violations": [
+        {
+          "path": "[0]",
+          "message": "constraint items requires false; received list of length 1"
+        }
+      ],
+      "rendered": "[0]: constraint items requires false; received list of length 1"
+    },
+    {
+      "name": "false_items_alone",
+      "schema": "{\"items\": false}",
+      "value": "[1, 2]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint items requires false; received list of length 2"
+        }
+      ],
+      "rendered": "constraint items requires false; received list of length 2"
+    },
+    {
+      "name": "false_additional_schema",
+      "schema": "{\"additionalProperties\": {\"not\": {}}}",
+      "value": "{\"x\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "x",
+          "message": "constraint not requires {}; received 1"
+        }
+      ],
+      "rendered": "x: constraint not requires {}; received 1"
+    },
+    {
+      "name": "false_all_of",
+      "schema": "{\"properties\": {\"x\": {\"allOf\": [false]}}}",
+      "value": "{\"x\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "x",
+          "message": "constraint None requires null; received 1"
+        }
+      ],
+      "rendered": "x: constraint None requires null; received 1"
+    },
+    {
+      "name": "true_schema",
+      "schema": "true",
+      "value": "5",
+      "base": null,
+      "violations": [],
+      "rendered": ""
+    },
+    {
+      "name": "numeric_key",
+      "schema": "{\"properties\": {\"0\": {\"type\": \"string\"}}}",
+      "value": "{\"0\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "0",
+          "message": "expected string; received integer"
+        }
+      ],
+      "rendered": "0: expected string; received integer"
+    },
+    {
+      "name": "numeric_key_nested",
+      "schema": "{\"properties\": {\"a\": {\"properties\": {\"0\": {\"type\": \"string\"}}}}}",
+      "value": "{\"a\": {\"0\": 1}}",
+      "base": null,
+      "violations": [
+        {
+          "path": "a.0",
+          "message": "expected string; received integer"
+        }
+      ],
+      "rendered": "a.0: expected string; received integer"
+    },
+    {
+      "name": "array_index",
+      "schema": "{\"items\": {\"type\": \"string\"}}",
+      "value": "[\"a\", 1]",
+      "base": null,
+      "violations": [
+        {
+          "path": "[1]",
+          "message": "expected string; received integer"
+        }
+      ],
+      "rendered": "[1]: expected string; received integer"
+    },
+    {
+      "name": "dotted_key",
+      "schema": "{\"properties\": {\"a.b\": {\"type\": \"string\"}}}",
+      "value": "{\"a.b\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "a.b",
+          "message": "expected string; received integer"
+        }
+      ],
+      "rendered": "a.b: expected string; received integer"
+    },
+    {
+      "name": "empty_key",
+      "schema": "{\"properties\": {\"\": {\"type\": \"string\"}}}",
+      "value": "{\"\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "expected string; received integer"
+        }
+      ],
+      "rendered": "expected string; received integer"
+    },
+    {
+      "name": "index_with_base",
+      "schema": "{\"items\": {\"type\": \"string\"}}",
+      "value": "[1]",
+      "base": "args",
+      "violations": [
+        {
+          "path": "args[0]",
+          "message": "expected string; received integer"
+        }
+      ],
+      "rendered": "args[0]: expected string; received integer"
+    },
+    {
+      "name": "not_finite",
+      "schema": "{\"type\": \"object\"}",
+      "value": "{\"a\": [1e400]}",
+      "base": null,
+      "violations": [
+        {
+          "path": "a[0]",
+          "message": "value is not finite JSON"
+        }
+      ],
+      "rendered": "a[0]: value is not finite JSON"
+    },
+    {
+      "name": "not_finite_with_base",
+      "schema": "{\"type\": \"object\"}",
+      "value": "{\"a\": [1e400]}",
+      "base": "args",
+      "violations": [
+        {
+          "path": "args.a[0]",
+          "message": "value is not finite JSON"
+        }
+      ],
+      "rendered": "args.a[0]: value is not finite JSON"
+    },
+    {
+      "name": "received_lists",
+      "schema": "{\"maxItems\": 0}",
+      "value": "[[1], {\"a\": 2}]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint maxItems requires 0; received list of length 2"
+        }
+      ],
+      "rendered": "constraint maxItems requires 0; received list of length 2"
+    },
+    {
+      "name": "format_is_annotation",
+      "schema": "{\"format\": \"email\"}",
+      "value": "\"nope\"",
+      "base": null,
+      "violations": [],
+      "rendered": ""
+    },
+    {
+      "name": "content_is_annotation",
+      "schema": "{\"contentEncoding\": \"base64\"}",
+      "value": "\"!!!\"",
+      "base": null,
+      "violations": [],
+      "rendered": ""
+    },
+    {
+      "name": "order_keywords",
+      "schema": "{\"type\": \"object\", \"properties\": {\"b\": {\"type\": \"string\"}, \"a\": {\"type\": \"string\"}}, \"required\": [\"z\"], \"additionalProperties\": false, \"maxProperties\": 1}",
+      "value": "{\"b\": 1, \"a\": 2, \"x\": 3}",
+      "base": null,
+      "violations": [
+        {
+          "path": "x",
+          "message": "additional property is not allowed"
+        },
+        {
+          "path": "",
+          "message": "constraint maxProperties requires 1; received dict of length 3"
+        },
+        {
+          "path": "a",
+          "message": "expected string; received integer"
+        },
+        {
+          "path": "b",
+          "message": "expected string; received integer"
+        },
+        {
+          "path": "z",
+          "message": "required property is missing"
+        }
+      ],
+      "rendered": "x: additional property is not allowed; constraint maxProperties requires 1; received dict of length 3; a: expected string; received integer; b: expected string; received integer; z: required property is missing"
+    },
+    {
+      "name": "order_if_then",
+      "schema": "{\"if\": {\"required\": [\"k\"]}, \"then\": {\"required\": [\"t\"]}, \"maxProperties\": 0, \"else\": {\"required\": [\"e\"]}, \"type\": \"object\"}",
+      "value": "{\"k\": 1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "t",
+          "message": "required property is missing"
+        },
+        {
+          "path": "",
+          "message": "constraint maxProperties requires 0; received dict of length 1"
+        }
+      ],
+      "rendered": "t: required property is missing; constraint maxProperties requires 0; received dict of length 1"
+    },
+    {
+      "name": "order_contains",
+      "schema": "{\"contains\": {\"type\": \"string\"}, \"minContains\": 2, \"maxItems\": 1, \"type\": \"array\"}",
+      "value": "[\"a\", 1]",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint minContains requires 2; received list of length 2"
+        },
+        {
+          "path": "",
+          "message": "constraint maxItems requires 1; received list of length 2"
+        }
+      ],
+      "rendered": "constraint minContains requires 2; received list of length 2; constraint maxItems requires 1; received list of length 2"
+    },
+    {
+      "name": "order_numeric_names",
+      "schema": "{\"properties\": {\"10\": {\"type\": \"string\"}, \"9\": {\"type\": \"string\"}}}",
+      "value": "{\"9\": 1, \"10\": 2}",
+      "base": null,
+      "violations": [
+        {
+          "path": "10",
+          "message": "expected string; received integer"
+        },
+        {
+          "path": "9",
+          "message": "expected string; received integer"
+        }
+      ],
+      "rendered": "10: expected string; received integer; 9: expected string; received integer"
+    },
+    {
+      "name": "order_branch_indices",
+      "schema": "{\"allOf\": [{}, {}, {\"type\": \"integer\"}, {}, {}, {}, {}, {}, {}, {}, {\"minLength\": 5}]}",
+      "value": "\"abc\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "expected integer; received string"
+        },
+        {
+          "path": "",
+          "message": "minLength is 5; received length 3"
+        }
+      ],
+      "rendered": "expected integer; received string; minLength is 5; received length 3"
+    },
+    {
+      "name": "order_pattern_properties",
+      "schema": "{\"patternProperties\": {\"^b\": {\"type\": \"string\"}, \"^a\": {\"type\": \"string\"}}}",
+      "value": "{\"b1\": 1, \"a1\": 2}",
+      "base": null,
+      "violations": [
+        {
+          "path": "a1",
+          "message": "expected string; received integer"
+        },
+        {
+          "path": "b1",
+          "message": "expected string; received integer"
+        }
+      ],
+      "rendered": "a1: expected string; received integer; b1: expected string; received integer"
+    },
+    {
+      "name": "order_nested_any_of",
+      "schema": "{\"properties\": {\"v\": {\"anyOf\": [{\"type\": \"string\", \"maxLength\": 1}, {\"type\": \"integer\", \"minimum\": 5}]}}, \"required\": [\"w\"]}",
+      "value": "{\"v\": \"abc\"}",
+      "base": null,
+      "violations": [
+        {
+          "path": "v",
+          "message": "maxLength is 1; received length 3"
+        },
+        {
+          "path": "v",
+          "message": "expected integer; received string"
+        },
+        {
+          "path": "w",
+          "message": "required property is missing"
+        }
+      ],
+      "rendered": "v: maxLength is 1; received length 3; v: expected integer; received string; w: required property is missing"
+    },
+    {
+      "name": "order_dependent",
+      "schema": "{\"dependentRequired\": {\"b\": [\"c\"], \"a\": [\"c\"]}, \"dependentSchemas\": {\"a\": {\"maxProperties\": 1}}}",
+      "value": "{\"a\": 1, \"b\": 2}",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "constraint dependentRequired requires {\"a\": [\"c\"], \"b\": [\"c\"]}; received dict of length 2"
+        },
+        {
+          "path": "",
+          "message": "constraint maxProperties requires 1; received dict of length 2"
+        }
+      ],
+      "rendered": "constraint dependentRequired requires {\"a\": [\"c\"], \"b\": [\"c\"]}; received dict of length 2; constraint maxProperties requires 1; received dict of length 2"
+    },
+    {
+      "name": "ref_with_siblings",
+      "schema": "{\"$defs\": {\"s\": {\"type\": \"string\"}}, \"$ref\": \"#/$defs/s\", \"maxLength\": 2}",
+      "value": "\"abcd\"",
+      "base": null,
+      "violations": [
+        {
+          "path": "",
+          "message": "maxLength is 2; received length 4"
+        }
+      ],
+      "rendered": "maxLength is 2; received length 4"
+    },
+    {
+      "name": "anchor_reference",
+      "schema": "{\"$defs\": {\"s\": {\"$anchor\": \"pos\", \"minimum\": 0}}, \"properties\": {\"n\": {\"$ref\": \"#pos\"}}}",
+      "value": "{\"n\": -1}",
+      "base": null,
+      "violations": [
+        {
+          "path": "n",
+          "message": "constraint minimum requires 0; received -1"
+        }
+      ],
+      "rendered": "n: constraint minimum requires 0; received -1"
+    }
+  ],
+  "schemas": [
+    {
+      "name": "null",
+      "schema": "null",
+      "outcome": {
+        "error": "meta_schema"
+      }
+    },
+    {
+      "name": "unknown_type",
+      "schema": "{\"type\": \"not-a-type\"}",
+      "outcome": {
+        "error": "meta_schema"
+      }
+    },
+    {
+      "name": "minimum_not_number",
+      "schema": "{\"minimum\": \"bad\"}",
+      "outcome": {
+        "error": "meta_schema"
+      }
+    },
+    {
+      "name": "remote_reference",
+      "schema": "{\"$ref\": \"https://untrusted.invalid/schema\"}",
+      "outcome": {
+        "error": "invalid",
+        "message": "tool schema references must be local fragments"
+      }
+    },
+    {
+      "name": "missing_reference",
+      "schema": "{\"$ref\": \"#/$defs/missing\"}",
+      "outcome": {
+        "error": "unresolvable"
+      }
+    },
+    {
+      "name": "other_dialect",
+      "schema": "{\"$schema\": \"http://json-schema.org/draft-07/schema#\"}",
+      "outcome": {
+        "error": "invalid",
+        "message": "unsupported JSON Schema dialect: http://json-schema.org/draft-07/schema#"
+      }
+    },
+    {
+      "name": "this_dialect",
+      "schema": "{\"$schema\": \"https://json-schema.org/draft/2020-12/schema\"}",
+      "outcome": null
+    },
+    {
+      "name": "embedded_id",
+      "schema": "{\"$defs\": {\"a\": {\"$id\": \"https://example.invalid/a\"}}}",
+      "outcome": {
+        "error": "invalid",
+        "message": "tool schemas use local references without $id resources"
+      }
+    },
+    {
+      "name": "root_id",
+      "schema": "{\"$id\": \"https://example.invalid/root\"}",
+      "outcome": {
+        "error": "invalid",
+        "message": "tool schemas use local references without $id resources"
+      }
+    },
+    {
+      "name": "not_finite",
+      "schema": "{\"minimum\": 1e400}",
+      "outcome": {
+        "error": "invalid",
+        "message": "value is not finite JSON"
+      }
+    },
+    {
+      "name": "invalid_pattern",
+      "schema": "{\"pattern\": \"(\"}",
+      "outcome": {
+        "error": "meta_schema"
+      }
+    },
+    {
+      "name": "remote_dynamic_reference",
+      "schema": "{\"$dynamicRef\": \"other.json#x\"}",
+      "outcome": {
+        "error": "invalid",
+        "message": "tool schema references must be local fragments"
+      }
+    },
+    {
+      "name": "reference_not_text",
+      "schema": "{\"$ref\": 5}",
+      "outcome": {
+        "error": "meta_schema"
+      }
+    },
+    {
+      "name": "object",
+      "schema": "{\"type\": \"object\"}",
+      "outcome": null
+    },
+    {
+      "name": "true",
+      "schema": "true",
+      "outcome": null
+    },
+    {
+      "name": "anchor",
+      "schema": "{\"$defs\": {\"s\": {\"$anchor\": \"pos\"}}, \"$ref\": \"#pos\"}",
+      "outcome": null
+    },
+    {
+      "name": "id_inside_const",
+      "schema": "{\"const\": {\"$id\": \"x\"}}",
+      "outcome": null
+    },
+    {
+      "name": "reference_to_root",
+      "schema": "{\"properties\": {\"next\": {\"$ref\": \"#\"}}}",
+      "outcome": null
+    },
+    {
+      "name": "escaped_pointer",
+      "schema": "{\"$defs\": {\"a/b\": {\"type\": \"string\"}}, \"$ref\": \"#/$defs/a~1b\"}",
+      "outcome": null
+    }
+  ]
+}

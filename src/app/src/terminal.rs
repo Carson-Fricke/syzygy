@@ -68,12 +68,12 @@ pub(super) fn chat_loop(
                 return Err(format!("Call {call_id:?} has no recorded outcome. Verify what happened, then use syzygy resolve {chat} CALL_ID --result RESULT.").into());
             }
             Status::Runnable => {
-                let mut provider = binding.provider(accounts)?;
+                let provider = binding.provider(accounts)?;
                 let mut terminal = Terminal {
                     workspace: &binding.workspace,
                     printed: false,
                 };
-                timeline.run(chat, provider.as_mut(), &mut terminal)?;
+                timeline.run(chat, provider.as_ref(), &binding.options(), &mut terminal)?;
                 terminal.end_line();
             }
             Status::Complete | Status::Empty => {

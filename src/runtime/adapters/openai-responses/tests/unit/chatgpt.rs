@@ -15,11 +15,18 @@ use tiny_http::{Header, Response, Server};
 use super::*;
 use crate::fixtures::*;
 
+/// The wire settings the captured exchange used.
+fn research_settings() -> Settings {
+    Settings {
+        parallel_tool_calls: true,
+        reasoning_summary: Some("auto".into()),
+        prompt_cache_key: None,
+    }
+}
+
 fn research_options() -> RequestOptions {
     RequestOptions {
-        parallel_tool_calls: true,
         reasoning_effort: Some("medium".into()),
-        reasoning_summary: Some("auto".into()),
         tools: vec![ToolNamespace {
             name: "research".into(),
             description: "Read retained research results".into(),
@@ -102,9 +109,10 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
 
     let scope = session.replay_scope();
     let options = research_options();
+    let settings = research_settings();
     let mut history = vec![ModelItem::User("Read the result for trial-7.".into())];
     let initial =
-        PreparedRequest::from_history("gpt-5.4", &scope, None, &history, &options).unwrap();
+        PreparedRequest::from_history("gpt-5.4", &scope, &history, &options, &settings).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&initial.body).unwrap(),
         fixture["requests"][0]
@@ -138,7 +146,7 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
         }],
     });
     let request =
-        PreparedRequest::from_history("gpt-5.4", &scope, None, &history, &options).unwrap();
+        PreparedRequest::from_history("gpt-5.4", &scope, &history, &options, &settings).unwrap();
     let (deltas, final_response) = drain(client.stream(&session, request).unwrap());
     let final_response = final_response.unwrap();
     assert!(
@@ -200,9 +208,9 @@ fn missing_content_type_requires_a_created_event_and_a_completed_reply() {
     let request = PreparedRequest::from_history(
         "gpt-6.2-sol",
         &session.replay_scope(),
-        None,
         &[ModelItem::User("Reply READY.".into())],
         &RequestOptions::default(),
+        &Settings::default(),
     )
     .unwrap();
     let respond = || {
@@ -254,9 +262,9 @@ fn failed_or_interrupted_stream_never_returns_a_completion() {
     let request = PreparedRequest::from_history(
         "gpt-5.4",
         &scope,
-        None,
         &[ModelItem::User("Produce a result.".into())],
         &RequestOptions::default(),
+        &Settings::default(),
     )
     .unwrap();
     let delta = json!({"type": "response.output_text.delta", "delta": "partial"});
@@ -283,8 +291,9 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
         ModelItem::User("Look up and label the trial.".into()),
     ];
     let options = RequestOptions::default();
+    let settings = Settings::default();
     let prepare = |model: &str, scope: &str, history: &[ModelItem]| {
-        PreparedRequest::from_history(model, scope, None, history, &options)
+        PreparedRequest::from_history(model, scope, history, &options, &settings)
     };
     let request = prepare("gpt-5.4", &scope, &history).unwrap();
     let output = json!([
@@ -321,9 +330,9 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
     });
     let next = prepare("gpt-5.4", &scope, &history).unwrap();
     // Hosts audit exactly the bytes the provider sends, without signing in.
-    let audited = request_body("gpt-5.4", &scope, None, &history, &options).unwrap();
+    let audited = request_body("gpt-5.4", &scope, &history, &options, &settings).unwrap();
     assert_eq!(audited, next.body);
-    let foreign = request_body("gpt-5.4", "another_account", None, &history, &options);
+    let foreign = request_body("gpt-5.4", "another_account", &history, &options, &settings);
     assert!(
         foreign
             .unwrap_err()
@@ -346,30 +355,58 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
 }
 
 #[test]
-fn construction_checks_tools_against_its_capabilities() {
+fn requests_are_checked_against_its_capabilities() {
     let home = tempfile::tempdir().unwrap();
     let accounts = AccountStore::at(home.path()).unwrap();
     accounts.save(&fixture_session()).unwrap();
-    let open = |options: RequestOptions| {
-        ResponsesProvider::new(
-            ChatGpt::new().unwrap(),
-            accounts.clone(),
-            "gpt-5.4",
-            options,
-        )
+    let provider = ResponsesProvider::new(
+        ChatGpt::new().unwrap(),
+        accounts,
+        "gpt-5.4",
+        Settings::default(),
+    )
+    .unwrap();
+    assert!(provider.capabilities().custom_tools);
+    let scope = fixture_session().replay_scope();
+    let history = [ModelItem::User("Patch the trial.".into())];
+    let body = |options: &RequestOptions| {
+        request_body("gpt-5.4", &scope, &history, options, &Settings::default())
     };
+
     let mut custom = research_options();
     custom.tools[0].tools.push(Tool::Custom {
         name: "patch".into(),
         description: "Apply a patch".into(),
         format: None,
     });
-    assert!(open(custom).unwrap().capabilities().custom_tools);
+    custom.tool_choice = ToolChoice::Required;
+    custom.instructions = Some("Patch only what was asked.".into());
+    custom.output_format = Some(OutputFormat::JsonSchema {
+        name: "patch_result".into(),
+        description: None,
+        schema: json!({"type":"object"}),
+        strict: Some(true),
+    });
+    let sent: Value = serde_json::from_str(&body(&custom).unwrap()).unwrap();
+    assert_eq!(sent["tool_choice"], "required");
+    assert_eq!(
+        sent["input"][0],
+        json!({"type":"message","role":"developer",
+            "content":[{"type":"input_text","text":"Patch only what was asked."}]})
+    );
+    assert_eq!(
+        sent["text"]["format"],
+        json!({"type":"json_schema","name":"patch_result","schema":{"type":"object"},"strict":true})
+    );
+
     let mut duplicated = research_options();
     let read = duplicated.tools[0].tools[0].clone();
     duplicated.tools[0].tools.push(read);
-    let Err(error) = open(duplicated) else {
-        panic!("Responses accepted duplicate tool names");
+    let limited = RequestOptions {
+        max_output_tokens: Some(64),
+        ..research_options()
     };
-    assert_eq!(error.kind, ErrorKind::Invalid);
+    for refused in [duplicated, limited] {
+        assert_eq!(body(&refused).unwrap_err().kind, ErrorKind::Invalid);
+    }
 }

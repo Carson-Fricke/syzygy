@@ -93,11 +93,11 @@ fn saved_grant_rotates_once_and_resumed_history_contains_only_replay_evidence() 
     timeline
         .start("chat", "turn", "Read the result for trial-7.")
         .unwrap();
-    let mut provider = ResponsesProvider::new(
+    let provider = ResponsesProvider::new(
         provider_client,
         AccountStore::at(&home).unwrap(),
         "gpt-5.4",
-        RequestOptions::default(),
+        Settings::default(),
     )
     .unwrap();
     let mut invoked = 0;
@@ -106,7 +106,9 @@ fn saved_grant_rotates_once_and_resumed_history_contains_only_replay_evidence() 
         assert_eq!(call.name, "read_trial");
         Ok(ToolOutput::Text(r#"{"passed":true}"#.into()))
     });
-    let outcome = timeline.run("chat", &mut provider, &mut host).unwrap();
+    let outcome = timeline
+        .run("chat", &provider, &RequestOptions::default(), &mut host)
+        .unwrap();
     let text: String = host
         .deltas
         .iter()

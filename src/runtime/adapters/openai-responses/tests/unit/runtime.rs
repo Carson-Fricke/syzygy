@@ -58,15 +58,18 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
                 strict: false,
             })],
         }],
-        parallel_tool_calls: true,
         reasoning_effort: Some("medium".into()),
-        reasoning_summary: Some("auto".into()),
         ..Default::default()
+    };
+    let settings = Settings {
+        parallel_tool_calls: true,
+        reasoning_summary: Some("auto".into()),
+        prompt_cache_key: None,
     };
     let home = tempdir().unwrap();
     let accounts = AccountStore::at(home.path().join("account")).unwrap();
     accounts.save(&session).unwrap();
-    let mut provider = ResponsesProvider::new(client, accounts, "gpt-5.4", options).unwrap();
+    let provider = ResponsesProvider::new(client, accounts, "gpt-5.4", settings).unwrap();
     let mut log = MemoryLog::default();
     let mut timeline = Timeline::new(&mut log);
     timeline
@@ -76,7 +79,9 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
         assert_eq!(call.call_id, "call_fixture");
         Err("executor connection lost after dispatch".into())
     });
-    let first = timeline.run("chat", &mut provider, &mut lost).unwrap();
+    let first = timeline
+        .run("chat", &provider, &options, &mut lost)
+        .unwrap();
     assert_eq!(
         first,
         RunOutcome::Uncertain {
@@ -90,7 +95,7 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
     };
     assert_eq!(
         restored
-            .run("chat", &mut provider, &mut Host::new(never_dispatch))
+            .run("chat", &provider, &options, &mut Host::new(never_dispatch))
             .unwrap(),
         first
     );
@@ -102,7 +107,9 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
         )
         .unwrap();
     let mut host = Host::new(never_dispatch);
-    let last = restored.run("chat", &mut provider, &mut host).unwrap();
+    let last = restored
+        .run("chat", &provider, &options, &mut host)
+        .unwrap();
     assert_eq!(last, RunOutcome::Complete);
     assert_eq!(json!(host.text()), fixture["text_deltas"]);
     worker.join().unwrap();

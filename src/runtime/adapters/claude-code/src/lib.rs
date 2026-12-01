@@ -16,7 +16,7 @@ use std::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use syzygy_runtime_contracts::model::{
-    Capabilities, FrameStream, ModelItem, Provider, ProviderError, ToolNamespace, checked_stream,
+    Capabilities, FrameStream, ModelItem, Provider, ProviderError, RequestOptions, checked_stream,
 };
 use tempfile::TempDir;
 
@@ -27,6 +27,9 @@ use stream::Response;
 const PROVIDER: &str = "claude-code";
 const CAPABILITIES: Capabilities = Capabilities {
     custom_tools: false,
+    tool_choice: false,
+    max_output_tokens: false,
+    json_output: false,
 };
 
 fn scope(status: &Value) -> Result<String, ProviderError> {
@@ -85,117 +88,121 @@ fn local(error: io::Error) -> ProviderError {
     ProviderError::transient(format!("Claude Code session files: {error}"))
 }
 
+/// Claude Code for one model and the Claude account the CLI is signed in to.
+/// Each request brings its own instructions, tools and effort.
 pub struct ClaudeCode {
-    context: Arc<Context>,
-    instructions: String,
-    effort: Option<String>,
+    connection: String,
+    model: String,
 }
 
 impl ClaudeCode {
     /// Bind to the Claude account that `claude auth status` reports.
-    pub fn new(
-        model: &str,
-        tools: &[ToolNamespace],
-        instructions: &str,
-        effort: Option<&str>,
-    ) -> Result<Self, ProviderError> {
+    pub fn new(model: &str) -> Result<Self, ProviderError> {
         if model.trim().is_empty() {
             return Err(ProviderError::invalid("Claude Code requires a model"));
         }
-        let provider = Self {
-            context: Arc::new(Context {
-                connection: subscription_scope()?,
-                model: model.into(),
-                catalog: Catalog::new(tools)?,
-            }),
-            instructions: instructions.into(),
-            effort: effort.map(str::to_owned),
-        };
-        provider.capabilities().check(tools)?;
-        Ok(provider)
+        Ok(Self {
+            connection: subscription_scope()?,
+            model: model.into(),
+        })
     }
+}
 
-    /// One non-interactive, single-turn CLI run in a private directory.
-    fn command(&self, input: Input, dir: &Path) -> Result<Command, ProviderError> {
-        let mut command = Command::new("claude");
-        let mut stdin = tempfile::tempfile_in(dir).map_err(local)?;
-        if let Some(prompt) = input.prompt {
-            command.env_remove("CLAUDE_CODE_RESUME_INTERRUPTED_TURN");
-            let message = json!({"type":"user","message":prompt,
-                "parent_tool_use_id":null,"session_id":"default","client_composed":true});
-            writeln!(stdin, "{message}").map_err(local)?;
-            stdin.rewind().map_err(local)?;
-        } else {
-            command.env("CLAUDE_CODE_RESUME_INTERRUPTED_TURN", "1");
-        }
-        let settings = r#"{"disableAllHooks":true,"autoMemoryEnabled":false,"disableClaudeAiConnectors":true}"#;
-        command
-            .current_dir(dir)
-            .args(["--print", "--verbose", "--include-partial-messages"])
-            .args([
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-            ])
-            .args([
-                "--max-turns",
-                "1",
-                "--no-session-persistence",
-                "--tools",
-                "",
-            ])
-            .args(["--strict-mcp-config", "--disable-slash-commands"])
-            .args(["--setting-sources", "user", "--settings", settings])
-            .args([
-                "--permission-mode",
-                "dontAsk",
-                "--model",
-                &self.context.model,
-            ])
-            .arg("--mcp-config")
-            .arg(self.context.catalog.config().to_string())
-            .env("ENABLE_TOOL_SEARCH", "false")
-            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
-        if let Some(path) = input.transcript {
-            command.arg("--resume").arg(path).arg("--fork-session");
-        }
-        if !input.system.is_empty() {
-            let path = dir.join("instructions.txt");
-            std::fs::write(&path, input.system).map_err(local)?;
-            command.arg("--system-prompt-file").arg(path);
-        }
-        if let Some(effort) = &self.effort {
-            command.arg("--effort").arg(effort);
-        }
-        command
-            .stdin(stdin)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        Ok(command)
+/// One non-interactive, single-turn CLI run in a private directory.
+fn command(
+    context: &Context,
+    input: Input,
+    effort: Option<&str>,
+    dir: &Path,
+) -> Result<Command, ProviderError> {
+    let mut command = Command::new("claude");
+    let mut stdin = tempfile::tempfile_in(dir).map_err(local)?;
+    if let Some(prompt) = input.prompt {
+        command.env_remove("CLAUDE_CODE_RESUME_INTERRUPTED_TURN");
+        let message = json!({"type":"user","message":prompt,
+            "parent_tool_use_id":null,"session_id":"default","client_composed":true});
+        writeln!(stdin, "{message}").map_err(local)?;
+        stdin.rewind().map_err(local)?;
+    } else {
+        command.env("CLAUDE_CODE_RESUME_INTERRUPTED_TURN", "1");
     }
+    let settings =
+        r#"{"disableAllHooks":true,"autoMemoryEnabled":false,"disableClaudeAiConnectors":true}"#;
+    command
+        .current_dir(dir)
+        .args(["--print", "--verbose", "--include-partial-messages"])
+        .args([
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ])
+        .args([
+            "--max-turns",
+            "1",
+            "--no-session-persistence",
+            "--tools",
+            "",
+        ])
+        .args(["--strict-mcp-config", "--disable-slash-commands"])
+        .args(["--setting-sources", "user", "--settings", settings])
+        .args(["--permission-mode", "dontAsk", "--model", &context.model])
+        .arg("--mcp-config")
+        .arg(context.catalog.config().to_string())
+        .env("ENABLE_TOOL_SEARCH", "false")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    if let Some(path) = input.transcript {
+        command.arg("--resume").arg(path).arg("--fork-session");
+    }
+    if !input.system.is_empty() {
+        let path = dir.join("instructions.txt");
+        std::fs::write(&path, input.system).map_err(local)?;
+        command.arg("--system-prompt-file").arg(path);
+    }
+    if let Some(effort) = effort {
+        command.arg("--effort").arg(effort);
+    }
+    command
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(command)
 }
 
 impl Provider for ClaudeCode {
     fn connection(&self) -> &str {
-        &self.context.connection
+        &self.connection
     }
 
     fn capabilities(&self) -> Capabilities {
         CAPABILITIES
     }
 
-    fn stream(&mut self, history: &[ModelItem]) -> Result<FrameStream, ProviderError> {
-        if subscription_scope()? != self.context.connection {
+    fn stream(
+        &self,
+        history: &[ModelItem],
+        options: &RequestOptions,
+    ) -> Result<FrameStream, ProviderError> {
+        self.capabilities().check(options)?;
+        if subscription_scope()? != self.connection {
             return Err(ProviderError::auth("the signed-in Claude account changed"));
         }
+        let context = Arc::new(Context {
+            connection: self.connection.clone(),
+            model: self.model.clone(),
+            catalog: Catalog::new(&options.tools)?,
+        });
         let dir = private_dir()?;
-        let input = self.input(history, dir.path())?;
-        let child = self
-            .command(input, dir.path())?
-            .spawn()
-            .map_err(launch_error)?;
-        let response = Response::start(child, dir, Arc::clone(&self.context))?;
+        let input = context.input(history, options.instructions.as_deref(), dir.path())?;
+        let child = command(
+            &context,
+            input,
+            options.reasoning_effort.as_deref(),
+            dir.path(),
+        )?
+        .spawn()
+        .map_err(launch_error)?;
+        let response = Response::start(child, dir, context)?;
         Ok(checked_stream(history, response))
     }
 }

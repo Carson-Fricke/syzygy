@@ -1,6 +1,6 @@
 //! HTTP handling shared by streaming provider adapters.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use syzygy_runtime_contracts::model::{ErrorKind, ProviderError};
 
@@ -14,11 +14,18 @@ pub fn is_event_stream(content_type: &str) -> bool {
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
-/// Read a `Retry-After` header. Only the delay-in-seconds form is honoured.
+/// Read a `Retry-After` header: a delay in seconds, whole or fractional, or an
+/// HTTP date. A delay or date in the past means no wait.
 pub fn retry_after(value: Option<&str>) -> Option<Duration> {
-    value
-        .and_then(|value| value.trim().parse().ok())
-        .map(Duration::from_secs)
+    let value = value?.trim();
+    if let Ok(seconds) = value.parse::<f64>() {
+        return seconds
+            .is_finite()
+            .then(|| Duration::try_from_secs_f64(seconds.max(0.0)).ok())
+            .flatten();
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(date.duration_since(SystemTime::now()).unwrap_or_default())
 }
 
 /// Classify an unsuccessful HTTP status.

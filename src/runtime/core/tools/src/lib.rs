@@ -1,17 +1,23 @@
 //! A session tool catalog and a single authorized validation-to-execution path.
 //!
-//! The tool host supplies the schema interpreter and operation callbacks.
-//! Catalog registration and caller policy constrain which handler may run.
+//! Catalog registration and caller policy constrain which handler may run;
+//! each tool's argument schema decides whether it runs; the host supplies the
+//! handlers.
 
 use std::collections::BTreeSet;
 
 use indexmap::IndexMap;
 
+mod dispatch;
 mod json_recovery;
+mod python;
 mod reading;
+mod schema;
 
+pub use dispatch::{Certainty, Dispatched, Operation, Refusal, Registered, Settlement};
 pub use json_recovery::{balanced_objects, first_document};
 pub use reading::{PageError, TOKENIZER, TextPage, count_tokens, text_page};
+pub use schema::{ArgumentSchema, SchemaError, Violation, render_violations};
 
 pub struct Catalog<T> {
     entries: IndexMap<String, T>,
@@ -81,32 +87,5 @@ impl<T> Catalog<T> {
         } else {
             Err(AccessDenied::Denied)
         }
-    }
-}
-
-pub enum Invocation<T, D, E> {
-    Finished(T),
-    Rejected(D),
-    Failed { error: E, started: bool },
-}
-
-/// The operation cannot run until the injected schema validator accepts.
-pub fn invoke<T, D, E>(
-    validate: impl FnOnce() -> Result<Option<D>, E>,
-    handle: impl FnOnce() -> Result<T, E>,
-) -> Invocation<T, D, E> {
-    match validate() {
-        Err(error) => Invocation::Failed {
-            error,
-            started: false,
-        },
-        Ok(Some(diagnostics)) => Invocation::Rejected(diagnostics),
-        Ok(None) => match handle() {
-            Ok(outcome) => Invocation::Finished(outcome),
-            Err(error) => Invocation::Failed {
-                error,
-                started: true,
-            },
-        },
     }
 }

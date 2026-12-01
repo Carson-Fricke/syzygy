@@ -1,10 +1,14 @@
 use super::*;
-use std::thread;
-use syzygy_runtime_contracts::model::{ErrorKind, FunctionTool, ToolResult};
+use serde_json::{Value, json};
+use std::net::TcpListener;
+use syzygy_runtime_contracts::model::{
+    ErrorKind, FunctionTool, ModelReply, OutputFormat, ReplayScope, Tool, ToolCall, ToolChoice,
+    ToolInput, ToolNamespace, ToolOutput, ToolResult,
+};
 use tiny_http::{Header, Request, Response, Server};
 
-fn provider(server: &Server) -> OpenRouter {
-    let tools = [ToolNamespace {
+fn tools() -> Vec<ToolNamespace> {
+    vec![ToolNamespace {
         name: "workspace".into(),
         description: "Workspace".into(),
         tools: vec![Tool::Function(FunctionTool {
@@ -13,32 +17,57 @@ fn provider(server: &Server) -> OpenRouter {
             parameters: json!({"type":"object"}),
             strict: false,
         })],
-    }];
-    let mut provider = OpenRouter::new(
-        "fixture-key",
-        "provider/model",
-        &tools,
-        "Use workspace tools",
-        Some("medium"),
-    )
-    .unwrap();
-    provider.endpoint = format!("http://{}/api/v1/chat/completions", server.server_addr());
-    provider
+    }]
 }
 
-/// Drain one response into its reply and the text it streamed.
+/// What the agent under test asks of every request.
+fn options() -> RequestOptions {
+    RequestOptions {
+        instructions: Some("Use workspace tools".into()),
+        tools: tools(),
+        reasoning_effort: Some("medium".into()),
+        ..RequestOptions::default()
+    }
+}
+
+fn settings(server: &Server) -> Settings {
+    Settings {
+        base_url: format!("http://{}/api/v1", server.server_addr()),
+        ..Settings::default()
+    }
+}
+
+fn provider(server: &Server) -> OpenRouter {
+    OpenRouter::new("fixture-key", "provider/model", settings(server)).unwrap()
+}
+
+/// A loopback address where nothing listens.
+fn closed_port() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}/api/v1", listener.local_addr().unwrap())
+}
+
+/// Drain one response to the agent's request into its reply and the text it streamed.
 fn complete(
-    provider: &mut OpenRouter,
+    provider: &OpenRouter,
     history: &[ModelItem],
 ) -> Result<(ModelReply, String), ProviderError> {
     let mut text = String::new();
-    for frame in provider.stream(history)? {
+    for frame in provider.stream(history, &options())? {
         match frame? {
             Frame::Delta(delta) => text.push_str(&delta.text),
             Frame::Completed(reply) => return Ok((reply, text)),
         }
     }
     Err(ProviderError::transient("stream ended without a reply"))
+}
+
+fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
+    request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv(name))
+        .map(|header| header.value.as_str())
 }
 
 fn request(server: &Server) -> (Request, Value) {
@@ -48,15 +77,10 @@ fn request(server: &Server) -> (Request, Value) {
         .expect("mock request");
     assert_eq!(request.url(), "/api/v1/chat/completions");
     assert_eq!(
-        request
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("authorization"))
-            .unwrap()
-            .value
-            .as_str(),
-        "Bearer fixture-key"
+        header(&request, "authorization"),
+        Some("Bearer fixture-key")
     );
+    assert_eq!(header(&request, "content-type"), Some("application/json"));
     let data = serde_json::from_reader(request.as_reader()).unwrap();
     (request, data)
 }
@@ -77,14 +101,52 @@ fn send(request: Request, chunks: &[Value], done: bool) {
         .unwrap();
 }
 
+/// A settled reply sealed for `model` and the fixture key, as OpenRouter's
+/// own replies are.
+fn sealed(model: &str, id: &str, native: Value, calls: Vec<ToolCall>) -> ModelReply {
+    let Value::Object(mut fields) = native else {
+        panic!("native fields must be an object");
+    };
+    fields.insert("id".into(), id.into());
+    let scope = ReplayScope {
+        provider: PROVIDER,
+        model,
+        connection: &connection("fixture-key"),
+    };
+    ModelReply {
+        id: id.into(),
+        text: String::new(),
+        calls,
+        replay: scope.seal(fields),
+    }
+}
+
+fn body(
+    model: &str,
+    settings: &Settings,
+    history: &[ModelItem],
+    options: &RequestOptions,
+) -> Value {
+    let body = request_body(
+        model,
+        &connection("fixture-key"),
+        settings,
+        history,
+        options,
+    );
+    serde_json::from_str(&body.unwrap()).unwrap()
+}
+
 #[test]
 fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
     let server = Server::http("127.0.0.1:0").unwrap();
-    let mut provider = provider(&server);
+    let provider = provider(&server);
     let worker = thread::spawn(move || {
         let (first, body) = request(&server);
+        assert_eq!(header(&first, "http-referer"), None);
         assert_eq!(body["model"], "provider/model");
         assert_eq!(body["reasoning"]["effort"], "medium");
+        assert_eq!(body["provider"], json!({"require_parameters":true}));
         assert_eq!(
             body["messages"][0],
             json!({"role":"system","content":"Use workspace tools"})
@@ -93,12 +155,16 @@ fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
             body["messages"][1],
             json!({"role":"user","content":"Read a file"})
         );
-        assert_eq!(body["tools"][0]["function"]["name"], "workspace__read");
+        assert_eq!(
+            body["tools"][0],
+            json!({"type":"function","function":{"name":"workspace__read",
+                "description":"Read text","parameters":{"type":"object"}}})
+        );
         let block = json!({"type":"reasoning.encrypted","data":"opaque","format":"test"});
         send(
             first,
             &[
-                json!({"id":"r1","choices":[{"index":0,"delta":{"reasoning_details":[block],"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"workspace__","arguments":"{\"path\":"}}]}}]}),
+                json!({"id":"r1","model":"provider/model-0601","provider":"Fixture","choices":[{"index":0,"delta":{"reasoning_details":[block],"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"workspace__","arguments":"{\"path\":"}}]}}]}),
                 json!({"id":"r1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"\"src/lib.rs\"}"}}]},"finish_reason":"tool_calls"}]}),
             ],
             true,
@@ -123,10 +189,13 @@ fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
         );
     });
     let mut history = vec![ModelItem::User("Read a file".into())];
-    let (first, _) = complete(&mut provider, &history).unwrap();
+    let (first, _) = complete(&provider, &history).unwrap();
     assert_eq!(first.calls[0].namespace.as_deref(), Some("workspace"));
     assert_eq!(first.calls[0].name, "read");
     assert!(!first.replay.to_string().contains("fixture-key"));
+    assert_eq!(first.replay["served_model"], "provider/model-0601");
+    assert_eq!(first.replay["upstream_provider"], "Fixture");
+    assert_eq!(first.replay["finish_reason"], "tool_calls");
     history.push(ModelItem::Assistant {
         reply: first,
         results: vec![ToolResult {
@@ -134,73 +203,113 @@ fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
             output: ToolOutput::Text("contents".into()),
         }],
     });
-    let (reply, text) = complete(&mut provider, &history).unwrap();
+    let (reply, text) = complete(&provider, &history).unwrap();
     assert_eq!(reply.text, "Read it.");
     assert_eq!(text, reply.text);
     assert_eq!(reply.replay["usage"]["completion_tokens"], 2);
     worker.join().unwrap();
-    let other_key =
-        OpenRouter::new("different-account-key", "provider/model", &[], "", None).unwrap();
-    assert!(other_key.request(&history).is_err());
-    let same_key = OpenRouter::new("fixture-key", "provider/model", &[], "", None).unwrap();
-    assert!(same_key.request(&history).is_ok());
+
+    let options = options();
+    let defaults = Settings::default();
+    let audit = |key: &str, model: &str, history: &[ModelItem], options: &RequestOptions| {
+        request_body(model, &connection(key), &defaults, history, options)
+    };
+    assert!(
+        audit(
+            "different-account-key",
+            "provider/model",
+            &history,
+            &options
+        )
+        .is_err()
+    );
+    assert!(audit("fixture-key", "provider/model", &history, &options).is_ok());
+    // Replaying a settled call does not depend on the tools a request offers.
+    let without_tools = audit(
+        "fixture-key",
+        "provider/model",
+        &history,
+        &RequestOptions::default(),
+    );
+    let without_tools: Value = serde_json::from_str(&without_tools.unwrap()).unwrap();
+    assert_eq!(
+        without_tools["messages"][1]["tool_calls"][0]["function"]["name"],
+        "workspace__read"
+    );
+    assert!(without_tools.get("tools").is_none());
     let mut unbound = history.clone();
     if let ModelItem::Assistant { reply, .. } = &mut unbound[1] {
         reply.replay.as_object_mut().unwrap().remove("connection");
     }
-    assert!(same_key.request(&unbound).is_err());
-    let other_model = OpenRouter::new("fixture-key", "different", &[], "", None).unwrap();
-    assert!(other_model.request(&history).is_err());
+    assert!(audit("fixture-key", "provider/model", &unbound, &options).is_err());
+    assert!(audit("fixture-key", "different", &history, &options).is_err());
 }
 
 #[test]
-fn interrupted_truncated_and_unknown_tool_completions_cannot_dispatch() {
+fn incomplete_replies_are_retryable_and_unknown_tools_reach_the_host() {
     let server = Server::http("127.0.0.1:0").unwrap();
-    let mut provider = provider(&server);
-    let worker = thread::spawn(move || {
-        for (name, reason, done) in [
-            ("workspace__read", "tool_calls", false),
-            ("workspace__read", "length", true),
-            ("unsupported", "tool_calls", true),
-        ] {
-            let (request, _) = request(&server);
-            send(
-                request,
-                &[
-                    json!({"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{
-                "index":0,"id":"c","type":"function","function":{"name":name,"arguments":"{}"}
-            }]},"finish_reason":reason}]}),
-                ],
-                done,
-            );
-        }
-        let (request, _) = request(&server);
-        send(
-            request,
-            &[
+    let provider = provider(&server);
+    let call = |name: &str, reason: &str| {
+        json!({"id":"r","choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":"c","type":"function","function":{"name":name,"arguments":"{}"}
+        }]},"finish_reason":reason}]})
+    };
+    let text = |id: &str, text: &str, reason: &str| json!({"id":id,"choices":[{"index":0,"delta":{"content":text},"finish_reason":reason}]});
+    let responses = [
+        (vec![call("workspace__read", "tool_calls")], false),
+        (vec![call("workspace__read", "length")], true),
+        (vec![text("r", " ", "stop")], true),
+        (vec![text("r", "Withheld", "content_filter")], true),
+        (vec![call("unsupported", "tool_calls")], true),
+        (
+            vec![
                 json!({"id":"one","choices":[{"index":0,"delta":{"content":"partial"}}]}),
-                json!({"id":"two","choices":[{"index":0,"delta":{"content":" other response"},"finish_reason":"stop"}]}),
+                text("two", " other response", "stop"),
             ],
             true,
-        );
+        ),
+    ];
+    let worker = thread::spawn(move || {
+        for (chunks, done) in responses {
+            let (request, _) = request(&server);
+            send(request, &chunks, done);
+        }
     });
     let history = [ModelItem::User("Hi".into())];
-    let kinds: Vec<_> = (0..4)
-        .map(|_| complete(&mut provider, &history).unwrap_err().kind)
-        .collect();
-    assert!(matches!(kinds[0], ErrorKind::Transient { .. }));
-    assert_eq!(kinds[1], ErrorKind::Rejected);
-    assert_eq!(kinds[2..], [ErrorKind::Invalid, ErrorKind::Invalid]);
+    let mut outcomes = (0..6).map(|_| complete(&provider, &history));
+    let mut failure = || outcomes.next().unwrap().unwrap_err().kind;
+    // Cut off before [DONE], truncated at the length limit, and blank.
+    for _ in 0..3 {
+        assert!(matches!(failure(), ErrorKind::Transient { .. }));
+    }
+    assert_eq!(failure(), ErrorKind::Rejected);
+    let (unknown, _) = outcomes.next().unwrap().unwrap();
+    assert_eq!(unknown.calls[0].namespace, None);
+    assert_eq!(unknown.calls[0].name, "unsupported");
+    assert_eq!(
+        outcomes.next().unwrap().unwrap_err().kind,
+        ErrorKind::Invalid
+    );
     worker.join().unwrap();
 }
 
 #[test]
 fn refused_requests_report_their_status_and_requested_delay() {
     let server = Server::http("127.0.0.1:0").unwrap();
-    let mut provider = provider(&server);
+    let attributed = Settings {
+        referer: Some("https://fca.example".into()),
+        title: Some("FCA".into()),
+        ..settings(&server)
+    };
+    let provider = OpenRouter::new("fixture-key", "provider/model", attributed).unwrap();
     let worker = thread::spawn(move || {
-        for (status, delay) in [(429, Some("7")), (401, None), (400, None)] {
+        for (status, delay) in [(429, Some("1.5")), (401, None), (400, None)] {
             let (request, _) = request(&server);
+            assert_eq!(
+                header(&request, "http-referer"),
+                Some("https://fca.example")
+            );
+            assert_eq!(header(&request, "x-title"), Some("FCA"));
             let mut response = Response::from_string("{}").with_status_code(status);
             if let Some(delay) = delay {
                 response.add_header(Header::from_bytes("Retry-After", delay).unwrap());
@@ -210,12 +319,12 @@ fn refused_requests_report_their_status_and_requested_delay() {
     });
     let history = [ModelItem::User("Hi".into())];
     let errors: Vec<_> = (0..3)
-        .map(|_| provider.stream(&history).err().unwrap())
+        .map(|_| provider.stream(&history, &options()).err().unwrap())
         .collect();
     assert_eq!(
         errors[0].kind,
         ErrorKind::Transient {
-            retry_after: Some(Duration::from_secs(7))
+            retry_after: Some(Duration::from_millis(1500))
         }
     );
     assert_eq!(errors[0].status, Some(429));
@@ -225,20 +334,347 @@ fn refused_requests_report_their_status_and_requested_delay() {
 }
 
 #[test]
-fn construction_rejects_tools_outside_its_capabilities() {
-    let provider = OpenRouter::new("fixture-key", "provider/model", &[], "", None).unwrap();
+fn request_bodies_carry_each_requests_options() {
+    let routed = Settings {
+        upstream: Some("deepinfra".into()),
+        tool_names: ToolNames::Flat,
+        ..Settings::default()
+    };
+    let mut strict = tools();
+    if let Tool::Function(read) = &mut strict[0].tools[0] {
+        read.strict = true;
+    }
+    let options = RequestOptions {
+        instructions: Some("Route the request.".into()),
+        tools: strict,
+        tool_choice: ToolChoice::Required,
+        max_output_tokens: Some(256),
+        output_format: Some(OutputFormat::JsonSchema {
+            name: "route".into(),
+            description: None,
+            schema: json!({"type":"object"}),
+            strict: Some(true),
+        }),
+        reasoning_effort: Some("high".into()),
+    };
+    let history = [ModelItem::User("Hi".into())];
+    let sent = body("provider/model", &routed, &history, &options);
+    let expected = json!({
+        "model": "provider/model",
+        "messages": [
+            {"role": "system", "content": "Route the request."},
+            {"role": "user", "content": "Hi"}
+        ],
+        "stream": true,
+        "max_tokens": 256,
+        "tool_choice": "required",
+        "tools": [{"type": "function", "function": {
+            "name": "read", "description": "Read text",
+            "parameters": {"type": "object"}, "strict": true
+        }}],
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "route", "schema": {"type": "object"}, "strict": true
+        }},
+        "reasoning": {"effort": "high"},
+        "provider": {"only": ["deepinfra"], "allow_fallbacks": false, "require_parameters": true}
+    });
+    assert_eq!(sent.to_string(), expected.to_string());
+
+    let quiet = RequestOptions {
+        tool_choice: ToolChoice::None,
+        output_format: Some(OutputFormat::JsonObject),
+        ..RequestOptions::default()
+    };
+    let sent = body("provider/model", &Settings::default(), &history, &quiet);
+    assert_eq!(sent["tool_choice"], "none");
+    assert_eq!(sent["response_format"], json!({"type":"json_object"}));
+    assert!(sent.get("provider").is_none() && sent.get("max_tokens").is_none());
+
+    // Flat names must not collide across namespaces.
+    let mut twice = tools();
+    twice.push(ToolNamespace {
+        name: "notes".into(),
+        ..tools().remove(0)
+    });
+    let collision = RequestOptions {
+        tools: twice,
+        ..RequestOptions::default()
+    };
+    let clash = request_body("provider/model", "c", &routed, &history, &collision);
+    assert_eq!(clash.unwrap_err().kind, ErrorKind::Invalid);
+    assert!(
+        request_body(
+            "provider/model",
+            "c",
+            &Settings::default(),
+            &history,
+            &collision
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_call_to_an_unoffered_tool_replays_under_the_name_the_model_used() {
+    let call = ToolCall {
+        call_id: "c".into(),
+        namespace: None,
+        name: "unsupported".into(),
+        input: ToolInput::Function {
+            arguments: "{}".into(),
+        },
+    };
+    let history = [
+        ModelItem::User("Hi".into()),
+        ModelItem::Assistant {
+            reply: sealed("provider/model", "r1", json!({}), vec![call]),
+            results: vec![ToolResult {
+                call_id: "c".into(),
+                output: ToolOutput::Text("no such tool".into()),
+            }],
+        },
+    ];
+    let sent = body("provider/model", &Settings::default(), &history, &options());
+    assert_eq!(
+        sent["messages"][2]["tool_calls"][0]["function"]["name"],
+        "unsupported"
+    );
+    assert_eq!(sent["messages"][3]["content"], "no such tool");
+}
+
+#[test]
+fn deepseek_requests_get_its_schema_and_reasoning_changes() {
+    let model = "deepseek/deepseek-v4.1-flash";
+    let mut tools = tools();
+    if let Tool::Function(read) = &mut tools[0].tools[0] {
+        read.parameters =
+            json!({"type":"object","properties":{"path":{"type":"string","pattern":"\\S"}}});
+    }
+    let options = RequestOptions {
+        tools,
+        ..RequestOptions::default()
+    };
+    let history = [
+        ModelItem::User("First".into()),
+        ModelItem::Assistant {
+            reply: sealed(model, "r1", json!({"reasoning":null}), Vec::new()),
+            results: Vec::new(),
+        },
+        ModelItem::Assistant {
+            reply: sealed(
+                model,
+                "r2",
+                json!({"reasoning":"Thought it through."}),
+                Vec::new(),
+            ),
+            results: Vec::new(),
+        },
+        ModelItem::User("Next".into()),
+    ];
+    let sent = body(model, &Settings::default(), &history, &options);
+    let pattern = &sent["tools"][0]["function"]["parameters"]["properties"]["path"]["pattern"];
+    assert_eq!(pattern, "^[\\s\\S]*\\S[\\s\\S]*$");
+    assert_eq!(sent["messages"][1]["reasoning_content"], "");
+    assert!(sent["messages"][1].get("reasoning").is_none());
+    assert_eq!(sent["messages"][2]["reasoning"], "Thought it through.");
+    assert!(sent["messages"][2].get("reasoning_content").is_none());
+
+    let generic = body(
+        "provider/model",
+        &Settings::default(),
+        &[ModelItem::User("Hi".into())],
+        &options,
+    );
+    assert_eq!(
+        generic["tools"][0]["function"]["parameters"]["properties"]["path"]["pattern"],
+        "\\S"
+    );
+}
+
+#[test]
+fn requests_outside_its_capabilities_are_refused_before_sending() {
+    let settings = Settings {
+        base_url: closed_port(),
+        ..Settings::default()
+    };
+    let provider = OpenRouter::new("fixture-key", "provider/model", settings).unwrap();
     assert!(!provider.capabilities().custom_tools);
-    let custom = [ToolNamespace {
-        name: "workspace".into(),
-        description: "Workspace".into(),
-        tools: vec![Tool::Custom {
-            name: "patch".into(),
-            description: "Apply a patch".into(),
-            format: None,
+    let custom = RequestOptions {
+        tools: vec![ToolNamespace {
+            name: "workspace".into(),
+            description: "Workspace".into(),
+            tools: vec![Tool::Custom {
+                name: "patch".into(),
+                description: "Apply a patch".into(),
+                format: None,
+            }],
         }],
-    }];
-    let Err(error) = OpenRouter::new("fixture-key", "provider/model", &custom, "", None) else {
+        ..RequestOptions::default()
+    };
+    let history = [ModelItem::User("Hi".into())];
+    let Err(error) = provider.stream(&history, &custom) else {
         panic!("OpenRouter accepted a custom tool");
     };
+    // A request that was sent would have failed as unreachable instead.
     assert_eq!(error.kind, ErrorKind::Invalid);
+}
+
+#[test]
+fn only_requests_that_never_reached_openrouter_are_sent_again() {
+    let (mut attempts, mut pauses) = (0, Vec::new());
+    let refused: Result<(), &str> = retrying(
+        || {
+            attempts += 1;
+            Err("refused")
+        },
+        |_| true,
+        |pause| pauses.push(pause),
+    );
+    assert_eq!((refused, attempts), (Err("refused"), 3));
+    assert_eq!(
+        pauses,
+        [Duration::from_millis(250), Duration::from_millis(500)]
+    );
+
+    attempts = 0;
+    let reset: Result<(), &str> = retrying(
+        || {
+            attempts += 1;
+            Err("reset after sending")
+        },
+        |_| false,
+        |_| panic!("a request that may have arrived is not sent again"),
+    );
+    assert_eq!((reset, attempts), (Err("reset after sending"), 1));
+
+    attempts = 0;
+    let recovered = retrying(
+        || {
+            attempts += 1;
+            if attempts < 2 { Err("refused") } else { Ok(7) }
+        },
+        |_| true,
+        |_| {},
+    );
+    assert_eq!(recovered, Ok(7));
+}
+
+#[test]
+fn transport_failures_are_transient_and_keep_transport_text_out() {
+    let unreachable = Settings {
+        base_url: closed_port(),
+        connect_timeout: Duration::from_millis(200),
+        ..Settings::default()
+    };
+    let provider = OpenRouter::new("fixture-key", "provider/model", unreachable).unwrap();
+    let history = [ModelItem::User("Hi".into())];
+    let error = provider.stream(&history, &options()).err().unwrap();
+    assert!(error.is_transient() && error.disconnected);
+    assert_eq!(error.message, "OpenRouter is unreachable");
+
+    // A connection that opens and then fails may have delivered the request.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        drop(listener.accept().unwrap());
+        listener
+    });
+    let closing = Settings {
+        base_url: format!("http://{address}/api/v1"),
+        ..Settings::default()
+    };
+    let provider = OpenRouter::new("fixture-key", "provider/model", closing).unwrap();
+    let error = provider.stream(&history, &options()).err().unwrap();
+    assert!(error.is_transient() && error.disconnected);
+    assert_ne!(error.message, "OpenRouter is unreachable");
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let again = listener.accept().map(|_| ()).unwrap_err().kind();
+    assert_eq!(again, std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn base_urls_must_keep_the_key_off_the_network_in_clear_text() {
+    let open = |base_url: &str| {
+        let settings = Settings {
+            base_url: base_url.into(),
+            ..Settings::default()
+        };
+        OpenRouter::new("fixture-key", "provider/model", settings).map(|_| ())
+    };
+    for accepted in [
+        "https://openrouter.ai/api/v1/",
+        "http://127.0.0.1:8080/api/v1",
+        "http://localhost:8080",
+        "http://[::1]:8080/v1",
+    ] {
+        assert!(open(accepted).is_ok(), "{accepted}");
+    }
+    for refused in [
+        "http://openrouter.ai/api/v1",
+        "ftp://127.0.0.1/",
+        "not a url",
+    ] {
+        assert_eq!(
+            open(refused).unwrap_err().kind,
+            ErrorKind::Invalid,
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn a_host_that_judges_replies_receives_every_finished_reply() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let judging = Settings {
+        return_incomplete: true,
+        ..settings(&server)
+    };
+    let provider = OpenRouter::new("fixture-key", "provider/model", judging).unwrap();
+    let worker = thread::spawn(move || {
+        let replies = [
+            json!({"id":"cut","usage":{"completion_tokens":9},"choices":[{"index":0,"delta":{
+                "reasoning":"Thinking","tool_calls":[{"index":0,"id":"c","type":"function",
+                "function":{"name":"workspace__read","arguments":"{\"pa"}}]},"finish_reason":"length"}]}),
+            json!({"id":"blank","choices":[{"index":0,"delta":{"content":" "},"finish_reason":"stop"}]}),
+            json!({"id":"held","choices":[{"index":0,"delta":{"content":"No."},"finish_reason":"content_filter"}]}),
+        ];
+        for reply in replies {
+            let (request, _) = request(&server);
+            send(request, &[reply], true);
+        }
+    });
+    let history = [ModelItem::User("Hi".into())];
+    let (cut, _) = complete(&provider, &history).unwrap();
+    assert_eq!(cut.replay["finish_reason"], "length");
+    assert_eq!(cut.replay["usage"]["completion_tokens"], 9);
+    assert_eq!(cut.calls[0].name, "read");
+    let (blank, _) = complete(&provider, &history).unwrap();
+    assert_eq!(
+        (blank.text.as_str(), &blank.replay["finish_reason"]),
+        (" ", &json!("stop"))
+    );
+    let (held, _) = complete(&provider, &history).unwrap();
+    assert_eq!(held.replay["finish_reason"], "content_filter");
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_fixed_replay_identity_survives_a_key_change() {
+    let fixed = || Settings {
+        connection: Some("host-conversations".into()),
+        ..Settings::default()
+    };
+    let first = OpenRouter::new("first-key", "provider/model", fixed()).unwrap();
+    let rotated = OpenRouter::new("rotated-key", "provider/model", fixed()).unwrap();
+    assert_eq!(first.connection(), "host-conversations");
+    assert_eq!(rotated.connection(), first.connection());
+    let keyed = OpenRouter::new("first-key", "provider/model", Settings::default()).unwrap();
+    assert_eq!(keyed.connection(), connection("first-key"));
+    let empty = Settings {
+        connection: Some(" ".into()),
+        ..Settings::default()
+    };
+    let refused = OpenRouter::new("first-key", "provider/model", empty).map(|_| ());
+    assert_eq!(refused.unwrap_err().kind, ErrorKind::Invalid);
 }

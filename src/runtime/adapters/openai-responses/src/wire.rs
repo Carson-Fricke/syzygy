@@ -1,31 +1,19 @@
 //! Ordered Responses items, request encoding, and correlated tool replay.
 
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::model::{
-    ErrorKind, ModelItem, ModelReply, ReplayScope, ToolCall, ToolInput, ToolNamespace,
-    settled_calls, valid_tool_name,
+    ErrorKind, ModelItem, ModelReply, OutputFormat, ReplayScope, RequestOptions, ToolCall,
+    ToolInput, settled_calls, valid_tool_name,
 };
 
 use crate::{Error, PROVIDER};
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolChoice {
-    #[default]
-    Auto,
-    None,
-    Required,
-}
-
+/// Settings of the ChatGPT Responses wire that stay the same for every
+/// request a provider sends.
 #[derive(Clone, Debug, Default)]
-pub struct RequestOptions {
-    pub tools: Vec<ToolNamespace>,
-    pub tool_choice: ToolChoice,
+pub struct Settings {
     pub parallel_tool_calls: bool,
-    pub reasoning_effort: Option<String>,
     pub reasoning_summary: Option<String>,
-    pub text: Option<Value>,
     pub prompt_cache_key: Option<String>,
 }
 
@@ -50,9 +38,9 @@ impl PreparedRequest {
     pub(crate) fn from_history(
         model: &str,
         connection: &str,
-        instructions: Option<&str>,
         history: &[ModelItem],
         options: &RequestOptions,
+        settings: &Settings,
     ) -> Result<Self, Error> {
         if model.trim().is_empty() || history.is_empty() {
             return Err(Error::Invalid(
@@ -65,7 +53,7 @@ impl PreparedRequest {
             connection: connection.to_owned(),
         };
         let mut input = Vec::new();
-        if let Some(instructions) = instructions {
+        if let Some(instructions) = &options.instructions {
             input.push(text_message("developer", instructions));
         }
         for item in history {
@@ -92,7 +80,7 @@ impl PreparedRequest {
                 }
             }
         }
-        request.body = serde_json::to_string(&encode(model, input, options)?)
+        request.body = serde_json::to_string(&encode(model, input, options, settings))
             .map_err(|_| Error::Invalid("could not encode Responses request"))?;
         Ok(request)
     }
@@ -148,7 +136,7 @@ fn text_message(role: &str, text: &str) -> Value {
     })
 }
 
-fn encode(model: &str, input: Vec<Value>, options: &RequestOptions) -> Result<Value, Error> {
+fn encode(model: &str, input: Vec<Value>, options: &RequestOptions, settings: &Settings) -> Value {
     let tools: Vec<_> = options
         .tools
         .iter()
@@ -166,26 +154,46 @@ fn encode(model: &str, input: Vec<Value>, options: &RequestOptions) -> Result<Va
         "input": input,
         "tools": tools,
         "tool_choice": options.tool_choice,
-        "parallel_tool_calls": options.parallel_tool_calls,
+        "parallel_tool_calls": settings.parallel_tool_calls,
         "stream": true,
         "store": false,
     });
     if let Some(effort) = &options.reasoning_effort {
         request["reasoning"]["effort"] = json!(effort);
     }
-    if let Some(summary) = &options.reasoning_summary {
+    if let Some(summary) = &settings.reasoning_summary {
         request["reasoning"]["summary"] = json!(summary);
     }
-    if let Some(text) = &options.text {
-        if !text.is_object() {
-            return Err(Error::Invalid("Responses text controls must be an object"));
-        }
-        request["text"] = text.clone();
+    if let Some(format) = &options.output_format {
+        request["text"] = json!({"format": text_format(format)});
     }
-    if let Some(key) = &options.prompt_cache_key {
+    if let Some(key) = &settings.prompt_cache_key {
         request["prompt_cache_key"] = json!(key);
     }
-    Ok(request)
+    request
+}
+
+/// The Responses `text.format` control for an output format.
+fn text_format(format: &OutputFormat) -> Value {
+    match format {
+        OutputFormat::Text => json!({"type":"text"}),
+        OutputFormat::JsonObject => json!({"type":"json_object"}),
+        OutputFormat::JsonSchema {
+            name,
+            description,
+            schema,
+            strict,
+        } => {
+            let mut format = json!({"type":"json_schema","name":name,"schema":schema});
+            if let Some(description) = description {
+                format["description"] = json!(description);
+            }
+            if let Some(strict) = strict {
+                format["strict"] = json!(strict);
+            }
+            format
+        }
+    }
 }
 
 fn output_text(output: &[Value]) -> String {

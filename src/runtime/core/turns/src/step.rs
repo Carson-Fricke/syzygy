@@ -6,7 +6,10 @@ use std::{thread, time::Duration};
 use syzygy_runtime_contracts::OutputChannel;
 use syzygy_session_policy::{SessionPolicy, wait_for_recovery};
 
-use crate::{Error, Frame, ModelItem, ModelReply, OutputDelta, Provider, ProviderError, TurnHost};
+use crate::{
+    Error, Frame, ModelItem, ModelReply, OutputDelta, Provider, ProviderError, RequestOptions,
+    TurnHost,
+};
 
 pub(crate) enum Response {
     Completed(ModelReply),
@@ -16,13 +19,14 @@ pub(crate) enum Response {
 
 /// Run one model step. Output from a failed attempt is superseded by the retry.
 pub(crate) fn respond(
-    provider: &mut dyn Provider,
+    provider: &dyn Provider,
+    options: &RequestOptions,
     history: &[ModelItem],
     host: &mut dyn TurnHost,
 ) -> Result<Response, Error> {
     let mut policy = SessionPolicy::default();
     loop {
-        let error = match stream(provider, history, host) {
+        let error = match stream(provider, options, history, host) {
             Ok(response) => return Ok(response),
             Err(error) => error,
         };
@@ -50,12 +54,13 @@ pub(crate) fn respond(
 
 /// Stream one attempt. A reply whose text never streamed is shown whole.
 fn stream(
-    provider: &mut dyn Provider,
+    provider: &dyn Provider,
+    options: &RequestOptions,
     history: &[ModelItem],
     host: &mut dyn TurnHost,
 ) -> Result<Response, ProviderError> {
     let mut streamed = String::new();
-    for frame in provider.stream(history)? {
+    for frame in provider.stream(history, options)? {
         if host.stop_requested() {
             return Ok(Response::Stopped(streamed));
         }

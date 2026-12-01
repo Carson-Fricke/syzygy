@@ -6,7 +6,7 @@ use syzygy_runtime_storage::{Appended, ConversationLog, NewEntry};
 
 use crate::{
     Body, Error, Event, Incoming, Item, Message, ModelItem, ModelReply, Outgoing, Provider, Record,
-    RunOutcome, Source, ToolOutput, ToolResult, TurnHost,
+    RequestOptions, RunOutcome, Source, ToolOutput, ToolResult, TurnHost,
     step::{Response, respond},
 };
 
@@ -104,14 +104,16 @@ impl<S: ConversationLog> Timeline<S> {
         Ok(state.sequence)
     }
 
-    /// Resume from the last durable transition. The host executes a call only
-    /// after this session committed its claim. Transient provider failures are
-    /// retried under the session recovery policy. When the host asks to stop,
-    /// the turn records the output streamed so far and ends.
+    /// Resume from the last durable transition. Every model request carries
+    /// `options`. The host executes a call only after this session committed
+    /// its claim. Transient provider failures are retried under the session
+    /// recovery policy. When the host asks to stop, the turn records the output
+    /// streamed so far and ends.
     pub fn run(
         &mut self,
         chat: &str,
-        provider: &mut dyn Provider,
+        provider: &dyn Provider,
+        options: &RequestOptions,
         host: &mut dyn TurnHost,
     ) -> Result<RunOutcome, Error> {
         let mut state = self.load(chat)?;
@@ -135,7 +137,7 @@ impl<S: ConversationLog> Timeline<S> {
                         return Err(Error::StepLimit);
                     }
                     model_steps += 1;
-                    match respond(provider, &state.model, host)? {
+                    match respond(provider, options, &state.model, host)? {
                         Response::Completed(reply) => {
                             let message = Message {
                                 id: format!("reply:{}", reply.id),

@@ -19,14 +19,21 @@ use syzygy_runtime_contracts::model::{
 
 pub use account::AccountStore;
 pub use auth::{HostId, Session};
-pub use syzygy_runtime_contracts::model::{FunctionTool, Tool, ToolNamespace};
-pub use wire::{RequestOptions, ToolChoice};
+pub use syzygy_runtime_contracts::model::{
+    FunctionTool, OutputFormat, RequestOptions, Tool, ToolChoice, ToolNamespace,
+};
+pub use wire::Settings;
 
 use stream::ResponseStream;
 use wire::PreparedRequest;
 
 const PROVIDER: &str = "openai-responses";
-const CAPABILITIES: Capabilities = Capabilities { custom_tools: true };
+const CAPABILITIES: Capabilities = Capabilities {
+    custom_tools: true,
+    tool_choice: true,
+    max_output_tokens: false,
+    json_output: true,
+};
 
 /// Streams Responses for the account signed in to an `AccountStore`. The turn
 /// runtime admits completed replies and authorizes tool dispatch.
@@ -35,8 +42,7 @@ pub struct ResponsesProvider {
     accounts: AccountStore,
     connection: String,
     model: String,
-    options: RequestOptions,
-    instructions: Option<String>,
+    settings: Settings,
 }
 
 impl ResponsesProvider {
@@ -45,27 +51,19 @@ impl ResponsesProvider {
         client: ChatGpt,
         accounts: AccountStore,
         model: &str,
-        options: RequestOptions,
+        settings: Settings,
     ) -> Result<Self, ProviderError> {
         if model.trim().is_empty() {
             return Err(ProviderError::invalid("a Responses model is required"));
         }
         let connection = accounts.replay_scope().map_err(account_error)?;
-        let provider = Self {
+        Ok(Self {
             client,
             accounts,
             connection,
             model: model.into(),
-            options,
-            instructions: None,
-        };
-        provider.capabilities().check(&provider.options.tools)?;
-        Ok(provider)
-    }
-
-    pub fn with_instructions(mut self, instructions: &str) -> Self {
-        self.instructions = Some(instructions.into());
-        self
+            settings,
+        })
     }
 }
 
@@ -78,13 +76,18 @@ impl Provider for ResponsesProvider {
         CAPABILITIES
     }
 
-    fn stream(&mut self, history: &[ModelItem]) -> Result<FrameStream, ProviderError> {
+    fn stream(
+        &self,
+        history: &[ModelItem],
+        options: &RequestOptions,
+    ) -> Result<FrameStream, ProviderError> {
+        self.capabilities().check(options)?;
         let request = PreparedRequest::from_history(
             &self.model,
             &self.connection,
-            self.instructions.as_deref(),
             history,
-            &self.options,
+            options,
+            &self.settings,
         )?;
         let session = self.accounts.session(&self.client).map_err(account_error)?;
         if session.replay_scope() != self.connection {
@@ -103,12 +106,12 @@ impl Provider for ResponsesProvider {
 pub fn request_body(
     model: &str,
     connection: &str,
-    instructions: Option<&str>,
     history: &[ModelItem],
     options: &RequestOptions,
+    settings: &Settings,
 ) -> Result<String, ProviderError> {
-    CAPABILITIES.check(&options.tools)?;
-    let request = PreparedRequest::from_history(model, connection, instructions, history, options)?;
+    CAPABILITIES.check(options)?;
+    let request = PreparedRequest::from_history(model, connection, history, options, settings)?;
     Ok(request.body)
 }
 
@@ -180,7 +183,8 @@ impl From<Error> for ProviderError {
                     code.as_deref().unwrap_or("unknown")
                 ),
             ),
-            Error::Transport(_) | Error::Interrupted => Self::transient(error.to_string()),
+            Error::Transport(_) => Self::disconnected(error.to_string()),
+            Error::Interrupted => Self::transient(error.to_string()),
             Error::SignIn(_) | Error::Reconnect => Self::auth(error.to_string()),
             Error::Provider { .. } => Self::rejected(error.to_string()),
             Error::Invalid(message) => Self::invalid(message),

@@ -7,7 +7,8 @@ use std::{
 
 use serde_json::{Value, json};
 use syzygy_adapter_openai_responses::{
-    AccountStore, ChatGpt, FunctionTool, RequestOptions, ResponsesProvider, Tool, ToolNamespace,
+    AccountStore, ChatGpt, FunctionTool, RequestOptions, ResponsesProvider, Settings, Tool,
+    ToolNamespace,
 };
 use syzygy_conversation::{MemoryLog, RunOutcome, Timeline, TurnHost};
 use syzygy_runtime_contracts::{
@@ -46,6 +47,9 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     };
 
     let options = RequestOptions {
+        instructions: Some(
+            "Use the research tool to read sample trial results when needed.".into(),
+        ),
         tools: vec![ToolNamespace {
             name: "research".into(),
             description: "Read sample trial results".into(),
@@ -63,11 +67,10 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         }],
         ..RequestOptions::default()
     };
-    let mut provider = ResponsesProvider::new(client, accounts, &model, options)?
-        .with_instructions("Use the research tool to read sample trial results when needed.");
+    let provider = ResponsesProvider::new(client, accounts, &model, Settings::default())?;
     let mut timeline = Timeline::new(MemoryLog::default());
     timeline.start("sample", "first", &prompt)?;
-    match timeline.run("sample", &mut provider, &mut Sample)? {
+    match timeline.run("sample", &provider, &options, &mut Sample)? {
         RunOutcome::Complete | RunOutcome::Stopped => {
             println!();
             Ok(())
