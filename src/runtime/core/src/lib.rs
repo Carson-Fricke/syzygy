@@ -5,8 +5,6 @@ pub mod workflows;
 
 /// Turn execution and the types needed by existing conversation hosts.
 pub mod conversation {
-    #[cfg(feature = "sqlite")]
-    pub use crate::sqlite::SqliteStore;
     pub use syzygy_agent_config::{AgentCatalog, ModelProfile};
     pub use syzygy_conversation::*;
     pub use syzygy_runtime_contracts::model::{
@@ -20,8 +18,8 @@ pub use syzygy_adapter_claude_code as claude_code;
 pub use syzygy_adapter_openai_responses as responses;
 #[cfg(feature = "openrouter")]
 pub use syzygy_adapter_openrouter as openrouter;
-#[cfg(feature = "sqlite")]
-pub use syzygy_adapter_sqlite as sqlite;
+#[cfg(feature = "postgres")]
+pub use syzygy_adapter_postgres as postgres;
 pub use syzygy_agent_config as config;
 pub use syzygy_provider_projection as projection;
 pub use syzygy_runtime_contracts as contracts;

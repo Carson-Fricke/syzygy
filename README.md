@@ -1,14 +1,30 @@
 # Syzygy
 
 Syzygy is a Rust coding harness and an embeddable agent runtime. The terminal
-app keeps chats in SQLite and supports ChatGPT and Claude Code subscriptions
+app keeps chats in PostgreSQL and supports ChatGPT and Claude Code subscriptions
 as well as OpenRouter profiles. FCA embeds the same runtime and supplies its
 application persistence.
+
+## Start the database
+
+Syzygy keeps chats in its own PostgreSQL database. With Docker running, start
+the container from PowerShell:
+
+```text
+./scripts/postgres.ps1
+```
+
+It runs PostgreSQL 17 on loopback port 5434 and keeps its data in a named
+volume. The first run generates a password and saves the connection URLs in the
+git-ignored `.env` file. Each run sets `SYZYGY_DATABASE_URL` for the app and
+`SYZYGY_TEST_DATABASE_URL` for the tests in the current session. The app reads
+`SYZYGY_DATABASE_URL`; connections do not use TLS, so point it only at a
+loopback or otherwise trusted server.
 
 ## Open the desktop app
 
 The GPUI desktop app opens the saved chats for a workspace and uses the same
-SQLite history, agent profiles, and provider sign-ins as the terminal.
+history, agent profiles, and provider sign-ins as the terminal.
 
 ```text
 cargo run --locked -p syzygy --features desktop -- ui --workspace .
@@ -62,8 +78,8 @@ account with `claude auth status`. The [adapter documentation](src/runtime/adapt
 includes the reproducible HTTP wire comparison.
 
 The default data directory is `~/.syzygy`. Set `SYZYGY_HOME` to use another
-private directory. It contains the SQLite chat log and a separately locked
-ChatGPT account grant. Windows protects the grant with current-user DPAPI. Unix uses
+private directory. It contains the agent catalog and a separately locked
+ChatGPT account grant; chats live in the database. Windows protects the grant with current-user DPAPI. Unix uses
 an owner-only directory and file. `syzygy logout` forgets the ChatGPT grant.
 Use `claude auth logout` to sign out of Claude Code.
 
@@ -108,7 +124,7 @@ workspace tools, lives in [`src/agent/`](src/agent/). The
 [runtime](src/runtime/core/) exposes the shared execution APIs and defines no
 agents or tools of its own. Its core groups the model contracts, agent
 configuration, turn engine, and workflow policies. Concrete model providers and
-SQLite live in [`src/runtime/adapters/`](src/runtime/adapters/).
+PostgreSQL storage live in [`src/runtime/adapters/`](src/runtime/adapters/).
 
 The workflow callback contract supports Rust callables and local executable
 commands. See the [runtime documentation](src/runtime/core/README.md) for the JSON
@@ -120,14 +136,19 @@ names the default agent whose profile serves any agent the catalog does not map.
 implements: a credential-free `connection`, its `capabilities`, and a `stream`
 of reasoning and text deltas that ends in one checked reply. Failures carry a
 kind that says whether to retry, sign in again, or give up. Dropping a stream
-cancels the request. `runtime::conversation` drives ordered events, turn
-execution, and tool claims. Hosts implement its storage port and a `TurnHost`
-that executes tools, receives output, and can stop a turn.
+cancels the request. `runtime::conversation` drives turns over a conversation
+log of messages, the chat's binding and tool claims. Hosts supply a store that
+implements `runtime::storage::ConversationLog`, and a `TurnHost` that executes
+tools, receives output, and can stop a turn.
 Features `responses`, `claude-code`, and `openrouter` expose their provider crates
 through `runtime::responses`, `runtime::claude_code`, and `runtime::openrouter`.
-The `sqlite` feature exposes the local conversation store in `runtime::sqlite`.
+The `postgres` feature exposes the PostgreSQL store in `runtime::postgres`.
+`runtime::storage::MemoryLog` keeps a log in memory for tests and short-lived
+hosts.
 
-Run the workspace checks from this repository root.
+Run the workspace checks from this repository root, after starting the database.
+The tests use `SYZYGY_TEST_DATABASE_URL`, or read it from `.env`, and each one
+works in a schema of its own.
 
 ```text
 cargo fmt --all --check

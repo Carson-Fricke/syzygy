@@ -1,19 +1,29 @@
+//! The turn engine over PostgreSQL survives lost acknowledgements, reopening,
+//! competing sessions and a process exiting mid-tool, and never runs a
+//! claimed call twice.
+
+mod support;
+
 use std::{
-    io,
+    env, io,
+    process::Command,
     sync::{
-        Arc, Barrier,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    thread,
+    time::Duration,
 };
 
 use serde_json::json;
-use syzygy_adapter_sqlite::SqliteStore;
+use support::{Schema, log_in};
+use syzygy_adapter_postgres::PostgresLog;
 use syzygy_conversation::{
-    Capabilities, Error, Event, Frame, FrameStream, ModelItem, ModelReply, OutputDelta, Provider,
-    ProviderError, Record, RunOutcome, Status, Store, Timeline, ToolCall, ToolInput, ToolOutput,
-    TurnHost,
+    Body, Capabilities, ConversationLog, Error, Frame, FrameStream, Incoming, Item, Message,
+    ModelItem, ModelReply, OutputDelta, Provider, ProviderError, RunOutcome, Source, Status,
+    Timeline, ToolCall, ToolInput, ToolOutput, TurnHost,
 };
-use tempfile::tempdir;
+use syzygy_runtime_storage::{Appended, Entry, LogError, NewEntry};
 
 /// A scripted provider. Its replies go straight to the timeline's own checks.
 struct Model<F>(F);
@@ -67,45 +77,49 @@ fn reply(id: &str, calls: &[&str]) -> ModelReply {
     }
 }
 
-/// Simulate a backend which durably commits the item but loses its acknowledgement.
+/// A store that commits an entry but loses the acknowledgement for each
+/// entry `lost` picks.
 struct LoseAck {
-    inner: SqliteStore,
-    predicate: fn(&Event) -> bool,
+    inner: PostgresLog,
+    lost: fn(&NewEntry<'_>) -> bool,
 }
 
-impl Store for LoseAck {
-    fn compare_and_append(
+impl ConversationLog for LoseAck {
+    fn append(
         &mut self,
-        chat: &str,
-        expected: u64,
-        turn: &str,
-        event: &Event,
-    ) -> Result<u64, Error> {
-        let sequence = self.inner.compare_and_append(chat, expected, turn, event)?;
-        if (self.predicate)(event) {
-            return Err(Error::Store(
+        conversation: &str,
+        after: Option<u64>,
+        entry: NewEntry<'_>,
+    ) -> Result<Appended, LogError> {
+        let appended = self.inner.append(conversation, after, entry)?;
+        if (self.lost)(&entry) {
+            return Err(LogError::Store(
                 io::Error::other("acknowledgement lost").into(),
             ));
         }
-        Ok(sequence)
+        Ok(appended)
     }
 
-    fn read_after(&self, chat: &str, after: u64, limit: usize) -> Result<Vec<Record>, Error> {
-        self.inner.read_after(chat, after, limit)
+    fn read_after(
+        &self,
+        conversation: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<Entry>, LogError> {
+        self.inner.read_after(conversation, after, limit)
     }
 
-    fn chats(&self) -> Result<Vec<String>, Error> {
-        self.inner.chats()
+    fn conversations(&self) -> Result<Vec<String>, LogError> {
+        self.inner.conversations()
     }
 }
 
 #[test]
-fn lost_input_reply_joins_one_durable_runnable_record_after_reopen() {
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("chats.db");
+fn lost_input_acknowledgement_joins_one_durable_runnable_record_after_reopen() {
+    let schema = Schema::new();
     let mut first = Timeline::new(LoseAck {
-        inner: SqliteStore::open(&path).unwrap(),
-        predicate: |event| matches!(event, Event::User { .. }),
+        inner: schema.log(),
+        lost: |entry| entry.id == "turn-1",
     });
     first.bind("chat", &json!({"workspace":"project"})).unwrap();
     assert!(matches!(
@@ -113,7 +127,7 @@ fn lost_input_reply_joins_one_durable_runnable_record_after_reopen() {
         Err(Error::Store(_))
     ));
     drop(first);
-    let mut reopened = Timeline::new(SqliteStore::open(path).unwrap());
+    let mut reopened = Timeline::new(schema.log());
     assert_eq!(reopened.status("chat").unwrap(), Status::Runnable);
     assert_eq!(reopened.start("chat", "turn-1", "hello").unwrap(), 2);
     assert!(matches!(
@@ -124,18 +138,23 @@ fn lost_input_reply_joins_one_durable_runnable_record_after_reopen() {
         reopened.bind("chat", &json!({"workspace":"different"})),
         Err(Error::Conflict)
     ));
-    let page = reopened.events("chat", 1, 20).unwrap();
+    let page = reopened.records("chat", 1, 20).unwrap();
     assert_eq!(page.len(), 1);
-    assert!(matches!(&page[0].event, Event::User { text } if text == "hello"));
+    assert!(matches!(
+        &page[0].item,
+        Item::Message(Message {
+            body: Body::Incoming(Incoming { source: Source::Operator, text, .. }),
+            ..
+        }) if text == "hello"
+    ));
 }
 
 #[test]
 fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reopen() {
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("chats.db");
+    let schema = Schema::new();
     let mut timeline = Timeline::new(LoseAck {
-        inner: SqliteStore::open(&path).unwrap(),
-        predicate: |event| matches!(event, Event::ToolStarted { .. }),
+        inner: schema.log(),
+        lost: |entry| entry.id.starts_with("started:"),
     });
     timeline.start("chat", "turn-1", "do two things").unwrap();
     let mut provider = Model(|_: &[ModelItem]| reply("r1", &["c1", "c2"]));
@@ -148,7 +167,7 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
         Err(Error::Store(_))
     ));
     drop(timeline);
-    let mut reopened = Timeline::new(SqliteStore::open(&path).unwrap());
+    let mut reopened = Timeline::new(schema.log());
     assert_eq!(
         reopened.status("chat").unwrap(),
         Status::Uncertain {
@@ -208,7 +227,7 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
         .unwrap();
     assert_eq!(result, RunOutcome::Complete);
     drop(reopened);
-    let mut final_open = Timeline::new(SqliteStore::open(path).unwrap());
+    let mut final_open = Timeline::new(schema.log());
     assert_eq!(final_open.status("chat").unwrap(), Status::Complete);
     assert_eq!(final_open.chats().unwrap(), vec!["chat"]);
     final_open.start("chat", "turn-2", "what next?").unwrap();
@@ -236,82 +255,83 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
 }
 
 #[test]
-fn concurrent_hosts_cannot_dispatch_from_the_same_snapshot_twice() {
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("chats.db");
-    let mut timeline = Timeline::new(SqliteStore::open(&path).unwrap());
+fn competing_sessions_never_run_the_same_call_twice() {
+    let schema = Schema::new();
+    let mut timeline = Timeline::new(schema.log());
     timeline.start("chat", "turn", "please run").unwrap();
-    let barrier = Arc::new(Barrier::new(2));
     let effects = Arc::new(AtomicUsize::new(0));
     let workers: Vec<_> = (0..2)
         .map(|_| {
-            let mut worker = Timeline::new(SqliteStore::open(&path).unwrap());
-            let barrier = barrier.clone();
+            let mut worker = Timeline::new(schema.log());
             let effects = effects.clone();
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 let mut provider = Model(|history: &[ModelItem]| {
                     if matches!(history.last(), Some(ModelItem::User(_))) {
-                        barrier.wait();
                         reply("r1", &["call"])
                     } else {
                         reply("r2", &[])
                     }
                 });
-                match worker.run(
+                let outcome = worker.run(
                     "chat",
                     &mut provider,
                     &mut tools(|_| {
                         effects.fetch_add(1, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(50));
                         Ok(ToolOutput::Text("ok".into()))
                     }),
-                ) {
+                );
+                // The other session either finds the turn done, loses the race to
+                // write, or finds the winner's claim still running.
+                match outcome {
                     Ok(RunOutcome::Complete) => true,
-                    Err(Error::Conflict) => false,
+                    Err(Error::Conflict) | Ok(RunOutcome::Uncertain { .. }) => false,
                     other => panic!("unexpected worker result {other:?}"),
                 }
             })
         })
         .collect();
-    let successful = workers
+    let finished: Vec<bool> = workers
         .into_iter()
         .map(|worker| worker.join().unwrap())
-        .filter(|success| *success)
-        .count();
-    assert_eq!(successful, 1);
+        .collect();
+    assert!(finished.contains(&true));
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     assert_eq!(timeline.status("chat").unwrap(), Status::Complete);
 }
 
 #[test]
 fn process_exit_after_an_external_effect_preserves_the_claim() {
-    const WORKER: &str = "SYZYGY_TEST_INTERRUPTED_TOOL_WORKSPACE";
-    if let Some(directory) = std::env::var_os(WORKER) {
-        let directory = std::path::PathBuf::from(directory);
-        let mut worker = Timeline::new(SqliteStore::open(directory.join("chats.db")).unwrap());
+    const SCHEMA: &str = "SYZYGY_TEST_INTERRUPTED_TOOL_SCHEMA";
+    const RECEIPT: &str = "SYZYGY_TEST_INTERRUPTED_TOOL_RECEIPT";
+    if let (Ok(schema), Ok(receipt)) = (env::var(SCHEMA), env::var(RECEIPT)) {
+        let mut worker = Timeline::new(log_in(&schema));
         let mut provider = Model(|_: &[ModelItem]| reply("r1", &["write"]));
         worker
             .run(
                 "chat",
                 &mut provider,
                 &mut tools(|_| {
-                    std::fs::write(directory.join("external-receipt"), "done").unwrap();
+                    std::fs::write(&receipt, "done").unwrap();
                     std::process::exit(47);
                 }),
             )
             .unwrap();
         panic!("fixture should exit while executing the tool");
     }
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("chats.db");
-    let mut timeline = Timeline::new(SqliteStore::open(&path).unwrap());
+    let schema = Schema::new();
+    let directory = tempfile::tempdir().unwrap();
+    let receipt = directory.path().join("external-receipt");
+    let mut timeline = Timeline::new(schema.log());
     timeline.start("chat", "turn", "write one receipt").unwrap();
     drop(timeline);
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let status = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
             "process_exit_after_an_external_effect_preserves_the_claim",
         ])
-        .env(WORKER, directory.path())
+        .env(SCHEMA, &schema.name)
+        .env(RECEIPT, &receipt)
         .output()
         .unwrap();
     assert_eq!(
@@ -320,7 +340,7 @@ fn process_exit_after_an_external_effect_preserves_the_claim() {
         "{}",
         String::from_utf8_lossy(&status.stderr)
     );
-    let mut resumed = Timeline::new(SqliteStore::open(path).unwrap());
+    let mut resumed = Timeline::new(schema.log());
     let mut provider = Model(|_: &[ModelItem]| reply("r2", &[]));
     assert_eq!(
         resumed
@@ -334,7 +354,7 @@ fn process_exit_after_an_external_effect_preserves_the_claim() {
             call_id: "write".into()
         }
     );
-    let receipt = std::fs::read_to_string(directory.path().join("external-receipt")).unwrap();
+    let receipt = std::fs::read_to_string(&receipt).unwrap();
     resumed
         .resolve("chat", "write", ToolOutput::Text(receipt))
         .unwrap();

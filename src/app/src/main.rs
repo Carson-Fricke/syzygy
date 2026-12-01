@@ -10,9 +10,11 @@ use providers::{Agent, Profile};
 use runtime::{
     config::{AgentCatalog, ModelProfile},
     contracts::model::{Provider, ToolOutput},
-    conversation::{Event, Timeline},
+    conversation::{
+        Body, ConversationLog, Event, Incoming, Item, Message, Outgoing, Source, Timeline,
+    },
+    postgres::PostgresLog,
     responses::{AccountStore, ChatGpt},
-    sqlite::SqliteStore,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -202,7 +204,7 @@ fn entry(cli: Cli) -> Result<()> {
         #[cfg(feature = "desktop")]
         Action::Ui { options, chat } => desktop::open(accounts, options, chat),
         Action::Chat { options, prompt } => {
-            let mut timeline = open_timeline(&accounts)?;
+            let mut timeline = open_timeline()?;
             let binding = options.binding(&accounts)?;
             let chat = Uuid::new_v4().to_string();
             let _lock = chat_lock(accounts.directory(), &chat)?;
@@ -212,12 +214,12 @@ fn entry(cli: Cli) -> Result<()> {
         }
         Action::Resume { chat, prompt } => {
             let _lock = chat_lock(accounts.directory(), &chat)?;
-            let mut timeline = open_timeline(&accounts)?;
+            let mut timeline = open_timeline()?;
             let binding = load_binding(&timeline, &chat)?;
             terminal::chat_loop(&mut timeline, &accounts, &chat, &binding, prompt)
         }
         Action::List => {
-            let timeline = open_timeline(&accounts)?;
+            let timeline = open_timeline()?;
             for id in timeline.chats()? {
                 let binding = load_binding(&timeline, &id)?;
                 println!(
@@ -228,14 +230,14 @@ fn entry(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Action::Show { chat } => show(&open_timeline(&accounts)?, &chat),
+        Action::Show { chat } => show(&open_timeline()?, &chat),
         Action::Resolve {
             chat,
             call_id,
             result,
         } => {
             let _lock = chat_lock(accounts.directory(), &chat)?;
-            let mut timeline = open_timeline(&accounts)?;
+            let mut timeline = open_timeline()?;
             timeline.resolve(&chat, &call_id, ToolOutput::Text(result))?;
             println!("Recorded tool outcome. Resume the chat to continue.");
             Ok(())
@@ -243,20 +245,38 @@ fn entry(cli: Cli) -> Result<()> {
     }
 }
 
-fn show(timeline: &Timeline<SqliteStore>, chat: &str) -> Result<()> {
+fn show(timeline: &Timeline<PostgresLog>, chat: &str) -> Result<()> {
     load_binding(timeline, chat)?;
     let mut cursor = 0;
     loop {
-        let rows = timeline.events(chat, cursor, 100)?;
-        if rows.is_empty() {
+        let records = timeline.records(chat, cursor, 100)?;
+        if records.is_empty() {
             return Ok(());
         }
-        for row in rows {
-            cursor = row.sequence;
-            match row.event {
-                Event::Bound { .. } => (),
-                Event::User { text } => println!("You: {}", printable(&text)),
-                Event::Assistant { reply } => {
+        for record in records {
+            cursor = record.sequence;
+            let Item::Message(Message { body, .. }) = record.item else {
+                if let Item::Event(Event::Started { call_id }) = record.item {
+                    println!("Started {}", printable(&call_id));
+                }
+                continue;
+            };
+            match body {
+                Body::Incoming(Incoming {
+                    source: Source::Operator,
+                    text,
+                    ..
+                }) => println!("You: {}", printable(&text)),
+                Body::Incoming(Incoming {
+                    source: Source::Tool,
+                    text,
+                    answers,
+                }) => println!(
+                    "Result {}: {}",
+                    printable(&answers.map(|call| call.request_id).unwrap_or_default()),
+                    serde_json::to_string(&text)?
+                ),
+                Body::Outgoing(Outgoing::Complete(reply)) => {
                     if !reply.text.is_empty() {
                         println!("Assistant: {}", printable(&reply.text));
                     }
@@ -268,14 +288,10 @@ fn show(timeline: &Timeline<SqliteStore>, chat: &str) -> Result<()> {
                         );
                     }
                 }
-                Event::ToolStarted { call_id } => println!("Started {}", printable(&call_id)),
-                Event::ToolFinished { result } => println!(
-                    "Result {}: {}",
-                    printable(&result.call_id),
-                    serde_json::to_string(&result.output)?
-                ),
-                Event::Interrupted { text } if text.is_empty() => println!("Stopped."),
-                Event::Interrupted { text } => {
+                Body::Outgoing(Outgoing::Interrupted { text }) if text.is_empty() => {
+                    println!("Stopped.")
+                }
+                Body::Outgoing(Outgoing::Interrupted { text }) => {
                     println!("Assistant (stopped): {}", printable(&text))
                 }
             }
@@ -336,16 +352,19 @@ impl ChatOptions {
     }
 }
 
-fn open_timeline(accounts: &AccountStore) -> Result<Timeline<SqliteStore>> {
-    Ok(Timeline::new(SqliteStore::open(
-        accounts.directory().join("chats.sqlite3"),
-    )?))
+/// The chat history in the PostgreSQL database `SYZYGY_DATABASE_URL` names.
+fn database() -> Result<PostgresLog> {
+    let url = std::env::var("SYZYGY_DATABASE_URL").map_err(|_| {
+        "set SYZYGY_DATABASE_URL to Syzygy's PostgreSQL database; ./scripts/postgres.ps1 starts one"
+    })?;
+    Ok(PostgresLog::connect(&url)?)
 }
 
-fn load_binding(
-    timeline: &Timeline<impl runtime::conversation::Store>,
-    chat: &str,
-) -> Result<Binding> {
+fn open_timeline() -> Result<Timeline<PostgresLog>> {
+    Ok(Timeline::new(database()?))
+}
+
+fn load_binding(timeline: &Timeline<impl ConversationLog>, chat: &str) -> Result<Binding> {
     Ok(serde_json::from_value(
         timeline.binding(chat)?.ok_or("unknown chat")?,
     )?)

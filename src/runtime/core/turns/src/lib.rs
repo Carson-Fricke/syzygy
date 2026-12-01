@@ -1,4 +1,4 @@
-//! Durable provider-independent turn execution and its storage port.
+//! Durable provider-independent turn execution over a conversation log.
 
 mod step;
 mod timeline;
@@ -7,46 +7,94 @@ use std::{error::Error as StdError, fmt, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use syzygy_runtime_contracts::model;
+use syzygy_runtime_contracts::{message, model};
+use syzygy_runtime_storage::{Entry, LogError};
 
+pub use message::{Body, Incoming, Message, Outgoing, Source};
 pub use model::{
     Capabilities, ErrorKind, Frame, FrameStream, ModelItem, ModelReply, OutputDelta, Provider,
     ProviderError, ToolCall, ToolInput, ToolOutput, ToolResult,
 };
+pub use syzygy_runtime_storage::{ConversationLog, MemoryLog};
 pub use timeline::{Status, Timeline};
 
+/// What the engine records besides messages.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Bound {
-        binding: Value,
-    },
-    /// Durably accepting this item makes the turn runnable. Store implementations
-    /// with a separate worker queue must enqueue that work in the same transaction.
-    User {
-        text: String,
-    },
-    Assistant {
-        reply: ModelReply,
-    },
-    ToolStarted {
-        call_id: String,
-    },
-    ToolFinished {
-        result: ToolResult,
-    },
-    /// The host stopped the turn. `text` is the output streamed before it
-    /// stopped. Calls that had not started are settled as not run.
-    Interrupted {
-        text: String,
-    },
+    /// The chat's credential-free settings, written once before its first turn.
+    Bound { binding: Value },
+    /// A tool call was claimed and is about to run.
+    Started { call_id: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One entry of a conversation, as the engine reads it back.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Message(Message),
+    Event(Event),
+}
+
+/// An item and the position the store gave it.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub sequence: u64,
-    pub turn_id: String,
-    pub event: Event,
+    pub item: Item,
+}
+
+const MESSAGE: &str = "message";
+const EVENT: &str = "event";
+
+impl Item {
+    /// The log id of this item. A retry of the same item reuses it.
+    fn id(&self) -> String {
+        match self {
+            Self::Message(message) => message.id.clone(),
+            Self::Event(Event::Bound { .. }) => "binding".into(),
+            Self::Event(Event::Started { call_id }) => format!("started:{call_id}"),
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Message(_) => MESSAGE,
+            Self::Event(_) => EVENT,
+        }
+    }
+
+    fn body(&self) -> Result<Value, Error> {
+        match self {
+            Self::Message(message) => serde_json::to_value(message),
+            Self::Event(event) => serde_json::to_value(event),
+        }
+        .map_err(|error| Error::Store(Box::new(error)))
+    }
+}
+
+impl TryFrom<Entry> for Record {
+    type Error = Error;
+
+    /// Read a stored entry back, checking that its id matches its content.
+    fn try_from(entry: Entry) -> Result<Self, Error> {
+        let item = match entry.kind.as_str() {
+            MESSAGE => Item::Message(serde_json::from_value(entry.body).map_err(unreadable)?),
+            EVENT => Item::Event(serde_json::from_value(entry.body).map_err(unreadable)?),
+            other => return Err(Error::Invalid(format!("unknown log entry kind {other:?}"))),
+        };
+        if item.id() != entry.id {
+            return Err(Error::Invalid(
+                "a log entry's id does not match its content".into(),
+            ));
+        }
+        Ok(Self {
+            sequence: entry.sequence,
+            item,
+        })
+    }
+}
+
+fn unreadable(error: serde_json::Error) -> Error {
+    Error::Invalid(format!("unreadable log entry: {error}"))
 }
 
 #[derive(Debug)]
@@ -80,22 +128,13 @@ impl StdError for Error {
     }
 }
 
-/// A conversation-scoped, contiguous, append-only log. Zero denotes an empty log.
-/// A successful compare_and_append must mean this caller newly committed one item.
-/// Return Conflict on a stale cursor, including an identical previously committed item.
-/// Return a storage error when commitment is uncertain. In particular, a retry
-/// can never acquire permission to execute a previously claimed tool.
-pub trait Store {
-    fn compare_and_append(
-        &mut self,
-        chat: &str,
-        expected: u64,
-        turn_id: &str,
-        event: &Event,
-    ) -> Result<u64, Error>;
-    /// Return records after the exclusive cursor in ascending sequence order.
-    fn read_after(&self, chat: &str, after: u64, limit: usize) -> Result<Vec<Record>, Error>;
-    fn chats(&self) -> Result<Vec<String>, Error>;
+impl From<LogError> for Error {
+    fn from(error: LogError) -> Self {
+        match error {
+            LogError::Reused | LogError::Stale => Self::Conflict,
+            LogError::Store(error) => Self::Store(error),
+        }
+    }
 }
 
 /// The host side of a running turn.

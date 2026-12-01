@@ -1,8 +1,14 @@
-use super::super::{AccountStore, ChatOptions, Result, approval_preview, chat_lock, load_binding};
+use super::super::{
+    AccountStore, ChatOptions, Result, approval_preview, chat_lock, database, load_binding,
+};
 use async_channel::Sender;
-use runtime::conversation::{
-    Error, Event, OutputDelta, ProviderError, Record, RunOutcome, SqliteStore, Status, Store,
-    Timeline, ToolCall, ToolOutput, TurnHost,
+use runtime::{
+    conversation::{
+        ConversationLog, OutputDelta, ProviderError, Record, RunOutcome, Status, Timeline,
+        ToolCall, ToolOutput, TurnHost,
+    },
+    postgres::PostgresLog,
+    storage::{Appended, Entry, LogError, NewEntry},
 };
 use std::{
     io,
@@ -73,42 +79,43 @@ impl Controls {
     }
 }
 
-// Publish the same transitions the CLI will see on reopen, only after commit.
+// Publish the same records the CLI will see on reopen, only after commit.
 struct WatchedStore {
-    inner: SqliteStore,
+    inner: PostgresLog,
     updates: Sender<Update>,
 }
 
-impl Store for WatchedStore {
-    fn compare_and_append(
+impl ConversationLog for WatchedStore {
+    fn append(
         &mut self,
-        chat: &str,
-        expected: u64,
-        turn_id: &str,
-        event: &Event,
-    ) -> std::result::Result<u64, Error> {
-        let sequence = self
-            .inner
-            .compare_and_append(chat, expected, turn_id, event)?;
-        let _ = self.updates.send_blocking(Update::Saved(Record {
-            sequence,
-            turn_id: turn_id.to_owned(),
-            event: event.clone(),
-        }));
-        Ok(sequence)
+        conversation: &str,
+        after: Option<u64>,
+        entry: NewEntry<'_>,
+    ) -> std::result::Result<Appended, LogError> {
+        let appended = self.inner.append(conversation, after, entry)?;
+        let committed = Entry {
+            sequence: appended.sequence,
+            id: entry.id.to_owned(),
+            kind: entry.kind.to_owned(),
+            body: entry.body.clone(),
+        };
+        if let Ok(record) = Record::try_from(committed) {
+            let _ = self.updates.send_blocking(Update::Saved(record));
+        }
+        Ok(appended)
     }
 
     fn read_after(
         &self,
-        chat: &str,
+        conversation: &str,
         after: u64,
         limit: usize,
-    ) -> std::result::Result<Vec<Record>, Error> {
-        self.inner.read_after(chat, after, limit)
+    ) -> std::result::Result<Vec<Entry>, LogError> {
+        self.inner.read_after(conversation, after, limit)
     }
 
-    fn chats(&self) -> std::result::Result<Vec<String>, Error> {
-        self.inner.chats()
+    fn conversations(&self) -> std::result::Result<Vec<String>, LogError> {
+        self.inner.conversations()
     }
 }
 
@@ -149,13 +156,13 @@ impl TurnHost for Window<'_> {
 }
 
 pub(super) fn replay(
-    timeline: &Timeline<impl Store>,
+    timeline: &Timeline<impl ConversationLog>,
     chat: &str,
     mut after: u64,
     mut accept: impl FnMut(Record),
 ) -> Result<()> {
     loop {
-        let page = timeline.events(chat, after, 128)?;
+        let page = timeline.records(chat, after, 128)?;
         let count = page.len();
         for record in page {
             after = record.sequence;
@@ -182,7 +189,7 @@ impl Request {
         let chat = &self.chat;
         let _lock = chat_lock(accounts.directory(), chat)?;
         let mut timeline = Timeline::new(WatchedStore {
-            inner: SqliteStore::open(accounts.directory().join("chats.sqlite3"))?,
+            inner: database()?,
             updates: updates.clone(),
         });
         replay(&timeline, chat, self.sequence, |record| {

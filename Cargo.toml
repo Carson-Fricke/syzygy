@@ -5,8 +5,8 @@ members = [
     "src/runtime/adapters/claude-code",
     "src/runtime/adapters/openai-responses",
     "src/runtime/adapters/openrouter",
+    "src/runtime/adapters/postgres",
     "src/runtime/adapters/shared/projection",
-    "src/runtime/adapters/sqlite",
     "src/runtime/core",
     "src/runtime/core/config",
     "src/runtime/core/contracts",
@@ -34,7 +34,7 @@ sha2 = "0.10"
 syzygy-adapter-claude-code = { path = "src/runtime/adapters/claude-code" }
 syzygy-adapter-openai-responses = { path = "src/runtime/adapters/openai-responses" }
 syzygy-adapter-openrouter = { path = "src/runtime/adapters/openrouter" }
-syzygy-adapter-sqlite = { path = "src/runtime/adapters/sqlite" }
+syzygy-adapter-postgres = { path = "src/runtime/adapters/postgres" }
 syzygy-agent = { path = "src/agent" }
 syzygy-agent-config = { path = "src/runtime/core/config" }
 syzygy-conversation = { path = "src/runtime/core/turns" }

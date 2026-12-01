@@ -9,8 +9,7 @@ use serde_json::{Value, json};
 use syzygy_adapter_openai_responses::{
     AccountStore, ChatGpt, FunctionTool, RequestOptions, ResponsesProvider, Tool, ToolNamespace,
 };
-use syzygy_adapter_sqlite::SqliteStore;
-use syzygy_conversation::{RunOutcome, Timeline, TurnHost};
+use syzygy_conversation::{MemoryLog, RunOutcome, Timeline, TurnHost};
 use syzygy_runtime_contracts::{
     OutputChannel, OutputDelta,
     model::{ToolCall, ToolInput, ToolOutput},
@@ -66,7 +65,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     };
     let mut provider = ResponsesProvider::new(client, accounts, &model, options)?
         .with_instructions("Use the research tool to read sample trial results when needed.");
-    let mut timeline = Timeline::new(SqliteStore::open(":memory:")?);
+    let mut timeline = Timeline::new(MemoryLog::default());
     timeline.start("sample", "first", &prompt)?;
     match timeline.run("sample", &mut provider, &mut Sample)? {
         RunOutcome::Complete | RunOutcome::Stopped => {

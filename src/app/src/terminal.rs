@@ -9,7 +9,7 @@ use std::{
 use runtime::{
     contracts::OutputChannel,
     conversation::{OutputDelta, ProviderError, Status, Timeline, ToolCall, ToolOutput, TurnHost},
-    sqlite::SqliteStore,
+    postgres::PostgresLog,
 };
 use syzygy_agent::workspace::{self, Approval};
 use uuid::Uuid;
@@ -55,7 +55,7 @@ impl TurnHost for Terminal<'_> {
 }
 
 pub(super) fn chat_loop(
-    timeline: &mut Timeline<SqliteStore>,
+    timeline: &mut Timeline<PostgresLog>,
     accounts: &AccountStore,
     chat: &str,
     binding: &Binding,

@@ -1,39 +1,52 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn record(sequence: u64, turn_id: &str, event: Value) -> Record {
+fn message(sequence: u64, message: Value) -> Record {
     Record {
         sequence,
-        turn_id: turn_id.into(),
-        event: serde_json::from_value(event).unwrap(),
+        item: Item::Message(serde_json::from_value(message).unwrap()),
     }
+}
+
+fn event(sequence: u64, event: Value) -> Record {
+    Record {
+        sequence,
+        item: Item::Event(serde_json::from_value(event).unwrap()),
+    }
+}
+
+fn operator(sequence: u64, turn: &str, text: &str) -> Record {
+    message(
+        sequence,
+        json!({"id":turn,"body":{"direction":"incoming","source":"operator","text":text}}),
+    )
 }
 
 #[test]
 fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
     let records = [
-        record(1, "", json!({"type":"bound", "binding":{}})),
-        record(2, "first", json!({"type":"user", "text":"Read main.rs"})),
-        record(
+        event(1, json!({"type":"bound", "binding":{}})),
+        operator(2, "first", "Read main.rs"),
+        message(
             3,
-            "first",
-            json!({"type":"assistant","reply":{
+            json!({"id":"reply:working","body":{"direction":"outgoing","state":"complete",
             "id":"working", "text":"Reading the entry point.", "replay":{},
             "calls":[{"name":"read","call_id":"c1","namespace":"workspace",
                 "input":{"kind":"function","arguments":"main.rs"}}]}}),
         ),
-        record(4, "first", json!({"type":"tool_started","call_id":"c1"})),
-        record(
+        event(4, json!({"type":"started","call_id":"c1"})),
+        message(
             5,
-            "first",
-            json!({"type":"tool_finished","result":{"call_id":"c1","output":"fn main() {}"}}),
+            json!({"id":"result:c1","body":{"direction":"incoming","source":"tool",
+            "text":"fn main() {}","answers":{"request_message_id":"reply:working",
+            "request_id":"c1","tool_name":"read"}}}),
         ),
-        record(
+        message(
             6,
-            "first",
-            json!({"type":"assistant","reply":{"id":"final","text":"The entry point is empty.","replay":{},"calls":[]}}),
+            json!({"id":"reply:final","body":{"direction":"outgoing","state":"complete",
+            "id":"final","text":"The entry point is empty.","replay":{},"calls":[]}}),
         ),
-        record(7, "second", json!({"type":"user","text":"What next?"})),
+        operator(7, "second", "What next?"),
     ];
     let mut transcript = Transcript::default();
     for r in &records[..5] {
@@ -69,14 +82,14 @@ fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
 #[test]
 fn a_stopped_turn_folds_to_its_streamed_text() {
     let mut transcript = Transcript::default();
-    transcript.apply(record(1, "turn", json!({"type":"user","text":"Explain"})));
+    transcript.apply(operator(1, "turn", "Explain"));
     let turn = &mut transcript.turns[0];
     turn.partial = "It starts".into();
     turn.thinking = "Reading".into();
-    transcript.apply(record(
+    transcript.apply(message(
         2,
-        "turn",
-        json!({"type":"interrupted","text":"It starts"}),
+        json!({"id":"stopped:turn","body":{"direction":"outgoing","state":"interrupted",
+        "text":"It starts"}}),
     ));
     let turn = &transcript.turns[0];
     assert!(turn.stopped);

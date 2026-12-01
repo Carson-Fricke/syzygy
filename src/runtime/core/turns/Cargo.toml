@@ -8,4 +8,5 @@ rust-version.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 syzygy-runtime-contracts.workspace = true
+syzygy-runtime-storage.workspace = true
 syzygy-session-policy.workspace = true

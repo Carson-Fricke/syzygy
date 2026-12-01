@@ -3,9 +3,11 @@
 use sha2::{Digest, Sha256};
 
 mod chunks;
+pub mod conformance;
 mod fences;
 mod leases;
 mod local_projection;
+mod log;
 mod notifications;
 mod timeline;
 
@@ -15,6 +17,7 @@ pub use leases::{acquire_mutation, lease_active};
 pub use local_projection::{
     ReadProjectionError, create_projection, projection_parent, read_projection, replace_projection,
 };
+pub use log::{Appended, ConversationLog, Entry, LogError, MemoryLog, NewEntry};
 pub use notifications::{CommitVersions, ConversationKey};
 pub use timeline::{
     AppendFailure, EventConflict, EventIntent, TimelineAppend, append, append_transaction,

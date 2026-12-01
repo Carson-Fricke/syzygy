@@ -1,58 +1,18 @@
 //! Turn execution over an in-memory log with scripted provider responses.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use serde_json::Value;
 use syzygy_conversation::{
-    Capabilities, Error, ErrorKind, Event, Frame, FrameStream, ModelItem, ModelReply, OutputDelta,
-    Provider, ProviderError, Record, RunOutcome, Status, Store, Timeline, ToolCall, ToolInput,
-    ToolOutput, ToolResult, TurnHost,
+    Body, Capabilities, Error, ErrorKind, Frame, FrameStream, Item, MemoryLog, Message, ModelItem,
+    ModelReply, Outgoing, OutputDelta, Provider, ProviderError, RunOutcome, Status, Timeline,
+    ToolCall, ToolInput, ToolOutput, ToolResult, TurnHost,
 };
 use syzygy_runtime_contracts::OutputChannel;
-
-#[derive(Default)]
-struct Memory {
-    chats: BTreeMap<String, Vec<Record>>,
-}
-
-impl Store for Memory {
-    fn compare_and_append(
-        &mut self,
-        chat: &str,
-        expected: u64,
-        turn_id: &str,
-        event: &Event,
-    ) -> Result<u64, Error> {
-        let records = self.chats.entry(chat.to_owned()).or_default();
-        if records.len() as u64 != expected {
-            return Err(Error::Conflict);
-        }
-        records.push(Record {
-            sequence: expected + 1,
-            turn_id: turn_id.to_owned(),
-            event: event.clone(),
-        });
-        Ok(expected + 1)
-    }
-
-    fn read_after(&self, chat: &str, after: u64, limit: usize) -> Result<Vec<Record>, Error> {
-        let records = self.chats.get(chat).map(Vec::as_slice).unwrap_or_default();
-        Ok(records
-            .iter()
-            .skip(after as usize)
-            .take(limit)
-            .cloned()
-            .collect())
-    }
-
-    fn chats(&self) -> Result<Vec<String>, Error> {
-        Ok(self.chats.keys().cloned().collect())
-    }
-}
 
 /// One scripted model step: refuse the request, or stream these frames.
 enum Step {
@@ -156,14 +116,21 @@ fn reply(id: &str, text: &str, calls: &[&str]) -> Result<Frame, ProviderError> {
     }))
 }
 
-fn last_event(timeline: &Timeline<Memory>) -> Event {
-    let events = timeline.events("chat", 0, 100).unwrap();
-    events.last().unwrap().event.clone()
+fn last_item(timeline: &Timeline<MemoryLog>) -> Item {
+    let records = timeline.records("chat", 0, 100).unwrap();
+    records.last().unwrap().item.clone()
+}
+
+fn stopped(turn: &str, text: &str) -> Item {
+    Item::Message(Message {
+        id: format!("stopped:{turn}"),
+        body: Body::Outgoing(Outgoing::Interrupted { text: text.into() }),
+    })
 }
 
 #[test]
 fn stopping_mid_stream_keeps_the_partial_reply_and_ends_the_turn() {
-    let mut timeline = Timeline::new(Memory::default());
+    let mut timeline = Timeline::new(MemoryLog::default());
     timeline
         .start("chat", "first", "Explain the parser")
         .unwrap();
@@ -177,12 +144,7 @@ fn stopping_mid_stream_keeps_the_partial_reply_and_ends_the_turn() {
     };
     let outcome = timeline.run("chat", &mut provider, &mut host).unwrap();
     assert_eq!(outcome, RunOutcome::Stopped);
-    assert_eq!(
-        last_event(&timeline),
-        Event::Interrupted {
-            text: "It reads tokens".into()
-        }
-    );
+    assert_eq!(last_item(&timeline), stopped("first", "It reads tokens"));
     assert_eq!(timeline.status("chat").unwrap(), Status::Complete);
 
     timeline.start("chat", "second", "Go on").unwrap();
@@ -204,7 +166,7 @@ fn stopping_mid_stream_keeps_the_partial_reply_and_ends_the_turn() {
 
 #[test]
 fn stopping_between_tools_settles_the_unstarted_calls_as_not_run() {
-    let mut timeline = Timeline::new(Memory::default());
+    let mut timeline = Timeline::new(MemoryLog::default());
     timeline.start("chat", "first", "Read two files").unwrap();
     let mut provider = Script::new([
         Step::Frames(vec![reply("r1", "Reading both.", &["c1", "c2"])]),
@@ -217,12 +179,7 @@ fn stopping_between_tools_settles_the_unstarted_calls_as_not_run() {
     let outcome = timeline.run("chat", &mut provider, &mut host).unwrap();
     assert_eq!(outcome, RunOutcome::Stopped);
     assert_eq!(host.executed, ["c1"]);
-    assert_eq!(
-        last_event(&timeline),
-        Event::Interrupted {
-            text: String::new()
-        }
-    );
+    assert_eq!(last_item(&timeline), stopped("first", ""));
 
     timeline.start("chat", "second", "Summarize").unwrap();
     timeline
@@ -245,7 +202,7 @@ fn stopping_between_tools_settles_the_unstarted_calls_as_not_run() {
 
 #[test]
 fn transient_failures_retry_while_rejections_leave_the_turn_runnable() {
-    let mut timeline = Timeline::new(Memory::default());
+    let mut timeline = Timeline::new(MemoryLog::default());
     timeline.start("chat", "first", "Hello").unwrap();
     let mut provider = Script::new([
         Step::Frames(vec![
@@ -273,7 +230,7 @@ fn transient_failures_retry_while_rejections_leave_the_turn_runnable() {
 
 #[test]
 fn a_reply_whose_text_never_streamed_is_shown_whole() {
-    let mut timeline = Timeline::new(Memory::default());
+    let mut timeline = Timeline::new(MemoryLog::default());
     timeline.start("chat", "first", "Hello").unwrap();
     let mut provider = Script::new([Step::Frames(vec![reply("r1", "Hi there.", &[])])]);
     let mut host = Host::default();

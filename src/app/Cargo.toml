@@ -14,11 +14,12 @@ gpui = { version = "0.2.2", optional = true }
 gpui-component = { version = "=0.5.1", optional = true }
 gpui-component-assets = { version = "=0.5.1", optional = true }
 markdown = { version = "1", optional = true }
-runtime = { workspace = true, features = ["claude-code", "responses", "sqlite", "openrouter"] }
+runtime = { workspace = true, features = ["claude-code", "responses", "postgres", "openrouter"] }
 serde.workspace = true
 serde_json.workspace = true
 syzygy-agent.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+postgres = "0.19"
 tempfile = "3"

@@ -1,0 +1,15 @@
+[package]
+name = "syzygy-adapter-postgres"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+postgres = "0.19"
+serde_json.workspace = true
+syzygy-runtime-storage.workspace = true
+
+[dev-dependencies]
+syzygy-conversation.workspace = true
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }

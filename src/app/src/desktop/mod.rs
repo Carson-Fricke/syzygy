@@ -1,4 +1,4 @@
-//! GPUI host for the same SQLite conversations and provider bindings as the CLI.
+//! GPUI host for the same conversations and provider bindings as the CLI.
 mod composer;
 mod transcript;
 mod turn_selector;
@@ -15,14 +15,15 @@ use gpui_component::{
 };
 use runtime::{
     contracts::OutputChannel,
-    conversation::{Event, SqliteStore, Timeline},
+    conversation::{Event, Item, Timeline},
+    postgres::PostgresLog,
 };
 use std::{
     cell::RefCell,
     rc::Rc,
     sync::{Arc, mpsc},
 };
-use transcript::{Transcript, preview};
+use transcript::{Transcript, operator_input, preview};
 use turn_selector::TurnSelector;
 use uuid::Uuid;
 use worker::{Controls, Request, Update, replay};
@@ -80,7 +81,7 @@ impl Chat {
 struct Desktop {
     accounts: AccountStore,
     options: ChatOptions,
-    timeline: Timeline<SqliteStore>,
+    timeline: Timeline<PostgresLog>,
     workspace: String,
     chats: Vec<Chat>,
     active: usize,
@@ -95,7 +96,7 @@ pub(super) fn open(
     mut options: ChatOptions,
     chat: Option<String>,
 ) -> Result<()> {
-    let timeline = open_timeline(&accounts)?;
+    let timeline = open_timeline()?;
     options.workspace = match &chat {
         Some(id) => load_binding(&timeline, id)?.workspace,
         None => options.workspace_path()?,
@@ -113,12 +114,9 @@ pub(super) fn open(
             continue;
         }
         let title = timeline
-            .events(&id, 1, 1)?
+            .records(&id, 1, 1)?
             .pop()
-            .and_then(|r| match r.event {
-                Event::User { text } => Some(preview(&text)),
-                _ => None,
-            })
+            .and_then(|record| operator_input(&record.item).map(|(_, text)| preview(text)))
             .unwrap_or_else(|| "Untitled chat".into());
         chats.push(Chat {
             id,
@@ -393,27 +391,24 @@ impl Desktop {
         match event {
             Update::Saved(record) => {
                 chat.retry = None;
-                match &record.event {
-                    Event::Bound { binding } => {
-                        chat.saved = true;
-                        if let Ok(binding) = serde_json::from_value::<Binding>(binding.clone()) {
-                            chat.profile = binding.model;
+                if let Item::Event(Event::Bound { binding }) = &record.item {
+                    chat.saved = true;
+                    if let Ok(binding) = serde_json::from_value::<Binding>(binding.clone()) {
+                        chat.profile = binding.model;
+                    }
+                }
+                if let Some((id, text)) = operator_input(&record.item) {
+                    if chat.transcript.turns.is_empty() {
+                        chat.title = preview(text);
+                    }
+                    if chat.submitted.as_deref() == Some(id) {
+                        chat.draft.clear();
+                        chat.submitted = None;
+                        if self.active == index {
+                            self.input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
                         }
                     }
-                    Event::User { text } => {
-                        if chat.transcript.turns.is_empty() {
-                            chat.title = preview(text);
-                        }
-                        if chat.submitted.as_ref() == Some(&record.turn_id) {
-                            chat.draft.clear();
-                            chat.submitted = None;
-                            if self.active == index {
-                                self.input
-                                    .update(cx, |input, cx| input.set_value("", window, cx));
-                            }
-                        }
-                    }
-                    _ => {}
                 }
                 chat.transcript.apply(record);
             }

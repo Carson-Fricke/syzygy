@@ -7,8 +7,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use syzygy_adapter_sqlite::SqliteStore;
-use syzygy_conversation::{RunOutcome, Timeline};
+use syzygy_conversation::{ConversationLog, MemoryLog, RunOutcome, Timeline};
 use syzygy_runtime_contracts::{
     OutputChannel,
     model::{ToolCall, ToolOutput},
@@ -20,7 +19,7 @@ use super::*;
 use crate::fixtures::*;
 
 #[test]
-fn saved_grant_rotates_once_and_resumed_sqlite_history_contains_only_replay_evidence() {
+fn saved_grant_rotates_once_and_resumed_history_contains_only_replay_evidence() {
     let directory = tempdir().unwrap();
     let home = directory.path().join("profile");
     let account = AccountStore::at(&home).unwrap();
@@ -83,8 +82,8 @@ fn saved_grant_rotates_once_and_resumed_sqlite_history_contains_only_replay_evid
         );
     }
 
-    let path = home.join("chats.sqlite3");
-    let mut timeline = Timeline::new(SqliteStore::open(&path).unwrap());
+    let mut log = MemoryLog::default();
+    let mut timeline = Timeline::new(&mut log);
     timeline
         .bind(
             "chat",
@@ -119,20 +118,21 @@ fn saved_grant_rotates_once_and_resumed_sqlite_history_contains_only_replay_evid
     assert_eq!(invoked, 1);
     assert_eq!(text, "Trial seven passed.");
     worker.join().unwrap();
-    drop(timeline);
 
     account.forget().unwrap();
     assert!(!grant_path.exists());
     assert!(AccountStore::at(&home).unwrap().session(&client).is_err());
-    let reopened = Timeline::new(SqliteStore::open(&path).unwrap());
-    let events = serde_json::to_string(&reopened.events("chat", 0, 100).unwrap()).unwrap();
-    assert!(events.contains("Trial seven passed."));
+    let entries = log.read_after("chat", 0, 100).unwrap();
+    let stored =
+        serde_json::to_string(&entries.iter().map(|entry| &entry.body).collect::<Vec<_>>())
+            .unwrap();
+    assert!(stored.contains("Trial seven passed."));
     for credential in [
         "fixture-access",
         "fixture-refresh",
         "fixture@example.invalid",
         CALLBACK_CODE,
     ] {
-        assert!(!events.contains(credential));
+        assert!(!stored.contains(credential));
     }
 }

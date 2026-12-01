@@ -1,11 +1,10 @@
-//! Drive a captured Codex exchange through the SQLite turn coordinator and restart.
+//! Drive a captured Codex exchange through the turn engine and a restart.
 
 use super::*;
 use crate::fixtures::Host;
 use serde_json::{Value, json};
 use std::thread;
-use syzygy_adapter_sqlite::SqliteStore;
-use syzygy_conversation::{RunOutcome, Timeline};
+use syzygy_conversation::{MemoryLog, RunOutcome, Timeline};
 use syzygy_runtime_contracts::model::{ToolCall, ToolOutput};
 use tempfile::tempdir;
 use tiny_http::{Header, Response, Server};
@@ -68,8 +67,8 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
     let accounts = AccountStore::at(home.path().join("account")).unwrap();
     accounts.save(&session).unwrap();
     let mut provider = ResponsesProvider::new(client, accounts, "gpt-5.4", options).unwrap();
-    let path = home.path().join("conversation.sqlite");
-    let mut timeline = Timeline::new(SqliteStore::open(&path).unwrap());
+    let mut log = MemoryLog::default();
+    let mut timeline = Timeline::new(&mut log);
     timeline
         .start("chat", "turn", "Read the result for trial-7.")
         .unwrap();
@@ -84,9 +83,8 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
             call_id: "call_fixture".into()
         }
     );
-    drop(timeline);
 
-    let mut restored = Timeline::new(SqliteStore::open(&path).unwrap());
+    let mut restored = Timeline::new(&mut log);
     let never_dispatch = |_: &ToolCall| -> Result<ToolOutput, String> {
         panic!("previously claimed tool must never be redispatched")
     };

@@ -1,4 +1,58 @@
-//! Session directions and envelope invariants independent of transport.
+//! Conversation messages: what a conversation's history holds, plus the
+//! direction rules that FCA's session envelopes still use.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{ToolCorrelation, model::ModelReply};
+
+/// One entry in a conversation's history: what the engine stores and what a
+/// provider renders for the model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    /// Chosen by whoever writes the message. A retry reuses it.
+    pub id: String,
+    pub body: Body,
+}
+
+/// Which way a message travels.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "direction", rename_all = "snake_case")]
+pub enum Body {
+    /// Input arriving in the conversation.
+    Incoming(Incoming),
+    /// Output the model produced.
+    Outgoing(Outgoing),
+}
+
+/// Input from the person driving the conversation, or a tool's result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Incoming {
+    pub source: Source,
+    pub text: String,
+    /// The tool call this message answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<ToolCorrelation>,
+}
+
+/// Who or what sent an incoming message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// The person driving the conversation.
+    Operator,
+    /// A tool, reporting the result of a call.
+    Tool,
+}
+
+/// A model reply, finished or stopped early.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Outgoing {
+    /// The provider finished the reply.
+    Complete(ModelReply),
+    /// The reply was stopped. Only the text streamed before then remains.
+    Interrupted { text: String },
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MessageDirection {

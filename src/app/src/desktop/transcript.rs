@@ -1,4 +1,6 @@
-use runtime::conversation::{Event, Record, ToolInput, ToolOutput};
+use runtime::conversation::{
+    Body, Event, Incoming, Item, Message, Outgoing, Record, Source, ToolInput,
+};
 
 #[derive(Default)]
 pub(super) struct Transcript {
@@ -42,10 +44,10 @@ impl Transcript {
             return;
         }
         self.sequence = record.sequence;
-        if let Event::User { text } = record.event {
+        if let Some((id, text)) = operator_input(&record.item) {
             self.turns.push(Turn {
-                id: record.turn_id,
-                prompt: text,
+                id: id.to_owned(),
+                prompt: text.to_owned(),
                 work: Vec::new(),
                 summary: None,
                 stopped: false,
@@ -55,11 +57,14 @@ impl Transcript {
             });
             return;
         }
-        let Some(turn) = self.turns.last_mut().filter(|t| t.id == record.turn_id) else {
+        let Some(turn) = self.turns.last_mut() else {
             return;
         };
-        match record.event {
-            Event::Assistant { reply } => {
+        match record.item {
+            Item::Message(Message {
+                body: Body::Outgoing(Outgoing::Complete(reply)),
+                ..
+            }) => {
                 if reply.calls.is_empty() {
                     turn.finish(reply.text, false);
                     return;
@@ -89,24 +94,49 @@ impl Transcript {
                     });
                 }
             }
-            Event::Interrupted { text } => turn.finish(text, true),
-            Event::ToolStarted { call_id } => turn.work.push(Work {
+            Item::Message(Message {
+                body: Body::Outgoing(Outgoing::Interrupted { text }),
+                ..
+            }) => turn.finish(text, true),
+            Item::Event(Event::Started { call_id }) => turn.work.push(Work {
                 label: format!("Started {call_id}"),
                 text: String::new(),
                 technical: true,
             }),
-            Event::ToolFinished { result } => turn.work.push(Work {
-                label: format!("Result · {}", result.call_id),
-                text: match result.output {
-                    ToolOutput::Text(text) => text,
-                    ToolOutput::Content(items) => {
-                        serde_json::to_string_pretty(&items).expect("JSON values are serializable")
-                    }
-                },
+            Item::Message(Message {
+                body:
+                    Body::Incoming(Incoming {
+                        source: Source::Tool,
+                        text,
+                        answers,
+                    }),
+                ..
+            }) => turn.work.push(Work {
+                label: format!(
+                    "Result · {}",
+                    answers.map(|call| call.request_id).unwrap_or_default()
+                ),
+                text,
                 technical: true,
             }),
-            Event::Bound { .. } | Event::User { .. } => {}
+            Item::Event(Event::Bound { .. }) | Item::Message(_) => {}
         }
+    }
+}
+
+/// The turn id and text of an operator's message.
+pub(super) fn operator_input(item: &Item) -> Option<(&str, &str)> {
+    match item {
+        Item::Message(Message {
+            id,
+            body:
+                Body::Incoming(Incoming {
+                    source: Source::Operator,
+                    text,
+                    ..
+                }),
+        }) => Some((id, text)),
+        _ => None,
     }
 }
 

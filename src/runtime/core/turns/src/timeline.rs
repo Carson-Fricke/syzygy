@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
+use syzygy_runtime_contracts::ToolCorrelation;
+use syzygy_runtime_storage::{Appended, ConversationLog, NewEntry};
 
 use crate::{
-    Error, Event, ModelItem, ModelReply, Provider, Record, RunOutcome, Store, ToolCall, ToolOutput,
-    ToolResult, TurnHost,
+    Body, Error, Event, Incoming, Item, Message, ModelItem, ModelReply, Outgoing, Provider, Record,
+    RunOutcome, Source, ToolOutput, ToolResult, TurnHost,
     step::{Response, respond},
 };
 
@@ -25,37 +27,45 @@ pub enum Status {
     Uncertain { call_id: String },
 }
 
-impl<S: Store> Timeline<S> {
+impl<S: ConversationLog> Timeline<S> {
     pub fn new(store: S) -> Self {
         Self { store }
     }
 
     pub fn chats(&self) -> Result<Vec<String>, Error> {
-        self.store.chats()
+        Ok(self.store.conversations()?)
     }
 
-    pub fn events(&self, chat: &str, after: u64, limit: usize) -> Result<Vec<Record>, Error> {
-        self.store.read_after(chat, after, limit)
+    pub fn records(&self, chat: &str, after: u64, limit: usize) -> Result<Vec<Record>, Error> {
+        self.store
+            .read_after(chat, after, limit)?
+            .into_iter()
+            .map(Record::try_from)
+            .collect()
     }
 
     pub fn binding(&self, chat: &str) -> Result<Option<Value>, Error> {
-        let first = self.store.read_after(chat, 0, 1)?.pop();
-        Ok(match first.map(|record| record.event) {
-            Some(Event::Bound { binding }) => Some(binding),
-            _ => None,
-        })
+        Ok(
+            match self.records(chat, 0, 1)?.pop().map(|record| record.item) {
+                Some(Item::Event(Event::Bound { binding })) => Some(binding),
+                _ => None,
+            },
+        )
     }
 
-    /// Bind credentials-free host settings before the first turn. Subsequent
-    /// opens verify the original binding, including concurrent first opens.
+    /// Bind credential-free host settings before the first turn. Binding the
+    /// same settings again succeeds; different settings conflict.
     pub fn bind(&mut self, chat: &str, binding: &Value) -> Result<(), Error> {
-        require_id(chat)?;
-        let event = Event::Bound {
-            binding: binding.clone(),
-        };
-        match self.store.compare_and_append(chat, 0, "", &event) {
-            Err(Error::Conflict) if self.binding(chat)?.as_ref() == Some(binding) => Ok(()),
-            result => result.map(|_| ()),
+        let mut state = self.load(chat)?;
+        match &state.binding {
+            Some(existing) if existing == binding => Ok(()),
+            Some(_) => Err(Error::Conflict),
+            None => {
+                let bound = Event::Bound {
+                    binding: binding.clone(),
+                };
+                self.write(chat, &mut state, Item::Event(bound))
+            }
         }
     }
 
@@ -71,32 +81,31 @@ impl<S: Store> Timeline<S> {
         })
     }
 
-    /// Atomic input admission. The same turn identity and text returns the
+    /// Accept operator input. The same turn identity and text returns the
     /// original sequence, even if a worker has already advanced that turn.
     pub fn start(&mut self, chat: &str, turn_id: &str, text: &str) -> Result<u64, Error> {
-        require_id(chat)?;
         require_id(turn_id)?;
         if text.trim().is_empty() {
             return Err(Error::Invalid("user input is empty".into()));
         }
         let mut state = self.load(chat)?;
-        if let Some(previous) = state.input_sequence(turn_id, text)? {
-            return Ok(previous);
+        if let Some(sequence) = state.input_sequence(turn_id, text)? {
+            return Ok(sequence);
         }
-        let event = Event::User {
-            text: text.to_owned(),
+        let input = Message {
+            id: turn_id.to_owned(),
+            body: Body::Incoming(Incoming {
+                source: Source::Operator,
+                text: text.to_owned(),
+                answers: None,
+            }),
         };
-        match self.record(chat, &mut state, turn_id, event) {
-            Err(Error::Conflict) => self
-                .load(chat)?
-                .input_sequence(turn_id, text)?
-                .ok_or(Error::Conflict),
-            result => result,
-        }
+        self.write(chat, &mut state, Item::Message(input))?;
+        Ok(state.sequence)
     }
 
     /// Resume from the last durable transition. The host executes a call only
-    /// after this worker committed its claim. Transient provider failures are
+    /// after this session committed its claim. Transient provider failures are
     /// retried under the session recovery policy. When the host asks to stop,
     /// the turn records the output streamed so far and ends.
     pub fn run(
@@ -106,15 +115,11 @@ impl<S: Store> Timeline<S> {
         host: &mut dyn TurnHost,
     ) -> Result<RunOutcome, Error> {
         let mut state = self.load(chat)?;
-        let turn_id = state.turn.clone();
         let mut model_steps = 0;
         loop {
             let next = state.next();
             if matches!(next, Next::Model | Next::Tool(_)) && host.stop_requested() {
-                let event = Event::Interrupted {
-                    text: String::new(),
-                };
-                self.record(chat, &mut state, &turn_id, event)?;
+                self.stop(chat, &mut state, String::new())?;
                 return Ok(RunOutcome::Stopped);
             }
             match next {
@@ -130,33 +135,38 @@ impl<S: Store> Timeline<S> {
                         return Err(Error::StepLimit);
                     }
                     model_steps += 1;
-                    let (event, outcome) = match respond(provider, &state.model, host)? {
-                        Response::Completed(reply) => (Event::Assistant { reply }, None),
-                        Response::Stopped(text) => {
-                            (Event::Interrupted { text }, Some(RunOutcome::Stopped))
+                    match respond(provider, &state.model, host)? {
+                        Response::Completed(reply) => {
+                            let message = Message {
+                                id: format!("reply:{}", reply.id),
+                                body: Body::Outgoing(Outgoing::Complete(reply)),
+                            };
+                            self.write(chat, &mut state, Item::Message(message))?;
                         }
-                    };
-                    self.record(chat, &mut state, &turn_id, event)?;
-                    if let Some(outcome) = outcome {
-                        return Ok(outcome);
+                        Response::Stopped(text) => {
+                            self.stop(chat, &mut state, text)?;
+                            return Ok(RunOutcome::Stopped);
+                        }
                     }
                 }
                 Next::Tool(call) => {
                     let call = call.clone();
-                    let call_id = call.call_id.clone();
-                    self.record(
-                        chat,
-                        &mut state,
-                        &turn_id,
-                        Event::ToolStarted {
-                            call_id: call_id.clone(),
-                        },
-                    )?;
+                    let claim = Item::Event(Event::Started {
+                        call_id: call.call_id.clone(),
+                    });
+                    if !self.append(chat, &mut state, claim)?.new {
+                        // An earlier attempt may have claimed and run this call.
+                        return Ok(RunOutcome::Uncertain {
+                            call_id: call.call_id,
+                        });
+                    }
                     let Ok(output) = host.execute(&call) else {
-                        return Ok(RunOutcome::Uncertain { call_id });
+                        return Ok(RunOutcome::Uncertain {
+                            call_id: call.call_id,
+                        });
                     };
-                    let result = ToolResult { call_id, output };
-                    self.record(chat, &mut state, &turn_id, Event::ToolFinished { result })?;
+                    let result = state.result(&call.call_id, output)?;
+                    self.write(chat, &mut state, Item::Message(result))?;
                 }
             }
         }
@@ -167,31 +177,28 @@ impl<S: Store> Timeline<S> {
     /// operation again to discover its result.
     pub fn resolve(&mut self, chat: &str, call_id: &str, output: ToolOutput) -> Result<(), Error> {
         let mut state = self.load(chat)?;
-        let result = ToolResult {
-            call_id: call_id.to_owned(),
-            output,
-        };
-        if state.check_settled(&result)? {
+        let result = state.result(call_id, output)?;
+        if state.settled(&result)? {
             return Ok(());
         }
-        let turn_id = state.turn.clone();
-        match self.record(
-            chat,
-            &mut state,
-            &turn_id,
-            Event::ToolFinished {
-                result: result.clone(),
-            },
-        ) {
-            Err(Error::Conflict) if self.load(chat)?.check_settled(&result)? => Ok(()),
-            other => other.map(|_| ()),
-        }
+        self.write(chat, &mut state, Item::Message(result))
+    }
+
+    /// End the turn with the text streamed so far. Calls that never started
+    /// count as not run.
+    fn stop(&mut self, chat: &str, state: &mut State, text: String) -> Result<(), Error> {
+        let stopped = Message {
+            id: format!("stopped:{}", state.turn),
+            body: Body::Outgoing(Outgoing::Interrupted { text }),
+        };
+        self.write(chat, state, Item::Message(stopped))
     }
 
     fn load(&self, chat: &str) -> Result<State, Error> {
+        require_id(chat)?;
         let mut state = State::default();
         loop {
-            let page = self.store.read_after(chat, state.sequence, PAGE_SIZE)?;
+            let page = self.records(chat, state.sequence, PAGE_SIZE)?;
             let count = page.len();
             for record in page {
                 if state.sequence.checked_add(1) != Some(record.sequence) {
@@ -199,7 +206,7 @@ impl<S: Store> Timeline<S> {
                         "non-contiguous conversation timeline".into(),
                     ));
                 }
-                state.apply(&record.turn_id, record.event)?;
+                state.apply(record.item)?;
             }
             if count < PAGE_SIZE {
                 return Ok(state);
@@ -207,24 +214,32 @@ impl<S: Store> Timeline<S> {
         }
     }
 
-    fn record(
-        &mut self,
-        chat: &str,
-        state: &mut State,
-        turn_id: &str,
-        event: Event,
-    ) -> Result<u64, Error> {
-        let expected = state.sequence;
-        state.apply(turn_id, event.clone())?;
-        let sequence = self
-            .store
-            .compare_and_append(chat, expected, turn_id, &event)?;
-        if sequence != state.sequence {
+    /// Append an item this session decided on and check it landed next.
+    fn write(&mut self, chat: &str, state: &mut State, item: Item) -> Result<(), Error> {
+        self.append(chat, state, item).map(|_| ())
+    }
+
+    /// Append `item` only if nothing landed since `state` was read, so two
+    /// sessions can never interleave a turn.
+    fn append(&mut self, chat: &str, state: &mut State, item: Item) -> Result<Appended, Error> {
+        let (id, kind, body) = (item.id(), item.kind(), item.body()?);
+        let after = state.sequence;
+        state.apply(item)?;
+        let appended = self.store.append(
+            chat,
+            Some(after),
+            NewEntry {
+                id: &id,
+                kind,
+                body: &body,
+            },
+        )?;
+        if appended.sequence != state.sequence {
             return Err(Error::Invalid(
                 "store acknowledged a different timeline position".into(),
             ));
         }
-        Ok(sequence)
+        Ok(appended)
     }
 }
 
@@ -232,18 +247,21 @@ enum Next<'a> {
     Empty,
     Complete,
     Model,
-    Tool(&'a ToolCall),
+    Tool(&'a crate::ToolCall),
     Uncertain(&'a str),
 }
 
 #[derive(Default)]
 struct State {
     sequence: u64,
+    binding: Option<Value>,
+    /// The operator message that started the current turn.
     turn: String,
     model: Vec<ModelItem>,
-    // Index into model and original durable sequence for each accepted user turn.
-    turns: HashMap<String, (usize, u64)>,
-    call_ids: HashSet<String>,
+    /// Each operator input by turn identity: its sequence and text.
+    inputs: HashMap<String, (u64, String)>,
+    /// How a result answers each requested call.
+    requests: HashMap<String, ToolCorrelation>,
     reply_ids: HashSet<String>,
     claimed: Option<String>,
     /// The host stopped the current turn.
@@ -252,12 +270,10 @@ struct State {
 
 impl State {
     fn input_sequence(&self, id: &str, text: &str) -> Result<Option<u64>, Error> {
-        let Some(&(index, sequence)) = self.turns.get(id) else {
-            return Ok(None);
-        };
-        match &self.model[index] {
-            ModelItem::User(saved) if saved == text => Ok(Some(sequence)),
-            _ => Err(Error::Conflict),
+        match self.inputs.get(id) {
+            Some((sequence, saved)) if saved == text => Ok(Some(*sequence)),
+            Some(_) => Err(Error::Conflict),
+            None => Ok(None),
         }
     }
 
@@ -283,8 +299,40 @@ impl State {
         }
     }
 
-    fn check_settled(&self, result: &ToolResult) -> Result<bool, Error> {
-        let previous = self
+    /// The message that records `output` as the answer to `call_id`.
+    fn result(&self, call_id: &str, output: ToolOutput) -> Result<Message, Error> {
+        let answers = self
+            .requests
+            .get(call_id)
+            .cloned()
+            .ok_or_else(|| Error::Invalid(format!("no requested call {call_id:?}")))?;
+        // No host produces multi-part output yet; keep its JSON if one does.
+        let text = match output {
+            ToolOutput::Text(text) => text,
+            ToolOutput::Content(parts) => Value::Array(parts).to_string(),
+        };
+        Ok(Message {
+            id: format!("result:{call_id}"),
+            body: Body::Incoming(Incoming {
+                source: Source::Tool,
+                text,
+                answers: Some(answers),
+            }),
+        })
+    }
+
+    /// Whether this result is already recorded. A different recorded result
+    /// for the same call conflicts.
+    fn settled(&self, result: &Message) -> Result<bool, Error> {
+        let Body::Incoming(Incoming {
+            text,
+            answers: Some(answers),
+            ..
+        }) = &result.body
+        else {
+            return Ok(false);
+        };
+        let recorded = self
             .model
             .iter()
             .filter_map(|item| match item {
@@ -292,58 +340,63 @@ impl State {
                 ModelItem::User(_) | ModelItem::Developer(_) => None,
             })
             .flatten()
-            .find(|previous| previous.call_id == result.call_id);
-        match previous {
-            Some(previous) if previous == result => Ok(true),
+            .find(|recorded| recorded.call_id == answers.request_id);
+        match recorded {
+            Some(ToolResult {
+                output: ToolOutput::Text(saved),
+                ..
+            }) if saved == text => Ok(true),
             Some(_) => Err(Error::Conflict),
             None => Ok(false),
         }
     }
 
-    fn apply(&mut self, turn_id: &str, event: Event) -> Result<(), Error> {
+    fn apply(&mut self, item: Item) -> Result<(), Error> {
         let sequence = self
             .sequence
             .checked_add(1)
             .ok_or_else(|| Error::Invalid("conversation sequence exhausted".into()))?;
-        match event {
-            Event::Bound { .. } if self.sequence == 0 && turn_id.is_empty() => {}
-            Event::User { text } => {
-                require_id(turn_id)?;
-                if !matches!(self.next(), Next::Complete | Next::Empty) {
-                    return Err(Error::Invalid(
-                        "finish the pending turn before starting another".into(),
-                    ));
-                }
-                if text.trim().is_empty() || self.turns.contains_key(turn_id) {
-                    return Err(Error::Conflict);
-                }
-                self.turns
-                    .insert(turn_id.to_owned(), (self.model.len(), sequence));
-                self.model.push(ModelItem::User(text));
-                self.turn = turn_id.to_owned();
-                self.stopped = false;
+        match item {
+            Item::Event(Event::Bound { binding }) if self.sequence == 0 => {
+                self.binding = Some(binding);
             }
-            _ if self.turn.is_empty() || self.turn != turn_id => return Err(Error::Conflict),
-            Event::Assistant { reply } if matches!(self.next(), Next::Model) => {
-                self.add_reply(reply)?;
-            }
-            Event::ToolStarted { call_id } if matches!(self.next(), Next::Tool(call) if call.call_id == call_id) =>
+            Item::Message(Message {
+                id,
+                body:
+                    Body::Incoming(Incoming {
+                        source: Source::Operator,
+                        text,
+                        answers: None,
+                    }),
+            }) => self.begin(id, text, sequence)?,
+            Item::Message(Message {
+                id,
+                body: Body::Outgoing(Outgoing::Complete(reply)),
+            }) if matches!(self.next(), Next::Model) => self.add_reply(id, reply)?,
+            Item::Event(Event::Started { call_id }) if matches!(self.next(), Next::Tool(call) if call.call_id == call_id) =>
             {
                 self.claimed = Some(call_id);
             }
-            Event::ToolFinished { result } if self.claimed.as_deref() == Some(&result.call_id) => {
-                let Some(ModelItem::Assistant { results, .. }) = self.model.last_mut() else {
-                    return Err(Error::Conflict);
-                };
-                results.push(result);
-                self.claimed = None;
+            Item::Message(Message {
+                body:
+                    Body::Incoming(Incoming {
+                        source: Source::Tool,
+                        text,
+                        answers: Some(answers),
+                    }),
+                ..
+            }) if self.claimed.as_ref() == Some(&answers.request_id)
+                && self.requests.get(&answers.request_id) == Some(&answers) =>
+            {
+                self.settle(answers.request_id, text)?;
             }
-            Event::Interrupted { text } if matches!(self.next(), Next::Model | Next::Tool(_)) => {
-                self.interrupt(text, sequence);
-            }
+            Item::Message(Message {
+                id,
+                body: Body::Outgoing(Outgoing::Interrupted { text }),
+            }) if matches!(self.next(), Next::Model | Next::Tool(_)) => self.interrupt(id, text),
             _ => {
                 return Err(Error::Invalid(
-                    "event does not follow the current turn state".into(),
+                    "entry does not follow the current turn state".into(),
                 ));
             }
         }
@@ -351,14 +404,37 @@ impl State {
         Ok(())
     }
 
-    fn add_reply(&mut self, reply: ModelReply) -> Result<(), Error> {
+    fn begin(&mut self, id: String, text: String, sequence: u64) -> Result<(), Error> {
+        require_id(&id)?;
+        if !matches!(self.next(), Next::Complete | Next::Empty) {
+            return Err(Error::Invalid(
+                "finish the pending turn before starting another".into(),
+            ));
+        }
+        if text.trim().is_empty() || self.inputs.contains_key(&id) {
+            return Err(Error::Conflict);
+        }
+        self.inputs.insert(id.clone(), (sequence, text.clone()));
+        self.model.push(ModelItem::User(text));
+        self.turn = id;
+        self.stopped = false;
+        Ok(())
+    }
+
+    fn add_reply(&mut self, id: String, reply: ModelReply) -> Result<(), Error> {
         require_id(&reply.id)?;
         if !self.reply_ids.insert(reply.id.clone()) {
             return Err(Error::Invalid("provider reused a response identity".into()));
         }
-        crate::validate_calls(&reply.calls, self.call_ids.iter().map(String::as_str))?;
-        self.call_ids
-            .extend(reply.calls.iter().map(|call| call.call_id.clone()));
+        crate::validate_calls(&reply.calls, self.requests.keys().map(String::as_str))?;
+        for call in &reply.calls {
+            let answers = ToolCorrelation {
+                request_message_id: id.clone(),
+                request_id: call.call_id.clone(),
+                tool_name: call.name.clone(),
+            };
+            self.requests.insert(call.call_id.clone(), answers);
+        }
         self.model.push(ModelItem::Assistant {
             reply,
             results: Vec::new(),
@@ -366,9 +442,21 @@ impl State {
         Ok(())
     }
 
+    fn settle(&mut self, call_id: String, text: String) -> Result<(), Error> {
+        let Some(ModelItem::Assistant { results, .. }) = self.model.last_mut() else {
+            return Err(Error::Conflict);
+        };
+        results.push(ToolResult {
+            call_id,
+            output: ToolOutput::Text(text),
+        });
+        self.claimed = None;
+        Ok(())
+    }
+
     /// End the turn. Unstarted calls are settled as not run, and streamed text
     /// stays in the history as a plain assistant message without native replay.
-    fn interrupt(&mut self, text: String, sequence: u64) {
+    fn interrupt(&mut self, id: String, text: String) {
         if let Some(ModelItem::Assistant { reply, results }) = self.model.last_mut() {
             let unstarted = reply.calls[results.len()..].iter().map(|call| ToolResult {
                 call_id: call.call_id.clone(),
@@ -379,7 +467,7 @@ impl State {
         if !text.is_empty() {
             self.model.push(ModelItem::Assistant {
                 reply: ModelReply {
-                    id: format!("interrupted-{sequence}"),
+                    id,
                     text,
                     calls: Vec::new(),
                     replay: Value::Null,

@@ -1,6 +1,6 @@
 //! Neutral model output and exact correlation across a scoped session log.
 
-mod message;
+pub mod message;
 pub mod model;
 mod settlement;
 

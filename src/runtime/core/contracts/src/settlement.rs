@@ -3,9 +3,10 @@
 use std::collections::HashSet;
 
 use indexmap::IndexSet;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+/// Links a tool's result to the message and call that requested it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ToolCorrelation {
     pub request_message_id: String,
     pub request_id: String,
