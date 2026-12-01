@@ -1,0 +1,13 @@
+[package]
+name = "syzygy-adapter-claude-code"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+syzygy-runtime-contracts.workspace = true
+tempfile = "3"
+tiny_http = "0.12"
+uuid = { version = "1", features = ["v4"] }

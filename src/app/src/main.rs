@@ -2,6 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use runtime::{
+    claude_code::ClaudeCode,
     config::{AgentCatalog, ModelProfile},
     contracts::{
         OutputChannel,
@@ -44,9 +45,17 @@ enum Action {
     Models,
     /// Start a chat in a workspace; omit the prompt for interactive mode.
     Chat {
-        /// Ad hoc ChatGPT model. A named agent uses its configured profile.
+        /// Ad hoc model. Defaults to the ChatGPT provider.
         #[arg(long, conflicts_with_all=["agent", "config"])]
         model: Option<String>,
+        /// Provider for an ad hoc model. Named agents use their configured provider.
+        #[arg(
+            long,
+            requires = "model",
+            conflicts_with_all = ["agent", "config"],
+            value_parser = ["chatgpt", "claude-code", "openrouter"]
+        )]
+        provider: Option<String>,
         /// Trusted agent catalog (defaults to agents.json in SYZYGY_HOME).
         #[arg(long)]
         config: Option<PathBuf>,
@@ -144,6 +153,7 @@ fn entry(cli: Cli) -> Result<()> {
         }
         Action::Chat {
             model,
+            provider,
             config,
             agent,
             workspace,
@@ -157,7 +167,7 @@ fn entry(cli: Cli) -> Result<()> {
             let chosen = agent.as_deref().unwrap_or("primary");
             let profile = if let Some(model) = model {
                 ModelProfile {
-                    provider: "chatgpt".into(),
+                    provider: provider.unwrap_or_else(|| "chatgpt".into()),
                     model,
                     reasoning_effort: None,
                 }
@@ -174,6 +184,7 @@ fn entry(cli: Cli) -> Result<()> {
             };
             let connection = match profile.provider.as_str() {
                 "chatgpt" => accounts.replay_scope().map_err(auth_error)?,
+                "claude-code" => ClaudeCode::subscription_scope()?,
                 "openrouter" => OpenRouter::replay_scope(&openrouter_key()?),
                 other => return Err(format!("no installed adapter for {other}").into()),
             };
@@ -337,6 +348,7 @@ enum Backend<'a> {
         binding: &'a Binding,
         options: RequestOptions,
     },
+    ClaudeCode(ClaudeCode),
     OpenRouter(OpenRouter),
 }
 
@@ -359,6 +371,13 @@ impl<'a> Backend<'a> {
                     },
                 })
             }
+            "claude-code" => Ok(Self::ClaudeCode(ClaudeCode::new(
+                &binding.connection,
+                &binding.model,
+                &tools,
+                INSTRUCTIONS,
+                binding.reasoning_effort.as_deref(),
+            )?)),
             "openrouter" => {
                 let key = openrouter_key()?;
                 if OpenRouter::replay_scope(&key) != binding.connection {
@@ -390,6 +409,7 @@ impl Provider for Backend<'_> {
             emit(delta);
         };
         let reply = match self {
+            Self::ClaudeCode(provider) => provider.respond(history, &mut observe)?,
             Self::OpenRouter(provider) => provider
                 .respond(history, &mut observe)
                 .map_err(io::Error::other)?,

@@ -1406,6 +1406,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "syzygy-adapter-claude-code",
  "syzygy-adapter-openai-responses",
  "syzygy-adapter-openrouter",
  "syzygy-adapter-sqlite",
@@ -1751,6 +1752,18 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "syzygy-adapter-claude-code"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2 0.10.9",
+ "syzygy-runtime-contracts",
+ "tempfile",
+ "tiny_http",
  "uuid",
 ]
 

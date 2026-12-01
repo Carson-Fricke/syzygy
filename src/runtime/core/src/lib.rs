@@ -14,6 +14,8 @@ pub mod conversation {
     };
 }
 
+#[cfg(feature = "claude-code")]
+pub use syzygy_adapter_claude_code as claude_code;
 #[cfg(feature = "responses")]
 pub use syzygy_adapter_openai_responses as responses;
 #[cfg(feature = "openrouter")]

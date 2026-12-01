@@ -8,8 +8,8 @@ tool types. The `conversation` module drives turns, owns timeline events, and
 defines the storage interface. The provider adapters use the model contracts
 and the shared provider projection code for replay and streaming.
 Enable the `sqlite` feature for the local conversation store, `responses` for
-ChatGPT subscriptions, and `openrouter` for OpenRouter. Hosts can enable both
-providers and select a profile independently for each agent.
+ChatGPT subscriptions, `claude-code` for Claude Code subscriptions, and
+`openrouter` for OpenRouter. Hosts can select a profile independently for each agent.
 
 ## Workflow callbacks
 

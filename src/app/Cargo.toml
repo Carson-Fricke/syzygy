@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-runtime = { workspace = true, features = ["responses", "sqlite", "openrouter", "workspace-tools"] }
+runtime = { workspace = true, features = ["claude-code", "responses", "sqlite", "openrouter", "workspace-tools"] }
 serde.workspace = true
 serde_json.workspace = true
 uuid = { version = "1", features = ["v4"] }

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
+claude-code = ["dep:syzygy-adapter-claude-code"]
 responses = ["dep:syzygy-adapter-openai-responses"]
 sqlite = ["dep:syzygy-adapter-sqlite"]
 openrouter = ["dep:syzygy-adapter-openrouter"]
@@ -13,6 +14,7 @@ workspace-tools = ["dep:syzygy-adapter-workspace"]
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+syzygy-adapter-claude-code = { workspace = true, optional = true }
 syzygy-adapter-openai-responses = { workspace = true, optional = true }
 syzygy-adapter-openrouter = { workspace = true, optional = true }
 syzygy-adapter-sqlite = { workspace = true, optional = true }

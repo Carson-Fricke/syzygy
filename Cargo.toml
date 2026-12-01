@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "src/app",
+    "src/runtime/adapters/claude-code",
     "src/runtime/adapters/openai-responses",
     "src/runtime/adapters/openrouter",
     "src/runtime/adapters/shared/projection",
@@ -30,6 +31,7 @@ runtime = { path = "src/runtime/core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+syzygy-adapter-claude-code = { path = "src/runtime/adapters/claude-code" }
 syzygy-adapter-openai-responses = { path = "src/runtime/adapters/openai-responses" }
 syzygy-adapter-openrouter = { path = "src/runtime/adapters/openrouter" }
 syzygy-adapter-sqlite = { path = "src/runtime/adapters/sqlite" }

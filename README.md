@@ -1,8 +1,9 @@
 # Syzygy
 
 Syzygy is a Rust coding harness and an embeddable agent runtime. The terminal
-app keeps chats in SQLite and can use ChatGPT subscription or OpenRouter
-profiles. FCA embeds the same runtime and supplies its application persistence.
+app keeps chats in SQLite and supports ChatGPT and Claude Code subscriptions
+as well as OpenRouter profiles. FCA embeds the same runtime and supplies its
+application persistence.
 
 ## Run the coding app
 
@@ -20,25 +21,40 @@ chat. Workspace reads are available automatically. Edits show an exact
 replacement preview. Edits and commands require approval in an interactive
 terminal. Approved commands run with the current OS user's permissions.
 
+To use a Claude subscription, install Claude Code on your `PATH`, sign in with
+your Claude account, and start a chat.
+
+```text
+claude auth login
+syzygy chat --provider claude-code --model sonnet --workspace .
+```
+
+Claude Code manages the login and sends the model requests. Check the active
+account with `claude auth status`. The [adapter documentation](src/runtime/adapters/claude-code/README.md)
+includes the reproducible HTTP wire comparison.
+
 The default data directory is `~/.syzygy`. Set `SYZYGY_HOME` to use another
 private directory. It contains the SQLite chat log and a separately locked
-account grant. Windows protects the grant with current-user DPAPI. Unix uses
-an owner-only directory and file. `syzygy logout` forgets the local grant.
+ChatGPT account grant. Windows protects the grant with current-user DPAPI. Unix uses
+an owner-only directory and file. `syzygy logout` forgets the ChatGPT grant.
+Use `claude auth logout` to sign out of Claude Code.
 
 ## Configure agents
 
 Save agent descriptions in `SYZYGY_HOME/agents.json` or pass
 `--config PATH`. In this example the primary agent uses a ChatGPT subscription
-and the research agent uses OpenRouter.
+and the research agent uses OpenRouter. The coding agent uses Claude Code.
 
 ```json
 {
   "profiles": {
     "plan": {"provider": "chatgpt", "model": "gpt-5.4", "reasoning_effort": "medium"},
+    "claude": {"provider": "claude-code", "model": "sonnet"},
     "router": {"provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash"}
   },
   "agents": {
     "primary": {"model_profile": "plan"},
+    "coding": {"model_profile": "claude"},
     "research": {"model_profile": "router"}
   }
 }
@@ -47,7 +63,7 @@ and the research agent uses OpenRouter.
 Use model slugs available to your account. Start the selected agent with
 `syzygy chat --agent research --workspace .`. OpenRouter profiles read
 `OPENROUTER_API_KEY` from the environment. A new chat records its provider,
-model, and workspace. A resumed chat checks its original ChatGPT account or
+model, and workspace. A resumed chat checks its original subscription account or
 OpenRouter key before executing pending work. After rotating an OpenRouter key,
 start a new chat.
 
@@ -71,9 +87,10 @@ Use `runtime::config::AgentCatalog` to resolve agent model profiles.
 `runtime::contracts::model` defines the shared provider and tool interface.
 `runtime::conversation` drives ordered events, turn execution, and tool claims.
 Hosts implement its storage and tool execution ports.
-Features `responses` and `openrouter` expose their provider crates through
-`runtime::responses` and `runtime::openrouter`. The `sqlite` feature exposes the
-local conversation store in `runtime::sqlite`. The `workspace-tools` feature exposes file listing,
+Features `responses`, `claude-code`, and `openrouter` expose their provider crates
+through `runtime::responses`, `runtime::claude_code`, and `runtime::openrouter`.
+The `sqlite` feature exposes the local conversation store in `runtime::sqlite`.
+The `workspace-tools` feature exposes file listing,
 reading, editing, and command execution through `runtime::workspace`, with
 approval supplied by the host.
 

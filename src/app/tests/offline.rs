@@ -84,3 +84,74 @@ fn cli_can_inspect_and_reconcile_a_saved_turn_without_credentials() {
     let check = Timeline::new(SqliteStore::open(db).unwrap());
     assert_eq!(check.status("local").unwrap(), Status::Runnable);
 }
+
+#[test]
+fn claude_profile_checks_the_subscription_before_starting_or_resuming_work() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let without_claude = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_syzygy"))
+            .env("SYZYGY_HOME", &home)
+            .env("PATH", tmp.path())
+            .current_dir(tmp.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let start = without_claude(&[
+        "chat",
+        "--provider",
+        "claude-code",
+        "--model",
+        "sonnet",
+        "hi",
+    ]);
+    assert!(!start.status.success());
+    assert!(String::from_utf8_lossy(&start.stderr).contains("install the Claude Code executable"));
+
+    let store_path = home.join("chats.sqlite3");
+    let mut timeline = Timeline::new(SqliteStore::open(&store_path).unwrap());
+    assert!(timeline.chats().unwrap().is_empty());
+    timeline.bind("claude-chat", &json!({
+        "provider": "claude-code", "model": "sonnet", "workspace": tmp.path(), "connection": "other"
+    })).unwrap();
+    let sequence = timeline.start("claude-chat", "turn", "List files").unwrap();
+    drop(timeline);
+
+    let mut store = SqliteStore::open(&store_path).unwrap();
+    store
+        .compare_and_append(
+            "claude-chat",
+            sequence,
+            "turn",
+            &Event::Assistant {
+                reply: ModelReply {
+                    id: "reply".into(),
+                    text: String::new(),
+                    replay: json!(null),
+                    calls: vec![ToolCall {
+                        call_id: "list".into(),
+                        name: "list".into(),
+                        namespace: Some("workspace".into()),
+                        input: ToolInput::Function {
+                            arguments: r#"{"path":"."}"#.into(),
+                        },
+                    }],
+                },
+            },
+        )
+        .unwrap();
+    drop(store);
+    let resumed = without_claude(&["resume", "claude-chat"]);
+    assert!(!resumed.status.success());
+    assert!(
+        String::from_utf8_lossy(&resumed.stderr).contains("install the Claude Code executable")
+    );
+    let timeline = Timeline::new(SqliteStore::open(store_path).unwrap());
+    assert!(
+        timeline
+            .events("claude-chat", sequence + 1, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
