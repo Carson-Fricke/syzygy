@@ -2,19 +2,6 @@
 
 const MAX_APPEND_ATTEMPTS: usize = 32;
 
-/// Stable facts supplied by the producer of a timeline entry. Backend-assigned
-/// timestamps, revisions and sequence numbers do not identify a retry.
-#[derive(Debug, PartialEq, Eq)]
-pub struct EventIntent<S, P> {
-    pub workspace: S,
-    pub conversation: S,
-    pub thread: Option<S>,
-    pub execution: Option<S>,
-    pub id: S,
-    pub kind: S,
-    pub payload: P,
-}
-
 #[derive(Debug, Eq, PartialEq)]
 pub struct EventConflict;
 
@@ -26,10 +13,11 @@ impl std::fmt::Display for EventConflict {
 
 impl std::error::Error for EventConflict {}
 
-/// Join a retry only to the exact event previously accepted under its identity.
-pub fn reconcile_event<S: PartialEq, P: PartialEq>(
-    proposed: &EventIntent<S, P>,
-    retained: &EventIntent<S, P>,
+/// After a lookup by stable event key, join the original sequence only when
+/// the host's immutable facts match. Exclude store-assigned metadata from them.
+pub fn reconcile_event<Facts: PartialEq + ?Sized>(
+    proposed: &Facts,
+    retained: &Facts,
     retained_sequence: u64,
 ) -> Result<u64, EventConflict> {
     if proposed == retained {

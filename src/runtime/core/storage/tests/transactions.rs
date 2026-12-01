@@ -1,6 +1,6 @@
 use syzygy_runtime_storage::{
-    AppendFailure, EventConflict, EventIntent, TimelineAppend, append, append_transaction,
-    commit_fenced, reconcile_event,
+    AppendFailure, EventConflict, TimelineAppend, append, append_transaction, commit_fenced,
+    reconcile_event,
 };
 
 #[derive(Default)]
@@ -15,18 +15,6 @@ struct Input<'a> {
     catalog: &'a mut Catalog,
     payload: &'static str,
     fail_before_write: bool,
-}
-
-fn intent(payload: &str) -> EventIntent<&str, &str> {
-    EventIntent {
-        workspace: "workspace",
-        conversation: "chat",
-        thread: None,
-        execution: None,
-        id: "input-1",
-        kind: "input",
-        payload,
-    }
 }
 
 impl TimelineAppend for Input<'_> {
@@ -56,7 +44,7 @@ impl TimelineAppend for Input<'_> {
         self.catalog
             .item
             .map(|(position, payload)| {
-                reconcile_event(&intent(self.payload), &intent(payload), position)
+                reconcile_event(self.payload, payload, position)
                     .map_err(|EventConflict| "conflicting input")
             })
             .transpose()

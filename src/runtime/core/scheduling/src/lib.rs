@@ -3,12 +3,9 @@
 //! This queue may be rebuilt from durable notifications and snapshots. The
 //! worker's ownership port remains authoritative for claims and state changes.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, hash::Hash};
 
 use indexmap::IndexMap;
-
-type Identity = (String, String);
-pub type Resource = (String, String);
 
 /// An expired running attempt can retain interruption evidence but cannot run again.
 pub fn attempt_action(state: &str) -> AttemptAction {
@@ -26,30 +23,27 @@ pub enum AttemptAction {
     LeaveRetained,
 }
 
-pub struct Candidate<T> {
-    pub workspace_id: String,
-    pub key: String,
-    pub resource: String,
+pub struct Candidate<K, R, T> {
+    /// Stable host key shared by every notification and retry for this item.
+    pub key: K,
+    /// Items with the same host resource key take turns in this queue.
+    pub resource: R,
     pub created_at: String,
+    /// Ascending host order for items with the same creation time.
+    pub tie_breaker: String,
     pub payload: T,
 }
 
-impl<T> Candidate<T> {
-    fn resource(&self) -> Resource {
-        (self.workspace_id.clone(), self.resource.clone())
-    }
-}
-
-struct Queued<T> {
-    candidate: Candidate<T>,
+struct Queued<K, R, T> {
+    candidate: Candidate<K, R, T>,
     retry_at: f64,
 }
 
-pub struct ReadyQueue<T> {
-    pending: IndexMap<Identity, Queued<T>>,
+pub struct ReadyQueue<K, R, T> {
+    pending: IndexMap<K, Queued<K, R, T>>,
 }
 
-impl<T> Default for ReadyQueue<T> {
+impl<K, R, T> Default for ReadyQueue<K, R, T> {
     fn default() -> Self {
         Self {
             pending: IndexMap::new(),
@@ -57,7 +51,7 @@ impl<T> Default for ReadyQueue<T> {
     }
 }
 
-impl<T> ReadyQueue<T> {
+impl<K: Eq + Hash + Clone, R: Eq + Hash + Clone, T> ReadyQueue<K, R, T> {
     pub fn len(&self) -> usize {
         self.pending.len()
     }
@@ -67,13 +61,12 @@ impl<T> ReadyQueue<T> {
     }
 
     /// Update a notification without resetting an existing contention delay.
-    pub fn observe(&mut self, candidate: Candidate<T>) {
-        let identity = (candidate.workspace_id.clone(), candidate.key.clone());
-        if let Some(queued) = self.pending.get_mut(&identity) {
+    pub fn observe(&mut self, candidate: Candidate<K, R, T>) {
+        if let Some(queued) = self.pending.get_mut(&candidate.key) {
             queued.candidate = candidate;
         } else {
             self.pending.insert(
-                identity,
+                candidate.key.clone(),
                 Queued {
                     candidate,
                     retry_at: 0.0,
@@ -82,10 +75,9 @@ impl<T> ReadyQueue<T> {
         }
     }
 
-    pub fn retry(&mut self, candidate: Candidate<T>, retry_at: f64) {
-        let identity = (candidate.workspace_id.clone(), candidate.key.clone());
+    pub fn retry(&mut self, candidate: Candidate<K, R, T>, retry_at: f64) {
         self.pending.insert(
-            identity,
+            candidate.key.clone(),
             Queued {
                 candidate,
                 retry_at,
@@ -94,12 +86,7 @@ impl<T> ReadyQueue<T> {
     }
 
     /// Reserve available local slots in creation order, one per resource.
-    pub fn take_ready(
-        &mut self,
-        now: f64,
-        mut active: HashSet<Resource>,
-        capacity: usize,
-    ) -> Vec<(Resource, T)> {
+    pub fn take_ready(&mut self, now: f64, mut active: HashSet<R>, capacity: usize) -> Vec<(R, T)> {
         if active.len() >= capacity {
             return Vec::new();
         }
@@ -108,10 +95,10 @@ impl<T> ReadyQueue<T> {
             .iter()
             .filter(|(_, item)| now >= item.retry_at)
             .collect();
-        eligible.sort_by_key(|(_, item)| (&item.candidate.created_at, &item.candidate.key));
+        eligible.sort_by_key(|(_, item)| (&item.candidate.created_at, &item.candidate.tie_breaker));
         let mut ready = Vec::new();
         for (identity, item) in eligible {
-            let resource = item.candidate.resource();
+            let resource = item.candidate.resource.clone();
             if active.insert(resource.clone()) {
                 ready.push((identity.clone(), resource));
                 if active.len() == capacity {
