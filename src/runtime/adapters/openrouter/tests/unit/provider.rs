@@ -223,3 +223,22 @@ fn refused_requests_report_their_status_and_requested_delay() {
     assert_eq!(errors[2].kind, ErrorKind::Rejected);
     worker.join().unwrap();
 }
+
+#[test]
+fn construction_rejects_tools_outside_its_capabilities() {
+    let provider = OpenRouter::new("fixture-key", "provider/model", &[], "", None).unwrap();
+    assert!(!provider.capabilities().custom_tools);
+    let custom = [ToolNamespace {
+        name: "workspace".into(),
+        description: "Workspace".into(),
+        tools: vec![Tool::Custom {
+            name: "patch".into(),
+            description: "Apply a patch".into(),
+            format: None,
+        }],
+    }];
+    let Err(error) = OpenRouter::new("fixture-key", "provider/model", &custom, "", None) else {
+        panic!("OpenRouter accepted a custom tool");
+    };
+    assert_eq!(error.kind, ErrorKind::Invalid);
+}

@@ -20,7 +20,8 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    /// Serve the function tools of an already capability-checked catalogue.
+    /// Serve the catalogue's function tools. `ClaudeCode::new` rejects any
+    /// other kind of tool once the provider is built.
     pub(crate) fn new(groups: &[ToolNamespace]) -> Result<Self, ProviderError> {
         let mut schemas = HashMap::new();
         let mut names = HashMap::new();

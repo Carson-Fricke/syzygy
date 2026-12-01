@@ -102,8 +102,7 @@ impl ClaudeCode {
         if model.trim().is_empty() {
             return Err(ProviderError::invalid("Claude Code requires a model"));
         }
-        CAPABILITIES.check(tools)?;
-        Ok(Self {
+        let provider = Self {
             context: Arc::new(Context {
                 connection: subscription_scope()?,
                 model: model.into(),
@@ -111,7 +110,9 @@ impl ClaudeCode {
             }),
             instructions: instructions.into(),
             effort: effort.map(str::to_owned),
-        })
+        };
+        provider.capabilities().check(tools)?;
+        Ok(provider)
     }
 
     /// One non-interactive, single-turn CLI run in a private directory.

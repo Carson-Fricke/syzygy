@@ -50,16 +50,17 @@ impl ResponsesProvider {
         if model.trim().is_empty() {
             return Err(ProviderError::invalid("a Responses model is required"));
         }
-        CAPABILITIES.check(&options.tools)?;
         let connection = accounts.replay_scope().map_err(account_error)?;
-        Ok(Self {
+        let provider = Self {
             client,
             accounts,
             connection,
             model: model.into(),
             options,
             instructions: None,
-        })
+        };
+        provider.capabilities().check(&provider.options.tools)?;
+        Ok(provider)
     }
 
     pub fn with_instructions(mut self, instructions: &str) -> Self {

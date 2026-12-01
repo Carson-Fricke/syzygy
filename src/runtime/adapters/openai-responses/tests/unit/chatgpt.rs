@@ -344,3 +344,32 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
     let reused = checked_stream(&history, crate::stream::decode(events.as_bytes(), &next));
     assert_eq!(drain(reused).1.unwrap_err().kind, ErrorKind::Invalid);
 }
+
+#[test]
+fn construction_checks_tools_against_its_capabilities() {
+    let home = tempfile::tempdir().unwrap();
+    let accounts = AccountStore::at(home.path()).unwrap();
+    accounts.save(&fixture_session()).unwrap();
+    let open = |options: RequestOptions| {
+        ResponsesProvider::new(
+            ChatGpt::new().unwrap(),
+            accounts.clone(),
+            "gpt-5.4",
+            options,
+        )
+    };
+    let mut custom = research_options();
+    custom.tools[0].tools.push(Tool::Custom {
+        name: "patch".into(),
+        description: "Apply a patch".into(),
+        format: None,
+    });
+    assert!(open(custom).unwrap().capabilities().custom_tools);
+    let mut duplicated = research_options();
+    let read = duplicated.tools[0].tools[0].clone();
+    duplicated.tools[0].tools.push(read);
+    let Err(error) = open(duplicated) else {
+        panic!("Responses accepted duplicate tool names");
+    };
+    assert_eq!(error.kind, ErrorKind::Invalid);
+}

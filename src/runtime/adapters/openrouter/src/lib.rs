@@ -86,7 +86,6 @@ impl OpenRouter {
         if model.trim().is_empty() {
             return Err(ProviderError::invalid("OpenRouter needs a model"));
         }
-        CAPABILITIES.check(tools)?;
         let functions = tools.iter().flat_map(|group| {
             group.tools.iter().filter_map(move |tool| match tool {
                 Tool::Function(function) => Some((group, function)),
@@ -124,7 +123,7 @@ impl OpenRouter {
             .timeout(Duration::from_secs(600))
             .build()
             .map_err(|error| ProviderError::invalid(format!("OpenRouter client: {error}")))?;
-        Ok(Self {
+        let provider = Self {
             http,
             endpoint: ENDPOINT.into(),
             instructions: instructions.into(),
@@ -135,7 +134,9 @@ impl OpenRouter {
                 connection: connection(api_key),
                 names,
             }),
-        })
+        };
+        provider.capabilities().check(tools)?;
+        Ok(provider)
     }
 
     fn request(&self, history: &[ModelItem]) -> Result<Value, ProviderError> {

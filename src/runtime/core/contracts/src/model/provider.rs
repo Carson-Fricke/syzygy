@@ -29,7 +29,8 @@ pub trait Provider: Send {
     /// and compare it before resuming one.
     fn connection(&self) -> &str;
 
-    /// What this provider supports. Its constructor rejects anything else.
+    /// What this provider supports. Its constructor checks the provider's tools
+    /// against this value, so a provider never holds tools it cannot advertise.
     fn capabilities(&self) -> Capabilities;
 
     /// Start a response to the settled history. An error returned here means
