@@ -9,23 +9,43 @@ use std::{
 use serde_json::json;
 use syzygy_adapter_sqlite::SqliteStore;
 use syzygy_conversation::{
-    Error, Event, ModelItem, ModelReply, OutputDelta, Provider, Record, RunOutcome, Status, Store,
-    Timeline, ToolCall, ToolInput, ToolOutput,
+    Capabilities, Error, Event, Frame, FrameStream, ModelItem, ModelReply, OutputDelta, Provider,
+    ProviderError, Record, RunOutcome, Status, Store, Timeline, ToolCall, ToolInput, ToolOutput,
+    TurnHost,
 };
 use tempfile::tempdir;
 
+/// A scripted provider. Its replies go straight to the timeline's own checks.
 struct Model<F>(F);
 
-impl<F: FnMut(&[ModelItem]) -> ModelReply> Provider for Model<F> {
-    type Error = io::Error;
-
-    fn respond(
-        &mut self,
-        history: &[ModelItem],
-        _: &mut dyn FnMut(OutputDelta),
-    ) -> Result<ModelReply, Self::Error> {
-        Ok(self.0(history))
+impl<F: FnMut(&[ModelItem]) -> ModelReply + Send> Provider for Model<F> {
+    fn connection(&self) -> &str {
+        "scripted"
     }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn stream(&mut self, history: &[ModelItem]) -> Result<FrameStream, ProviderError> {
+        let reply = self.0(history);
+        Ok(Box::new(std::iter::once(Ok(Frame::Completed(reply)))))
+    }
+}
+
+/// A host that executes calls with a closure and ignores streamed output.
+struct Tools<F>(F);
+
+fn tools<F: FnMut(&ToolCall) -> Result<ToolOutput, String>>(execute: F) -> Tools<F> {
+    Tools(execute)
+}
+
+impl<F: FnMut(&ToolCall) -> Result<ToolOutput, String>> TurnHost for Tools<F> {
+    fn execute(&mut self, call: &ToolCall) -> Result<ToolOutput, String> {
+        self.0(call)
+    }
+
+    fn output(&mut self, _: OutputDelta) {}
 }
 
 fn reply(id: &str, calls: &[&str]) -> ModelReply {
@@ -123,8 +143,7 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
         timeline.run(
             "chat",
             &mut provider,
-            &mut |_| panic!("claim acknowledgement was lost"),
-            &mut |_| {}
+            &mut tools(|_| panic!("claim acknowledgement was lost"))
         ),
         Err(Error::Store(_))
     ));
@@ -141,8 +160,7 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
             .run(
                 "chat",
                 &mut provider,
-                &mut |_| panic!("cannot repeat tool"),
-                &mut |_| {}
+                &mut tools(|_| panic!("cannot repeat tool"))
             )
             .unwrap(),
         RunOutcome::Uncertain {
@@ -182,11 +200,10 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
         .run(
             "chat",
             &mut follow_up,
-            &mut |call| {
+            &mut tools(|call| {
                 assert_eq!(call.call_id, "c2");
                 Ok(ToolOutput::Text("second result".into()))
-            },
-            &mut |_| {},
+            }),
         )
         .unwrap();
     assert_eq!(result, RunOutcome::Complete);
@@ -211,8 +228,7 @@ fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reope
         final_open.run(
             "chat",
             &mut last,
-            &mut |_| panic!("all calls must be validated first"),
-            &mut |_| {}
+            &mut tools(|_| panic!("all calls must be validated first"))
         ),
         Err(Error::Invalid(_))
     ));
@@ -244,11 +260,10 @@ fn concurrent_hosts_cannot_dispatch_from_the_same_snapshot_twice() {
                 match worker.run(
                     "chat",
                     &mut provider,
-                    &mut |_| {
+                    &mut tools(|_| {
                         effects.fetch_add(1, Ordering::SeqCst);
                         Ok(ToolOutput::Text("ok".into()))
-                    },
-                    &mut |_| {},
+                    }),
                 ) {
                     Ok(RunOutcome::Complete) => true,
                     Err(Error::Conflict) => false,
@@ -278,11 +293,10 @@ fn process_exit_after_an_external_effect_preserves_the_claim() {
             .run(
                 "chat",
                 &mut provider,
-                &mut |_| {
+                &mut tools(|_| {
                     std::fs::write(directory.join("external-receipt"), "done").unwrap();
                     std::process::exit(47);
-                },
-                &mut |_| {},
+                }),
             )
             .unwrap();
         panic!("fixture should exit while executing the tool");
@@ -313,8 +327,7 @@ fn process_exit_after_an_external_effect_preserves_the_claim() {
             .run(
                 "chat",
                 &mut provider,
-                &mut |_| panic!("must not repeat"),
-                &mut |_| {}
+                &mut tools(|_| panic!("must not repeat"))
             )
             .unwrap(),
         RunOutcome::Uncertain {
@@ -330,8 +343,7 @@ fn process_exit_after_an_external_effect_preserves_the_claim() {
             .run(
                 "chat",
                 &mut provider,
-                &mut |_| panic!("already complete"),
-                &mut |_| {}
+                &mut tools(|_| panic!("already complete"))
             )
             .unwrap(),
         RunOutcome::Complete

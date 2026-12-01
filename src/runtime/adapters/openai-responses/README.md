@@ -10,28 +10,31 @@ enable the `responses` feature and use `runtime::responses`.
 - `AccountStore` keeps one protected local account registration and serializes
   sign-in and token refresh. Hosts with an existing credential store can supply
   a stable `HostId` and atomically replace the serialized `Session` under a lock.
-- Construct a `ResponsesProvider` with the account, model and request options.
-  Pass it to `runtime::conversation::Timeline::run` together with the host's tool
-  executor. The timeline durably admits a completed reply and claims each tool
-  before dispatch. Native output, including encrypted reasoning, stays attached
-  to the reply for replay on the same verified account and model.
-- A host with its own durable turn coordinator can render settled history with
-  `PreparedRequest::from_history`, audit the exact bytes, and pass the request
-  to `ChatGpt::stream`. Dropping the stream closes the response. A terminal
-  reply is a candidate for admission against that host's current snapshot.
-  Deltas can be displayed while the response is in progress.
+- Construct a `ResponsesProvider` with a client, the `AccountStore`, a model
+  and request options. It implements the shared provider contract, so hosts
+  drive it like any other provider: pass it to
+  `runtime::conversation::Timeline::run`, or pull its frames directly. Each
+  request refreshes the stored grant when needed and checks that the signed-in
+  account still matches the provider's `connection()`. Native output,
+  including encrypted reasoning, stays attached to the reply for replay on the
+  same verified account and model.
+- A host with its own durable turn coordinator pulls frames from
+  `Provider::stream`. Dropping the stream closes the response. The final reply
+  is a candidate for admission against that host's current snapshot, and
+  deltas can be displayed while the response is in progress. Failures carry a
+  kind and any `Retry-After` delay, so the host can decide whether to retry.
 - The adapter accepts a missing HTTP `Content-Type` only when the first decoded
   SSE event is `response.created` with a response ID. It rejects explicitly
   incompatible media types and requires `response.completed` for a reply.
 
 ## Local example
 
-Choose a writable host ID file outside the repository. The example retains the
-host ID in that file and holds the OAuth grant in memory for the process.
+Choose a private, writable directory outside the repository. The example keeps
+its host ID and protected grant there and signs in on first use.
 
 ```text
-cargo run -p syzygy-adapter-openai-responses --example chatgpt -- <host-id-file> --models
-cargo run -p syzygy-adapter-openai-responses --example chatgpt -- <host-id-file> <model-slug> "Use the research tool to check trial-7."
+cargo run -p syzygy-adapter-openai-responses --example chatgpt -- <account-directory> --models
+cargo run -p syzygy-adapter-openai-responses --example chatgpt -- <account-directory> <model-slug> "Use the research tool to check trial-7."
 ```
 
 Open the sign-in URL printed by the example and authorize ChatGPT plan usage.

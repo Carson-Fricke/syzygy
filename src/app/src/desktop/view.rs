@@ -1,9 +1,8 @@
-use super::{Desktop, NewChat, SendPrompt};
+use super::{Desktop, NewChat};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable,
+    ActiveTheme, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
-    input::Input,
     scroll::Scrollbar,
     text::TextView,
 };
@@ -15,21 +14,21 @@ pub(super) const LINE: u32 = 0x363636;
 pub(super) const PANEL: u32 = 0x242424;
 pub(super) const HOVER: u32 = 0x2d2d2d;
 const SIDEBAR: u32 = 0x1a1c1d;
-const COLUMN: f32 = 780.;
+pub(super) const COLUMN: f32 = 780.;
 
-fn icon(name: IconName, size: f32) -> Icon {
+pub(super) fn icon(name: IconName, size: f32) -> Icon {
     Icon::new(name).size(px(size))
 }
 
-fn row() -> Div {
+pub(super) fn row() -> Div {
     div().flex().items_center()
 }
 
-fn stack() -> Div {
+pub(super) fn stack() -> Div {
     div().flex().flex_col()
 }
 
-fn label(text: impl Into<SharedString>, color: u32) -> Div {
+pub(super) fn label(text: impl Into<SharedString>, color: u32) -> Div {
     div()
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
@@ -361,8 +360,13 @@ impl Desktop {
             body = body.child(work);
         }
         if let Some(text) = &turn.summary {
+            if turn.stopped {
+                body = body.child(label("Stopped", MUTED));
+            }
             if text.is_empty() {
-                body = body.child(label("Completed without a text response.", MUTED));
+                if !turn.stopped {
+                    body = body.child(label("Completed without a text response.", MUTED));
+                }
             } else {
                 let id = SharedString::from(format!(
                     "summary-{}-{}",
@@ -371,8 +375,18 @@ impl Desktop {
                 body =
                     body.child(TextView::markdown(id, text.clone(), window, cx).selectable(true));
             }
-        } else if !turn.partial.is_empty() {
-            body = body.child(turn.partial.clone());
+        } else {
+            if !turn.thinking.is_empty() {
+                body = body.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(MUTED))
+                        .child(turn.thinking.clone()),
+                );
+            }
+            if !turn.partial.is_empty() {
+                body = body.child(turn.partial.clone());
+            }
         }
         stack()
             .w_full()
@@ -405,113 +419,6 @@ impl Desktop {
             .child(list)
             .child(Scrollbar::vertical(&self.scroll))
             .child(self.selector.clone())
-    }
-
-    fn composer(&self, cx: &mut Context<Self>) -> Div {
-        let chat = &self.chats[self.active];
-        let pending = chat.pending();
-        let can_send = !chat.busy && (pending || !self.input.read(cx).value().trim().is_empty());
-        let mut panel = stack().w_full().max_w(px(COLUMN)).gap_2();
-        if let Some(error) = &chat.error {
-            panel = panel.child(
-                div()
-                    .id("chat-error")
-                    .max_h(px(90.))
-                    .overflow_y_scroll()
-                    .text_size(px(13.))
-                    .text_color(rgb(0xf0aaa2))
-                    .child(error.clone()),
-            );
-        }
-        if let Some((preview, _)) = &chat.approval {
-            let mut choices = row().gap_2().child(label("Allow this action?", TEXT));
-            for (name, allow) in [("Deny", false), ("Allow once", true)] {
-                choices = choices.child(Button::new(name).small().label(name).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        if let Some((_, answer)) = this.chats[this.active].approval.take() {
-                            let _ = answer.send(allow);
-                        }
-                        cx.notify();
-                    }),
-                ));
-            }
-            panel = panel.child(
-                stack()
-                    .p_3()
-                    .gap_2()
-                    .bg(rgb(PANEL))
-                    .rounded_md()
-                    .child(
-                        div()
-                            .id("approval-preview")
-                            .max_h(px(140.))
-                            .overflow_y_scroll()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(13.))
-                            .child(preview.clone()),
-                    )
-                    .child(choices),
-            );
-        }
-        let state_label = if chat.approval.is_some() {
-            "Waiting for approval"
-        } else if chat.busy {
-            "Working…"
-        } else if pending {
-            "Unfinished turn"
-        } else if cfg!(target_os = "macos") {
-            "⌘ Enter to send"
-        } else {
-            "Ctrl + Enter to send"
-        };
-        let submit = Button::new("send")
-            .small()
-            .primary()
-            .label(if pending && !chat.busy {
-                "Resume"
-            } else {
-                "Send"
-            })
-            .icon(IconName::ArrowUp)
-            .disabled(!can_send)
-            .on_click(cx.listener(|this, _, window, cx| this.send(&SendPrompt, window, cx)));
-        let box_ = stack()
-            .w_full()
-            .gap_2()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(LINE))
-            .rounded_lg()
-            .p_3()
-            .child(
-                Input::new(&self.input)
-                    .appearance(false)
-                    .disabled(chat.busy || pending),
-            )
-            .child(
-                row()
-                    .gap_2()
-                    .child(icon(IconName::Bot, 15.).text_color(rgb(MUTED)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(rgb(MUTED))
-                            .child(chat.profile.clone()),
-                    )
-                    .child(label(state_label, MUTED))
-                    .child(submit),
-            );
-        stack()
-            .w_full()
-            .flex_none()
-            .items_center()
-            .px_5()
-            .pt_2()
-            .pb_5()
-            .when(!chat.transcript.turns.is_empty(), |el| el.pl(px(72.)))
-            .child(panel.child(box_))
     }
 }
 

@@ -1,5 +1,6 @@
 //! Provider-neutral model input, output, streaming, and tool contracts.
 
+mod provider;
 mod tools;
 
 use std::{error::Error as StdError, fmt};
@@ -8,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use crate::OutputDelta;
+pub use provider::{
+    Capabilities, ErrorKind, Frame, FrameStream, Provider, ProviderError, ReplayScope,
+    checked_stream, settled_calls,
+};
 pub use tools::{FunctionTool, Tool, ToolNamespace, valid_tool_name, validate_tools};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,15 +114,4 @@ pub fn validate_call_names_and_ids<'a, 'b>(
         return Err(ToolCallIdentityError::ReusedIdentity);
     }
     Ok(())
-}
-
-pub trait Provider {
-    type Error: StdError + Send + Sync + 'static;
-    /// The history is complete through the last settled tool group. Deltas are
-    /// provisional; only the returned reply can become a durable model event.
-    fn respond(
-        &mut self,
-        history: &[ModelItem],
-        emit: &mut dyn FnMut(OutputDelta),
-    ) -> Result<ModelReply, Self::Error>;
 }

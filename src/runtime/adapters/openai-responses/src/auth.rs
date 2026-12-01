@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Request, Response, Server};
 use uuid::Uuid;
 
-use crate::{API, ChatGpt, Error, checked, read_json};
+use crate::{API, ChatGpt, Error, checked, read_json, transport};
 
 const REGISTRATION_CLIENT: &str = "dynamic_agent_client";
 const CALLBACK: &str = "/auth/callback";
@@ -160,7 +160,7 @@ fn verify_identity(
             .get(&client.oauth.jwks)
             .timeout(HTTP_TIMEOUT)
             .send()
-            .map_err(|_| Error::Transport)?,
+            .map_err(transport)?,
     )?)?;
     let key = DecodingKey::from_jwk(jwks.find(kid).ok_or_else(invalid)?).map_err(|_| invalid())?;
     let mut validation = Validation::new(Algorithm::RS256);
@@ -334,7 +334,7 @@ fn exchange(client: &ChatGpt, form: &[(&str, &str)]) -> Result<Tokens, Error> {
         .timeout(HTTP_TIMEOUT)
         .form(form)
         .send()
-        .map_err(|_| Error::Transport)?;
+        .map_err(transport)?;
     match checked(response) {
         Ok(response) => read_json(response),
         Err(Error::Http {

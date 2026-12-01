@@ -11,14 +11,27 @@ pub(super) struct Turn {
     pub prompt: String,
     pub work: Vec<Work>,
     pub summary: Option<String>,
+    /// The turn was stopped; its summary is the text streamed before it stopped.
+    pub stopped: bool,
     pub expanded: bool,
     pub partial: String,
+    pub thinking: String,
 }
 
 pub(super) struct Work {
     pub label: String,
     pub text: String,
     pub technical: bool,
+}
+
+impl Turn {
+    fn finish(&mut self, summary: String, stopped: bool) {
+        self.partial.clear();
+        self.thinking.clear();
+        self.summary = Some(summary);
+        self.stopped = stopped;
+        self.expanded = false;
+    }
 }
 
 impl Transcript {
@@ -35,8 +48,10 @@ impl Transcript {
                 prompt: text,
                 work: Vec::new(),
                 summary: None,
+                stopped: false,
                 expanded: true,
                 partial: String::new(),
+                thinking: String::new(),
             });
             return;
         }
@@ -45,12 +60,12 @@ impl Transcript {
         };
         match record.event {
             Event::Assistant { reply } => {
-                turn.partial.clear();
                 if reply.calls.is_empty() {
-                    turn.summary = Some(reply.text);
-                    turn.expanded = false;
+                    turn.finish(reply.text, false);
                     return;
                 }
+                turn.partial.clear();
+                turn.thinking.clear();
                 if !reply.text.is_empty() {
                     turn.work.push(Work {
                         label: "Assistant".into(),
@@ -74,6 +89,7 @@ impl Transcript {
                     });
                 }
             }
+            Event::Interrupted { text } => turn.finish(text, true),
             Event::ToolStarted { call_id } => turn.work.push(Work {
                 label: format!("Started {call_id}"),
                 text: String::new(),
@@ -107,72 +123,5 @@ pub(super) fn preview(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{Value, json};
-
-    fn record(sequence: u64, turn_id: &str, event: Value) -> Record {
-        Record {
-            sequence,
-            turn_id: turn_id.into(),
-            event: serde_json::from_value(event).unwrap(),
-        }
-    }
-
-    #[test]
-    fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
-        let records = [
-            record(1, "", json!({"type":"bound", "binding":{}})),
-            record(2, "first", json!({"type":"user", "text":"Read main.rs"})),
-            record(
-                3,
-                "first",
-                json!({"type":"assistant","reply":{
-                "id":"working", "text":"Reading the entry point.", "replay":{},
-                "calls":[{"name":"read","call_id":"c1","namespace":"workspace",
-                    "input":{"kind":"function","arguments":"main.rs"}}]}}),
-            ),
-            record(4, "first", json!({"type":"tool_started","call_id":"c1"})),
-            record(
-                5,
-                "first",
-                json!({"type":"tool_finished","result":{"call_id":"c1","output":"fn main() {}"}}),
-            ),
-            record(
-                6,
-                "first",
-                json!({"type":"assistant","reply":{"id":"final","text":"The entry point is empty.","replay":{},"calls":[]}}),
-            ),
-            record(7, "second", json!({"type":"user","text":"What next?"})),
-        ];
-        let mut transcript = Transcript::default();
-        for r in &records[..5] {
-            transcript.apply(r.clone());
-        }
-        assert!(transcript.turns[0].expanded);
-        assert!(transcript.turns[0].summary.is_none());
-        transcript.turns[0].partial = "The entry".into();
-        transcript.apply(records[5].clone());
-        let turn = &mut transcript.turns[0];
-        assert!(!turn.expanded);
-        assert!(turn.partial.is_empty());
-        assert_eq!(turn.summary.as_deref(), Some("The entry point is empty."));
-        assert_eq!(turn.work.len(), 4);
-        assert_eq!(turn.work[1].text, "main.rs");
-        assert_eq!(turn.work[3].text, "fn main() {}");
-        turn.expanded = true;
-        // A refresh or a later turn must preserve manual disclosure.
-        transcript.apply(records[5].clone());
-        transcript.apply(records[6].clone());
-        assert!(transcript.turns[0].expanded);
-        assert!(transcript.turns[1].expanded);
-
-        let mut reopened = Transcript::default();
-        for r in records {
-            reopened.apply(r);
-        }
-        assert!(!reopened.turns[0].expanded);
-        assert!(reopened.turns[1].expanded);
-        assert_eq!(reopened.turns[0].work.len(), 4);
-    }
-}
+#[path = "../../tests/unit/transcript.rs"]
+mod tests;

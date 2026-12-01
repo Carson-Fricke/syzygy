@@ -1,11 +1,13 @@
 //! Ordered Responses items, request encoding, and correlated tool replay.
 
 use serde::Serialize;
-use serde_json::{Value, json};
-use syzygy_runtime_contracts::model::{ModelItem, ModelReply, ToolCall, ToolInput};
+use serde_json::{Map, Value, json};
+use syzygy_runtime_contracts::model::{
+    ModelItem, ModelReply, ReplayScope, ToolCall, ToolInput, ToolNamespace, settled_calls,
+    valid_tool_name,
+};
 
-use crate::{Error, ResponsesProvider};
-use syzygy_runtime_contracts::model::{ToolNamespace, valid_tool_name, validate_tools};
+use crate::{Error, PROVIDER};
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,88 +29,27 @@ pub struct RequestOptions {
     pub prompt_cache_key: Option<String>,
 }
 
-/// Exact, credential-free request bytes available before dispatch for auditing.
+/// Credential-free request bytes for one model, account and settled history.
 #[derive(Clone)]
-pub struct PreparedRequest {
+pub(crate) struct PreparedRequest {
     pub(crate) body: String,
-    pub(crate) model: String,
-    pub(crate) connection: Option<String>,
-    prior_calls: Vec<String>,
+    model: String,
+    connection: String,
 }
 
 impl PreparedRequest {
-    pub fn body(&self) -> &str {
-        &self.body
-    }
-
-    pub(crate) fn reply(
-        &self,
-        connection: &str,
-        id: String,
-        output: Vec<Value>,
-        usage: Option<Value>,
-    ) -> Result<ModelReply, Error> {
-        let calls = decode_calls(&output)?;
-        syzygy_runtime_contracts::model::validate_calls(
-            &calls,
-            self.prior_calls.iter().map(String::as_str),
-        )
-        .map_err(|_| Error::Invalid("duplicate, reused or invalid Responses tool call"))?;
-        let text = output_text(&output);
-        let replay = json!({
-            "provider": "openai-responses",
-            "id": id,
-            "model": self.model,
-            "connection": connection,
-            "output": output,
-            "usage": usage,
-        });
-        Ok(ModelReply {
-            id,
-            calls,
-            text,
-            replay,
-        })
-    }
-}
-
-fn text_message(role: &str, text: &str) -> Value {
-    json!({
-        "type": "message", "role": role,
-        "content": [{"type": "input_text", "text": text}]
-    })
-}
-
-impl ResponsesProvider<'_> {
-    /// Render history already settled by the turn runtime. The runtime supplies results in call order.
-    pub fn prepare(&self, history: &[ModelItem]) -> Result<PreparedRequest, Error> {
-        let mut request =
-            PreparedRequest::from_history(self.model, self.instructions, history, self.options)?;
-        let scope = self.session.replay_scope();
-        request.check_connection(&scope)?;
-        request.connection = Some(scope);
-        Ok(request)
-    }
-}
-
-impl PreparedRequest {
-    /// Check retained native input against the selected subscription account before audit or send.
-    pub fn check_connection(&self, scope: &str) -> Result<(), Error> {
-        if self
-            .connection
-            .as_deref()
-            .is_some_and(|expected| expected != scope)
-        {
-            return Err(Error::Invalid(
-                "request belongs to another ChatGPT account registration",
-            ));
+    fn scope(&self) -> ReplayScope<'_> {
+        ReplayScope {
+            provider: PROVIDER,
+            model: &self.model,
+            connection: &self.connection,
         }
-        Ok(())
     }
 
-    /// Build the exact wire body from canonical history without reading credentials or making requests.
-    pub fn from_history(
+    /// Build the exact wire body from settled history without credentials or requests.
+    pub(crate) fn from_history(
         model: &str,
+        connection: &str,
         instructions: Option<&str>,
         history: &[ModelItem],
         options: &RequestOptions,
@@ -118,8 +59,11 @@ impl PreparedRequest {
                 "a model and conversation input are required",
             ));
         }
-        let mut connection = None;
-        let mut prior_calls = Vec::new();
+        let mut request = Self {
+            body: String::new(),
+            model: model.to_owned(),
+            connection: connection.to_owned(),
+        };
         let mut input = Vec::new();
         if let Some(instructions) = instructions {
             input.push(text_message("developer", instructions));
@@ -129,48 +73,14 @@ impl PreparedRequest {
                 ModelItem::Developer(text) => input.push(text_message("developer", text)),
                 ModelItem::User(text) => input.push(text_message("user", text)),
                 ModelItem::Assistant { reply, results } => {
-                    let native = &reply.replay;
-                    if native.is_null() && reply.calls.is_empty() && results.is_empty() {
+                    if reply.replay.is_null() && reply.calls.is_empty() {
                         input.push(json!({"role":"assistant","content":reply.text}));
                         continue;
                     }
-                    let scope = native["connection"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .ok_or(Error::Invalid(
-                            "native Responses history lacks an account registration",
-                        ))?;
-                    if native["provider"] != "openai-responses"
-                        || native["model"] != model
-                        || connection.as_deref().is_some_and(|prior| prior != scope)
-                    {
-                        return Err(Error::Invalid(
-                            "native Responses history belongs to another provider, account or model",
-                        ));
-                    }
-                    let output = native["output"]
-                        .as_array()
-                        .ok_or(Error::Invalid("invalid native Responses replay"))?;
-                    connection.get_or_insert_with(|| scope.to_owned());
-                    if native["id"] != reply.id || decode_calls(output)? != reply.calls {
-                        return Err(Error::Invalid(
-                            "native Responses reply differs from retained history",
-                        ));
-                    }
-                    syzygy_runtime_contracts::model::validate_calls(
-                        &reply.calls,
-                        prior_calls.iter().map(String::as_str),
-                    )
-                    .map_err(|_| Error::Invalid("invalid retained Responses tool call"))?;
-                    prior_calls.extend(reply.calls.iter().map(|call| call.call_id.clone()));
-                    input.extend(output.iter().cloned());
-                    if reply.calls.len() != results.len() {
-                        return Err(Error::Invalid("incomplete tool results in replay"));
-                    }
-                    for (call, result) in reply.calls.iter().zip(results) {
-                        if call.call_id != result.call_id {
-                            return Err(Error::Invalid("tool result out of order in replay"));
-                        }
+                    input.extend(request.native_output(reply)?.iter().cloned());
+                    let pairs = settled_calls(reply, results)
+                        .map_err(|_| Error::Invalid("incomplete tool results in replay"))?;
+                    for (call, result) in pairs {
                         let kind = match call.input {
                             ToolInput::Function { .. } => "function_call_output",
                             ToolInput::Custom { .. } => "custom_tool_call_output",
@@ -182,51 +92,97 @@ impl PreparedRequest {
                 }
             }
         }
-        validate_tools(&options.tools).map_err(Error::Invalid)?;
-        let tools: Vec<_> = options
-            .tools
-            .iter()
-            .map(|namespace| {
-                json!({
-                    "type": "namespace",
-                    "name": namespace.name,
-                    "description": namespace.description,
-                    "tools": namespace.tools,
-                })
-            })
-            .collect();
-        let mut request = json!({
-            "model": model,
-            "input": input,
-            "tools": tools,
-            "tool_choice": options.tool_choice,
-            "parallel_tool_calls": options.parallel_tool_calls,
-            "stream": true,
-            "store": false,
-        });
-        if let Some(effort) = &options.reasoning_effort {
-            request["reasoning"]["effort"] = json!(effort);
+        request.body = serde_json::to_string(&encode(model, input, options)?)
+            .map_err(|_| Error::Invalid("could not encode Responses request"))?;
+        Ok(request)
+    }
+
+    /// The retained output items of a reply produced for this model and account.
+    fn native_output<'a>(&self, reply: &'a ModelReply) -> Result<&'a Vec<Value>, Error> {
+        let native = self.scope().open(&reply.replay).map_err(|_| {
+            Error::Invalid("native Responses history belongs to another provider, account or model")
+        })?;
+        let output = native
+            .get("output")
+            .and_then(Value::as_array)
+            .ok_or(Error::Invalid("invalid native Responses replay"))?;
+        if native.get("id").and_then(Value::as_str) != Some(reply.id.as_str())
+            || decode_calls(output)? != reply.calls
+        {
+            return Err(Error::Invalid(
+                "native Responses reply differs from retained history",
+            ));
         }
-        if let Some(summary) = &options.reasoning_summary {
-            request["reasoning"]["summary"] = json!(summary);
-        }
-        if let Some(text) = &options.text {
-            if !text.is_object() {
-                return Err(Error::Invalid("Responses text controls must be an object"));
-            }
-            request["text"] = text.clone();
-        }
-        if let Some(key) = &options.prompt_cache_key {
-            request["prompt_cache_key"] = json!(key);
-        }
-        Ok(PreparedRequest {
-            body: serde_json::to_string(&request)
-                .map_err(|_| Error::Invalid("could not encode Responses request"))?,
-            connection,
-            prior_calls,
-            model: model.to_owned(),
+        Ok(output)
+    }
+
+    pub(crate) fn reply(
+        &self,
+        id: String,
+        output: Vec<Value>,
+        usage: Option<Value>,
+    ) -> Result<ModelReply, Error> {
+        let calls = decode_calls(&output)?;
+        let text = output_text(&output);
+        let native = Map::from_iter([
+            ("id".into(), json!(id)),
+            ("output".into(), Value::Array(output)),
+            ("usage".into(), usage.unwrap_or(Value::Null)),
+        ]);
+        Ok(ModelReply {
+            id,
+            calls,
+            text,
+            replay: self.scope().seal(native),
         })
     }
+}
+
+fn text_message(role: &str, text: &str) -> Value {
+    json!({
+        "type": "message", "role": role,
+        "content": [{"type": "input_text", "text": text}]
+    })
+}
+
+fn encode(model: &str, input: Vec<Value>, options: &RequestOptions) -> Result<Value, Error> {
+    let tools: Vec<_> = options
+        .tools
+        .iter()
+        .map(|namespace| {
+            json!({
+                "type": "namespace",
+                "name": namespace.name,
+                "description": namespace.description,
+                "tools": namespace.tools,
+            })
+        })
+        .collect();
+    let mut request = json!({
+        "model": model,
+        "input": input,
+        "tools": tools,
+        "tool_choice": options.tool_choice,
+        "parallel_tool_calls": options.parallel_tool_calls,
+        "stream": true,
+        "store": false,
+    });
+    if let Some(effort) = &options.reasoning_effort {
+        request["reasoning"]["effort"] = json!(effort);
+    }
+    if let Some(summary) = &options.reasoning_summary {
+        request["reasoning"]["summary"] = json!(summary);
+    }
+    if let Some(text) = &options.text {
+        if !text.is_object() {
+            return Err(Error::Invalid("Responses text controls must be an object"));
+        }
+        request["text"] = text.clone();
+    }
+    if let Some(key) = &options.prompt_cache_key {
+        request["prompt_cache_key"] = json!(key);
+    }
+    Ok(request)
 }
 
 fn output_text(output: &[Value]) -> String {
@@ -247,15 +203,9 @@ fn decode_calls(output: &[Value]) -> Result<Vec<ToolCall>, Error> {
     let mut calls = Vec::new();
     for item in output {
         let input = match item["type"].as_str() {
-            Some("function_call") => {
-                let arguments = field(item, "arguments")?.to_owned();
-                if !serde_json::from_str::<Value>(&arguments).is_ok_and(|value| value.is_object()) {
-                    return Err(Error::Invalid(
-                        "function arguments must encode a JSON object",
-                    ));
-                }
-                ToolInput::Function { arguments }
-            }
+            Some("function_call") => ToolInput::Function {
+                arguments: field(item, "arguments")?.to_owned(),
+            },
             Some("custom_tool_call") => ToolInput::Custom {
                 input: field(item, "input")?.to_owned(),
             },

@@ -1,13 +1,14 @@
 //! Drive a captured Codex exchange through the SQLite turn coordinator and restart.
 
 use super::*;
+use crate::fixtures::Host;
 use serde_json::{Value, json};
-use std::{fs, thread, time::Duration};
+use std::thread;
 use syzygy_adapter_sqlite::SqliteStore;
 use syzygy_conversation::{RunOutcome, Timeline};
 use syzygy_runtime_contracts::model::{ToolCall, ToolOutput};
+use tempfile::tempdir;
 use tiny_http::{Header, Response, Server};
-use uuid::Uuid;
 
 #[test]
 fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
@@ -63,25 +64,20 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
         reasoning_summary: Some("auto".into()),
         ..Default::default()
     };
-    let mut provider = ResponsesProvider::new(&client, &session, "gpt-5.4", &options);
-    let folder = std::env::temp_dir().join(format!("syzygy-openai-responses-{}", Uuid::new_v4()));
-    fs::create_dir(&folder).unwrap();
-    let path = folder.join("conversation.sqlite");
+    let home = tempdir().unwrap();
+    let accounts = AccountStore::at(home.path().join("account")).unwrap();
+    accounts.save(&session).unwrap();
+    let mut provider = ResponsesProvider::new(client, accounts, "gpt-5.4", options).unwrap();
+    let path = home.path().join("conversation.sqlite");
     let mut timeline = Timeline::new(SqliteStore::open(&path).unwrap());
     timeline
         .start("chat", "turn", "Read the result for trial-7.")
         .unwrap();
-    let first = timeline
-        .run(
-            "chat",
-            &mut provider,
-            &mut |call| {
-                assert_eq!(call.call_id, "call_fixture");
-                Err("executor connection lost after dispatch".into())
-            },
-            &mut |_| {},
-        )
-        .unwrap();
+    let mut lost = Host::new(|call: &ToolCall| {
+        assert_eq!(call.call_id, "call_fixture");
+        Err("executor connection lost after dispatch".into())
+    });
+    let first = timeline.run("chat", &mut provider, &mut lost).unwrap();
     assert_eq!(
         first,
         RunOutcome::Uncertain {
@@ -91,12 +87,12 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
     drop(timeline);
 
     let mut restored = Timeline::new(SqliteStore::open(&path).unwrap());
-    let mut never_dispatch = |_: &ToolCall| -> Result<ToolOutput, String> {
+    let never_dispatch = |_: &ToolCall| -> Result<ToolOutput, String> {
         panic!("previously claimed tool must never be redispatched")
     };
     assert_eq!(
         restored
-            .run("chat", &mut provider, &mut never_dispatch, &mut |_| {})
+            .run("chat", &mut provider, &mut Host::new(never_dispatch))
             .unwrap(),
         first
     );
@@ -107,15 +103,9 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
             ToolOutput::Text(r#"{"passed":true}"#.into()),
         )
         .unwrap();
-    let mut text = Vec::new();
-    let last = restored
-        .run("chat", &mut provider, &mut never_dispatch, &mut |delta| {
-            text.push(delta.text)
-        })
-        .unwrap();
+    let mut host = Host::new(never_dispatch);
+    let last = restored.run("chat", &mut provider, &mut host).unwrap();
     assert_eq!(last, RunOutcome::Complete);
-    assert_eq!(json!(text), fixture["text_deltas"]);
+    assert_eq!(json!(host.text()), fixture["text_deltas"]);
     worker.join().unwrap();
-    drop(restored);
-    fs::remove_dir_all(folder).unwrap();
 }

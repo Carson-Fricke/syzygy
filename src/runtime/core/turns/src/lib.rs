@@ -1,15 +1,17 @@
 //! Durable provider-independent turn execution and its storage port.
 
+mod step;
 mod timeline;
 
-use std::{error::Error as StdError, fmt};
+use std::{error::Error as StdError, fmt, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use syzygy_runtime_contracts::model;
 
 pub use model::{
-    ModelItem, ModelReply, OutputDelta, Provider, ToolCall, ToolInput, ToolOutput, ToolResult,
+    Capabilities, ErrorKind, Frame, FrameStream, ModelItem, ModelReply, OutputDelta, Provider,
+    ProviderError, ToolCall, ToolInput, ToolOutput, ToolResult,
 };
 pub use timeline::{Status, Timeline};
 
@@ -33,6 +35,11 @@ pub enum Event {
     ToolFinished {
         result: ToolResult,
     },
+    /// The host stopped the turn. `text` is the output streamed before it
+    /// stopped. Calls that had not started are settled as not run.
+    Interrupted {
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,7 +54,7 @@ pub enum Error {
     Invalid(String),
     Conflict,
     Store(Box<dyn StdError + Send + Sync>),
-    Provider(Box<dyn StdError + Send + Sync>),
+    Provider(ProviderError),
     StepLimit,
 }
 
@@ -66,7 +73,7 @@ impl fmt::Display for Error {
 impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::Provider(error) => Some(error.as_ref()),
+            Self::Provider(error) => Some(error),
             Self::Store(error) => Some(error.as_ref()),
             _ => None,
         }
@@ -91,9 +98,31 @@ pub trait Store {
     fn chats(&self) -> Result<Vec<String>, Error>;
 }
 
+/// The host side of a running turn.
+pub trait TurnHost {
+    /// Execute a call the turn has durably claimed. Known refusals and failures
+    /// are ordinary outputs. An error leaves the claim outstanding until the
+    /// host records its verified outcome with `Timeline::resolve`.
+    fn execute(&mut self, call: &ToolCall) -> Result<ToolOutput, String>;
+
+    /// Provisional output from the current model step.
+    fn output(&mut self, delta: OutputDelta);
+
+    /// Return true to stop the turn at the next frame or step boundary.
+    fn stop_requested(&self) -> bool {
+        false
+    }
+
+    /// A transient provider failure will be retried after `delay`. Output
+    /// from the failed attempt is superseded.
+    fn retrying(&mut self, _delay: Duration, _error: &ProviderError) {}
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunOutcome {
     Complete,
+    /// The host stopped the turn and its partial output was recorded.
+    Stopped,
     /// A durable claim has no outcome. Another worker may be executing it, or
     /// its process may have stopped. Only an externally verified receipt or an
     /// explicit operator decision may settle it.

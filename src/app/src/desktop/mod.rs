@@ -1,4 +1,5 @@
 //! GPUI host for the same SQLite conversations and provider bindings as the CLI.
+mod composer;
 mod transcript;
 mod turn_selector;
 mod view;
@@ -10,12 +11,19 @@ use gpui_component::{
     Root, Theme, ThemeMode,
     input::{InputEvent, InputState},
 };
-use runtime::conversation::{Event, SqliteStore, Timeline};
-use std::{cell::RefCell, rc::Rc, sync::mpsc};
+use runtime::{
+    contracts::OutputChannel,
+    conversation::{Event, SqliteStore, Timeline},
+};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, mpsc},
+};
 use transcript::{Transcript, preview};
 use turn_selector::TurnSelector;
 use uuid::Uuid;
-use worker::{Request, Update, replay};
+use worker::{Controls, Request, Update, replay};
 
 actions!(syzygy, [SendPrompt, NewChat]);
 
@@ -27,6 +35,10 @@ struct Chat {
     transcript: Transcript,
     draft: String,
     busy: bool,
+    /// Steers the running turn; present while the chat is busy.
+    controls: Option<Arc<Controls>>,
+    stopping: bool,
+    retry: Option<String>,
     submitted: Option<String>,
     approval: Option<(String, mpsc::Sender<bool>)>,
     error: Option<String>,
@@ -46,6 +58,9 @@ impl Chat {
             transcript: Transcript::default(),
             draft: String::new(),
             busy: false,
+            controls: None,
+            stopping: false,
+            retry: None,
             submitted: None,
             approval: None,
             error: None,
@@ -253,34 +268,73 @@ impl Desktop {
         self.select(index, window, cx);
     }
 
+    /// Send the composed message. While a turn runs, the message stops it at
+    /// the next boundary and starts its own turn.
     fn send(&mut self, _: &SendPrompt, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.active;
         let chat = &mut self.chats[index];
+        let text = self.input.read(cx).value().to_string();
         if chat.busy {
+            if let Some(controls) = &chat.controls
+                && !text.trim().is_empty()
+            {
+                let id = Uuid::new_v4().to_string();
+                if controls.send(id.clone(), text) {
+                    chat.submitted = Some(id);
+                }
+            }
+            cx.notify();
             return;
         }
         let prompt = if chat.pending() {
             if let Some(turn) = chat.transcript.turns.last_mut() {
                 turn.partial.clear();
+                turn.thinking.clear();
             }
             None
         } else {
-            let text = self.input.read(cx).value();
             if text.trim().is_empty() {
                 return;
             }
             let id = Uuid::new_v4().to_string();
             chat.submitted = Some(id.clone());
-            Some((id, text.to_string()))
+            Some((id, text))
         };
+        self.start(index, prompt, window, cx);
+    }
+
+    /// Stop the running turn. A pending approval is denied so the turn can end.
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        let chat = &mut self.chats[self.active];
+        if let Some(controls) = &chat.controls {
+            controls.stop();
+            chat.stopping = true;
+            if let Some((_, answer)) = chat.approval.take() {
+                let _ = answer.send(false);
+            }
+        }
+        cx.notify();
+    }
+
+    fn start(
+        &mut self,
+        index: usize,
+        prompt: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chat = &mut self.chats[index];
         chat.error = None;
         chat.busy = true;
+        let controls = Arc::new(Controls::default());
+        chat.controls = Some(Arc::clone(&controls));
         let request = Request {
             accounts: self.accounts.clone(),
             chat: chat.id.clone(),
             options: (!chat.saved).then(|| self.options.clone()),
             sequence: chat.transcript.sequence,
             prompt,
+            controls,
         };
         let (updates, receiver) = async_channel::unbounded();
         let worker = std::thread::Builder::new()
@@ -291,6 +345,7 @@ impl Desktop {
             });
         if let Err(error) = worker {
             chat.busy = false;
+            chat.controls = None;
             chat.submitted = None;
             chat.error = Some(error.to_string());
             cx.notify();
@@ -335,6 +390,7 @@ impl Desktop {
         let chat = &mut self.chats[index];
         match event {
             Update::Saved(record) => {
+                chat.retry = None;
                 match &record.event {
                     Event::Bound { binding } => {
                         chat.saved = true;
@@ -359,17 +415,37 @@ impl Desktop {
                 }
                 chat.transcript.apply(record);
             }
-            Update::Text(text) => {
+            Update::Output(delta) => {
+                chat.retry = None;
                 if let Some(turn) = chat.transcript.turns.last_mut() {
-                    turn.partial.push_str(&text);
+                    match delta.channel {
+                        OutputChannel::Text => turn.partial.push_str(&delta.text),
+                        OutputChannel::Reasoning => turn.thinking.push_str(&delta.text),
+                    }
                 }
+            }
+            Update::Retrying(status) => {
+                if let Some(turn) = chat.transcript.turns.last_mut() {
+                    turn.partial.clear();
+                    turn.thinking.clear();
+                }
+                chat.retry = Some(status);
             }
             Update::Approval { preview, answer } => chat.approval = Some((preview, answer)),
             Update::Finished(result) => {
+                let queued = chat
+                    .controls
+                    .take()
+                    .and_then(|controls| controls.take_next());
                 chat.busy = false;
-                chat.submitted = None;
+                chat.stopping = false;
+                chat.retry = None;
                 chat.approval = None;
                 chat.error = result.err();
+                match queued.filter(|_| chat.error.is_none()) {
+                    Some(prompt) => self.start(index, Some(prompt), window, cx),
+                    None => chat.submitted = None,
+                }
             }
         }
     }

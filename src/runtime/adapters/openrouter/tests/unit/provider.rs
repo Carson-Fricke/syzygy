@@ -1,6 +1,6 @@
 use super::*;
 use std::thread;
-use syzygy_runtime_contracts::model::{FunctionTool, ToolResult};
+use syzygy_runtime_contracts::model::{ErrorKind, FunctionTool, ToolResult};
 use tiny_http::{Header, Request, Response, Server};
 
 fn provider(server: &Server) -> OpenRouter {
@@ -24,6 +24,21 @@ fn provider(server: &Server) -> OpenRouter {
     .unwrap();
     provider.endpoint = format!("http://{}/api/v1/chat/completions", server.server_addr());
     provider
+}
+
+/// Drain one response into its reply and the text it streamed.
+fn complete(
+    provider: &mut OpenRouter,
+    history: &[ModelItem],
+) -> Result<(ModelReply, String), ProviderError> {
+    let mut text = String::new();
+    for frame in provider.stream(history)? {
+        match frame? {
+            Frame::Delta(delta) => text.push_str(&delta.text),
+            Frame::Completed(reply) => return Ok((reply, text)),
+        }
+    }
+    Err(ProviderError::transient("stream ended without a reply"))
 }
 
 fn request(server: &Server) -> (Request, Value) {
@@ -108,7 +123,7 @@ fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
         );
     });
     let mut history = vec![ModelItem::User("Read a file".into())];
-    let first = provider.respond(&history, &mut |_| {}).unwrap();
+    let (first, _) = complete(&mut provider, &history).unwrap();
     assert_eq!(first.calls[0].namespace.as_deref(), Some("workspace"));
     assert_eq!(first.calls[0].name, "read");
     assert!(!first.replay.to_string().contains("fixture-key"));
@@ -119,10 +134,7 @@ fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
             output: ToolOutput::Text("contents".into()),
         }],
     });
-    let mut text = String::new();
-    let reply = provider
-        .respond(&history, &mut |delta| text.push_str(&delta.text))
-        .unwrap();
+    let (reply, text) = complete(&mut provider, &history).unwrap();
     assert_eq!(reply.text, "Read it.");
     assert_eq!(text, reply.text);
     assert_eq!(reply.replay["usage"]["completion_tokens"], 2);
@@ -137,8 +149,8 @@ fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
         reply.replay.as_object_mut().unwrap().remove("connection");
     }
     assert!(same_key.request(&unbound).is_err());
-    provider.model = "different".into();
-    assert!(provider.request(&history).is_err());
+    let other_model = OpenRouter::new("fixture-key", "different", &[], "", None).unwrap();
+    assert!(other_model.request(&history).is_err());
 }
 
 #[test]
@@ -172,12 +184,42 @@ fn interrupted_truncated_and_unknown_tool_completions_cannot_dispatch() {
             true,
         );
     });
-    for _ in 0..4 {
-        assert!(
-            provider
-                .respond(&[ModelItem::User("Hi".into())], &mut |_| {})
-                .is_err()
-        );
-    }
+    let history = [ModelItem::User("Hi".into())];
+    let kinds: Vec<_> = (0..4)
+        .map(|_| complete(&mut provider, &history).unwrap_err().kind)
+        .collect();
+    assert!(matches!(kinds[0], ErrorKind::Transient { .. }));
+    assert_eq!(kinds[1], ErrorKind::Rejected);
+    assert_eq!(kinds[2..], [ErrorKind::Invalid, ErrorKind::Invalid]);
+    worker.join().unwrap();
+}
+
+#[test]
+fn refused_requests_report_their_status_and_requested_delay() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let mut provider = provider(&server);
+    let worker = thread::spawn(move || {
+        for (status, delay) in [(429, Some("7")), (401, None), (400, None)] {
+            let (request, _) = request(&server);
+            let mut response = Response::from_string("{}").with_status_code(status);
+            if let Some(delay) = delay {
+                response.add_header(Header::from_bytes("Retry-After", delay).unwrap());
+            }
+            request.respond(response).unwrap();
+        }
+    });
+    let history = [ModelItem::User("Hi".into())];
+    let errors: Vec<_> = (0..3)
+        .map(|_| provider.stream(&history).err().unwrap())
+        .collect();
+    assert_eq!(
+        errors[0].kind,
+        ErrorKind::Transient {
+            retry_after: Some(Duration::from_secs(7))
+        }
+    );
+    assert_eq!(errors[0].status, Some(429));
+    assert_eq!(errors[1].kind, ErrorKind::Auth);
+    assert_eq!(errors[2].kind, ErrorKind::Rejected);
     worker.join().unwrap();
 }

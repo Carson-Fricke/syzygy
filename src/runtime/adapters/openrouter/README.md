@@ -17,5 +17,7 @@ start a new chat under a replacement key.
 
 The loopback tests cover the outgoing request, fragmented tool arguments,
 opaque reasoning, correlated results, visible text deltas, and interruption.
+They also cover how refused requests are classified, including a rate limit's
+`Retry-After` delay.
 See the [OpenRouter tool protocol](https://openrouter.ai/docs/guides/features/tool-calling)
 and [reasoning replay](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens).

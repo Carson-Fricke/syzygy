@@ -26,7 +26,12 @@ represents one turn. Hover to preview its prompt and reply, then click to jump.
 You can also tab to the ticks, browse with the arrow keys, and press Enter to jump.
 Enter adds a line in the composer and Ctrl+Enter sends
 (Cmd+Enter on macOS). Workspace edits and commands show an approval preview
-in the conversation.
+in the conversation. Reasoning streams beside the answer while the model works.
+
+**Stop** ends a running turn and keeps the text streamed so far. Sending a
+message while a turn runs stops it at the next step and starts the new turn.
+A temporary provider failure is retried automatically, and the composer shows
+the wait.
 
 ## Run the coding app
 
@@ -107,9 +112,13 @@ commands. See the [runtime documentation](src/runtime/core/README.md) for the JS
 protocol, invocation retention, and timeout behavior.
 
 Use `runtime::config::AgentCatalog` to resolve agent model profiles.
-`runtime::contracts::model` defines the shared provider and tool interface.
-`runtime::conversation` drives ordered events, turn execution, and tool claims.
-Hosts implement its storage and tool execution ports.
+`runtime::contracts::model` defines the provider contract every adapter
+implements: a credential-free `connection`, its `capabilities`, and a `stream`
+of reasoning and text deltas that ends in one checked reply. Failures carry a
+kind that says whether to retry, sign in again, or give up. Dropping a stream
+cancels the request. `runtime::conversation` drives ordered events, turn
+execution, and tool claims. Hosts implement its storage port and a `TurnHost`
+that executes tools, receives output, and can stop a turn.
 Features `responses`, `claude-code`, and `openrouter` expose their provider crates
 through `runtime::responses`, `runtime::claude_code`, and `runtime::openrouter`.
 The `sqlite` feature exposes the local conversation store in `runtime::sqlite`.

@@ -9,10 +9,12 @@ use std::fmt;
 use syzygy_runtime_contracts::ToolCorrelation;
 
 mod completion;
+mod http;
 mod reasoning;
 mod sse;
 
 pub use completion::{CompletionStream, StreamCompletion, StreamError};
+pub use http::{http_failure, is_event_stream, retry_after};
 pub use reasoning::{REASONING_DETAILS, SCALAR_REASONING_FIELDS, readable_block_field};
 pub use sse::{FrameError, SseDecoder};
 

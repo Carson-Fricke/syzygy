@@ -9,7 +9,7 @@ use std::{
 };
 
 use serde_json::{Map, Value, json};
-use syzygy_runtime_contracts::model::{Tool, ToolNamespace, validate_tools};
+use syzygy_runtime_contracts::model::{ProviderError, Tool, ToolNamespace};
 use tiny_http::{Header, Method, Request, Response, Server};
 use uuid::Uuid;
 
@@ -20,20 +20,22 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    pub(crate) fn new(groups: &[ToolNamespace]) -> io::Result<Self> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        validate_tools(groups).map_err(invalid)?;
+    /// Serve the function tools of an already capability-checked catalogue.
+    pub(crate) fn new(groups: &[ToolNamespace]) -> Result<Self, ProviderError> {
         let mut schemas = HashMap::new();
         let mut names = HashMap::new();
         for group in groups {
             let mut tools = Vec::new();
-            for tool in &group.tools {
-                let Tool::Function(function) = tool else {
-                    return Err(invalid("Claude Code requires JSON function tools"));
-                };
+            let functions = group.tools.iter().filter_map(|tool| match tool {
+                Tool::Function(function) => Some(function),
+                Tool::Custom { .. } => None,
+            });
+            for function in functions {
                 let name = format!("mcp__{}__{}", group.name, function.name);
                 if name.len() > 128 || names.contains_key(&name) {
-                    return Err(invalid("invalid or ambiguous Claude Code tool name"));
+                    return Err(ProviderError::invalid(
+                        "invalid or ambiguous Claude Code tool name",
+                    ));
                 }
                 names.insert(name, (group.name.clone(), function.name.clone()));
                 tools.push(json!({
@@ -48,7 +50,10 @@ impl Catalog {
         let listener = if schemas.is_empty() {
             None
         } else {
-            let server = Arc::new(Server::http("127.0.0.1:0").map_err(io::Error::other)?);
+            let server = Server::http("127.0.0.1:0").map_err(|error| {
+                ProviderError::transient(format!("Claude Code tool catalogue: {error}"))
+            })?;
+            let server = Arc::new(server);
             let prefix = format!("/{}/", Uuid::new_v4());
             for namespace in schemas.keys() {
                 let url = format!("http://{}{prefix}{namespace}", server.server_addr());
@@ -65,7 +70,8 @@ impl Catalog {
                             .and_then(|path| schemas.get(path));
                         let _ = serve(request, tools);
                     }
-                })?;
+                })
+                .map_err(crate::local)?;
             Some((server, worker))
         };
 
@@ -160,55 +166,5 @@ fn reply(request: Request, payload: Value) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{io::Write, net::TcpStream, time::Duration};
-    use syzygy_runtime_contracts::model::FunctionTool;
-
-    #[test]
-    fn tool_endpoint_advertises_schema_and_rejects_execution() {
-        let schema = json!({"type":"object","properties":{"id":{"type":"string"}}});
-        let catalog = Catalog::new(&[ToolNamespace {
-            name: "research".into(),
-            description: String::new(),
-            tools: vec![Tool::Function(FunctionTool {
-                name: "lookup".into(),
-                description: "Find a record".into(),
-                parameters: schema.clone(),
-                strict: false,
-            })],
-        }])
-        .unwrap();
-        assert_eq!(
-            catalog.lookup("mcp__research__lookup"),
-            Some(("research", "lookup"))
-        );
-        assert!(catalog.lookup("Bash").is_none());
-        let config = catalog.config();
-        let (address, path) = config["mcpServers"]["research"]["url"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("http://")
-            .unwrap()
-            .split_once('/')
-            .unwrap();
-        let rpc = |method, params: Value| {
-            let mut stream = TcpStream::connect(address).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
-            write!(stream, "POST /{path} HTTP/1.0\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).unwrap();
-            serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
-        };
-        let listed = rpc("tools/list", json!({}));
-        assert_eq!(listed["result"]["tools"][0]["inputSchema"], schema);
-        let called = rpc(
-            "tools/call",
-            json!({"name":"lookup","arguments":{"id":"test"}}),
-        );
-        assert_eq!(called["result"]["isError"], true);
-    }
-}
+#[path = "../tests/unit/catalog.rs"]
+mod tests;

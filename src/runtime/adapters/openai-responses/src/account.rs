@@ -71,7 +71,7 @@ impl AccountStore {
         }
     }
 
-    fn save(&self, session: &Session) -> AccountResult<()> {
+    pub(crate) fn save(&self, session: &Session) -> AccountResult<()> {
         let protected = protect(&serde_json::to_vec(session)?)?;
         Ok(replace_projection(
             &self.directory.join("account.grant"),

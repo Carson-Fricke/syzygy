@@ -2,24 +2,24 @@
 
 use std::{
     error::Error,
-    fs::OpenOptions,
-    io::{self, Read, Write},
-    path::Path,
+    io::{self, Write},
 };
 
 use serde_json::{Value, json};
 use syzygy_adapter_openai_responses::{
-    ChatGpt, FunctionTool, HostId, RequestOptions, ResponsesProvider, Tool, ToolNamespace,
+    AccountStore, ChatGpt, FunctionTool, RequestOptions, ResponsesProvider, Tool, ToolNamespace,
 };
 use syzygy_adapter_sqlite::SqliteStore;
-use syzygy_conversation::{RunOutcome, Timeline};
-use syzygy_runtime_contracts::OutputChannel;
-use syzygy_runtime_contracts::model::{ToolCall, ToolInput, ToolOutput};
+use syzygy_conversation::{RunOutcome, Timeline, TurnHost};
+use syzygy_runtime_contracts::{
+    OutputChannel, OutputDelta,
+    model::{ToolCall, ToolInput, ToolOutput},
+};
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: chatgpt HOST_ID_FILE (--models | MODEL PROMPT)";
-    let location = args.next().ok_or(usage)?;
+    let usage = "usage: chatgpt ACCOUNT_DIRECTORY (--models | MODEL PROMPT)";
+    let directory = args.next().ok_or(usage)?;
     let model = args
         .next()
         .and_then(|arg| arg.into_string().ok())
@@ -31,14 +31,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.next().is_some() || (model == "--models") == prompt.is_some() {
         return Err(usage.into());
     }
-    let host = host_id(Path::new(&location))?;
+    let accounts = AccountStore::at(directory)?;
     let client = ChatGpt::new()?;
-    let mut session = client.sign_in(&host, None, |url| {
-        eprintln!("Continue with ChatGPT in your browser:\n{url}");
-        Ok(())
-    })?;
+    if accounts.replay_scope().is_err() {
+        accounts.sign_in(&client, |url| {
+            eprintln!("Continue with ChatGPT in your browser:\n{url}");
+            Ok(())
+        })?;
+    }
     let Some(prompt) = prompt else {
-        for model in client.models(&session)? {
+        for model in client.models(&accounts.session(&client)?)? {
             println!("{}\t{}", model.slug, model.display_name);
         }
         return Ok(());
@@ -62,21 +64,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }],
         ..RequestOptions::default()
     };
-    if session.needs_refresh() {
-        client.refresh(&mut session)?;
-    }
-    let mut provider = ResponsesProvider::new(&client, &session, &model, &options)
+    let mut provider = ResponsesProvider::new(client, accounts, &model, options)?
         .with_instructions("Use the research tool to read sample trial results when needed.");
     let mut timeline = Timeline::new(SqliteStore::open(":memory:")?);
     timeline.start("sample", "first", &prompt)?;
-    let outcome = timeline.run("sample", &mut provider, &mut lookup, &mut |delta| {
-        if delta.channel == OutputChannel::Text {
-            print!("{}", delta.text);
-            let _ = io::stdout().flush();
-        }
-    })?;
-    match outcome {
-        RunOutcome::Complete => {
+    match timeline.run("sample", &mut provider, &mut Sample)? {
+        RunOutcome::Complete | RunOutcome::Stopped => {
             println!();
             Ok(())
         }
@@ -86,37 +79,31 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn lookup(call: &ToolCall) -> Result<ToolOutput, String> {
-    let ToolInput::Function { arguments } = &call.input else {
-        return Err("unexpected custom tool call".into());
-    };
-    if call.namespace.as_deref() != Some("research") || call.name != "read_trial" {
-        return Err("unexpected tool call".into());
-    }
-    let arguments: Value = serde_json::from_str(arguments).map_err(|error| error.to_string())?;
-    let output = if arguments["trial"] == "trial-7" {
-        json!({"trial":"trial-7", "passed":true})
-    } else {
-        json!({"error":"unknown sample trial"})
-    };
-    Ok(ToolOutput::Text(output.to_string()))
-}
+/// Prints the answer and serves one sample trial.
+struct Sample;
 
-fn host_id(path: &Path) -> Result<HostId, Box<dyn Error>> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    file.lock()?;
-    let mut existing = String::new();
-    file.read_to_string(&mut existing)?;
-    if !existing.is_empty() {
-        return Ok(serde_json::from_str(&existing)?);
+impl TurnHost for Sample {
+    fn execute(&mut self, call: &ToolCall) -> Result<ToolOutput, String> {
+        let ToolInput::Function { arguments } = &call.input else {
+            return Err("unexpected custom tool call".into());
+        };
+        if call.namespace.as_deref() != Some("research") || call.name != "read_trial" {
+            return Err("unexpected tool call".into());
+        }
+        let arguments: Value =
+            serde_json::from_str(arguments).map_err(|error| error.to_string())?;
+        let output = if arguments["trial"] == "trial-7" {
+            json!({"trial":"trial-7", "passed":true})
+        } else {
+            json!({"error":"unknown sample trial"})
+        };
+        Ok(ToolOutput::Text(output.to_string()))
     }
-    let host = HostId::default();
-    serde_json::to_writer(&mut file, &host)?;
-    file.sync_all()?;
-    Ok(host)
+
+    fn output(&mut self, delta: OutputDelta) {
+        if delta.channel == OutputChannel::Text {
+            print!("{}", delta.text);
+            let _ = io::stdout().flush();
+        }
+    }
 }

@@ -10,10 +10,10 @@ syzygy chat --provider claude-code --model sonnet
 ```
 
 Embedders can enable the `claude-code` feature and use
-`runtime::claude_code::ClaudeCode`. Save the value of `subscription_scope()`
-with the chat, then pass it to `ClaudeCode::new` when opening the provider.
-It binds the conversation to the organization and email reported by
-`claude auth status`. Agent profiles accept `provider: "claude-code"`, a model
+`runtime::claude_code::ClaudeCode`. `ClaudeCode::new` reads
+`claude auth status`, and the provider's `connection()` identifies the
+organization and email it reports. Save that value with the chat and compare
+it when reopening the provider. Each request checks the signed-in account again. Agent profiles accept `provider: "claude-code"`, a model
 ID or alias, and an optional `reasoning_effort`.
 [Claude Code authentication](https://code.claude.com/docs/en/authentication)
 

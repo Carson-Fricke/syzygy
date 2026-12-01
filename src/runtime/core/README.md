@@ -3,8 +3,8 @@
 The `runtime` Rust crate exposes the portable workflow graph, callback execution,
 inbox, contracts, provider projection, scheduling, tool policy, and storage
 policies. The `config` module resolves agent profiles. The
-`contracts::model` module defines the provider interface, model messages, and
-tool types. The `conversation` module drives turns, owns timeline events, and
+`contracts::model` module defines the provider contract, model messages, and
+tool types, with the checks every completed reply passes. The `conversation` module drives turns, owns timeline events, and
 defines the storage interface. The provider adapters use the model contracts
 and the shared provider projection code for replay and streaming.
 Enable the `sqlite` feature for the local conversation store, `responses` for

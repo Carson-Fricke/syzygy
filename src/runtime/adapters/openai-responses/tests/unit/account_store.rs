@@ -1,8 +1,23 @@
-use super::*;
-use std::{fs, sync::Barrier};
+//! A shared local grant rotates once and resumed history keeps only replay evidence.
+
+use std::{
+    fs,
+    sync::{Arc, Barrier, Mutex},
+    thread,
+};
+
+use serde_json::{Value, json};
 use syzygy_adapter_sqlite::SqliteStore;
 use syzygy_conversation::{RunOutcome, Timeline};
+use syzygy_runtime_contracts::{
+    OutputChannel,
+    model::{ToolCall, ToolOutput},
+};
 use tempfile::tempdir;
+use tiny_http::Server;
+
+use super::*;
+use crate::fixtures::*;
 
 #[test]
 fn saved_grant_rotates_once_and_resumed_sqlite_history_contains_only_replay_evidence() {
@@ -11,6 +26,7 @@ fn saved_grant_rotates_once_and_resumed_sqlite_history_contains_only_replay_evid
     let account = AccountStore::at(&home).unwrap();
     let server = Server::http("127.0.0.1:0").unwrap();
     let client = local_client(&server);
+    let provider_client = local_client(&server);
     let fixture: Value = serde_json::from_str(include_str!("../codex_wire.json")).unwrap();
     let browser = Arc::new(Mutex::new(None));
     let state = browser.clone();
@@ -78,29 +94,30 @@ fn saved_grant_rotates_once_and_resumed_sqlite_history_contains_only_replay_evid
     timeline
         .start("chat", "turn", "Read the result for trial-7.")
         .unwrap();
-    let options = RequestOptions::default();
-    let mut provider = ResponsesProvider::new(&client, &sessions[0], "gpt-5.4", &options);
+    let mut provider = ResponsesProvider::new(
+        provider_client,
+        AccountStore::at(&home).unwrap(),
+        "gpt-5.4",
+        RequestOptions::default(),
+    )
+    .unwrap();
     let mut invoked = 0;
-    let mut deltas = String::new();
-    let outcome = timeline
-        .run(
-            "chat",
-            &mut provider,
-            &mut |call| {
-                invoked += 1;
-                assert_eq!(call.name, "read_trial");
-                Ok(ToolOutput::Text(r#"{"passed":true}"#.into()))
-            },
-            &mut |delta| {
-                if delta.channel == OutputChannel::Text {
-                    deltas.push_str(&delta.text);
-                }
-            },
-        )
-        .unwrap();
+    let mut host = Host::new(|call: &ToolCall| {
+        invoked += 1;
+        assert_eq!(call.name, "read_trial");
+        Ok(ToolOutput::Text(r#"{"passed":true}"#.into()))
+    });
+    let outcome = timeline.run("chat", &mut provider, &mut host).unwrap();
+    let text: String = host
+        .deltas
+        .iter()
+        .filter(|delta| delta.channel == OutputChannel::Text)
+        .map(|delta| delta.text.as_str())
+        .collect();
+    drop(host);
     assert_eq!(outcome, RunOutcome::Complete);
     assert_eq!(invoked, 1);
-    assert_eq!(deltas, "Trial seven passed.");
+    assert_eq!(text, "Trial seven passed.");
     worker.join().unwrap();
     drop(timeline);
 

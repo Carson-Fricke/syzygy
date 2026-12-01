@@ -8,66 +8,99 @@ mod auth;
 mod stream;
 mod wire;
 
-use std::{fmt, io::Read, ops::ControlFlow, time::Duration};
+use std::{error::Error as StdError, fmt, io::Read, time::Duration};
 
 use reqwest::{Url, blocking::Client, header};
 use serde::de::DeserializeOwned;
+use syzygy_provider_projection::{http_failure, is_event_stream, retry_after};
+use syzygy_runtime_contracts::model::{
+    Capabilities, FrameStream, ModelItem, Provider, ProviderError, checked_stream,
+};
 
 pub use account::AccountStore;
 pub use auth::{HostId, Session};
-pub use stream::{ResponseFrame, ResponseStream, StreamEvent};
-use syzygy_runtime_contracts::OutputDelta;
 pub use syzygy_runtime_contracts::model::{FunctionTool, Tool, ToolNamespace};
-use syzygy_runtime_contracts::model::{ModelItem, ModelReply, Provider};
-pub use wire::{PreparedRequest, RequestOptions, ToolChoice};
+pub use wire::{RequestOptions, ToolChoice};
 
-/// Encodes and streams Responses for a selected ChatGPT session. The turn runtime
-/// admits completed replies and authorizes dispatch against its durable timeline.
-pub struct ResponsesProvider<'a> {
-    client: &'a ChatGpt,
-    session: &'a Session,
-    model: &'a str,
-    options: &'a RequestOptions,
-    instructions: Option<&'a str>,
+use stream::ResponseStream;
+use wire::PreparedRequest;
+
+const PROVIDER: &str = "openai-responses";
+const CAPABILITIES: Capabilities = Capabilities { custom_tools: true };
+
+/// Streams Responses for the account signed in to an `AccountStore`. The turn
+/// runtime admits completed replies and authorizes tool dispatch.
+pub struct ResponsesProvider {
+    client: ChatGpt,
+    accounts: AccountStore,
+    connection: String,
+    model: String,
+    options: RequestOptions,
+    instructions: Option<String>,
 }
 
-impl<'a> ResponsesProvider<'a> {
+impl ResponsesProvider {
+    /// Bind to the account currently signed in to `accounts`.
     pub fn new(
-        client: &'a ChatGpt,
-        session: &'a Session,
-        model: &'a str,
-        options: &'a RequestOptions,
-    ) -> Self {
-        Self {
+        client: ChatGpt,
+        accounts: AccountStore,
+        model: &str,
+        options: RequestOptions,
+    ) -> Result<Self, ProviderError> {
+        if model.trim().is_empty() {
+            return Err(ProviderError::invalid("a Responses model is required"));
+        }
+        CAPABILITIES.check(&options.tools)?;
+        let connection = accounts.replay_scope().map_err(account_error)?;
+        Ok(Self {
             client,
-            session,
-            model,
+            accounts,
+            connection,
+            model: model.into(),
             options,
             instructions: None,
-        }
+        })
     }
 
-    pub fn with_instructions(mut self, instructions: &'a str) -> Self {
-        self.instructions = Some(instructions);
+    pub fn with_instructions(mut self, instructions: &str) -> Self {
+        self.instructions = Some(instructions.into());
         self
     }
 }
 
-impl Provider for ResponsesProvider<'_> {
-    type Error = Error;
+impl Provider for ResponsesProvider {
+    fn connection(&self) -> &str {
+        &self.connection
+    }
 
-    fn respond(
-        &mut self,
-        history: &[ModelItem],
-        emit: &mut dyn FnMut(OutputDelta),
-    ) -> Result<ModelReply, Error> {
-        self.client
-            .respond(self.session, &self.prepare(history)?, |event| {
-                if let StreamEvent::Output(delta) = event {
-                    emit(delta);
-                }
-                ControlFlow::Continue(())
-            })
+    fn capabilities(&self) -> Capabilities {
+        CAPABILITIES
+    }
+
+    fn stream(&mut self, history: &[ModelItem]) -> Result<FrameStream, ProviderError> {
+        let request = PreparedRequest::from_history(
+            &self.model,
+            &self.connection,
+            self.instructions.as_deref(),
+            history,
+            &self.options,
+        )?;
+        let session = self.accounts.session(&self.client).map_err(account_error)?;
+        if session.replay_scope() != self.connection {
+            return Err(ProviderError::auth("the signed-in ChatGPT account changed"));
+        }
+        Ok(checked_stream(
+            history,
+            self.client.stream(&session, request)?,
+        ))
+    }
+}
+
+/// A missing or unreadable grant needs a new sign-in.
+fn account_error(error: Box<dyn StdError + Send + Sync>) -> ProviderError {
+    match error.downcast::<Error>() {
+        Ok(error) => (*error).into(),
+        Err(error) => ProviderError::auth(error.to_string()),
     }
 }
 
@@ -78,11 +111,17 @@ const JSON_LIMIT: u64 = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub enum Error {
     Invalid(&'static str),
-    Transport,
-    Http { status: u16, code: Option<String> },
-    Provider { event: String, code: Option<String> },
+    Transport(String),
+    Http {
+        status: u16,
+        code: Option<String>,
+        retry_after: Option<Duration>,
+    },
+    Provider {
+        event: String,
+        code: Option<String>,
+    },
     Interrupted,
-    Cancelled,
     SignIn(&'static str),
     Reconnect,
 }
@@ -91,8 +130,8 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(message) | Self::SignIn(message) => f.write_str(message),
-            Self::Transport => f.write_str("could not communicate with OpenAI"),
-            Self::Http { status, code } => write!(
+            Self::Transport(cause) => write!(f, "could not communicate with OpenAI: {cause}"),
+            Self::Http { status, code, .. } => write!(
                 f,
                 "OpenAI HTTP {status} ({})",
                 code.as_deref().unwrap_or("unknown")
@@ -103,13 +142,39 @@ impl fmt::Display for Error {
                 code.as_deref().unwrap_or("unknown")
             ),
             Self::Interrupted => f.write_str("Responses stream ended before completion"),
-            Self::Cancelled => f.write_str("Responses stream was cancelled"),
             Self::Reconnect => f.write_str("ChatGPT plan access needs to be renewed"),
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl StdError for Error {}
+
+impl From<Error> for ProviderError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Http {
+                status,
+                code,
+                retry_after,
+            } => http_failure(
+                status,
+                retry_after,
+                format!(
+                    "OpenAI refused the request ({})",
+                    code.as_deref().unwrap_or("unknown")
+                ),
+            ),
+            Error::Transport(_) | Error::Interrupted => Self::transient(error.to_string()),
+            Error::SignIn(_) | Error::Reconnect => Self::auth(error.to_string()),
+            Error::Provider { .. } => Self::rejected(error.to_string()),
+            Error::Invalid(message) => Self::invalid(message),
+        }
+    }
+}
+
+pub(crate) fn transport(error: impl fmt::Display) -> Error {
+    Error::Transport(error.to_string())
+}
 
 /// Public ChatGPT plan endpoints. Requests use only the selected OAuth grant.
 pub struct ChatGpt {
@@ -126,7 +191,7 @@ impl ChatGpt {
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(15))
                 .build()
-                .map_err(|_| Error::Transport)?,
+                .map_err(transport)?,
             api: API.into(),
             oauth: auth::Endpoints::openai(),
         })
@@ -162,7 +227,7 @@ impl ChatGpt {
                 .timeout(Duration::from_secs(30))
                 .bearer_auth(session.bearer()?)
                 .send()
-                .map_err(|_| Error::Transport)?,
+                .map_err(transport)?,
         )?)?;
         Ok(list
             .models
@@ -171,25 +236,13 @@ impl ChatGpt {
             .collect())
     }
 
-    /// Send the prepared bytes as-is. Only a successful terminal event returns
-    /// candidate reply for admission by the turn runtime. Deltas are provisional.
-    pub fn respond(
-        &self,
-        session: &Session,
-        request: &PreparedRequest,
-        emit: impl FnMut(StreamEvent) -> ControlFlow<()>,
-    ) -> Result<ModelReply, Error> {
-        self.stream(session, request.clone())?.finish(emit)
-    }
-
-    /// Lazily read SSE frames from one request, closing the HTTP response when the stream is dropped.
-    pub fn stream(
+    /// Send the prepared request and read its frames lazily. Dropping the
+    /// stream closes the HTTP response.
+    pub(crate) fn stream(
         &self,
         session: &Session,
         request: PreparedRequest,
     ) -> Result<ResponseStream, Error> {
-        let scope = session.replay_scope();
-        request.check_connection(&scope)?;
         let response = checked(
             self.http
                 .post(format!("{}/responses", self.api))
@@ -199,25 +252,14 @@ impl ChatGpt {
                 .header(header::ACCEPT, "text/event-stream")
                 .body(request.body.clone())
                 .send()
-                .map_err(|_| Error::Transport)?,
+                .map_err(transport)?,
         )?;
         let content_type = response.headers().get(header::CONTENT_TYPE);
         let require_created = content_type.is_none();
-        if let Some(content_type) = content_type
-            && !content_type
-                .to_str()
-                .ok()
-                .and_then(|value| value.split(';').next())
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
-        {
+        if content_type.is_some_and(|value| !value.to_str().is_ok_and(is_event_stream)) {
             return Err(Error::Invalid("OpenAI returned an unexpected content type"));
         }
-        Ok(ResponseStream::new(
-            response,
-            request,
-            scope,
-            require_created,
-        ))
+        Ok(ResponseStream::new(response, request, require_created))
     }
 }
 
@@ -234,7 +276,7 @@ pub(crate) fn read_json<T: DeserializeOwned>(response: impl Read) -> Result<T, E
     response
         .take(JSON_LIMIT + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| Error::Transport)?;
+        .map_err(transport)?;
     if bytes.len() as u64 > JSON_LIMIT {
         return Err(Error::Invalid(
             "OpenAI JSON response exceeded its size limit",
@@ -263,6 +305,12 @@ pub(crate) fn checked(
     if status.is_success() {
         return Ok(response);
     }
+    let retry_after = retry_after(
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+    );
     let code = read_json::<serde_json::Value>(response)
         .ok()
         .and_then(|value| {
@@ -271,12 +319,21 @@ pub(crate) fn checked(
     Err(Error::Http {
         status: status.as_u16(),
         code,
+        retry_after,
     })
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/fixtures.rs"]
+mod fixtures;
+
+#[cfg(test)]
 #[path = "../tests/unit/chatgpt.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/account_store.rs"]
+mod account_store_tests;
 
 #[cfg(test)]
 #[path = "../tests/unit/runtime.rs"]

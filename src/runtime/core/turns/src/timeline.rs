@@ -3,12 +3,15 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::{
-    Error, Event, ModelItem, ModelReply, OutputDelta, Provider, Record, RunOutcome, Store,
-    ToolCall, ToolOutput, ToolResult,
+    Error, Event, ModelItem, ModelReply, Provider, Record, RunOutcome, Store, ToolCall, ToolOutput,
+    ToolResult, TurnHost,
+    step::{Response, respond},
 };
 
 const PAGE_SIZE: usize = 128;
 const MAX_MODEL_STEPS: usize = 32;
+/// The model-visible result of a call the host stopped before it started.
+const NOT_RUN: &str = "Not run: the user stopped the turn before this tool started.";
 
 pub struct Timeline<S> {
     store: S,
@@ -92,22 +95,29 @@ impl<S: Store> Timeline<S> {
         }
     }
 
-    /// Resume from the last durable transition. The executor receives a call
-    /// only after this worker successfully committed its claim. Known refusals
-    /// and known failures can return a model-visible ToolOutput; an executor
-    /// error leaves the claim outstanding for explicit reconciliation.
+    /// Resume from the last durable transition. The host executes a call only
+    /// after this worker committed its claim. Transient provider failures are
+    /// retried under the session recovery policy. When the host asks to stop,
+    /// the turn records the output streamed so far and ends.
     pub fn run(
         &mut self,
         chat: &str,
-        provider: &mut impl Provider,
-        execute: &mut impl FnMut(&ToolCall) -> Result<ToolOutput, String>,
-        emit: &mut dyn FnMut(OutputDelta),
+        provider: &mut dyn Provider,
+        host: &mut dyn TurnHost,
     ) -> Result<RunOutcome, Error> {
         let mut state = self.load(chat)?;
         let turn_id = state.turn.clone();
         let mut model_steps = 0;
         loop {
-            match state.next() {
+            let next = state.next();
+            if matches!(next, Next::Model | Next::Tool(_)) && host.stop_requested() {
+                let event = Event::Interrupted {
+                    text: String::new(),
+                };
+                self.record(chat, &mut state, &turn_id, event)?;
+                return Ok(RunOutcome::Stopped);
+            }
+            match next {
                 Next::Empty => return Err(Error::Invalid("no user turn to run".into())),
                 Next::Complete => return Ok(RunOutcome::Complete),
                 Next::Uncertain(call_id) => {
@@ -120,10 +130,16 @@ impl<S: Store> Timeline<S> {
                         return Err(Error::StepLimit);
                     }
                     model_steps += 1;
-                    let reply = provider
-                        .respond(&state.model, emit)
-                        .map_err(|error| Error::Provider(Box::new(error)))?;
-                    self.record(chat, &mut state, &turn_id, Event::Assistant { reply })?;
+                    let (event, outcome) = match respond(provider, &state.model, host)? {
+                        Response::Completed(reply) => (Event::Assistant { reply }, None),
+                        Response::Stopped(text) => {
+                            (Event::Interrupted { text }, Some(RunOutcome::Stopped))
+                        }
+                    };
+                    self.record(chat, &mut state, &turn_id, event)?;
+                    if let Some(outcome) = outcome {
+                        return Ok(outcome);
+                    }
                 }
                 Next::Tool(call) => {
                     let call = call.clone();
@@ -136,7 +152,7 @@ impl<S: Store> Timeline<S> {
                             call_id: call_id.clone(),
                         },
                     )?;
-                    let Ok(output) = execute(&call) else {
+                    let Ok(output) = host.execute(&call) else {
                         return Ok(RunOutcome::Uncertain { call_id });
                     };
                     let result = ToolResult { call_id, output };
@@ -230,6 +246,8 @@ struct State {
     call_ids: HashSet<String>,
     reply_ids: HashSet<String>,
     claimed: Option<String>,
+    /// The host stopped the current turn.
+    stopped: bool,
 }
 
 impl State {
@@ -246,6 +264,9 @@ impl State {
     fn next(&self) -> Next<'_> {
         if let Some(claim) = &self.claimed {
             return Next::Uncertain(claim);
+        }
+        if self.stopped {
+            return Next::Complete;
         }
         match self.model.last() {
             None => Next::Empty,
@@ -300,6 +321,7 @@ impl State {
                     .insert(turn_id.to_owned(), (self.model.len(), sequence));
                 self.model.push(ModelItem::User(text));
                 self.turn = turn_id.to_owned();
+                self.stopped = false;
             }
             _ if self.turn.is_empty() || self.turn != turn_id => return Err(Error::Conflict),
             Event::Assistant { reply } if matches!(self.next(), Next::Model) => {
@@ -315,6 +337,9 @@ impl State {
                 };
                 results.push(result);
                 self.claimed = None;
+            }
+            Event::Interrupted { text } if matches!(self.next(), Next::Model | Next::Tool(_)) => {
+                self.interrupt(text, sequence);
             }
             _ => {
                 return Err(Error::Invalid(
@@ -339,6 +364,30 @@ impl State {
             results: Vec::new(),
         });
         Ok(())
+    }
+
+    /// End the turn. Unstarted calls are settled as not run, and streamed text
+    /// stays in the history as a plain assistant message without native replay.
+    fn interrupt(&mut self, text: String, sequence: u64) {
+        if let Some(ModelItem::Assistant { reply, results }) = self.model.last_mut() {
+            let unstarted = reply.calls[results.len()..].iter().map(|call| ToolResult {
+                call_id: call.call_id.clone(),
+                output: ToolOutput::Text(NOT_RUN.into()),
+            });
+            results.extend(unstarted);
+        }
+        if !text.is_empty() {
+            self.model.push(ModelItem::Assistant {
+                reply: ModelReply {
+                    id: format!("interrupted-{sequence}"),
+                    text,
+                    calls: Vec::new(),
+                    replay: Value::Null,
+                },
+                results: Vec::new(),
+            });
+        }
+        self.stopped = true;
     }
 }
 
