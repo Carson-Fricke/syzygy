@@ -3,8 +3,8 @@
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::model::{
-    ModelItem, ModelReply, ReplayScope, ToolCall, ToolInput, ToolNamespace, settled_calls,
-    valid_tool_name,
+    ErrorKind, ModelItem, ModelReply, ReplayScope, ToolCall, ToolInput, ToolNamespace,
+    settled_calls, valid_tool_name,
 };
 
 use crate::{Error, PROVIDER};
@@ -99,8 +99,11 @@ impl PreparedRequest {
 
     /// The retained output items of a reply produced for this model and account.
     fn native_output<'a>(&self, reply: &'a ModelReply) -> Result<&'a Vec<Value>, Error> {
-        let native = self.scope().open(&reply.replay).map_err(|_| {
-            Error::Invalid("native Responses history belongs to another provider, account or model")
+        let native = self.scope().open(&reply.replay).map_err(|error| {
+            Error::Invalid(match error.kind {
+                ErrorKind::Auth => "native Responses history belongs to another ChatGPT account",
+                _ => "native Responses history belongs to another provider or model",
+            })
         })?;
         let output = native
             .get("output")

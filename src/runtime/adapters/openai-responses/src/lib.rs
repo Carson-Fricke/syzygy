@@ -96,6 +96,21 @@ impl Provider for ResponsesProvider {
     }
 }
 
+/// The exact request body `ResponsesProvider` sends for this history. It is
+/// rendered without credentials or network access, so a host can record an
+/// audit of the request before anything is sent.
+pub fn request_body(
+    model: &str,
+    connection: &str,
+    instructions: Option<&str>,
+    history: &[ModelItem],
+    options: &RequestOptions,
+) -> Result<String, ProviderError> {
+    CAPABILITIES.check(&options.tools)?;
+    let request = PreparedRequest::from_history(model, connection, instructions, history, options)?;
+    Ok(request.body)
+}
+
 /// A missing or unreadable grant needs a new sign-in.
 fn account_error(error: Box<dyn StdError + Send + Sync>) -> ProviderError {
     match error.downcast::<Error>() {

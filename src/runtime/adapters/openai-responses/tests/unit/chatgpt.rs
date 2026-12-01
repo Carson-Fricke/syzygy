@@ -320,7 +320,16 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
         results,
     });
     let next = prepare("gpt-5.4", &scope, &history).unwrap();
-    assert!(prepare("gpt-5.4", "another_account", &history).is_err());
+    // Hosts audit exactly the bytes the provider sends, without signing in.
+    let audited = request_body("gpt-5.4", &scope, None, &history, &options).unwrap();
+    assert_eq!(audited, next.body);
+    let foreign = request_body("gpt-5.4", "another_account", None, &history, &options);
+    assert!(
+        foreign
+            .unwrap_err()
+            .message
+            .contains("another ChatGPT account")
+    );
     assert!(prepare("another_model", &scope, &history).is_err());
     let body: Value = serde_json::from_str(&next.body).unwrap();
     let input = body["input"].as_array().unwrap();

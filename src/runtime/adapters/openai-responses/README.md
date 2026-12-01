@@ -19,7 +19,9 @@ enable the `responses` feature and use `runtime::responses`.
   including encrypted reasoning, stays attached to the reply for replay on the
   same verified account and model.
 - A host with its own durable turn coordinator pulls frames from
-  `Provider::stream`. Dropping the stream closes the response. The final reply
+  `Provider::stream`. To audit a request before it is sent, `request_body`
+  renders the exact bytes the provider sends, without credentials or network
+  access. Dropping the stream closes the response. The final reply
   is a candidate for admission against that host's current snapshot, and
   deltas can be displayed while the response is in progress. Failures carry a
   kind and any `Retry-After` delay, so the host can decide whether to retry.
