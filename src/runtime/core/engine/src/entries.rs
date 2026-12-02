@@ -113,33 +113,65 @@ pub(crate) fn reserved(id: &str) -> bool {
         || [SPEC, LAUNCH, CONVERSATION, FINISHED].contains(&id)
 }
 
-/// The message that tells a conversation how its child ended.
-pub(crate) fn return_id(child: &str) -> String {
-    format!("return:{child}")
+/// The ids the engine gives what it writes, for hosts that read them back.
+pub mod ids {
+    /// The prefix of the notice a recovery writes after sealing a dead
+    /// turn's work. Results recorded before it never wake the conversation.
+    pub const INTERRUPTED: &str = "notice:interrupted:";
+
+    /// The one terminal status of an agent or a workflow run.
+    pub const END: &str = "status:end";
+
+    /// An invocation is named by the position its `model` entry holds.
+    pub fn invocation(position: u64) -> String {
+        position.to_string()
+    }
+
+    /// The position of an invocation's `model` entry.
+    pub fn invocation_position(invocation: &str) -> Option<u64> {
+        invocation.parse().ok()
+    }
+
+    /// A model request's start; its end is [`model_end`].
+    pub fn model(invocation: &str) -> String {
+        format!("model:{invocation}")
+    }
+
+    pub fn model_end(invocation: &str) -> String {
+        format!("model:{invocation}:end")
+    }
+
+    /// The reply an invocation wrote, or the partial one sealed when it was
+    /// interrupted.
+    pub fn reply(invocation: &str) -> String {
+        format!("reply:{invocation}")
+    }
+
+    /// The one result of a call.
+    pub fn result(call_id: &str) -> String {
+        format!("result:{call_id}")
+    }
+
+    /// A call's claim, written just before it runs.
+    pub fn call(call_id: &str) -> String {
+        format!("call:{call_id}")
+    }
+
+    /// An asynchronous return the conversation awaits.
+    pub fn pending(handle: &str) -> String {
+        format!("pending:{handle}")
+    }
+
+    /// The message that tells a conversation how its child ended.
+    pub fn returned(child: &str) -> String {
+        format!("return:{child}")
+    }
 }
 
-/// The id of the one terminal status of an agent or a workflow run.
-pub(crate) const END: &str = "status:end";
-
-/// The id prefix of the notice a recovery writes after sealing a dead
-/// turn's work. Results recorded before it never wake the conversation.
-pub(crate) const RECOVERED: &str = "notice:interrupted:";
-
-pub(crate) fn reply_id(invocation: &str) -> String {
-    format!("reply:{invocation}")
-}
-
-pub(crate) fn result_id(call_id: &str) -> String {
-    format!("result:{call_id}")
-}
-
-pub(crate) fn call_id(call_id: &str) -> String {
-    format!("call:{call_id}")
-}
-
-pub(crate) fn pending_id(handle: &str) -> String {
-    format!("pending:{handle}")
-}
+pub(crate) use ids::{
+    END, INTERRUPTED as RECOVERED, call as call_id, pending as pending_id, reply as reply_id,
+    result as result_id, returned as return_id,
+};
 
 pub(crate) fn hold_key(workspace: &str, conversation: &str) -> String {
     format!("turn:{workspace}:{conversation}")
@@ -314,7 +346,7 @@ impl ModelEnd {
 }
 
 pub(crate) fn model_start(start: &ModelStart) -> NewEntry {
-    let entry = NewEntry::new(format!("model:{}", start.invocation), MODEL, body(start))
+    let entry = NewEntry::new(ids::model(&start.invocation), MODEL, body(start))
         .with("profile", start.profile.as_str());
     match &start.purpose {
         Some(purpose) => entry.with("purpose", purpose.as_str()),
@@ -323,13 +355,9 @@ pub(crate) fn model_start(start: &ModelStart) -> NewEntry {
 }
 
 pub(crate) fn model_end(end: &ModelEnd) -> NewEntry {
-    NewEntry::new(
-        format!("model:{}:end", end.invocation),
-        MODEL_END,
-        body(end),
-    )
-    .answering(format!("model:{}", end.invocation))
-    .with("outcome", end.outcome.as_str())
+    NewEntry::new(ids::model_end(&end.invocation), MODEL_END, body(end))
+        .answering(ids::model(&end.invocation))
+        .with("outcome", end.outcome.as_str())
 }
 
 /// Streamed output that became durable before its reply.

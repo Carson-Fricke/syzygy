@@ -38,6 +38,11 @@ pub(crate) struct Invocation {
     pub id: String,
     pub through: u64,
     pub profile: String,
+    /// The conversation's own request, rather than a summary or evidence
+    /// request: its output reaches the host's live port.
+    own: bool,
+    /// Whether any reply text streamed.
+    streamed: bool,
     buffer: OutputBuffer,
     fragments: usize,
     flushed: Instant,
@@ -49,6 +54,8 @@ impl Invocation {
             id: start.invocation.clone(),
             through: start.through,
             profile: start.profile.clone(),
+            own: start.purpose.is_none(),
+            streamed: false,
             buffer: OutputBuffer::default(),
             fragments: 0,
             flushed: Instant::now(),
@@ -101,7 +108,7 @@ impl Turn<'_> {
         }
         self.outcome.requests += 1;
         let start = ModelStart {
-            invocation: (through + 1).to_string(),
+            invocation: entries::ids::invocation(through + 1),
             through,
             snapshot: context::snapshot(&history, &options),
             profile: model.profile.clone(),
@@ -148,10 +155,26 @@ impl Turn<'_> {
         };
         let (poll, flush) = (self.engine.settings().poll, self.engine.settings().flush);
         let mut polled = Instant::now();
+        let host = self.engine.host();
         for frame in frames {
             match frame {
-                Ok(Frame::Delta(delta)) => invocation.record(delta),
-                Ok(Frame::Completed(reply)) => return Ok(Streamed::Completed(reply)),
+                Ok(Frame::Delta(delta)) => {
+                    if invocation.own {
+                        invocation.streamed |= delta.channel == OutputChannel::Text;
+                        host.output(&self.conversation, &invocation.id, &delta);
+                    }
+                    invocation.record(delta);
+                }
+                Ok(Frame::Completed(reply)) => {
+                    if invocation.own && !invocation.streamed && !reply.text.is_empty() {
+                        let whole = OutputDelta {
+                            channel: OutputChannel::Text,
+                            text: reply.text.clone(),
+                        };
+                        host.output(&self.conversation, &invocation.id, &whole);
+                    }
+                    return Ok(Streamed::Completed(reply));
+                }
                 Err(error) => return Ok(Streamed::Failed(error)),
             }
             if invocation.due(flush) {
@@ -268,6 +291,11 @@ impl Turn<'_> {
         invocation: Invocation,
         error: ProviderError,
     ) -> Result<Next, Error> {
+        // A stop or cancel that landed while the request ran ends it, even
+        // when the stream failed before the turn looked. One landing after
+        // this look still wins: a failure is due only for a request that
+        // started after the newest stop.
+        self.observe()?;
         if let Some(interrupt @ (Interrupt::Stopped | Interrupt::Cancelled)) = self.seen.interrupt()
         {
             return self.interrupt(invocation, None, interrupt);

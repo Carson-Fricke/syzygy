@@ -132,11 +132,16 @@ pub struct Chat {
 
 /// A window of a conversation's entries.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Window {
+pub struct Window<'a> {
     pub after: Option<u64>,
     pub before: Option<u64>,
     pub limit: Option<usize>,
     pub newest_first: bool,
+    /// Only entries of these kinds, such as [`kinds::STATUS`]; none means
+    /// every kind. `Engine::messages` reads messages whatever this says.
+    ///
+    /// [`kinds::STATUS`]: crate::kinds::STATUS
+    pub kinds: &'a [&'a str],
 }
 
 /// A request to a conversation and its running turn.
@@ -482,17 +487,27 @@ impl Engine {
     pub fn messages(
         &self,
         conversation: &str,
-        window: Window,
+        window: Window<'_>,
     ) -> Result<Vec<StoredMessage>, Error> {
-        self.entries_of(conversation, window, &[MESSAGE])?
+        let window = Window {
+            kinds: &[MESSAGE],
+            ..window
+        };
+        self.entries(conversation, window)?
             .iter()
             .map(StoredMessage::read)
             .collect()
     }
 
-    /// Every entry in a window of positions.
-    pub fn entries(&self, conversation: &str, window: Window) -> Result<Vec<Entry>, Error> {
-        self.entries_of(conversation, window, &[])
+    /// The entries in a window of positions, of every kind or of the
+    /// window's kinds.
+    pub fn entries(&self, conversation: &str, window: Window<'_>) -> Result<Vec<Entry>, Error> {
+        let mut query = Query::conversation(self.workspace(), conversation).kinds(window.kinds);
+        query.after = window.after;
+        query.before = window.before;
+        query.limit = window.limit;
+        query.newest_first = window.newest_first;
+        Ok(self.log().read(&query)?)
     }
 
     /// Ask the conversation, and any turn running it, to stop, cancel or
@@ -514,20 +529,6 @@ impl Engine {
     /// Changed conversations, from now on.
     pub fn watch(&self) -> Result<Box<dyn Watch>, Error> {
         Ok(self.log().watch()?)
-    }
-
-    fn entries_of(
-        &self,
-        conversation: &str,
-        window: Window,
-        kinds: &[&str],
-    ) -> Result<Vec<Entry>, Error> {
-        let mut query = Query::conversation(self.workspace(), conversation).kinds(kinds);
-        query.after = window.after;
-        query.before = window.before;
-        query.limit = window.limit;
-        query.newest_first = window.newest_first;
-        Ok(self.log().read(&query)?)
     }
 
     fn append_one(&self, conversation: &str, entry: NewEntry) -> Result<Delivered, Error> {

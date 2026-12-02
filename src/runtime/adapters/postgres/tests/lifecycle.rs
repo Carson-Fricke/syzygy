@@ -82,6 +82,7 @@ fn engine(
         description: "Write one receipt.".into(),
         parameters: json!({"type": "object"}),
         operation: Operation::Write,
+        strict: false,
     };
     tools
         .add(spec, move |_: &ToolContext, _: &Map<String, Value>| {

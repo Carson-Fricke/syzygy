@@ -86,6 +86,9 @@ pub struct ToolSpec {
     /// A JSON Schema 2020-12 object schema for the arguments.
     pub parameters: Value,
     pub operation: Operation,
+    /// Ask the provider to hold the model to the schema exactly. Strict
+    /// schemas list every property as required and allow no others.
+    pub strict: bool,
 }
 
 struct Handler {
@@ -140,6 +143,7 @@ impl ToolSet {
                 "additionalProperties": false,
             }),
             operation: Operation::Write,
+            strict: false,
         };
         self.add(spec, crate::compaction::request)?;
         self.compact = Some(name);
@@ -164,7 +168,7 @@ impl ToolSet {
                 name: spec.name.clone(),
                 description: spec.description,
                 parameters: spec.parameters,
-                strict: false,
+                strict: spec.strict,
             },
             tool: Arc::new(tool),
         };

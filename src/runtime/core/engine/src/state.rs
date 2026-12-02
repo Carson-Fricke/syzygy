@@ -53,6 +53,8 @@ pub enum Activity {
 }
 
 pub(crate) struct Run {
+    /// Where the `model` entry landed.
+    pub position: u64,
     pub start: ModelStart,
     pub end: Option<(u64, ModelEnd)>,
 }
@@ -143,6 +145,7 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
             }),
             MODEL => {
                 let run = Run {
+                    position: entry.position,
                     start: serde_json::from_value(body())
                         .map_err(|error| unreadable(&entry.id, error))?,
                     end: None,
@@ -332,13 +335,17 @@ impl State {
             .collect()
     }
 
-    /// Whether the newest model request failed after the newest stop, so a
-    /// new request is due.
+    /// Whether the newest model request failed and started after the newest
+    /// stop, so a new request is due. A stop that landed while the request
+    /// ran ended it, even when its failure was recorded after the stop.
     pub fn model_due(&self) -> bool {
-        self.runs
-            .last()
-            .and_then(|run| run.end.as_ref())
-            .is_some_and(|(position, end)| end.outcome == "failed" && *position > self.barrier())
+        self.runs.last().is_some_and(|run| {
+            run.position > self.barrier()
+                && run
+                    .end
+                    .as_ref()
+                    .is_some_and(|(_, end)| end.outcome == "failed")
+        })
     }
 
     /// The newest status, and the input position it covers: the `position`

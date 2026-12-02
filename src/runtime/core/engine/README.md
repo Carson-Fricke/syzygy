@@ -9,9 +9,13 @@ child that a call spawned, with a `spec` as its second entry) or a `workflow`
 `Engine` holds the log, one workspace and the host's ports. The host supplies
 each conversation's model (`contracts::model::Provider`, a profile name and
 request options with its instructions) and its `ToolSet`, and may render
-incoming messages its own way. Tool names, descriptions, prompts and roles
-all come from the host; the engine's own notices are mechanism text, worded
-as FCA words them.
+incoming messages its own way and watch replies stream live through
+`Host::output`. Tool names, descriptions, prompts and roles all come from
+the host, each tool choosing whether its schema is strict; the engine's own
+notices are mechanism text, worded as FCA words them. Hosts read entries
+back by window and kind (`Engine::entries`) and name them with `ids`: an
+invocation is the position of its `model` entry, and its reply is
+`reply:<invocation>`.
 
 - Messages are `contracts::session::SessionMessage` values whose position is
   their log position, filed with opaque host `data`, a `source` and whether

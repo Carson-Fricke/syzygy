@@ -12,10 +12,14 @@ use std::{
 };
 
 use serde_json::{Map, Value, json};
-use support::{Gate, Step, fixture, fixture_with, incoming, reply, texts_of};
-use syzygy_runtime_contracts::model::{ModelItem, ProviderError};
+use support::{Gate, Step, fixture, fixture_with, incoming, lock, reply, texts_of};
+use syzygy_runtime_contracts::{
+    OutputChannel,
+    model::{ModelItem, ProviderError, Tool},
+};
 use syzygy_runtime_engine::{
-    Action, Activity, Control, Ended, Error, Kind, NewConversation, Window, kinds,
+    Action, Activity, Control, Ended, Error, Kind, NewConversation, Operation, ToolContext,
+    ToolOutcome, ToolSet, ToolSpec, Window, ids, kinds,
 };
 use syzygy_runtime_storage::{Log, MemoryLog, Metadata, NewEntry, Write};
 
@@ -837,4 +841,239 @@ fn the_model_sees_a_failed_partial_reply_as_evidence() {
     );
     let third = &f.script.requests()[2];
     assert!(matches!(&third[4], ModelItem::Assistant { results, .. } if results.len() == 1));
+}
+
+#[test]
+fn a_stop_just_before_a_stream_fails_ends_the_request() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let gate = Gate::new();
+    f.script.then(vec![
+        Step::Text("Working"),
+        Step::Gate(Arc::clone(&gate)),
+        Step::Fail(ProviderError::transient("connection reset")),
+    ]);
+    f.engine
+        .send("chat", "input-1", "Do a long thing", Value::Null)
+        .unwrap();
+    let engine = f.engine.clone();
+    let running = thread::spawn(move || engine.turn("chat"));
+    gate.reached();
+    f.engine
+        .control("chat", Control::new(Action::Stop))
+        .unwrap();
+    gate.open();
+    let outcome = running.join().unwrap().unwrap();
+    assert!(
+        matches!(outcome, syzygy_runtime_engine::Turned::Ran(ref ran) if ran.ended == Ended::Stopped),
+        "{outcome:?}"
+    );
+    let end = f.newest("chat", kinds::MODEL_END);
+    assert_eq!(
+        (end["outcome"].clone(), end["reason"].clone()),
+        (json!("interrupted"), json!("stopped"))
+    );
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    f.clock.advance(Duration::from_secs(600));
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    assert_eq!(f.turn("chat").requests, 0);
+    assert_eq!(f.script.count(), 1, "the failed request was not retried");
+}
+
+#[test]
+fn a_failure_recorded_after_a_stop_is_not_retried() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.engine
+        .send("chat", "input-1", "Question", Value::Null)
+        .unwrap();
+    let append = |entry: NewEntry| {
+        let write = Write {
+            conversation: "chat",
+            after: None,
+            entries: &[entry],
+        };
+        f.engine.log().append("tests", &[write]).unwrap();
+    };
+    // The request started, a stop landed, and only then did its failure,
+    // with a retry time, reach the log.
+    append(NewEntry::new(
+        "model:3",
+        kinds::MODEL,
+        json!({"invocation": "3", "through": 2, "snapshot": "sha256:0", "profile": "test-profile"}),
+    ));
+    f.engine
+        .control("chat", Control::new(Action::Stop))
+        .unwrap();
+    let failure = json!({"kind": "provider_unreachable", "message": "reset", "recoverable": true});
+    let retry_at = f.clock.millis() + 1_000;
+    append(
+        NewEntry::new(
+            "model:3:end",
+            kinds::MODEL_END,
+            json!({"invocation": "3", "outcome": "failed", "failure": failure, "retry_at": retry_at, "recovery": 1}),
+        )
+        .answering("model:3"),
+    );
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    f.clock.advance(Duration::from_secs(5));
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    assert_eq!(f.turn("chat").requests, 0);
+}
+
+#[test]
+fn the_host_sees_each_reply_stream_live() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.then(vec![
+        Step::Reasoning("Thinking."),
+        Step::Text("Hel"),
+        Step::Text("lo"),
+        Step::Complete(reply("r1", "Hello", &[])),
+    ]);
+    // A reply that streams no text reaches the host whole.
+    f.script
+        .then(vec![Step::Complete(reply("r2", "Whole at once.", &[]))]);
+    f.engine.send("chat", "input-1", "Hi", Value::Null).unwrap();
+    f.turn("chat");
+    f.engine
+        .send("chat", "input-2", "Again", Value::Null)
+        .unwrap();
+    f.turn("chat");
+
+    let starts: Vec<String> = f
+        .engine
+        .entries(
+            "chat",
+            Window {
+                kinds: &[kinds::MODEL],
+                ..Window::default()
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.body["invocation"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(starts.len(), 2);
+    let seen: Vec<(String, String, OutputChannel, String)> = lock(&f.outputs)
+        .iter()
+        .map(|(conversation, invocation, delta)| {
+            (
+                conversation.clone(),
+                invocation.clone(),
+                delta.channel,
+                delta.text.clone(),
+            )
+        })
+        .collect();
+    let at = |invocation: &String, channel, text: &str| {
+        (
+            "chat".to_owned(),
+            invocation.clone(),
+            channel,
+            text.to_owned(),
+        )
+    };
+    assert_eq!(
+        seen,
+        [
+            at(&starts[0], OutputChannel::Reasoning, "Thinking."),
+            at(&starts[0], OutputChannel::Text, "Hel"),
+            at(&starts[0], OutputChannel::Text, "lo"),
+            at(&starts[1], OutputChannel::Text, "Whole at once."),
+        ]
+    );
+}
+
+#[test]
+fn hosts_read_entries_by_kind_and_name_them_by_the_engines_ids() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script
+        .reply("r1", "Echoing.", &[("c1", "echo", r#"{"text":"x"}"#)]);
+    f.script.reply("r2", "Done.", &[]);
+    f.engine.send("chat", "input-1", "Go", Value::Null).unwrap();
+    f.turn("chat");
+
+    let only = |kinds: &[&str]| -> Vec<(u64, String)> {
+        f.engine
+            .entries(
+                "chat",
+                Window {
+                    kinds,
+                    ..Window::default()
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.position, entry.id))
+            .collect()
+    };
+    let starts = only(&[kinds::MODEL]);
+    assert_eq!(starts.len(), 2);
+    for (position, id) in &starts {
+        let invocation = ids::invocation(*position);
+        assert_eq!(id, &ids::model(&invocation));
+        assert_eq!(ids::invocation_position(&invocation), Some(*position));
+        let reply = f.result("chat", &ids::reply(&invocation));
+        assert_eq!(reply["invocation"], json!(invocation));
+    }
+    let ends = only(&[kinds::MODEL_END]);
+    let names: Vec<&str> = ends.iter().map(|(_, id)| id.as_str()).collect();
+    let expected: Vec<String> = starts
+        .iter()
+        .map(|(position, _)| ids::model_end(&ids::invocation(*position)))
+        .collect();
+    assert_eq!(names, expected);
+    let calls = only(&[kinds::CALL, kinds::STATUS]);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, ids::call("c1"));
+    assert_eq!(f.result("chat", &ids::result("c1"))["ok"], true);
+    let newest = f
+        .engine
+        .entries(
+            "chat",
+            Window {
+                kinds: &[kinds::MESSAGE],
+                newest_first: true,
+                limit: Some(1),
+                ..Window::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(newest[0].id, ids::reply(&ids::invocation(starts[1].0)));
+}
+
+#[test]
+fn a_tool_spec_chooses_whether_the_schema_is_strict() {
+    let parameters = json!({
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"],
+        "additionalProperties": false,
+    });
+    let spec = |name: &str, strict| ToolSpec {
+        name: name.into(),
+        description: "A tool.".into(),
+        parameters: parameters.clone(),
+        operation: Operation::Read,
+        strict,
+    };
+    let noop = |_: &ToolContext, _: &Map<String, Value>| Ok(ToolOutcome::ok("ok"));
+    let mut tools = ToolSet::new("test", "Tools for tests.");
+    tools.add(spec("exact", true), noop).unwrap();
+    tools.add(spec("loose", false), noop).unwrap();
+    let advertised = tools.advertised();
+    let strict: Vec<(String, bool)> = advertised[0]
+        .tools
+        .iter()
+        .map(|tool| match tool {
+            Tool::Function(function) => (function.name.clone(), function.strict),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        strict,
+        [("exact".to_owned(), true), ("loose".to_owned(), false)]
+    );
 }

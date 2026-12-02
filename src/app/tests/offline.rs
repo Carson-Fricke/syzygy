@@ -157,6 +157,7 @@ fn stopping(name: &str) -> ToolSet {
         description: "A workspace tool.".into(),
         parameters: json!({"type": "object"}),
         operation: Operation::Read,
+        strict: false,
     };
     let stop = |_: &ToolContext, _: &Map<String, Value>| -> Result<ToolOutcome, ToolError> {
         panic!("the process stopped mid-call")

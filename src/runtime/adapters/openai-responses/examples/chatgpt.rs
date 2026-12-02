@@ -81,6 +81,7 @@ fn research() -> Result<ToolSet, Box<dyn Error + Send + Sync>> {
             "additionalProperties":false
         }),
         operation: Operation::Read,
+        strict: true,
     };
     let read = |_: &ToolContext, arguments: &Map<String, Value>| {
         let output = if arguments["trial"] == "trial-7" {

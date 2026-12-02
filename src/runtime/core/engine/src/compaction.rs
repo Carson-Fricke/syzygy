@@ -717,7 +717,7 @@ impl Turn<'_> {
         let n = state.checkpoints.len() + 1;
         let (anchor, through, last) = summary.plan.boundary.clone();
         let start = ModelStart {
-            invocation: (state.newest + 1).to_string(),
+            invocation: crate::entries::ids::invocation(state.newest + 1),
             through,
             snapshot: context::snapshot(&history, &options),
             profile: model.profile.clone(),

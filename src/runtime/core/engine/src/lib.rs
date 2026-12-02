@@ -48,7 +48,7 @@ pub use compaction::{
 };
 pub use context::{canonical_json, render};
 pub use conversations::{Action, Chat, Control, Delivered, Delivery, NewConversation, Window};
-pub use entries::{StoredMessage, kinds, sources};
+pub use entries::{StoredMessage, ids, kinds, sources};
 pub use host::{Denial, Host, HostError, Model};
 pub use state::Activity;
 pub use syzygy_tool_dispatch::{Certainty, Operation};

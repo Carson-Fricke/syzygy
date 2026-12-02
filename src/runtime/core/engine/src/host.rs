@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use syzygy_runtime_contracts::{
+    OutputDelta,
     model::{Provider, RequestOptions},
     session::{SessionMessage, ToolRequest},
 };
@@ -48,6 +49,16 @@ pub trait Host: Send + Sync {
     fn model(&self, conversation: &Conversation) -> Result<Model, HostError>;
 
     fn tools(&self, conversation: &Conversation) -> Result<Arc<ToolSet>, HostError>;
+
+    /// Each fragment of a conversation's own reply as it streams, for a host
+    /// that shows replies live; `invocation` names the model request. A
+    /// reply that streamed no text reaches the port whole when it completes.
+    /// Summary and evidence requests stream nothing here. What lands in the
+    /// log is the record; this port is only a view. The default shows
+    /// nothing.
+    fn output(&self, conversation: &Conversation, invocation: &str, delta: &OutputDelta) {
+        let _ = (conversation, invocation, delta);
+    }
 
     /// The text the model sees for an incoming message: a tool result when
     /// `request` names the call it answers. The default is FCA's: the

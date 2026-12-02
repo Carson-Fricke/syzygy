@@ -119,6 +119,7 @@ pub fn tools(root: PathBuf, approve: impl Approve + 'static) -> ToolSet {
             description: description.into(),
             parameters: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
             operation,
+            strict: true,
         };
         let (root, approve) = (Arc::clone(&root), Arc::clone(&approve));
         let run = move |_: &ToolContext, arguments: &Map<String, Value>| {

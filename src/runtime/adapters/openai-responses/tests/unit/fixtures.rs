@@ -52,6 +52,7 @@ pub(crate) fn research(fixture: &Value, runs: &Arc<AtomicUsize>) -> ToolSet {
         description: function["description"].as_str().unwrap().into(),
         parameters: function["parameters"].clone(),
         operation: Operation::Read,
+        strict: function["strict"].as_bool().unwrap_or(false),
     };
     let runs = Arc::clone(runs);
     let read = move |_: &ToolContext, arguments: &Map<String, Value>| {

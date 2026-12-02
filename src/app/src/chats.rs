@@ -18,10 +18,8 @@ use std::{
 
 use runtime::{
     contracts::{
-        OutputChannel, OutputDelta,
-        model::{
-            Capabilities, Frame, FrameStream, ModelItem, Provider, ProviderError, RequestOptions,
-        },
+        OutputDelta,
+        model::{Provider, RequestOptions},
         session::{MessageContent, SessionMessage, ToolRequest},
     },
     engine::{
@@ -65,6 +63,7 @@ pub(crate) struct Run {
     profile: String,
     options: RequestOptions,
     tools: Arc<ToolSet>,
+    output: Box<dyn Fn(OutputDelta) + Send + Sync>,
     observe: Box<dyn Fn(&Entry) + Send + Sync>,
 }
 
@@ -80,13 +79,11 @@ impl Run {
         observe: impl Fn(&Entry) + Send + Sync + 'static,
     ) -> Self {
         Self {
-            provider: Arc::new(Streamed {
-                inner: provider,
-                output: Arc::new(output),
-            }),
+            provider,
             profile: binding.profile(),
             options: binding.options(),
             tools: Arc::new(syzygy_agent::tools(binding.workspace.clone(), approve)),
+            output: Box::new(output),
             observe: Box::new(observe),
         }
     }
@@ -164,6 +161,12 @@ impl Host for AppHost {
     fn render(&self, message: &SessionMessage, _: Option<&ToolRequest>) -> String {
         render(message)
     }
+
+    fn output(&self, conversation: &Conversation, _: &str, delta: &OutputDelta) {
+        if let Some(run) = self.0.get(&conversation.id) {
+            (run.output)(delta.clone());
+        }
+    }
 }
 
 /// How the agent reads an incoming message: operator input and runtime
@@ -239,46 +242,6 @@ pub(crate) fn retrying(message: &StoredMessage) -> Option<Retry> {
         seconds: seconds.max(0.0).ceil(),
         later: true,
     })
-}
-
-/// A provider whose streamed output also goes to whoever watches the run.
-struct Streamed {
-    inner: Arc<dyn Provider>,
-    output: Arc<dyn Fn(OutputDelta) + Send + Sync>,
-}
-
-impl Provider for Streamed {
-    fn connection(&self) -> &str {
-        self.inner.connection()
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        self.inner.capabilities()
-    }
-
-    fn stream(
-        &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
-        let frames = self.inner.stream(history, options)?;
-        let output = Arc::clone(&self.output);
-        let mut streamed = false;
-        Ok(Box::new(frames.inspect(move |frame| match frame {
-            Ok(Frame::Delta(delta)) => {
-                streamed |= delta.channel == OutputChannel::Text;
-                output(delta.clone());
-            }
-            // A reply whose text never streamed is shown whole.
-            Ok(Frame::Completed(reply)) if !streamed && !reply.text.is_empty() => {
-                output(OutputDelta {
-                    channel: OutputChannel::Text,
-                    text: reply.text.clone(),
-                });
-            }
-            _ => {}
-        })))
-    }
 }
 
 /// The log, showing each running chat the entries this process lands in it.
@@ -493,11 +456,13 @@ impl Chats {
     /// The failure the chat's newest status records, and whether automatic
     /// retry may fix it.
     fn failure(&self, chat: &str) -> Result<(String, bool), Error> {
-        let newest = Query::conversation(WORKSPACE, chat)
-            .kinds(&[kinds::STATUS])
-            .newest_first()
-            .limit(1);
-        let status = self.engine.log().read(&newest)?;
+        let newest = Window {
+            kinds: &[kinds::STATUS],
+            newest_first: true,
+            limit: Some(1),
+            ..Window::default()
+        };
+        let status = self.engine.entries(chat, newest)?;
         let failure = status
             .first()
             .map_or(&Value::Null, |entry| &entry.body["failure"]);

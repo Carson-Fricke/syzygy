@@ -3,7 +3,7 @@ use crate::support::{self, Gate, Script, Seen, Step};
 use runtime::{
     contracts::{
         ToolCorrelation,
-        model::{ToolOutput, ToolResult},
+        model::{ModelItem, ProviderError, ToolOutput, ToolResult},
     },
     engine::{Action, Control},
 };

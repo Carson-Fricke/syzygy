@@ -124,6 +124,7 @@ fn tools(runs: Arc<AtomicUsize>) -> ToolSet {
         description: format!("The {name} test tool."),
         parameters,
         operation,
+        strict: false,
     };
     let text =
         json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]});

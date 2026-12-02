@@ -3,16 +3,12 @@
 use std::collections::HashMap;
 
 use runtime::{
-    engine::{StoredMessage, kinds, sources},
+    engine::{StoredMessage, ids, kinds, sources},
     storage::Entry,
 };
 use serde_json::Value;
 
 use super::super::chats::{retrying, tool_output};
-
-/// The id prefix of the notice the engine leaves after it seals a turn that
-/// a stopped process cut off.
-const INTERRUPTED: &str = "notice:interrupted:";
 
 #[derive(Default)]
 pub(super) struct Transcript {
@@ -169,7 +165,9 @@ impl Transcript {
         let Some(turn) = self.streaming() else {
             return;
         };
-        if message.id().starts_with(INTERRUPTED) && turn.unfinished() {
+        // The engine leaves this notice after it seals a turn that a stopped
+        // process cut off.
+        if message.id().starts_with(ids::INTERRUPTED) && turn.unfinished() {
             turn.finish(String::new(), Some("Interrupted"));
         }
         turn.work.push(Work {
@@ -180,11 +178,10 @@ impl Transcript {
     }
 
     fn reply(&mut self, message: &StoredMessage) {
-        // A request is named by the position of its `model` entry.
         let invocation = message
             .result("invocation")
             .and_then(Value::as_str)
-            .and_then(|invocation| invocation.parse().ok())
+            .and_then(ids::invocation_position)
             .unwrap_or(message.position());
         let Some(index) = self.answering(invocation) else {
             return;

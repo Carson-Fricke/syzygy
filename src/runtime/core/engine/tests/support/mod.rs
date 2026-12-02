@@ -298,10 +298,15 @@ impl Provider for Tracked {
     }
 }
 
+/// What reached the host's live output port: (conversation, invocation,
+/// delta).
+pub type Outputs = Arc<Mutex<Vec<(String, String, OutputDelta)>>>;
+
 pub struct TestHost {
     pub script: Arc<Script>,
     pub tools: Arc<ToolSet>,
     pub overlap: Arc<Overlap>,
+    pub outputs: Outputs,
 }
 
 impl Host for TestHost {
@@ -323,6 +328,14 @@ impl Host for TestHost {
     fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
         Ok(Arc::clone(&self.tools))
     }
+
+    fn output(&self, conversation: &Conversation, invocation: &str, delta: &OutputDelta) {
+        lock(&self.outputs).push((
+            conversation.id.clone(),
+            invocation.to_owned(),
+            delta.clone(),
+        ));
+    }
 }
 
 fn spec(name: &str, operation: Operation, parameters: Value) -> ToolSpec {
@@ -331,6 +344,7 @@ fn spec(name: &str, operation: Operation, parameters: Value) -> ToolSpec {
         description: format!("The {name} test tool."),
         parameters,
         operation,
+        strict: false,
     }
 }
 
@@ -483,6 +497,7 @@ pub struct Fixture {
     pub runs: Arc<AtomicUsize>,
     pub overlap: Arc<Overlap>,
     pub answers: Answers,
+    pub outputs: Outputs,
 }
 
 pub fn fixture(log: Arc<dyn Log>) -> Fixture {
@@ -495,6 +510,7 @@ pub fn fixture_with(log: Arc<dyn Log>, adjust: impl FnOnce(&mut Settings)) -> Fi
     let runs = Arc::new(AtomicUsize::new(0));
     let overlap = Arc::new(Overlap::default());
     let answers = Answers::default();
+    let outputs = Outputs::default();
     let host = TestHost {
         script: Arc::clone(&script),
         tools: Arc::new(tools(
@@ -503,6 +519,7 @@ pub fn fixture_with(log: Arc<dyn Log>, adjust: impl FnOnce(&mut Settings)) -> Fi
             Arc::clone(&answers),
         )),
         overlap: Arc::clone(&overlap),
+        outputs: Arc::clone(&outputs),
     };
     let mut settings = Settings {
         poll: Duration::ZERO,
@@ -519,6 +536,7 @@ pub fn fixture_with(log: Arc<dyn Log>, adjust: impl FnOnce(&mut Settings)) -> Fi
         runs,
         overlap,
         answers,
+        outputs,
     }
 }
 
