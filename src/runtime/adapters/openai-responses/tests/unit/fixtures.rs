@@ -2,7 +2,10 @@
 
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -13,12 +16,18 @@ use base64::{
 };
 use jsonwebtoken::{Algorithm, EncodingKey, Header as JwtHeader, encode};
 use reqwest::{Url, blocking::get};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use syzygy_conversation::TurnHost;
 use syzygy_runtime_contracts::{
     OutputDelta,
-    model::{Frame, ModelReply, ProviderError, ToolCall, ToolOutput},
+    model::{
+        Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
+        RequestOptions,
+    },
+    session::{SessionMessage, ToolRequest},
+};
+use syzygy_runtime_engine::{
+    Conversation, HostError, Model, Operation, ToolContext, ToolOutcome, ToolSet, ToolSpec,
 };
 use tiny_http::{Header, Request, Response, Server};
 
@@ -29,35 +38,123 @@ pub(crate) const SCOPE: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 pub(crate) const CALLBACK_CODE: &str = "fixture-authorization-code";
 
-/// Records streamed output and delegates tool execution to a closure.
-pub(crate) struct Host<F> {
-    pub(crate) execute: F,
-    pub(crate) deltas: Vec<OutputDelta>,
+/// The research tool the captured exchange calls, as the capture advertises
+/// it. It reports trial-7 as passed and counts its runs.
+pub(crate) fn research(fixture: &Value, runs: &Arc<AtomicUsize>) -> ToolSet {
+    let namespace = &fixture["requests"][0]["tools"][0];
+    let function = &namespace["tools"][0];
+    let mut tools = ToolSet::new(
+        namespace["name"].as_str().unwrap(),
+        namespace["description"].as_str().unwrap(),
+    );
+    let spec = ToolSpec {
+        name: function["name"].as_str().unwrap().into(),
+        description: function["description"].as_str().unwrap().into(),
+        parameters: function["parameters"].clone(),
+        operation: Operation::Read,
+    };
+    let runs = Arc::clone(runs);
+    let read = move |_: &ToolContext, arguments: &Map<String, Value>| {
+        assert_eq!(arguments["trial"], "trial-7");
+        runs.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutcome::ok(r#"{"passed":true}"#))
+    };
+    tools.add(spec, read).unwrap();
+    tools
 }
 
-impl<F: FnMut(&ToolCall) -> Result<ToolOutput, String>> Host<F> {
-    pub(crate) fn new(execute: F) -> Self {
+/// Drives the provider under test through the conversation engine. The model
+/// sees each message's plain text, as the captured history shows it, and
+/// streamed output is recorded.
+pub(crate) struct Host {
+    pub(crate) provider: Arc<dyn Provider>,
+    pub(crate) tools: Arc<ToolSet>,
+    pub(crate) options: RequestOptions,
+    pub(crate) deltas: Arc<Mutex<Vec<OutputDelta>>>,
+    /// Model requests this host serves before it fails, as a process that
+    /// stopped would.
+    pub(crate) requests: Option<usize>,
+    served: AtomicUsize,
+}
+
+impl Host {
+    pub(crate) fn new(
+        provider: Arc<dyn Provider>,
+        tools: ToolSet,
+        options: RequestOptions,
+    ) -> Self {
         Self {
-            execute,
-            deltas: Vec::new(),
+            provider,
+            tools: Arc::new(tools),
+            options,
+            deltas: Arc::default(),
+            requests: None,
+            served: AtomicUsize::new(0),
         }
     }
 
-    pub(crate) fn text(&self) -> Vec<&str> {
+    pub(crate) fn text(&self) -> Vec<String> {
         self.deltas
+            .lock()
+            .unwrap()
             .iter()
-            .map(|delta| delta.text.as_str())
+            .map(|delta| delta.text.clone())
             .collect()
     }
 }
 
-impl<F: FnMut(&ToolCall) -> Result<ToolOutput, String>> TurnHost for Host<F> {
-    fn execute(&mut self, call: &ToolCall) -> Result<ToolOutput, String> {
-        (self.execute)(call)
+impl syzygy_runtime_engine::Host for Host {
+    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
+        let served = self.served.fetch_add(1, Ordering::SeqCst);
+        if self.requests.is_some_and(|limit| served >= limit) {
+            return Err("the host process stopped".into());
+        }
+        Ok(Model {
+            provider: Arc::new(Recording {
+                inner: Arc::clone(&self.provider),
+                deltas: Arc::clone(&self.deltas),
+            }),
+            profile: "gpt-5.4".into(),
+            options: self.options.clone(),
+        })
     }
 
-    fn output(&mut self, delta: OutputDelta) {
-        self.deltas.push(delta);
+    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+        Ok(Arc::clone(&self.tools))
+    }
+
+    fn render(&self, message: &SessionMessage, _: Option<&ToolRequest>) -> String {
+        message.content().text().to_owned()
+    }
+}
+
+/// The provider, with its streamed output recorded.
+struct Recording {
+    inner: Arc<dyn Provider>,
+    deltas: Arc<Mutex<Vec<OutputDelta>>>,
+}
+
+impl Provider for Recording {
+    fn connection(&self) -> &str {
+        self.inner.connection()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn stream(
+        &self,
+        history: &[ModelItem],
+        options: &RequestOptions,
+    ) -> Result<FrameStream, ProviderError> {
+        let deltas = Arc::clone(&self.deltas);
+        let frames = self.inner.stream(history, options)?;
+        Ok(Box::new(frames.inspect(move |frame| {
+            if let Ok(Frame::Delta(delta)) = frame {
+                deltas.lock().unwrap().push(delta.clone());
+            }
+        })))
     }
 }
 

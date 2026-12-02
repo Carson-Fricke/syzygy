@@ -1,99 +1,237 @@
 use super::*;
-use serde_json::{Value, json};
+use crate::{
+    chats::{Chats, Finish},
+    support::{self, Gate, Script, Seen, Step},
+};
+use runtime::engine::{Action, Control};
+use std::{
+    fs,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+    thread,
+};
+use tempfile::{TempDir, tempdir};
 
-fn message(sequence: u64, message: Value) -> Record {
-    Record {
-        sequence,
-        item: Item::Message(serde_json::from_value(message).unwrap()),
+struct Fixture {
+    _workspace: TempDir,
+    chats: Arc<Chats>,
+    binding: crate::Binding,
+    script: Arc<Script>,
+}
+
+fn fixture() -> Fixture {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    fs::write(root.join("main.rs"), "fn main() {}").unwrap();
+    let chats = Arc::new(support::chats());
+    let binding = support::binding(&root);
+    chats.create("chat", &binding).unwrap();
+    Fixture {
+        _workspace: workspace,
+        chats,
+        binding,
+        script: Arc::new(Script::default()),
     }
 }
 
-fn event(sequence: u64, event: Value) -> Record {
-    Record {
-        sequence,
-        item: Item::Event(serde_json::from_value(event).unwrap()),
+impl Fixture {
+    fn drive(&self, id: &str, text: &str) -> Finish {
+        let seen = Arc::new(Seen::default());
+        let run = support::run(&self.binding, &self.script, &seen, false);
+        let input = Some((id.to_owned(), text.to_owned()));
+        self.chats.drive("chat", run, input).unwrap()
+    }
+
+    fn entries(&self) -> Vec<Entry> {
+        self.chats.entries("chat", 0).unwrap()
     }
 }
 
-fn operator(sequence: u64, turn: &str, text: &str) -> Record {
-    message(
-        sequence,
-        json!({"id":turn,"body":{"direction":"incoming","source":"operator","text":text}}),
-    )
+fn labels(turn: &Turn) -> Vec<&str> {
+    turn.work.iter().map(|work| work.label.as_str()).collect()
 }
 
 #[test]
 fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
-    let records = [
-        event(1, json!({"type":"bound", "binding":{}})),
-        operator(2, "first", "Read main.rs"),
-        message(
-            3,
-            json!({"id":"reply:working","body":{"direction":"outgoing","state":"complete",
-            "id":"working", "text":"Reading the entry point.", "replay":{},
-            "calls":[{"name":"read","call_id":"c1","namespace":"workspace",
-                "input":{"kind":"function","arguments":"main.rs"}}]}}),
-        ),
-        event(4, json!({"type":"started","call_id":"c1"})),
-        message(
-            5,
-            json!({"id":"result:c1","body":{"direction":"incoming","source":"tool",
-            "text":"fn main() {}","answers":{"request_message_id":"reply:working",
-            "request_id":"c1","tool_name":"read"}}}),
-        ),
-        message(
-            6,
-            json!({"id":"reply:final","body":{"direction":"outgoing","state":"complete",
-            "id":"final","text":"The entry point is empty.","replay":{},"calls":[]}}),
-        ),
-        operator(7, "second", "What next?"),
-    ];
+    let f = fixture();
+    f.script.reply(
+        "r1",
+        "Reading the entry point.",
+        &[("c1", "read", r#"{"path":"main.rs","start_line":1}"#)],
+    );
+    f.script.reply("r2", "The entry point is empty.", &[]);
+    assert_eq!(f.drive("first", "Read main.rs"), Finish::Done);
+    let entries = f.entries();
+    let last = entries
+        .iter()
+        .rposition(|entry| entry.kind == kinds::MESSAGE)
+        .unwrap();
+
     let mut transcript = Transcript::default();
-    for r in &records[..5] {
-        transcript.apply(r.clone());
+    for entry in &entries[..last] {
+        transcript.apply(entry);
     }
-    assert!(transcript.turns[0].expanded);
-    assert!(transcript.turns[0].summary.is_none());
-    transcript.turns[0].partial = "The entry".into();
-    transcript.apply(records[5].clone());
+    let turn = &transcript.turns[0];
+    assert!(turn.expanded);
+    assert!(turn.summary.is_none());
+    assert_eq!(
+        labels(turn),
+        [
+            "Assistant",
+            "Requested workspace.read · c1",
+            "Started c1",
+            "Result · c1"
+        ]
+    );
+    assert_eq!(turn.work[1].text, r#"{"path":"main.rs","start_line":1}"#);
+    assert!(turn.work[3].text.contains("fn main() {}"));
+    transcript.streaming().unwrap().partial = "The entry".into();
+    for entry in &entries[last..] {
+        transcript.apply(entry);
+    }
     let turn = &mut transcript.turns[0];
     assert!(!turn.expanded);
     assert!(turn.partial.is_empty());
     assert_eq!(turn.summary.as_deref(), Some("The entry point is empty."));
-    assert_eq!(turn.work.len(), 4);
-    assert_eq!(turn.work[1].text, "main.rs");
-    assert_eq!(turn.work[3].text, "fn main() {}");
+    assert_eq!(turn.ending, None);
     turn.expanded = true;
+
     // A refresh or a later turn must preserve manual disclosure.
-    transcript.apply(records[5].clone());
-    transcript.apply(records[6].clone());
+    for entry in &entries {
+        transcript.apply(entry);
+    }
+    f.script.reply("r3", "Nothing else.", &[]);
+    assert_eq!(f.drive("second", "What next?"), Finish::Done);
+    for entry in f.chats.entries("chat", transcript.position).unwrap() {
+        transcript.apply(&entry);
+    }
     assert!(transcript.turns[0].expanded);
-    assert!(transcript.turns[1].expanded);
+    assert_eq!(
+        transcript.turns[1].summary.as_deref(),
+        Some("Nothing else.")
+    );
 
     let mut reopened = Transcript::default();
-    for r in records {
-        reopened.apply(r);
+    for entry in f.entries() {
+        reopened.apply(&entry);
     }
     assert!(!reopened.turns[0].expanded);
-    assert!(reopened.turns[1].expanded);
     assert_eq!(reopened.turns[0].work.len(), 4);
+    assert_eq!(reopened.turns.len(), 2);
 }
 
 #[test]
 fn a_stopped_turn_folds_to_its_streamed_text() {
+    let f = fixture();
+    let gate = Gate::new();
+    f.script.then(vec![
+        Step::Text("It starts"),
+        Step::Gate(Arc::clone(&gate)),
+        Step::Complete(support::reply("r1", "It starts here", &[])),
+    ]);
+    let driving = {
+        let (chats, binding, script) = (
+            Arc::clone(&f.chats),
+            f.binding.clone(),
+            Arc::clone(&f.script),
+        );
+        thread::spawn(move || {
+            let seen = Arc::new(Seen::default());
+            let run = support::run(&binding, &script, &seen, false);
+            chats.drive("chat", run, Some(("turn".into(), "Explain".into())))
+        })
+    };
+    gate.reached();
     let mut transcript = Transcript::default();
-    transcript.apply(operator(1, "turn", "Explain"));
-    let turn = &mut transcript.turns[0];
+    for entry in f.entries() {
+        transcript.apply(&entry);
+    }
+    let turn = transcript.streaming().unwrap();
     turn.partial = "It starts".into();
     turn.thinking = "Reading".into();
-    transcript.apply(message(
-        2,
-        json!({"id":"stopped:turn","body":{"direction":"outgoing","state":"interrupted",
-        "text":"It starts"}}),
-    ));
+    f.chats
+        .engine()
+        .control("chat", Control::new(Action::Stop))
+        .unwrap();
+    gate.open();
+    assert_eq!(driving.join().unwrap().unwrap(), Finish::Done);
+    for entry in f.chats.entries("chat", transcript.position).unwrap() {
+        transcript.apply(&entry);
+    }
     let turn = &transcript.turns[0];
-    assert!(turn.stopped);
-    assert_eq!(turn.summary.as_deref(), Some("It starts"));
+    assert_eq!(turn.ending, Some("Stopped"));
+    assert_eq!(turn.summary.as_deref(), Some("It starts here"));
     assert!(turn.partial.is_empty() && turn.thinking.is_empty());
     assert!(!turn.expanded);
+}
+
+#[test]
+fn steering_ends_the_running_turn_and_the_reply_answers_the_new_one() {
+    let f = fixture();
+    let gate = Gate::new();
+    f.script.then(vec![
+        Step::Text("Partial "),
+        Step::Gate(Arc::clone(&gate)),
+        Step::Complete(support::reply("r1", "Partial answer", &[])),
+    ]);
+    f.script.reply("r2", "Answering both.", &[]);
+    let driving = {
+        let (chats, binding, script) = (
+            Arc::clone(&f.chats),
+            f.binding.clone(),
+            Arc::clone(&f.script),
+        );
+        thread::spawn(move || {
+            let seen = Arc::new(Seen::default());
+            let run = support::run(&binding, &script, &seen, false);
+            chats.drive("chat", run, Some(("first".into(), "First question".into())))
+        })
+    };
+    gate.reached();
+    f.chats
+        .engine()
+        .send("chat", "second", "Actually, this", Value::Null)
+        .unwrap();
+    let mut transcript = Transcript::default();
+    for entry in f.entries() {
+        transcript.apply(&entry);
+    }
+    // Output still streaming belongs to the request the first turn started.
+    assert_eq!(transcript.streaming().unwrap().id, "first");
+    gate.open();
+    assert_eq!(driving.join().unwrap().unwrap(), Finish::Done);
+    for entry in f.chats.entries("chat", transcript.position).unwrap() {
+        transcript.apply(&entry);
+    }
+    let [first, second] = &transcript.turns[..] else {
+        panic!("expected two turns");
+    };
+    assert_eq!(
+        (first.ending, first.summary.as_deref()),
+        (Some("Stopped"), Some("Partial answer"))
+    );
+    assert_eq!(
+        (second.ending, second.summary.as_deref()),
+        (None, Some("Answering both."))
+    );
+    assert_eq!(transcript.streaming().unwrap().id, "second");
+}
+
+#[test]
+fn a_turn_a_stopped_process_cut_off_ends_as_interrupted() {
+    let f = fixture();
+    f.script.then(vec![Step::Text("Half an ans"), Step::Panic]);
+    let crashed = catch_unwind(AssertUnwindSafe(|| f.drive("first", "Question")));
+    assert!(crashed.is_err());
+    let seen = Arc::new(Seen::default());
+    let run = support::run(&f.binding, &f.script, &seen, false);
+    assert_eq!(f.chats.drive("chat", run, None).unwrap(), Finish::Done);
+    let mut transcript = Transcript::default();
+    for entry in f.entries() {
+        transcript.apply(&entry);
+    }
+    let turn = &transcript.turns[0];
+    assert_eq!(turn.ending, Some("Interrupted"));
+    assert_eq!(turn.summary.as_deref(), Some("Half an ans"));
+    assert_eq!(labels(turn), ["Notice"]);
 }

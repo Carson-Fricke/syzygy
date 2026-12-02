@@ -2,101 +2,149 @@
 
 use std::{
     io::{self, IsTerminal, Write},
-    path::Path,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::SystemTime,
 };
 
 use runtime::{
-    contracts::OutputChannel,
-    conversation::{OutputDelta, ProviderError, Status, Timeline, ToolCall, ToolOutput, TurnHost},
-    postgres::PostgresLog,
+    contracts::{OutputChannel, OutputDelta},
+    engine::{StoredMessage, kinds},
+    storage::Entry,
 };
-use syzygy_agent::workspace::{self, Approval};
+use syzygy_agent::workspace::Approval;
 use uuid::Uuid;
 
-use super::{AccountStore, Binding, Result, approval_preview, printable};
+use super::{
+    AccountStore, Binding, Result, approval_preview,
+    chats::{Chats, Finish, PAUSED, Run, retrying},
+    printable,
+};
 
-/// Prints streamed text and asks before each edit or command.
-struct Terminal<'a> {
-    workspace: &'a Path,
-    printed: bool,
+/// Prints streamed text and retries, and asks before each edit or command.
+#[derive(Default)]
+struct Terminal {
+    printed: AtomicBool,
 }
 
-impl Terminal<'_> {
-    fn end_line(&mut self) {
-        if std::mem::take(&mut self.printed) {
+impl Terminal {
+    fn end_line(&self) {
+        if self.printed.swap(false, Ordering::SeqCst) {
             println!();
         }
     }
-}
 
-impl TurnHost for Terminal<'_> {
-    fn execute(&mut self, call: &ToolCall) -> std::result::Result<ToolOutput, String> {
-        self.end_line();
-        workspace::execute(self.workspace, call, &mut approve)
-    }
-
-    fn output(&mut self, delta: OutputDelta) {
+    fn output(&self, delta: OutputDelta) {
         if delta.channel == OutputChannel::Text {
-            self.printed = true;
+            self.printed.store(true, Ordering::SeqCst);
             print!("{}", printable(&delta.text));
             let _ = io::stdout().flush();
         }
     }
 
-    fn retrying(&mut self, delay: Duration, error: &ProviderError) {
+    /// Say when a failed model request is retried.
+    fn observe(&self, entry: &Entry) {
+        if entry.kind != kinds::MESSAGE {
+            return;
+        }
+        let Some(retry) = StoredMessage::read(entry).ok().as_ref().and_then(retrying) else {
+            return;
+        };
         self.end_line();
-        let seconds = delay.as_secs_f64().ceil();
+        let wait = if retry.later {
+            "continuing automatically"
+        } else {
+            "retrying"
+        };
         eprintln!(
-            "Syzygy: {}; retrying in {seconds}s",
-            printable(&error.to_string())
+            "Syzygy: {}; {wait} in {}s",
+            printable(&retry.reason),
+            retry.seconds
         );
+    }
+
+    fn approve(&self, action: Approval<'_>) -> io::Result<bool> {
+        self.end_line();
+        approve(action)
+    }
+
+    /// A run of the chat's turns in this terminal, with its provider opened
+    /// and checked before any work starts.
+    fn run(self: &Arc<Self>, binding: &Binding, accounts: &AccountStore) -> Result<Run> {
+        let provider = binding.open(accounts)?;
+        let (output, approve, observe) = (Arc::clone(self), Arc::clone(self), Arc::clone(self));
+        Ok(Run::new(
+            binding,
+            provider,
+            move |delta| output.output(delta),
+            move |action: Approval<'_>| approve.approve(action),
+            move |entry: &Entry| observe.observe(entry),
+        ))
     }
 }
 
 pub(super) fn chat_loop(
-    timeline: &mut Timeline<PostgresLog>,
+    chats: &Chats,
     accounts: &AccountStore,
     chat: &str,
     binding: &Binding,
     mut prompt: Option<String>,
 ) -> Result<()> {
     let interactive = prompt.is_none() && io::stdin().is_terminal();
+    let terminal = Arc::new(Terminal::default());
+    if prompt.is_none()
+        && let Some(reason) = chats.blocked(chat)?
+    {
+        let reason = blocked(&reason);
+        if !interactive {
+            return Err(reason.into());
+        }
+        eprintln!("Syzygy: {}", printable(&reason));
+    }
     loop {
-        match timeline.status(chat)? {
-            Status::Uncertain { call_id } => {
-                return Err(format!("Call {call_id:?} has no recorded outcome. Verify what happened, then use syzygy resolve {chat} CALL_ID --result RESULT.").into());
+        let input = prompt.take().map(|text| (Uuid::new_v4().to_string(), text));
+        if input.is_some() || chats.resumable(chat)? {
+            let run = terminal.run(binding, accounts)?;
+            if input.is_none()
+                && let Some(at) = chats.continues_at(chat)?
+            {
+                let wait = at.duration_since(SystemTime::now()).unwrap_or_default();
+                let seconds = wait.as_secs_f64().ceil();
+                eprintln!("Syzygy: continuing automatically in {seconds}s");
             }
-            Status::Runnable => {
-                let provider = binding.provider(accounts)?;
-                let mut terminal = Terminal {
-                    workspace: &binding.workspace,
-                    printed: false,
-                };
-                timeline.run(chat, provider.as_ref(), &binding.options(), &mut terminal)?;
-                terminal.end_line();
-            }
-            Status::Complete | Status::Empty => {
-                let text = if let Some(text) = prompt.take() {
-                    text
-                } else if interactive {
-                    eprint!("You> ");
-                    io::stderr().flush()?;
-                    let mut text = String::new();
-                    if io::stdin().read_line(&mut text)? == 0 || text.trim() == "/quit" {
-                        return Ok(());
-                    }
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    text.trim_end().to_owned()
-                } else {
-                    return Ok(());
-                };
-                timeline.start(chat, &Uuid::new_v4().to_string(), &text)?;
+            let finish = chats.drive(chat, run, input);
+            terminal.end_line();
+            let reason = match finish? {
+                Finish::Done => None,
+                Finish::Paused => return Err(PAUSED.into()),
+                Finish::Blocked(reason) => Some(blocked(&reason)),
+                Finish::Failed(reason) => Some(reason),
+            };
+            match reason {
+                Some(reason) if !interactive => return Err(reason.into()),
+                Some(reason) => eprintln!("Syzygy: {}", printable(&reason)),
+                None => {}
             }
         }
+        if !interactive {
+            return Ok(());
+        }
+        eprint!("You> ");
+        io::stderr().flush()?;
+        let mut text = String::new();
+        if io::stdin().read_line(&mut text)? == 0 || text.trim() == "/quit" {
+            return Ok(());
+        }
+        if !text.trim().is_empty() {
+            prompt = Some(text.trim_end().to_owned());
+        }
     }
+}
+
+fn blocked(reason: &str) -> String {
+    format!("the provider rejected the request: {reason}; send a new message to continue")
 }
 
 fn approve(action: Approval<'_>) -> io::Result<bool> {

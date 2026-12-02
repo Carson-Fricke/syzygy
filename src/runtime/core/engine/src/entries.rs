@@ -121,7 +121,9 @@ pub struct StoredMessage {
 }
 
 impl StoredMessage {
-    pub(crate) fn read(entry: &Entry) -> Result<Self, Error> {
+    /// The message a `message` entry holds, such as one read with
+    /// `Engine::entries` or seen as it landed.
+    pub fn read(entry: &Entry) -> Result<Self, Error> {
         let message = entry.body.get("message").cloned().ok_or_else(|| {
             Error::Invalid(format!("message entry {:?} has no message", entry.id))
         })?;

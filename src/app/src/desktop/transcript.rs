@@ -1,20 +1,43 @@
-use runtime::conversation::{
-    Body, Event, Incoming, Item, Message, Outgoing, Record, Source, ToolInput,
+//! A chat's turns as the window shows them, rebuilt from the chat's log.
+
+use std::collections::HashMap;
+
+use runtime::{
+    engine::{StoredMessage, kinds, sources},
+    storage::Entry,
 };
+use serde_json::Value;
+
+use super::super::chats::{retrying, tool_output};
+
+/// The id prefix of the notice the engine leaves after it seals a turn that
+/// a stopped process cut off.
+const INTERRUPTED: &str = "notice:interrupted:";
 
 #[derive(Default)]
 pub(super) struct Transcript {
     pub turns: Vec<Turn>,
-    pub sequence: u64,
+    /// The newest log position applied.
+    pub position: u64,
+    /// What an automatic retry waits for, while one does.
+    pub retry: Option<String>,
+    /// The turn the newest model request answers. Streamed output and
+    /// notices about the request belong to it.
+    streaming: Option<usize>,
+    /// The turn each reply belongs to, by message id.
+    replies: HashMap<String, usize>,
 }
 
 pub(super) struct Turn {
     pub id: String,
     pub prompt: String,
+    /// Where the operator's message landed in the log.
+    input: u64,
     pub work: Vec<Work>,
     pub summary: Option<String>,
-    /// The turn was stopped; its summary is the text streamed before it stopped.
-    pub stopped: bool,
+    /// Why the turn ended before a reply completed it: it was stopped, or a
+    /// stopped process cut it off.
+    pub ending: Option<&'static str>,
     pub expanded: bool,
     pub partial: String,
     pub thinking: String,
@@ -27,116 +50,194 @@ pub(super) struct Work {
 }
 
 impl Turn {
-    fn finish(&mut self, summary: String, stopped: bool) {
+    fn finish(&mut self, summary: String, ending: Option<&'static str>) {
         self.partial.clear();
         self.thinking.clear();
         self.summary = Some(summary);
-        self.stopped = stopped;
+        self.ending = ending;
         self.expanded = false;
+    }
+
+    fn unfinished(&self) -> bool {
+        self.summary.is_none()
     }
 }
 
 impl Transcript {
-    /// The durable no-calls assistant reply is the completion boundary, including
-    /// when a provider finishes without text. Stream fragments are provisional.
-    pub fn apply(&mut self, record: Record) {
-        if record.sequence <= self.sequence {
+    /// Apply the chat's next log entry. A reply without calls is the
+    /// completion boundary, including when a provider finishes without text;
+    /// a stop or an interruption also ends a turn. Streamed fragments are
+    /// provisional.
+    pub fn apply(&mut self, entry: &Entry) {
+        if entry.position <= self.position {
             return;
         }
-        self.sequence = record.sequence;
-        if let Some((id, text)) = operator_input(&record.item) {
+        self.position = entry.position;
+        match entry.kind.as_str() {
+            kinds::MESSAGE => {
+                if let Ok(message) = StoredMessage::read(entry) {
+                    self.message(&message);
+                }
+            }
+            kinds::MODEL => {
+                self.streaming = self.answering(entry.position);
+                self.retry = None;
+            }
+            kinds::CALL => {
+                let reply = entry.body["message"].as_str().unwrap_or_default();
+                let call = entry.body["call_id"].as_str().unwrap_or_default();
+                if let Some(turn) = self.turn_of(reply) {
+                    turn.work.push(Work {
+                        label: format!("Started {call}"),
+                        text: String::new(),
+                        technical: true,
+                    });
+                }
+            }
+            kinds::CONTROL
+                if entry
+                    .metadata
+                    .get("action")
+                    .is_some_and(|action| action == "stop") =>
+            {
+                self.retry = None;
+                if let Some(turn) = self.turns.last_mut().filter(|turn| turn.unfinished()) {
+                    turn.finish(String::new(), Some("Stopped"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The turn that streamed output from the running request belongs to.
+    pub fn streaming(&mut self) -> Option<&mut Turn> {
+        let index = self.streaming.or(self.turns.len().checked_sub(1))?;
+        self.turns.get_mut(index)
+    }
+
+    /// The turn a model request whose `model` entry is at `position`
+    /// answers: the newest whose input it covered.
+    fn answering(&self, position: u64) -> Option<usize> {
+        self.turns.iter().rposition(|turn| turn.input < position)
+    }
+
+    fn turn_of(&mut self, reply: &str) -> Option<&mut Turn> {
+        let index = *self.replies.get(reply)?;
+        self.turns.get_mut(index)
+    }
+
+    fn message(&mut self, message: &StoredMessage) {
+        let content = message.message.content();
+        if message.outgoing() {
+            self.reply(message);
+            return;
+        }
+        if let Some(answers) = content.correlation() {
+            let work = Work {
+                label: format!("Result · {}", answers.request_id),
+                text: tool_output(content),
+                technical: true,
+            };
+            if let Some(turn) = self.turn_of(&answers.request_message_id) {
+                turn.work.push(work);
+            }
+            return;
+        }
+        if message.source == sources::OPERATOR {
             self.turns.push(Turn {
-                id: id.to_owned(),
-                prompt: text.to_owned(),
+                id: message.id().to_owned(),
+                prompt: content.text().to_owned(),
+                input: message.position(),
                 work: Vec::new(),
                 summary: None,
-                stopped: false,
+                ending: None,
                 expanded: true,
                 partial: String::new(),
                 thinking: String::new(),
             });
             return;
         }
-        let Some(turn) = self.turns.last_mut() else {
+        // A notice from the runtime about the running request.
+        if let Some(retry) = retrying(message) {
+            let wait = if retry.later {
+                "Continuing automatically"
+            } else {
+                "Retrying"
+            };
+            self.retry = Some(format!("{}. {wait} in {}s…", retry.reason, retry.seconds));
+        }
+        let Some(turn) = self.streaming() else {
             return;
         };
-        match record.item {
-            Item::Message(Message {
-                body: Body::Outgoing(Outgoing::Complete(reply)),
-                ..
-            }) => {
-                if reply.calls.is_empty() {
-                    turn.finish(reply.text, false);
-                    return;
-                }
-                turn.partial.clear();
-                turn.thinking.clear();
-                if !reply.text.is_empty() {
-                    turn.work.push(Work {
-                        label: "Assistant".into(),
-                        text: reply.text,
-                        technical: false,
-                    });
-                }
-                for call in reply.calls {
-                    let name = match call.namespace {
-                        Some(ns) => format!("{ns}.{}", call.name),
-                        None => call.name,
-                    };
-                    let input = match call.input {
-                        ToolInput::Function { arguments } => arguments,
-                        ToolInput::Custom { input } => input,
-                    };
-                    turn.work.push(Work {
-                        label: format!("Requested {name} · {}", call.call_id),
-                        text: input,
-                        technical: true,
-                    });
-                }
-            }
-            Item::Message(Message {
-                body: Body::Outgoing(Outgoing::Interrupted { text }),
-                ..
-            }) => turn.finish(text, true),
-            Item::Event(Event::Started { call_id }) => turn.work.push(Work {
-                label: format!("Started {call_id}"),
-                text: String::new(),
-                technical: true,
-            }),
-            Item::Message(Message {
-                body:
-                    Body::Incoming(Incoming {
-                        source: Source::Tool,
-                        text,
-                        answers,
-                    }),
-                ..
-            }) => turn.work.push(Work {
-                label: format!(
-                    "Result · {}",
-                    answers.map(|call| call.request_id).unwrap_or_default()
-                ),
-                text,
-                technical: true,
-            }),
-            Item::Event(Event::Bound { .. }) | Item::Message(_) => {}
+        if message.id().starts_with(INTERRUPTED) && turn.unfinished() {
+            turn.finish(String::new(), Some("Interrupted"));
         }
+        turn.work.push(Work {
+            label: "Notice".into(),
+            text: content.text().to_owned(),
+            technical: false,
+        });
     }
-}
 
-/// The turn id and text of an operator's message.
-pub(super) fn operator_input(item: &Item) -> Option<(&str, &str)> {
-    match item {
-        Item::Message(Message {
-            id,
-            body:
-                Body::Incoming(Incoming {
-                    source: Source::Operator,
-                    text,
-                    ..
-                }),
-        }) => Some((id, text)),
-        _ => None,
+    fn reply(&mut self, message: &StoredMessage) {
+        // A request is named by the position of its `model` entry.
+        let invocation = message
+            .result("invocation")
+            .and_then(Value::as_str)
+            .and_then(|invocation| invocation.parse().ok())
+            .unwrap_or(message.position());
+        let Some(index) = self.answering(invocation) else {
+            return;
+        };
+        self.replies.insert(message.id().to_owned(), index);
+        let content = message.message.content();
+        let text = content.text().to_owned();
+        let turn = &mut self.turns[index];
+        if message.interrupted() {
+            match message
+                .result("failure")
+                .filter(|failure| !failure.is_null())
+            {
+                // The request is retried, so what it streamed is superseded.
+                Some(failure) if failure["kind"] != "execution_interrupted" => {
+                    turn.partial.clear();
+                    turn.thinking.clear();
+                }
+                // A stopped process cut it off.
+                Some(_) => turn.finish(text, Some("Interrupted")),
+                // Stopped, or steered by newer input: what streamed stays.
+                None => turn.finish(text, Some("Stopped")),
+            }
+            return;
+        }
+        if content.requests().is_empty() {
+            turn.finish(text, None);
+            return;
+        }
+        turn.partial.clear();
+        turn.thinking.clear();
+        if !text.is_empty() {
+            turn.work.push(Work {
+                label: "Assistant".into(),
+                text,
+                technical: false,
+            });
+        }
+        let shapes = message.result("calls").and_then(Value::as_array);
+        for (position, request) in content.requests().iter().enumerate() {
+            let namespace = shapes
+                .and_then(|shapes| shapes.get(position))
+                .and_then(|shape| shape["namespace"].as_str());
+            let name = match namespace {
+                Some(namespace) => format!("{namespace}.{}", request.name()),
+                None => request.name().to_owned(),
+            };
+            turn.work.push(Work {
+                label: format!("Requested {name} · {}", request.id()),
+                text: request.arguments().to_owned(),
+                technical: true,
+            });
+        }
     }
 }
 

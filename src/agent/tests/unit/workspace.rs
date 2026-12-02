@@ -1,24 +1,113 @@
 use super::*;
+use runtime::{
+    contracts::model::{
+        Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
+        RequestOptions, ToolCall, ToolInput,
+    },
+    engine::{Conversation, Engine, Host, HostError, Model, Settings, Turned, Window},
+    storage::{MemoryLog, Metadata},
+};
+use std::sync::Mutex;
 use tempfile::tempdir;
 
+/// A model that asks for one call, then answers.
+struct Once(Mutex<Option<ToolCall>>);
+
+impl Provider for Once {
+    fn connection(&self) -> &str {
+        "test"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn stream(&self, _: &[ModelItem], _: &RequestOptions) -> Result<FrameStream, ProviderError> {
+        let reply = match self.0.lock().unwrap().take() {
+            Some(call) => ModelReply {
+                id: "asked".into(),
+                text: String::new(),
+                calls: vec![call],
+                replay: Value::Null,
+            },
+            None => ModelReply {
+                id: "answered".into(),
+                text: "Done.".into(),
+                calls: Vec::new(),
+                replay: Value::Null,
+            },
+        };
+        Ok(Box::new(std::iter::once(Ok(Frame::Completed(reply)))))
+    }
+}
+
+struct Agent {
+    model: Arc<Once>,
+    tools: Arc<ToolSet>,
+}
+
+impl Host for Agent {
+    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
+        Ok(Model {
+            provider: self.model.clone(),
+            profile: "test".into(),
+            options: RequestOptions::default(),
+        })
+    }
+
+    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+        Ok(Arc::clone(&self.tools))
+    }
+}
+
+/// Run one call through the engine, as the app does, and return what the
+/// tool reported: its JSON output, or its error.
 fn invoke(
     root: &Path,
     name: &str,
     arguments: Value,
-    mut approve: impl FnMut(Approval<'_>) -> io::Result<bool>,
+    approve: impl FnMut(Approval<'_>) -> io::Result<bool> + Send + 'static,
 ) -> Value {
+    let approve = Mutex::new(approve);
+    let tools = tools(root.to_owned(), move |action: Approval<'_>| {
+        let mut approve = approve.lock().unwrap();
+        approve(action)
+    });
     let call = ToolCall {
-        name: name.to_owned(),
-        namespace: Some("workspace".into()),
         call_id: "call".into(),
+        namespace: Some(NAMESPACE.into()),
+        name: name.to_owned(),
         input: ToolInput::Function {
             arguments: arguments.to_string(),
         },
     };
-    let ToolOutput::Text(text) = execute(root, &call, &mut approve).unwrap() else {
-        panic!("expected a tool receipt");
+    let host = Agent {
+        model: Arc::new(Once(Mutex::new(Some(call)))),
+        tools: Arc::new(tools),
     };
-    serde_json::from_str(&text).unwrap()
+    let log = Arc::new(MemoryLog::default());
+    let engine = Engine::new(log, "tests", Arc::new(host), Settings::default()).unwrap();
+    engine
+        .create_chat("chat", Metadata::new(), Map::new())
+        .unwrap();
+    engine.send("chat", "input", "Go", Value::Null).unwrap();
+    assert!(matches!(engine.turn("chat").unwrap(), Turned::Ran(_)));
+    let messages = engine.messages("chat", Window::default()).unwrap();
+    let result = messages
+        .iter()
+        .find(|message| message.id() == "result:call")
+        .expect("the call has a result");
+    let content = result.message.content();
+    let fields = content.result().unwrap();
+    if fields["ok"] == true {
+        let text = fields
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or(content.text());
+        serde_json::from_str(text).unwrap()
+    } else {
+        json!({"error": fields["failure"]["message"], "certainty": fields["failure"]["certainty"]})
+    }
 }
 
 #[test]
@@ -32,8 +121,9 @@ fn edit_requires_approval_respects_changed_input_and_paginates_reads() {
         true
     );
     assert!(!file.exists());
+    let expected = file.clone();
     assert_eq!(
-        invoke(&root, "edit", create.clone(), |action| {
+        invoke(&root, "edit", create.clone(), move |action| {
             let Approval::Edit {
                 path,
                 before,
@@ -42,7 +132,7 @@ fn edit_requires_approval_respects_changed_input_and_paginates_reads() {
             else {
                 panic!("expected an edit");
             };
-            assert_eq!(path, file);
+            assert_eq!(path, expected);
             assert_eq!(before, "");
             assert_eq!(after, "first\nsecond\n");
             Ok(true)
@@ -61,9 +151,10 @@ fn edit_requires_approval_respects_changed_input_and_paginates_reads() {
         json!(["second"])
     );
     let edit = json!({"path":"hello.rs","before":"first","after":"changed"});
+    let changed = file.clone();
     assert!(
-        invoke(&root, "edit", edit.clone(), |_| {
-            fs::write(&file, "concurrently changed")?;
+        invoke(&root, "edit", edit.clone(), move |_| {
+            fs::write(&changed, "concurrently changed")?;
             Ok(true)
         })["error"]
             .as_str()
@@ -132,7 +223,8 @@ fn executable_and_arguments_require_approval_and_record_exit_status() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let command = json!({"program":"rustc","args":["--version"]});
-    let denied = invoke(&root, "command", command.clone(), |action| {
+    let expected = root.clone();
+    let denied = invoke(&root, "command", command.clone(), move |action| {
         let Approval::Command {
             directory,
             program,
@@ -141,7 +233,7 @@ fn executable_and_arguments_require_approval_and_record_exit_status() {
         else {
             panic!("expected a command");
         };
-        assert_eq!(directory, root);
+        assert_eq!(directory, expected);
         assert_eq!(program, "rustc");
         assert_eq!(args, &["--version"]);
         Ok(false)
@@ -157,6 +249,7 @@ fn executable_and_arguments_require_approval_and_record_exit_status() {
         |_| Ok(true),
     );
     assert!(missing["error"].is_string());
+    assert_eq!(missing["certainty"], "observed_failure");
 }
 
 #[test]
@@ -164,10 +257,11 @@ fn calls_that_break_a_tool_schema_are_refused_with_the_reason() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let refused = |name: &str, arguments: Value| {
-        invoke(&root, name, arguments, |_| {
+        let refused = invoke(&root, name, arguments, |_| {
             panic!("a refused call never asks")
-        })["error"]
-            .clone()
+        });
+        assert_eq!(refused["certainty"], "not_started");
+        refused["error"].clone()
     };
     assert_eq!(
         refused("read", json!({"path": "notes.md"})),
@@ -185,4 +279,23 @@ fn calls_that_break_a_tool_schema_are_refused_with_the_reason() {
         "invalid arguments: shell: additional property is not allowed; args: expected array; received string"
     );
     assert_eq!(refused("erase", json!({})), "unknown tool: erase");
+}
+
+#[test]
+fn the_tools_are_offered_in_one_namespace_with_closed_schemas() {
+    let advertised = advertised();
+    assert_eq!(advertised.len(), 1);
+    assert_eq!(advertised[0].name, NAMESPACE);
+    let names: Vec<_> = advertised[0]
+        .tools
+        .iter()
+        .map(|tool| match tool {
+            runtime::contracts::model::Tool::Function(function) => {
+                assert_eq!(function.parameters["additionalProperties"], false);
+                function.name.as_str()
+            }
+            other => panic!("unexpected tool {other:?}"),
+        })
+        .collect();
+    assert_eq!(names, ["list", "read", "edit", "command"]);
 }

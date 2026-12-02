@@ -1,0 +1,306 @@
+use super::*;
+use crate::support::{self, Gate, Script, Seen, Step};
+use runtime::{
+    contracts::{
+        ToolCorrelation,
+        model::{ToolOutput, ToolResult},
+    },
+    engine::{Action, Control},
+};
+use std::{
+    fs,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+    thread,
+};
+use tempfile::tempdir;
+
+fn texts(history: &[ModelItem]) -> Vec<String> {
+    history
+        .iter()
+        .map(|item| match item {
+            ModelItem::Developer(text) | ModelItem::User(text) => text.clone(),
+            ModelItem::Assistant { reply, .. } => reply.text.clone(),
+        })
+        .collect()
+}
+
+fn input(id: &str, text: &str) -> Option<(String, String)> {
+    Some((id.to_owned(), text.to_owned()))
+}
+
+#[test]
+fn a_chat_keeps_its_binding_as_attributes() {
+    let workspace = tempdir().unwrap();
+    let chats = support::chats();
+    let binding = Binding {
+        reasoning_effort: Some("high".into()),
+        ..support::binding(workspace.path())
+    };
+    chats.create("chat", &binding).unwrap();
+    assert_eq!(chats.binding("chat").unwrap(), binding);
+    assert_eq!(chats.list().unwrap(), [("chat".to_owned(), binding)]);
+    assert_eq!(
+        chats.binding("missing").unwrap_err().to_string(),
+        "unknown chat"
+    );
+    assert_eq!(chats.opening("chat").unwrap(), None);
+    assert!(!chats.resumable("chat").unwrap());
+}
+
+#[test]
+fn a_run_streams_output_runs_tools_and_gives_the_agent_plain_text() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    fs::write(root.join("notes.md"), "hello").unwrap();
+    let chats = support::chats();
+    let binding = support::binding(&root);
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    script.reply("r1", "Looking.", &[("c1", "list", r#"{"path":"."}"#)]);
+    script.reply("r2", "There is one file.", &[]);
+    let seen = Arc::new(Seen::default());
+    let run = support::run(&binding, &script, &seen, false);
+    let finish = chats.drive("chat", run, input("input", "What is here?"));
+    assert_eq!(finish.unwrap(), Finish::Done);
+
+    let requests = script.requests();
+    assert_eq!(requests.len(), 2);
+    let (first, options) = &requests[0];
+    assert_eq!(first, &[ModelItem::User("What is here?".into())]);
+    assert_eq!(
+        options.instructions.as_deref(),
+        Some(syzygy_agent::INSTRUCTIONS)
+    );
+    assert_eq!(options.tools, syzygy_agent::advertised());
+    let ModelItem::Assistant { reply, results } = &requests[1].0[1] else {
+        panic!("the call and its result were not grouped");
+    };
+    assert_eq!(reply.calls[0].namespace.as_deref(), Some("workspace"));
+    assert_eq!(
+        results,
+        &[ToolResult {
+            call_id: "c1".into(),
+            output: ToolOutput::Text(r#"{"entries":["notes.md"],"truncated":false}"#.into()),
+        }]
+    );
+    assert_eq!(seen.text(), "Looking.There is one file.");
+    let ids = seen.ids();
+    assert!(ids.starts_with(&["input".to_owned()]), "{ids:?}");
+    assert!(ids.contains(&"call:c1".to_owned()) && ids.contains(&"result:c1".to_owned()));
+    assert_eq!(
+        chats.opening("chat").unwrap().as_deref(),
+        Some("What is here?")
+    );
+    assert!(!chats.resumable("chat").unwrap());
+}
+
+#[test]
+fn operator_input_steers_the_running_turn() {
+    let workspace = tempdir().unwrap();
+    let chats = Arc::new(support::chats());
+    let binding = support::binding(workspace.path());
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    let gate = Gate::new();
+    script.then(vec![
+        Step::Text("Partial "),
+        Step::Gate(Arc::clone(&gate)),
+        Step::Text("answer"),
+        Step::Complete(support::reply("r1", "Partial answer", &[])),
+    ]);
+    script.reply("r2", "Answering both.", &[]);
+    let seen = Arc::new(Seen::default());
+    let run = support::run(&binding, &script, &seen, false);
+    let driving = {
+        let chats = Arc::clone(&chats);
+        thread::spawn(move || chats.drive("chat", run, input("first", "First question")))
+    };
+    gate.reached();
+    chats
+        .engine()
+        .send("chat", "second", "Actually, this", Value::Null)
+        .unwrap();
+    gate.open();
+    assert_eq!(driving.join().unwrap().unwrap(), Finish::Done);
+
+    let requests = script.requests();
+    assert_eq!(requests.len(), 2);
+    let seen_second = texts(&requests[1].0);
+    assert_eq!(seen_second.len(), 3, "{seen_second:?}");
+    assert_eq!(seen_second[0], "First question");
+    assert!(seen_second[1].ends_with("Partial answer:\nPartial answer"));
+    assert_eq!(seen_second[2], "Actually, this");
+    let messages = chats.engine().messages("chat", Window::default()).unwrap();
+    let last = messages.last().unwrap();
+    assert_eq!(last.message.content().text(), "Answering both.");
+}
+
+#[test]
+fn a_stop_ends_the_run_and_keeps_what_streamed() {
+    let workspace = tempdir().unwrap();
+    let chats = Arc::new(support::chats());
+    let binding = support::binding(workspace.path());
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    let gate = Gate::new();
+    script.then(vec![
+        Step::Text("Working"),
+        Step::Gate(Arc::clone(&gate)),
+        Step::Complete(support::reply("r1", "Working on it", &[])),
+    ]);
+    let seen = Arc::new(Seen::default());
+    let run = support::run(&binding, &script, &seen, false);
+    let driving = {
+        let chats = Arc::clone(&chats);
+        thread::spawn(move || chats.drive("chat", run, input("first", "Do a long thing")))
+    };
+    gate.reached();
+    chats
+        .engine()
+        .control("chat", Control::new(Action::Stop))
+        .unwrap();
+    gate.open();
+    assert_eq!(driving.join().unwrap().unwrap(), Finish::Done);
+    let messages = chats.engine().messages("chat", Window::default()).unwrap();
+    let sealed = messages.last().unwrap();
+    assert!(sealed.interrupted());
+    assert_eq!(sealed.result("stopped"), Some(&Value::Bool(true)));
+    assert!(!chats.resumable("chat").unwrap());
+    assert_eq!(script.requests().len(), 1);
+}
+
+#[test]
+fn a_run_a_stopped_process_cut_off_is_sealed_when_the_chat_runs_again() {
+    let workspace = tempdir().unwrap();
+    let chats = support::chats();
+    let binding = support::binding(workspace.path());
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    script.then(vec![Step::Text("Half an ans"), Step::Panic]);
+    let seen = Arc::new(Seen::default());
+    let run = support::run(&binding, &script, &seen, false);
+    let crashed = catch_unwind(AssertUnwindSafe(|| {
+        chats.drive("chat", run, input("first", "Question"))
+    }));
+    assert!(crashed.is_err());
+    assert!(chats.resumable("chat").unwrap());
+
+    let run = support::run(&binding, &script, &seen, false);
+    assert_eq!(chats.drive("chat", run, None).unwrap(), Finish::Done);
+    assert_eq!(script.requests().len(), 1, "the request is never repeated");
+    let messages = chats.engine().messages("chat", Window::default()).unwrap();
+    let sealed = messages.iter().find(|message| message.outgoing()).unwrap();
+    assert!(sealed.interrupted());
+    assert_eq!(sealed.message.content().text(), "Half an ans");
+    assert!(!chats.resumable("chat").unwrap());
+}
+
+#[test]
+fn failures_automatic_retry_cannot_fix_end_the_run() {
+    let workspace = tempdir().unwrap();
+    let chats = support::chats();
+    let binding = support::binding(workspace.path());
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    let seen = Arc::new(Seen::default());
+    script.then(vec![Step::Refuse(ProviderError::invalid(
+        "unsupported request",
+    ))]);
+    let run = support::run(&binding, &script, &seen, false);
+    assert_eq!(
+        chats.drive("chat", run, input("first", "Hello")).unwrap(),
+        Finish::Failed("unsupported request".into())
+    );
+    assert!(
+        chats.resumable("chat").unwrap(),
+        "the engine continues it later"
+    );
+
+    script.then(vec![Step::Refuse(
+        ProviderError::invalid("bad request").with_status(400),
+    )]);
+    let run = support::run(&binding, &script, &seen, false);
+    let blocked = chats.drive("chat", run, input("second", "Try again"));
+    assert_eq!(
+        blocked.unwrap(),
+        Finish::Blocked("bad request (HTTP 400)".into())
+    );
+    assert_eq!(
+        chats.blocked("chat").unwrap().as_deref(),
+        Some("bad request (HTTP 400)")
+    );
+    assert!(!chats.resumable("chat").unwrap());
+}
+
+#[test]
+fn the_step_limit_pauses_the_run() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let chats = support::chats();
+    let binding = support::binding(&root);
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    for n in 0..STEP_LIMIT {
+        let id = format!("c{n}");
+        script.then(vec![Step::Complete(support::reply(
+            &format!("r{n}"),
+            "",
+            &[(&id, "list", r#"{"path":"."}"#)],
+        ))]);
+    }
+    let seen = Arc::new(Seen::default());
+    let run = support::run(&binding, &script, &seen, false);
+    let finish = chats.drive("chat", run, input("first", "Keep listing"));
+    assert_eq!(finish.unwrap(), Finish::Paused);
+    assert_eq!(script.requests().len(), STEP_LIMIT);
+    assert!(chats.resumable("chat").unwrap());
+}
+
+#[test]
+fn the_agent_reads_a_tool_result_as_what_the_tool_reported() {
+    let answers = ToolCorrelation {
+        request_message_id: "reply:3".into(),
+        request_id: "c1".into(),
+        tool_name: "read".into(),
+    };
+    let result = |fields: Value| {
+        let Value::Object(fields) = fields else {
+            unreachable!()
+        };
+        MessageContent::new(
+            "read result",
+            "tool",
+            Some(answers.clone()),
+            Some(fields),
+            Vec::new(),
+        )
+        .unwrap()
+    };
+    let long = "x".repeat(600);
+    let output = tool_output(&result(json!({"ok": true, "text": long})));
+    assert_eq!(output, long);
+    let failed = result(
+        json!({"ok": false, "failure": {"message": "file changed", "certainty": "observed_failure"}}),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&tool_output(&failed)).unwrap(),
+        json!({"error": "file changed"})
+    );
+    let unknown = result(
+        json!({"ok": false, "failure": {"message": "cut off", "certainty": "unknown_outcome"}}),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&tool_output(&unknown)).unwrap(),
+        json!({"error": "cut off", "certainty": "unknown_outcome"})
+    );
+    let operator = MessageContent::new("Hello", "operator", None, None, Vec::new()).unwrap();
+    let message = SessionMessage::new(
+        "input",
+        runtime::contracts::MessageDirection::Incoming,
+        Arc::new(operator),
+        0,
+    )
+    .unwrap();
+    assert_eq!(render(&message), "Hello");
+}

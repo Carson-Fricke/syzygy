@@ -17,7 +17,6 @@ members = [
     "src/runtime/core/storage",
     "src/runtime/core/subagents",
     "src/runtime/core/tools",
-    "src/runtime/core/turns",
     "src/runtime/core/workflows",
 ]
 resolver = "3"
@@ -38,7 +37,6 @@ syzygy-adapter-openrouter = { path = "src/runtime/adapters/openrouter" }
 syzygy-adapter-postgres = { path = "src/runtime/adapters/postgres" }
 syzygy-agent = { path = "src/agent" }
 syzygy-agent-config = { path = "src/runtime/core/config" }
-syzygy-conversation = { path = "src/runtime/core/turns" }
 syzygy-provider-projection = { path = "src/runtime/adapters/shared/projection" }
 syzygy-runtime-contracts = { path = "src/runtime/core/contracts" }
 syzygy-runtime-engine = { path = "src/runtime/core/engine" }

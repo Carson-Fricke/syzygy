@@ -2,16 +2,16 @@
 //! inside the chat's workspace. The host approves each edit and command.
 
 use runtime::{
-    contracts::model::{FunctionTool, Tool, ToolCall, ToolInput, ToolNamespace, ToolOutput},
-    tools::{ArgumentSchema, Catalog, Certainty, Dispatched, Operation, Registered},
+    contracts::model::ToolNamespace,
+    engine::{Certainty, Operation, ToolContext, ToolFailure, ToolOutcome, ToolSet, ToolSpec},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::OnceLock,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -20,44 +20,135 @@ use tempfile::NamedTempFile;
 const FILE_LIMIT: usize = 1024 * 1024;
 const OUTPUT_LIMIT: usize = 32 * 1024;
 
-fn function(name: &str, description: &str, properties: Value) -> Tool {
-    let required: Vec<_> = properties.as_object().unwrap().keys().cloned().collect();
-    Tool::Function(FunctionTool {
-        name: name.into(),
-        description: description.into(),
-        strict: true,
-        parameters: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
-    })
+/// The namespace the tools are offered in.
+pub const NAMESPACE: &str = "workspace";
+const DESCRIPTION: &str = "Local coding tools. All paths are relative to the chat workspace.";
+
+/// A proposed change or command, presented to the host before applying its effects.
+#[derive(Debug)]
+pub enum Approval<'a> {
+    Edit {
+        path: &'a Path,
+        before: &'a str,
+        after: &'a str,
+    },
+    Command {
+        directory: &'a Path,
+        program: &'a str,
+        args: &'a [&'a str],
+    },
 }
 
-/// The shared tool descriptions advertised to the chat's provider.
-pub fn catalog() -> ToolNamespace {
+/// How the host decides whether an edit or command may take effect.
+pub trait Approve: Send + Sync {
+    fn approve(&self, action: Approval<'_>) -> io::Result<bool>;
+}
+
+impl<F> Approve for F
+where
+    F: Fn(Approval<'_>) -> io::Result<bool> + Send + Sync,
+{
+    fn approve(&self, action: Approval<'_>) -> io::Result<bool> {
+        self(action)
+    }
+}
+
+enum Failure {
+    /// Nothing changed, or what changed is known.
+    Known(io::Error),
+    /// An effect may have happened and must be checked before repeating it.
+    Uncertain(io::Error),
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        Self::Known(error)
+    }
+}
+
+/// One workspace tool's code: it runs in the canonical workspace root with
+/// arguments that fit the tool's schema.
+type Handler = fn(&Path, &Value, &dyn Approve) -> Result<Value, Failure>;
+
+/// The workspace tools for the chat's canonical workspace directory `root`.
+/// Each edit and command asks `approve` first. The engine checks every
+/// call's arguments against the tool's schema before its code runs.
+pub fn tools(root: PathBuf, approve: impl Approve + 'static) -> ToolSet {
+    let root: Arc<Path> = root.into();
+    let approve: Arc<dyn Approve> = Arc::new(approve);
     let string = json!({"type":"string"});
-    ToolNamespace {
-        name: "workspace".into(),
-        description: "Local coding tools. All paths are relative to the chat workspace.".into(),
-        tools: vec![
-            function(
-                "list",
-                "List up to 200 entries in a directory.",
-                json!({"path":string}),
-            ),
-            function(
-                "read",
-                "Read UTF-8 file lines. start_line starts at 1.",
-                json!({"path":string, "start_line":{"type":"integer","minimum":1}}),
-            ),
-            function(
-                "edit",
-                "Replace one exact, unique occurrence in a UTF-8 file. An empty before creates a new file.",
-                json!({"path":string,"before":string,"after":string}),
-            ),
-            function(
-                "command",
-                "Run an approved executable with individual arguments in the workspace. Commands run with the user's OS permissions.",
-                json!({"program":string,"args":{"type":"array","items":string}}),
-            ),
-        ],
+    let tools: [(&str, &str, Value, Operation, Handler); 4] = [
+        (
+            "list",
+            "List up to 200 entries in a directory.",
+            json!({"path":string}),
+            Operation::Read,
+            list,
+        ),
+        (
+            "read",
+            "Read UTF-8 file lines. start_line starts at 1.",
+            json!({"path":string, "start_line":{"type":"integer","minimum":1}}),
+            Operation::Read,
+            read,
+        ),
+        (
+            "edit",
+            "Replace one exact, unique occurrence in a UTF-8 file. An empty before creates a new file.",
+            json!({"path":string,"before":string,"after":string}),
+            Operation::Write,
+            edit,
+        ),
+        (
+            "command",
+            "Run an approved executable with individual arguments in the workspace. Commands run with the user's OS permissions.",
+            json!({"program":string,"args":{"type":"array","items":string}}),
+            Operation::Execute,
+            command,
+        ),
+    ];
+    let mut set = ToolSet::new(NAMESPACE, DESCRIPTION);
+    for (name, description, properties, operation, handler) in tools {
+        let required: Vec<&String> = properties
+            .as_object()
+            .into_iter()
+            .flat_map(Map::keys)
+            .collect();
+        let spec = ToolSpec {
+            name: name.into(),
+            description: description.into(),
+            parameters: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
+            operation,
+        };
+        let (root, approve) = (Arc::clone(&root), Arc::clone(&approve));
+        let run = move |_: &ToolContext, arguments: &Map<String, Value>| {
+            let arguments = Value::Object(arguments.clone());
+            let ran = within(&root).and_then(|()| handler(&root, &arguments, approve.as_ref()));
+            Ok(outcome(ran))
+        };
+        set.add(spec, run)
+            .expect("the workspace tools have valid names and schemas");
+    }
+    set
+}
+
+/// The workspace tools as a model is offered them.
+pub fn advertised() -> Vec<ToolNamespace> {
+    tools(PathBuf::new(), |_: Approval<'_>| Ok(false)).advertised()
+}
+
+/// What the model reads: the tool's JSON output, or what went wrong and
+/// whether its effects are known.
+fn outcome(ran: Result<Value, Failure>) -> ToolOutcome {
+    match ran {
+        Ok(value) => ToolOutcome::ok(value.to_string()),
+        Err(Failure::Known(error)) => {
+            ToolOutcome::failed(ToolFailure::new("tool", error.to_string()))
+        }
+        Err(Failure::Uncertain(error)) => ToolOutcome::failed(ToolFailure {
+            certainty: Some(Certainty::UnknownOutcome),
+            ..ToolFailure::new("tool", error.to_string())
+        }),
     }
 }
 
@@ -119,114 +210,6 @@ fn string<'a>(v: &'a Value, key: &str) -> io::Result<&'a str> {
         .ok_or_else(|| invalid(&format!("expected string for {key}")))
 }
 
-/// A proposed change or command, presented to the host before applying its effects.
-#[derive(Debug)]
-pub enum Approval<'a> {
-    Edit {
-        path: &'a Path,
-        before: &'a str,
-        after: &'a str,
-    },
-    Command {
-        directory: &'a Path,
-        program: &'a str,
-        args: &'a [&'a str],
-    },
-}
-
-enum Failure {
-    Known(io::Error),
-    Uncertain(io::Error),
-}
-
-impl From<io::Error> for Failure {
-    fn from(error: io::Error) -> Self {
-        Self::Known(error)
-    }
-}
-
-/// How the host approves an edit or command before it takes effect.
-type Approve<'a> = dyn FnMut(Approval<'_>) -> io::Result<bool> + 'a;
-
-/// One workspace tool's code: it runs in the canonical workspace root with
-/// arguments that fit the tool's schema.
-type Handler = fn(&Path, &Value, &mut Approve<'_>) -> Result<Value, Failure>;
-
-/// The workspace tools as dispatched: the schemas `catalog` advertises, what
-/// each tool does, and its code.
-fn tools() -> &'static Catalog<Registered<Handler>> {
-    static TOOLS: OnceLock<Catalog<Registered<Handler>>> = OnceLock::new();
-    TOOLS.get_or_init(|| {
-        let handlers: [(&str, Operation, Handler); 4] = [
-            ("list", Operation::Read, list),
-            ("read", Operation::Read, read),
-            ("edit", Operation::Write, edit),
-            ("command", Operation::Execute, command),
-        ];
-        let mut tools = Catalog::new(None);
-        for tool in catalog().tools {
-            let Tool::Function(function) = tool else {
-                continue;
-            };
-            let (_, operation, handler) = handlers
-                .into_iter()
-                .find(|(name, ..)| *name == function.name)
-                .expect("every advertised workspace tool has a handler");
-            let schema = ArgumentSchema::cached(&function.parameters)
-                .expect("workspace tool schemas compile");
-            let tool = Registered {
-                schema,
-                operation,
-                handler,
-            };
-            tools.insert(function.name, tool);
-        }
-        tools
-    })
-}
-
-/// Execute one admitted call in the canonical workspace directory recorded by the
-/// host. An error indicates an uncertain effect that must be reconciled before resuming.
-pub fn execute(
-    root: &Path,
-    call: &ToolCall,
-    approve: &mut impl FnMut(Approval<'_>) -> io::Result<bool>,
-) -> Result<ToolOutput, String> {
-    let ToolInput::Function { arguments } = &call.input else {
-        return Ok(ToolOutput::Text("Unsupported tool type".into()));
-    };
-    if call.namespace.as_deref() != Some("workspace") {
-        return Ok(ToolOutput::Text("Unknown tool namespace".into()));
-    }
-    let args: Value = match serde_json::from_str(arguments) {
-        Ok(value) => value,
-        Err(e) => return Ok(ToolOutput::Text(format!("Invalid arguments: {e}"))),
-    };
-    let outcome = tools().dispatch(
-        &call.name,
-        &args,
-        || true,
-        |handler| match within(root).and_then(|()| handler(root, &args, approve)) {
-            Ok(value) => Ok(Ok(value)),
-            Err(Failure::Known(error)) => Ok(Err(error)),
-            Err(Failure::Uncertain(error)) => Err(error),
-        },
-    );
-    let failed = |message: String| Ok(ToolOutput::Text(json!({"error":message}).to_string()));
-    match outcome {
-        Dispatched::Finished(Ok(value)) => Ok(ToolOutput::Text(value.to_string())),
-        Dispatched::Finished(Err(error)) => failed(error.to_string()),
-        Dispatched::Refused(refusal) => failed(refusal.message(&call.name)),
-        // A lost acknowledgement after an external effect must remain uncertain.
-        Dispatched::Failed { error, settlement }
-            if settlement.certainty == Certainty::UnknownOutcome =>
-        {
-            Err(error.to_string())
-        }
-        Dispatched::Failed { error, .. } => failed(error.to_string()),
-    }
-}
-
 /// Tools run only in the canonical workspace directory the host recorded.
 fn within(root: &Path) -> Result<(), Failure> {
     if root.canonicalize()? != root || !root.is_dir() {
@@ -235,7 +218,7 @@ fn within(root: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-fn list(root: &Path, args: &Value, _: &mut Approve<'_>) -> Result<Value, Failure> {
+fn list(root: &Path, args: &Value, _: &dyn Approve) -> Result<Value, Failure> {
     let path = path_in(root, string(args, "path")?, false)?;
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)?.take(201) {
@@ -248,7 +231,7 @@ fn list(root: &Path, args: &Value, _: &mut Approve<'_>) -> Result<Value, Failure
     Ok(json!({"entries":entries, "truncated":truncated}))
 }
 
-fn read(root: &Path, args: &Value, _: &mut Approve<'_>) -> Result<Value, Failure> {
+fn read(root: &Path, args: &Value, _: &dyn Approve) -> Result<Value, Failure> {
     let start = args["start_line"]
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
@@ -272,7 +255,7 @@ fn read(root: &Path, args: &Value, _: &mut Approve<'_>) -> Result<Value, Failure
     Ok(json!({"start_line":start,"lines":lines,"next_line":next}))
 }
 
-fn edit(root: &Path, args: &Value, approve: &mut Approve<'_>) -> Result<Value, Failure> {
+fn edit(root: &Path, args: &Value, approve: &dyn Approve) -> Result<Value, Failure> {
     let before = string(args, "before")?;
     let after = string(args, "after")?;
     let target = string(args, "path")?;
@@ -289,7 +272,7 @@ fn edit(root: &Path, args: &Value, approve: &mut Approve<'_>) -> Result<Value, F
         }
         old
     };
-    if !approve(Approval::Edit {
+    if !approve.approve(Approval::Edit {
         path: &path,
         before,
         after,
@@ -329,7 +312,7 @@ fn edit(root: &Path, args: &Value, approve: &mut Approve<'_>) -> Result<Value, F
     Ok(json!({"written":content.len()}))
 }
 
-fn command(root: &Path, args: &Value, approve: &mut Approve<'_>) -> Result<Value, Failure> {
+fn command(root: &Path, args: &Value, approve: &dyn Approve) -> Result<Value, Failure> {
     let program = string(args, "program")?;
     let argv = args["args"]
         .as_array()
@@ -340,7 +323,7 @@ fn command(root: &Path, args: &Value, approve: &mut Approve<'_>) -> Result<Value
                 .ok_or_else(|| invalid("expected string argument"))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    if !approve(Approval::Command {
+    if !approve.approve(Approval::Command {
         directory: root,
         program,
         args: &argv,
@@ -394,7 +377,7 @@ fn collect_output(child: &mut Child, out: File, err: File) -> io::Result<Value> 
         {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "command interrupted after its time or output limit; verify external effects before resolving",
+                "command interrupted after its time or output limit; check its effects before running it again",
             ));
         }
         thread::sleep(Duration::from_millis(50));

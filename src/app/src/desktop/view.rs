@@ -360,11 +360,11 @@ impl Desktop {
             body = body.child(work);
         }
         if let Some(text) = &turn.summary {
-            if turn.stopped {
-                body = body.child(label("Stopped", MUTED));
+            if let Some(ending) = turn.ending {
+                body = body.child(label(ending, MUTED));
             }
             if text.is_empty() {
-                if !turn.stopped {
+                if turn.ending.is_none() {
                     body = body.child(label("Completed without a text response.", MUTED));
                 }
             } else {

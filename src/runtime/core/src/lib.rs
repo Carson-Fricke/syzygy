@@ -3,15 +3,6 @@
 pub mod callbacks;
 pub mod workflows;
 
-/// Turn execution and the types needed by existing conversation hosts.
-pub mod conversation {
-    pub use syzygy_agent_config::{AgentCatalog, ModelProfile};
-    pub use syzygy_conversation::*;
-    pub use syzygy_runtime_contracts::model::{
-        FunctionTool, Tool, ToolNamespace, valid_tool_name, validate_tools,
-    };
-}
-
 #[cfg(feature = "claude-code")]
 pub use syzygy_adapter_claude_code as claude_code;
 #[cfg(feature = "responses")]
