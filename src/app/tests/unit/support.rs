@@ -1,0 +1,219 @@
+//! A scripted model and chats on the in-memory log, for the app's unit tests.
+
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use runtime::{
+    contracts::{
+        OutputChannel, OutputDelta,
+        model::{
+            Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
+            RequestOptions, ToolCall, ToolInput,
+        },
+    },
+    storage::{Entry, MemoryLog},
+};
+use serde_json::Value;
+use syzygy_agent::workspace::Approval;
+
+use crate::{
+    Binding,
+    chats::{Chats, Run},
+};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A point a scripted response stops at until the test opens it.
+#[derive(Default)]
+pub(crate) struct Gate {
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    /// Wait until the model reaches the gate.
+    pub(crate) fn reached(&self) {
+        let state = lock(&self.state);
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(10), |(reached, _)| !*reached)
+            .unwrap();
+        assert!(state.0, "the model never reached the gate");
+    }
+
+    pub(crate) fn open(&self) {
+        lock(&self.state).1 = true;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self) {
+        let mut state = lock(&self.state);
+        state.0 = true;
+        self.changed.notify_all();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(10), |(_, open)| !*open)
+            .unwrap();
+        assert!(state.1, "the test never opened the gate");
+    }
+}
+
+pub(crate) enum Step {
+    Text(&'static str),
+    Gate(Arc<Gate>),
+    Complete(ModelReply),
+    /// The request is refused before it starts.
+    Refuse(ProviderError),
+    /// The process dies mid-stream.
+    Panic,
+}
+
+/// A model that plays queued responses and records every request.
+#[derive(Default)]
+pub(crate) struct Script {
+    responses: Mutex<VecDeque<Vec<Step>>>,
+    requests: Mutex<Vec<(Vec<ModelItem>, RequestOptions)>>,
+}
+
+impl Script {
+    pub(crate) fn then(&self, steps: Vec<Step>) {
+        lock(&self.responses).push_back(steps);
+    }
+
+    /// Queue a reply that streams its text, then completes.
+    pub(crate) fn reply(&self, id: &str, text: &'static str, calls: &[(&str, &str, &str)]) {
+        self.then(vec![
+            Step::Text(text),
+            Step::Complete(reply(id, text, calls)),
+        ]);
+    }
+
+    pub(crate) fn requests(&self) -> Vec<(Vec<ModelItem>, RequestOptions)> {
+        lock(&self.requests).clone()
+    }
+}
+
+impl Provider for Script {
+    fn connection(&self) -> &str {
+        "test-connection"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn stream(
+        &self,
+        history: &[ModelItem],
+        options: &RequestOptions,
+    ) -> Result<FrameStream, ProviderError> {
+        lock(&self.requests).push((history.to_vec(), options.clone()));
+        let steps = lock(&self.responses)
+            .pop_front()
+            .expect("the model got a request no response was scripted for");
+        if let Some(Step::Refuse(error)) = steps.first() {
+            return Err(error.clone());
+        }
+        let mut steps = VecDeque::from(steps);
+        Ok(Box::new(std::iter::from_fn(move || {
+            loop {
+                match steps.pop_front()? {
+                    Step::Text(text) => {
+                        return Some(Ok(Frame::Delta(OutputDelta {
+                            channel: OutputChannel::Text,
+                            text: text.to_owned(),
+                        })));
+                    }
+                    Step::Gate(gate) => gate.pass(),
+                    Step::Complete(reply) => return Some(Ok(Frame::Completed(reply))),
+                    Step::Refuse(error) => return Some(Err(error)),
+                    Step::Panic => panic!("the process stopped mid-stream"),
+                }
+            }
+        })))
+    }
+}
+
+/// A completed reply whose calls go to the workspace tools.
+pub(crate) fn reply(id: &str, text: &str, calls: &[(&str, &str, &str)]) -> ModelReply {
+    ModelReply {
+        id: id.to_owned(),
+        text: text.to_owned(),
+        calls: calls
+            .iter()
+            .map(|(call_id, name, arguments)| ToolCall {
+                call_id: (*call_id).to_owned(),
+                namespace: Some("workspace".into()),
+                name: (*name).to_owned(),
+                input: ToolInput::Function {
+                    arguments: (*arguments).to_owned(),
+                },
+            })
+            .collect(),
+        replay: Value::Null,
+    }
+}
+
+pub(crate) fn chats() -> Chats {
+    Chats::new(Arc::new(MemoryLog::default())).unwrap()
+}
+
+/// A chat bound to the scripted model in `workspace`.
+pub(crate) fn binding(workspace: &Path) -> Binding {
+    Binding {
+        provider: "script".into(),
+        model: "scripted".into(),
+        workspace: workspace.to_owned(),
+        connection: "test-connection".into(),
+        reasoning_effort: None,
+        agent: None,
+    }
+}
+
+/// What a run told its watcher.
+#[derive(Default)]
+pub(crate) struct Seen {
+    output: Mutex<Vec<OutputDelta>>,
+    entries: Mutex<Vec<Entry>>,
+}
+
+impl Seen {
+    /// The streamed text, in order.
+    pub(crate) fn text(&self) -> String {
+        lock(&self.output)
+            .iter()
+            .filter(|delta| delta.channel == OutputChannel::Text)
+            .map(|delta| delta.text.as_str())
+            .collect()
+    }
+
+    /// The ids of the entries this process landed, in order.
+    pub(crate) fn ids(&self) -> Vec<String> {
+        lock(&self.entries)
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+}
+
+/// A run with the scripted model that answers every approval with `allow`.
+pub(crate) fn run(binding: &Binding, script: &Arc<Script>, seen: &Arc<Seen>, allow: bool) -> Run {
+    let (output, observe) = (Arc::clone(seen), Arc::clone(seen));
+    Run::new(
+        binding,
+        Arc::clone(script) as Arc<dyn Provider>,
+        move |delta| lock(&output.output).push(delta),
+        move |_: Approval<'_>| Ok(allow),
+        move |entry: &Entry| lock(&observe.entries).push(entry.clone()),
+    )
+}

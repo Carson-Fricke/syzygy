@@ -45,9 +45,11 @@ Enter adds a line in the composer and Ctrl+Enter sends
 in the conversation. Reasoning streams beside the answer while the model works.
 
 **Stop** ends a running turn and keeps the text streamed so far. Sending a
-message while a turn runs stops it at the next step and starts the new turn.
-A temporary provider failure is retried automatically, and the composer shows
-the wait.
+message while a turn runs steers it: the model's reply in progress ends at its
+next boundary, and the turn goes on with the new message. A temporary provider
+failure is retried automatically, first within seconds and then after longer
+waits, and the composer shows the wait. **Resume** continues a turn the app
+paused or a provider failure interrupted.
 
 ## Run the coding app
 
@@ -113,9 +115,10 @@ model, and workspace. A resumed chat checks its original subscription account or
 OpenRouter key before executing pending work. After rotating an OpenRouter key,
 start a new chat.
 
-When an interrupted tool call has no recorded outcome, inspect the workspace
-or job system and record the verified result with
-`syzygy resolve ID CALL_ID --result "verified outcome"`, then resume.
+If the app stops in the middle of a turn, the chat's next run records the
+model reply or tool call it cut off as interrupted and never repeats it. The
+model sees that the call's outcome is unknown and checks its effects before
+trying again. Send a message to continue the chat.
 
 ## Embed the runtime
 
@@ -140,9 +143,14 @@ cancels the request. `runtime::storage::Log` is the append-only log every
 runtime record lives in: each conversation is a log of entries that never
 change, created by its first entry with an optional parent and string
 metadata, and state is read back with queries such as the entries nothing has
-answered yet. `runtime::conversation` drives turns over that log, writing a
-chat's messages, binding and tool claims. Hosts supply a `Log` and a
-`TurnHost` that executes tools, receives output, and can stop a turn.
+answered yet. `runtime::engine` keeps chats, sub-agents and workflow runs as
+conversations on that log and runs their turns: operator input that steers a
+running reply, tool calls with asynchronous results, durable streamed output,
+provider retries and continuations, and recovery of turns that a stopped
+process cut off. Hosts supply a `Log` and an engine `Host` with each
+conversation's model and `ToolSet`, then run turns with a `Worker` or their
+own loop. The app drives its chats' turns while a terminal or window has them
+open.
 Features `responses`, `claude-code`, and `openrouter` expose their provider crates
 through `runtime::responses`, `runtime::claude_code`, and `runtime::openrouter`.
 The `postgres` feature exposes `runtime::postgres::PostgresLog`, the log in

@@ -19,9 +19,9 @@ ID or alias, and an optional `reasoning_effort`.
 
 Syzygy advertises the host's JSON function tools through a loopback MCP
 server. The server supplies schemas. The runtime claims and executes tool
-calls against its durable timeline. Each CLI process runs in a temporary
+calls against its durable log. Each CLI process runs in a temporary
 directory with built-in tools disabled. A subsequent model step reconstructs
-the native assistant blocks and settled tool results from the timeline. It
+the native assistant blocks and settled tool results from the log. It
 can resume after the host restarts.
 
 ## Wire verification

@@ -1,26 +1,27 @@
 //! A terminal coding harness backed by the portable conversation runtime.
 
+mod chats;
 #[cfg(feature = "desktop")]
 mod desktop;
 mod providers;
+#[cfg(test)]
+#[path = "../tests/unit/support.rs"]
+mod support;
 mod terminal;
 
+use chats::{Chats, tool_output};
 use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser};
 use providers::Profile;
 use runtime::{
     config::{AgentCatalog, ModelProfile},
-    contracts::model::{Provider, RequestOptions, ToolOutput},
-    conversation::{Body, Event, Incoming, Item, Log, Message, Outgoing, Source, Timeline},
+    contracts::model::{Provider, RequestOptions},
+    engine::{StoredMessage, kinds, sources},
     postgres::PostgresLog,
     responses::{AccountStore, ChatGpt},
+    storage::Entry,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    error::Error,
-    fs::{File, OpenOptions},
-    io,
-    path::{Path, PathBuf},
-};
+use std::{error::Error, io, path::PathBuf, sync::Arc};
 use syzygy_agent::workspace::Approval;
 use uuid::Uuid;
 
@@ -63,7 +64,7 @@ enum Action {
         #[arg(long)]
         chat: Option<String>,
     },
-    /// Continue an existing chat or recover an interrupted turn.
+    /// Continue an existing chat, including a turn that was cut off.
     Resume {
         chat: String,
         prompt: Option<String>,
@@ -72,13 +73,6 @@ enum Action {
     List,
     /// Show the recorded messages, calls, and results.
     Show { chat: String },
-    /// Record the verified outcome of an interrupted tool call.
-    Resolve {
-        chat: String,
-        call_id: String,
-        #[arg(long)]
-        result: String,
-    },
 }
 
 #[derive(Args, Clone)]
@@ -104,8 +98,9 @@ struct ChatOptions {
     workspace: PathBuf,
 }
 
-/// The credential-free settings a chat is bound to when it starts.
-#[derive(Serialize, Deserialize)]
+/// The credential-free settings a chat is bound to when it starts, kept as
+/// the chat's attributes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Binding {
     provider: String,
     model: String,
@@ -117,40 +112,49 @@ struct Binding {
     agent: Option<String>,
 }
 
-/// What every request from the app's coding agent carries.
+/// What every request from the app's coding agent carries besides its tools.
 fn agent_options(reasoning_effort: Option<&str>) -> RequestOptions {
     RequestOptions {
         instructions: Some(syzygy_agent::INSTRUCTIONS.into()),
-        tools: syzygy_agent::tools(),
         reasoning_effort: reasoning_effort.map(str::to_owned),
         ..RequestOptions::default()
     }
 }
 
-/// Open a provider that can serve every request in `options`.
+/// Open a provider that can serve every request the agent makes.
 fn open_provider(
     profile: &Profile<'_>,
-    options: &RequestOptions,
+    reasoning_effort: Option<&str>,
     accounts: &AccountStore,
-) -> Result<Box<dyn Provider>> {
+) -> Result<Arc<dyn Provider>> {
     let provider = providers::open(profile, accounts)?;
-    provider.capabilities().check(options)?;
-    Ok(provider)
+    let options = RequestOptions {
+        tools: syzygy_agent::advertised(),
+        ..agent_options(reasoning_effort)
+    };
+    provider.capabilities().check(&options)?;
+    Ok(provider.into())
 }
 
 impl Binding {
-    /// What every request in this chat carries.
+    /// What every request in this chat carries besides its tools.
     fn options(&self) -> RequestOptions {
         agent_options(self.reasoning_effort.as_deref())
     }
 
+    /// The name the engine files this chat's replies under, so their native
+    /// replay evidence goes back only to the provider and model that made it.
+    fn profile(&self) -> String {
+        format!("{}:{}", self.provider, self.model)
+    }
+
     /// Open this chat's provider, still signed in as the account or key it was bound to.
-    fn provider(&self, accounts: &AccountStore) -> Result<Box<dyn Provider>> {
+    fn open(&self, accounts: &AccountStore) -> Result<Arc<dyn Provider>> {
         let profile = Profile {
             provider: &self.provider,
             model: &self.model,
         };
-        let provider = open_provider(&profile, &self.options(), accounts)?;
+        let provider = open_provider(&profile, self.reasoning_effort.as_deref(), accounts)?;
         if provider.connection() != self.connection {
             let name = &self.provider;
             return Err(format!("this chat belongs to a different {name} account or key").into());
@@ -168,21 +172,6 @@ fn main() {
 
 fn auth_error(error: Box<dyn Error + Send + Sync>) -> Box<dyn Error> {
     error
-}
-
-fn chat_lock(home: &Path, chat: &str) -> Result<File> {
-    let key = runtime::storage::document_identity("chat-", chat);
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(home.join(format!("{key}.lock")))?;
-    file.try_lock().map_err(|e| {
-        io::Error::other(format!(
-            "chat is open in another process or cannot be locked: {e}"
-        ))
-    })?;
-    Ok(file)
 }
 
 fn entry(cli: Cli) -> Result<()> {
@@ -217,99 +206,91 @@ fn entry(cli: Cli) -> Result<()> {
         #[cfg(feature = "desktop")]
         Action::Ui { options, chat } => desktop::open(accounts, options, chat),
         Action::Chat { options, prompt } => {
-            let mut timeline = open_timeline()?;
+            let chats = open_chats()?;
             let binding = options.binding(&accounts)?;
             let chat = Uuid::new_v4().to_string();
-            let _lock = chat_lock(accounts.directory(), &chat)?;
-            timeline.bind(&chat, &serde_json::to_value(&binding)?)?;
+            chats.create(&chat, &binding)?;
             eprintln!("Chat {chat}");
-            terminal::chat_loop(&mut timeline, &accounts, &chat, &binding, prompt)
+            terminal::chat_loop(&chats, &accounts, &chat, &binding, prompt)
         }
         Action::Resume { chat, prompt } => {
-            let _lock = chat_lock(accounts.directory(), &chat)?;
-            let mut timeline = open_timeline()?;
-            let binding = load_binding(&timeline, &chat)?;
-            terminal::chat_loop(&mut timeline, &accounts, &chat, &binding, prompt)
+            let chats = open_chats()?;
+            let binding = chats.binding(&chat)?;
+            terminal::chat_loop(&chats, &accounts, &chat, &binding, prompt)
         }
         Action::List => {
-            let timeline = open_timeline()?;
-            for id in timeline.chats()? {
-                let binding = load_binding(&timeline, &id)?;
+            for (id, binding) in open_chats()?.list()? {
                 println!(
-                    "{id}\t{}\t{}",
+                    "{}\t{}\t{}",
+                    printable(&id),
                     printable(&binding.model),
                     printable(&binding.workspace.display().to_string())
                 );
             }
             Ok(())
         }
-        Action::Show { chat } => show(&open_timeline()?, &chat),
-        Action::Resolve {
-            chat,
-            call_id,
-            result,
-        } => {
-            let _lock = chat_lock(accounts.directory(), &chat)?;
-            let mut timeline = open_timeline()?;
-            timeline.resolve(&chat, &call_id, ToolOutput::Text(result))?;
-            println!("Recorded tool outcome. Resume the chat to continue.");
-            Ok(())
-        }
+        Action::Show { chat } => show(&open_chats()?, &chat),
     }
 }
 
-fn show(timeline: &Timeline<PostgresLog>, chat: &str) -> Result<()> {
-    load_binding(timeline, chat)?;
-    let mut cursor = 0;
-    loop {
-        let records = timeline.records(chat, cursor, 100)?;
-        if records.is_empty() {
-            return Ok(());
+fn show(chats: &Chats, chat: &str) -> Result<()> {
+    chats.binding(chat)?;
+    for entry in chats.entries(chat, 0)? {
+        show_entry(&entry)?;
+    }
+    Ok(())
+}
+
+/// Print one recorded entry: a message, a call that started, or a stop.
+fn show_entry(entry: &Entry) -> Result<()> {
+    match entry.kind.as_str() {
+        kinds::CALL => {
+            let call = entry.body["call_id"].as_str().unwrap_or_default();
+            println!("Started {}", printable(call));
         }
-        for record in records {
-            cursor = record.sequence;
-            let Item::Message(Message { body, .. }) = record.item else {
-                if let Item::Event(Event::Started { call_id }) = record.item {
-                    println!("Started {}", printable(&call_id));
+        kinds::CONTROL
+            if entry
+                .metadata
+                .get("action")
+                .is_some_and(|action| action == "stop") =>
+        {
+            println!("Stopped.");
+        }
+        kinds::MESSAGE => {
+            let message = StoredMessage::read(entry)?;
+            let content = message.message.content();
+            let text = printable(content.text());
+            if message.outgoing() {
+                let label = match (message.interrupted(), message.result("stopped")) {
+                    (false, _) => "Assistant",
+                    (true, Some(serde_json::Value::Bool(true))) => "Assistant (stopped)",
+                    (true, _) => "Assistant (interrupted)",
+                };
+                if !text.trim().is_empty() {
+                    println!("{label}: {text}");
                 }
-                continue;
-            };
-            match body {
-                Body::Incoming(Incoming {
-                    source: Source::Operator,
-                    text,
-                    ..
-                }) => println!("You: {}", printable(&text)),
-                Body::Incoming(Incoming {
-                    source: Source::Tool,
-                    text,
-                    answers,
-                }) => println!(
+                for request in content.requests() {
+                    println!(
+                        "Requested {} ({})",
+                        printable(request.name()),
+                        printable(request.id())
+                    );
+                }
+            } else if let Some(answers) = content.correlation() {
+                println!(
                     "Result {}: {}",
-                    printable(&answers.map(|call| call.request_id).unwrap_or_default()),
-                    serde_json::to_string(&text)?
-                ),
-                Body::Outgoing(Outgoing::Complete(reply)) => {
-                    if !reply.text.is_empty() {
-                        println!("Assistant: {}", printable(&reply.text));
-                    }
-                    for call in reply.calls {
-                        println!(
-                            "Requested {} ({})",
-                            printable(&call.name),
-                            printable(&call.call_id)
-                        );
-                    }
-                }
-                Body::Outgoing(Outgoing::Interrupted { text }) if text.is_empty() => {
-                    println!("Stopped.")
-                }
-                Body::Outgoing(Outgoing::Interrupted { text }) => {
-                    println!("Assistant (stopped): {}", printable(&text))
-                }
+                    printable(&answers.request_id),
+                    serde_json::to_string(&tool_output(content))?
+                );
+            } else if message.source == sources::OPERATOR {
+                println!("You: {text}");
+            } else {
+                println!("Notice: {text}");
             }
         }
+        _ => {}
     }
+    Ok(())
 }
 
 impl ChatOptions {
@@ -352,8 +333,7 @@ impl ChatOptions {
             provider: &profile.provider,
             model: &profile.model,
         };
-        let options = agent_options(profile.reasoning_effort.as_deref());
-        let connection = open_provider(&selected, &options, accounts)?
+        let connection = open_provider(&selected, profile.reasoning_effort.as_deref(), accounts)?
             .connection()
             .to_owned();
         Ok(Binding {
@@ -367,22 +347,12 @@ impl ChatOptions {
     }
 }
 
-/// The chat history in the PostgreSQL database `SYZYGY_DATABASE_URL` names.
-fn database() -> Result<PostgresLog> {
+/// The chats in the PostgreSQL database `SYZYGY_DATABASE_URL` names.
+fn open_chats() -> Result<Chats> {
     let url = std::env::var("SYZYGY_DATABASE_URL").map_err(|_| {
         "set SYZYGY_DATABASE_URL to Syzygy's PostgreSQL database; ./scripts/postgres.ps1 starts one"
     })?;
-    Ok(PostgresLog::connect(&url)?)
-}
-
-fn open_timeline() -> Result<Timeline<PostgresLog>> {
-    Ok(Timeline::new(database()?))
-}
-
-fn load_binding(timeline: &Timeline<impl Log>, chat: &str) -> Result<Binding> {
-    Ok(serde_json::from_value(
-        timeline.binding(chat)?.ok_or("unknown chat")?,
-    )?)
+    Ok(Chats::new(Arc::new(PostgresLog::connect(&url)?))?)
 }
 
 fn printable(input: &str) -> String {

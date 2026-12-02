@@ -5558,7 +5558,6 @@ dependencies = [
  "syzygy-adapter-openrouter",
  "syzygy-adapter-postgres",
  "syzygy-agent-config",
- "syzygy-conversation",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
  "syzygy-runtime-engine",
@@ -6706,9 +6705,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "syzygy-conversation",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
+ "syzygy-runtime-engine",
  "syzygy-runtime-storage",
  "tempfile",
  "tiny_http",
@@ -6735,7 +6734,8 @@ dependencies = [
  "postgres",
  "serde_json",
  "sha2 0.10.9",
- "syzygy-conversation",
+ "syzygy-runtime-contracts",
+ "syzygy-runtime-engine",
  "syzygy-runtime-storage",
  "tempfile",
  "uuid",
@@ -6756,17 +6756,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "syzygy-conversation"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "syzygy-runtime-contracts",
- "syzygy-runtime-storage",
- "syzygy-session-policy",
 ]
 
 [[package]]

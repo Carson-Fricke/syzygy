@@ -11,6 +11,7 @@ sha2.workspace = true
 syzygy-runtime-storage.workspace = true
 
 [dev-dependencies]
-syzygy-conversation.workspace = true
+syzygy-runtime-contracts.workspace = true
+syzygy-runtime-engine.workspace = true
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }

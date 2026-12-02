@@ -12,8 +12,8 @@ enable the `responses` feature and use `runtime::responses`.
   a stable `HostId` and atomically replace the serialized `Session` under a lock.
 - Construct a `ResponsesProvider` with a client, the `AccountStore`, a model
   and request options. It implements the shared provider contract, so hosts
-  drive it like any other provider: pass it to
-  `runtime::conversation::Timeline::run`, or pull its frames directly. Each
+  drive it like any other provider: return it as a conversation's model from
+  a `runtime::engine::Host`, or pull its frames directly. Each
   request refreshes the stored grant when needed and checks that the signed-in
   account still matches the provider's `connection()`. Native output,
   including encrypted reasoning, stays attached to the reply for replay on the
@@ -49,7 +49,9 @@ Responses endpoint and synthetic credentials. It records the model, core HTTP
 options, namespaced tool schema, ordered user and replay items, and text deltas.
 The fixture drops generated result item IDs and null optional reasoning content.
 Syzygy's loopback test checks both outgoing requests against that fixture and
-consumes the same SSE sequence. Separate cases exercise custom and parallel
+consumes the same SSE sequence. It runs the exchange through the conversation
+engine, with a restart before the second request, which the new host rebuilds
+from the log alone. Separate cases exercise custom and parallel
 results, OAuth renewal and validation, and interrupted, failed, and cancelled
 streams.
 

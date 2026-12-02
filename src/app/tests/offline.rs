@@ -1,21 +1,37 @@
-//! The CLI inspects, reconciles and refuses saved turns without credentials.
-//! Each test keeps its chats in a schema of its own in the test database.
+//! The CLI lists, shows and refuses saved chats without credentials. Each test
+//! keeps its chats in a schema of its own in the test database, written by
+//! the conversation engine as the app writes them.
 
 use std::{
     env, fs,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     process::{Command, Output},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use postgres::{Client, NoTls};
 use runtime::{
-    conversation::{Log, Status, Timeline, WORKSPACE},
+    contracts::model::{
+        Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
+        RequestOptions, ToolCall, ToolInput,
+    },
+    engine::{
+        Conversation, Engine, Host, HostError, Model, Operation, Settings, ToolContext, ToolError,
+        ToolOutcome, ToolSet, ToolSpec, Window,
+    },
     postgres::PostgresLog,
-    storage::{NewEntry, Write},
+    storage::Metadata,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tempfile::tempdir;
 use uuid::Uuid;
+
+/// The log workspace the app keeps its chats in.
+const WORKSPACE: &str = "syzygy";
 
 /// The test database from `SYZYGY_TEST_DATABASE_URL`, or from the `.env` file
 /// that `scripts/postgres.ps1` writes at the repository root.
@@ -55,25 +71,16 @@ impl Schema {
         Self { name, url, admin }
     }
 
-    fn timeline(&self) -> Timeline<PostgresLog> {
-        Timeline::new(PostgresLog::connect(&self.url).unwrap())
-    }
-
-    /// Commit entries the way an interrupted run would have left them.
-    fn seed(&self, chat: &str, entries: &[(&str, &str, Value)]) {
-        let log = PostgresLog::connect(&self.url).unwrap();
-        for (id, kind, body) in entries {
-            let entry = [NewEntry::new(*id, *kind, body.clone())];
-            log.append(
-                WORKSPACE,
-                &[Write {
-                    conversation: chat,
-                    after: None,
-                    entries: &entry,
-                }],
-            )
-            .unwrap();
-        }
+    /// The app's chats, with a model that answers `reply` and `tools` that
+    /// the host offers `offers` times before it stops.
+    fn engine(&self, reply: ModelReply, tools: ToolSet, offers: usize) -> Engine {
+        let log = Arc::new(PostgresLog::connect(&self.url).unwrap());
+        let host = Seeder {
+            reply,
+            tools: Arc::new(tools),
+            offers: AtomicUsize::new(offers),
+        };
+        Engine::new(log, WORKSPACE, Arc::new(host), Settings::default()).unwrap()
     }
 
     fn command(&self, home: &Path) -> Command {
@@ -93,6 +100,99 @@ impl Drop for Schema {
     }
 }
 
+/// Plays one reply.
+struct Scripted(ModelReply);
+
+impl Provider for Scripted {
+    fn connection(&self) -> &str {
+        "test-connection"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn stream(&self, _: &[ModelItem], _: &RequestOptions) -> Result<FrameStream, ProviderError> {
+        let reply = Frame::Completed(self.0.clone());
+        Ok(Box::new(std::iter::once(Ok(reply))))
+    }
+}
+
+/// Writes a chat's turns as the app would, with a scripted model.
+struct Seeder {
+    reply: ModelReply,
+    tools: Arc<ToolSet>,
+    /// How many more times the host offers its tools. The engine asks for
+    /// them before each model request and each batch of calls.
+    offers: AtomicUsize,
+}
+
+impl Host for Seeder {
+    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
+        Ok(Model {
+            provider: Arc::new(Scripted(self.reply.clone())),
+            profile: "chatgpt:test-model".into(),
+            options: RequestOptions::default(),
+        })
+    }
+
+    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+        let offered = self
+            .offers
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+        match offered {
+            Ok(_) => Ok(Arc::clone(&self.tools)),
+            Err(_) => Err("the host stopped before running its calls".into()),
+        }
+    }
+}
+
+/// The workspace tool `name`, which stops the process if it runs.
+fn stopping(name: &str) -> ToolSet {
+    let mut tools = ToolSet::new("workspace", "Local coding tools.");
+    let spec = ToolSpec {
+        name: name.into(),
+        description: "A workspace tool.".into(),
+        parameters: json!({"type": "object"}),
+        operation: Operation::Read,
+    };
+    let stop = |_: &ToolContext, _: &Map<String, Value>| -> Result<ToolOutcome, ToolError> {
+        panic!("the process stopped mid-call")
+    };
+    tools.add(spec, stop).unwrap();
+    tools
+}
+
+fn reply(text: &str, replay: Value, call: &str, arguments: &str) -> ModelReply {
+    ModelReply {
+        id: "reply".into(),
+        text: text.into(),
+        calls: vec![ToolCall {
+            call_id: "call".into(),
+            namespace: Some("workspace".into()),
+            name: call.into(),
+            input: ToolInput::Function {
+                arguments: arguments.into(),
+            },
+        }],
+        replay,
+    }
+}
+
+/// A chat bound as the app binds one.
+fn create(engine: &Engine, chat: &str, binding: Value) {
+    let Value::Object(binding) = binding else {
+        unreachable!()
+    };
+    engine.create_chat(chat, Metadata::new(), binding).unwrap();
+}
+
+fn entries(engine: &Engine, chat: &str) -> usize {
+    engine.entries(chat, Window::default()).unwrap().len()
+}
+
 fn text(output: Output) -> String {
     assert!(
         output.status.success(),
@@ -102,64 +202,41 @@ fn text(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn reply(id: &str, text: &str, replay: Value, call: Value) -> (String, &'static str, Value) {
-    let message = format!("reply:{id}");
-    let body = json!({"id":message,"body":{"direction":"outgoing","state":"complete",
-        "id":id,"text":text,"replay":replay,"calls":[call]}});
-    (message, "message", body)
-}
-
 #[test]
-fn cli_can_inspect_and_reconcile_a_saved_turn_without_credentials() {
+fn cli_lists_and_shows_a_cut_off_turn_without_credentials() {
     let schema = Schema::new();
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     let run = |args: &[&str]| schema.command(&home).args(args).output().unwrap();
     assert!(text(run(&["list"])).is_empty());
-    let mut timeline = schema.timeline();
-    timeline.bind("local",&json!({
-        "provider":"chatgpt", "workspace":tmp.path(), "connection":"test-connection","model":"test-model"
-    })).unwrap();
-    timeline
-        .start("local", "turn", "Please read main.rs")
+    let replay = json!({"raw": "private-replay-only"});
+    let reading = reply("Reading", replay, "read", "{}");
+    let engine = schema.engine(reading, stopping("read"), usize::MAX);
+    let binding = json!({"provider": "chatgpt", "workspace": tmp.path(),
+        "connection": "test-connection", "model": "test-model"});
+    create(&engine, "local", binding);
+    engine
+        .send("local", "turn", "Please read main.rs", Value::Null)
         .unwrap();
-    drop(timeline);
-    let (id, kind, body) = reply(
-        "reply",
-        "Reading",
-        json!({"raw":"private-replay-only"}),
-        json!({"call_id":"call","name":"read","namespace":"workspace",
-            "input":{"kind":"function","arguments":"{}"}}),
-    );
-    schema.seed(
-        "local",
-        &[
-            (&id, kind, body),
-            (
-                "started:call",
-                "event",
-                json!({"type":"started","call_id":"call"}),
-            ),
-        ],
-    );
+    assert!(catch_unwind(AssertUnwindSafe(|| engine.turn("local"))).is_err());
+    let recorded = entries(&engine, "local");
 
     let listed = text(run(&["list"]));
     assert!(listed.contains("local") && listed.contains("test-model"));
     let displayed = text(run(&["show", "local"]));
-    assert!(displayed.contains("Please read main.rs") && displayed.contains("Started call"));
+    for line in [
+        "You: Please read main.rs",
+        "Assistant: Reading",
+        "Requested read (call)",
+        "Started call",
+    ] {
+        assert!(displayed.contains(line), "{displayed}");
+    }
     assert!(!displayed.contains("private-replay-only"));
+    // Resuming opens the chat's provider before it seals or runs anything.
     let resumed = run(&["resume", "local"]);
     assert!(!resumed.status.success());
-    assert!(String::from_utf8_lossy(&resumed.stderr).contains("syzygy resolve"));
-    text(run(&[
-        "resolve",
-        "local",
-        "call",
-        "--result",
-        "verified receipt",
-    ]));
-    assert!(text(run(&["show", "local"])).contains("verified receipt"));
-    assert_eq!(schema.timeline().status("local").unwrap(), Status::Runnable);
+    assert_eq!(entries(&engine, "local"), recorded);
 }
 
 #[test]
@@ -187,31 +264,22 @@ fn claude_profile_checks_the_subscription_before_starting_or_resuming_work() {
     assert!(!start.status.success());
     assert!(String::from_utf8_lossy(&start.stderr).contains("install the Claude Code executable"));
 
-    let mut timeline = schema.timeline();
-    assert!(timeline.chats().unwrap().is_empty());
-    timeline.bind("claude-chat", &json!({
-        "provider": "claude-code", "model": "sonnet", "workspace": tmp.path(), "connection": "other"
-    })).unwrap();
-    let sequence = timeline.start("claude-chat", "turn", "List files").unwrap();
-    drop(timeline);
-    let (id, kind, body) = reply(
-        "reply",
-        "",
-        json!(null),
-        json!({"call_id":"list","name":"list","namespace":"workspace",
-            "input":{"kind":"function","arguments":"{\"path\":\".\"}"}}),
-    );
-    schema.seed("claude-chat", &[(&id, kind, body)]);
+    let listing = reply("", Value::Null, "list", r#"{"path":"."}"#);
+    let engine = schema.engine(listing, stopping("list"), 1);
+    assert!(engine.chats().unwrap().is_empty());
+    let binding = json!({"provider": "claude-code", "model": "sonnet",
+        "workspace": tmp.path(), "connection": "other"});
+    create(&engine, "claude-chat", binding);
+    engine
+        .send("claude-chat", "turn", "List files", Value::Null)
+        .unwrap();
+    // The reply lands, and its call waits to run.
+    assert!(engine.turn("claude-chat").is_err());
+    let recorded = entries(&engine, "claude-chat");
     let resumed = without_claude(&["resume", "claude-chat"]);
     assert!(!resumed.status.success());
     assert!(
         String::from_utf8_lossy(&resumed.stderr).contains("install the Claude Code executable")
     );
-    assert!(
-        schema
-            .timeline()
-            .records("claude-chat", sequence + 1, 10)
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(entries(&engine, "claude-chat"), recorded);
 }

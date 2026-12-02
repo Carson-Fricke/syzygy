@@ -12,22 +12,15 @@ use gpui_component::{
 impl Desktop {
     pub(super) fn composer(&self, cx: &mut Context<Self>) -> Div {
         let chat = &self.chats[self.active];
-        let pending = chat.pending();
-        let queued = chat
-            .controls
-            .as_ref()
-            .is_some_and(|controls| controls.queued());
         let has_text = !self.input.read(cx).value().trim().is_empty();
-        let can_send = if chat.busy {
-            has_text && !queued
-        } else {
-            pending || has_text
-        };
+        let resumable = chat.resumable && !chat.busy;
+        let can_send = has_text || resumable;
+        let retry = chat.transcript.retry.as_ref().filter(|_| chat.busy);
         let mut panel = stack().w_full().max_w(px(COLUMN)).gap_2();
         if let Some(error) = &chat.error {
             panel = panel.child(notice("chat-error", error, 0xf0aaa2));
         }
-        if let Some(status) = &chat.retry {
+        if let Some(status) = retry {
             panel = panel.child(notice("chat-retry", status, MUTED));
         }
         if let Some((preview, _)) = &chat.approval {
@@ -37,13 +30,13 @@ impl Desktop {
             "Waiting for approval"
         } else if chat.stopping {
             "Stopping…"
-        } else if chat.retry.is_some() {
+        } else if retry.is_some() {
             "Retrying…"
-        } else if queued {
-            "Sends when this step ends"
+        } else if chat.busy && has_text {
+            "Steers this turn"
         } else if chat.busy {
             "Working…"
-        } else if pending {
+        } else if resumable {
             "Unfinished turn"
         } else if cfg!(target_os = "macos") {
             "⌘ Enter to send"
@@ -53,7 +46,7 @@ impl Desktop {
         let submit = Button::new("send")
             .small()
             .primary()
-            .label(if pending && !chat.busy {
+            .label(if resumable && !has_text {
                 "Resume"
             } else {
                 "Send"
@@ -92,11 +85,7 @@ impl Desktop {
             .border_color(rgb(LINE))
             .rounded_lg()
             .p_3()
-            .child(
-                Input::new(&self.input)
-                    .appearance(false)
-                    .disabled(if chat.busy { queued } else { pending }),
-            )
+            .child(Input::new(&self.input).appearance(false))
             .child(controls);
         stack()
             .w_full()

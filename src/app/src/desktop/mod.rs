@@ -6,7 +6,9 @@ mod view;
 mod worker;
 
 use super::{
-    AccountStore, Binding, ChatOptions, DEFAULT_AGENT, Result, load_binding, open_timeline,
+    AccountStore, ChatOptions, DEFAULT_AGENT, Result,
+    chats::{Chats, Finish, PAUSED},
+    open_chats,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -15,18 +17,18 @@ use gpui_component::{
 };
 use runtime::{
     contracts::OutputChannel,
-    conversation::{Event, Item, Timeline},
-    postgres::PostgresLog,
+    engine::{Action, Control},
 };
+use serde_json::Value;
 use std::{
     cell::RefCell,
     rc::Rc,
     sync::{Arc, mpsc},
 };
-use transcript::{Transcript, operator_input, preview};
+use transcript::{Transcript, preview};
 use turn_selector::TurnSelector;
 use uuid::Uuid;
-use worker::{Controls, Request, Update, replay};
+use worker::{Request, Update};
 
 actions!(syzygy, [SendPrompt, NewChat]);
 
@@ -38,10 +40,10 @@ struct Chat {
     transcript: Transcript,
     draft: String,
     busy: bool,
-    /// Steers the running turn; present while the chat is busy.
-    controls: Option<Arc<Controls>>,
     stopping: bool,
-    retry: Option<String>,
+    /// A run can continue the chat without a new message.
+    resumable: bool,
+    /// The id of the message a starting run sends first.
     submitted: Option<String>,
     approval: Option<(String, mpsc::Sender<bool>)>,
     error: Option<String>,
@@ -61,27 +63,35 @@ impl Chat {
             transcript: Transcript::default(),
             draft: String::new(),
             busy: false,
-            controls: None,
             stopping: false,
-            retry: None,
+            resumable: false,
             submitted: None,
             approval: None,
             error: None,
         }
     }
 
-    fn pending(&self) -> bool {
-        self.transcript
-            .turns
-            .last()
-            .is_some_and(|t| t.summary.is_none())
+    /// Apply what landed in the chat's log since the transcript last looked.
+    /// While no run is going, also look whether one could continue the chat.
+    fn refresh(&mut self, chats: &Chats) -> Result<()> {
+        let untitled = self.transcript.turns.is_empty();
+        for entry in chats.entries(&self.id, self.transcript.position)? {
+            self.transcript.apply(&entry);
+        }
+        if untitled && let Some(first) = self.transcript.turns.first() {
+            self.title = preview(&first.prompt);
+        }
+        if !self.busy {
+            self.resumable = chats.resumable(&self.id)?;
+        }
+        Ok(())
     }
 }
 
 struct Desktop {
     accounts: AccountStore,
     options: ChatOptions,
-    timeline: Timeline<PostgresLog>,
+    store: Arc<Chats>,
     workspace: String,
     chats: Vec<Chat>,
     active: usize,
@@ -96,9 +106,9 @@ pub(super) fn open(
     mut options: ChatOptions,
     chat: Option<String>,
 ) -> Result<()> {
-    let timeline = open_timeline()?;
+    let store = Arc::new(open_chats()?);
     options.workspace = match &chat {
-        Some(id) => load_binding(&timeline, id)?.workspace,
+        Some(id) => store.binding(id)?.workspace,
         None => options.workspace_path()?,
     };
     let workspace = options
@@ -108,16 +118,13 @@ pub(super) fn open(
         .to_string_lossy()
         .into_owned();
     let mut chats = Vec::new();
-    for id in timeline.chats()? {
-        let binding = load_binding(&timeline, &id)?;
+    for (id, binding) in store.list()? {
         if binding.workspace != options.workspace {
             continue;
         }
-        let title = timeline
-            .records(&id, 1, 1)?
-            .pop()
-            .and_then(|record| operator_input(&record.item).map(|(_, text)| preview(text)))
-            .unwrap_or_else(|| "Untitled chat".into());
+        let title = store
+            .opening(&id)?
+            .map_or_else(|| "Untitled chat".into(), |text| preview(&text));
         chats.push(Chat {
             id,
             title,
@@ -138,10 +145,7 @@ pub(super) fn open(
         }
     };
     if chats[active].saved {
-        let item = &mut chats[active];
-        replay(&timeline, &item.id, 0, |record| {
-            item.transcript.apply(record)
-        })?;
+        chats[active].refresh(&store)?;
     }
     let failure = Rc::new(RefCell::new(None));
     let startup = failure.clone();
@@ -198,7 +202,7 @@ pub(super) fn open(
                             selector,
                             accounts,
                             options,
-                            timeline,
+                            store,
                             workspace,
                             chats,
                             active,
@@ -241,9 +245,7 @@ impl Desktop {
         let chat = &mut self.chats[index];
         if chat.saved
             && !chat.busy
-            && let Err(error) = replay(&self.timeline, &chat.id, chat.transcript.sequence, |r| {
-                chat.transcript.apply(r)
-            })
+            && let Err(error) = chat.refresh(&self.store)
         {
             chat.error = Some(error.to_string());
         }
@@ -268,37 +270,38 @@ impl Desktop {
         self.select(index, window, cx);
     }
 
-    /// Send the composed message. While a turn runs, the message stops it at
-    /// the next boundary and starts its own turn.
+    /// Send the composed message. While a turn runs, the message steers it:
+    /// the running request ends at its next boundary and the turn goes on
+    /// with the new message. Without a message, resume unfinished work.
     fn send(&mut self, _: &SendPrompt, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.active;
-        let chat = &mut self.chats[index];
         let text = self.input.read(cx).value().to_string();
+        let chat = &mut self.chats[index];
         if chat.busy {
-            if let Some(controls) = &chat.controls
-                && !text.trim().is_empty()
-            {
+            if !text.trim().is_empty() {
                 let id = Uuid::new_v4().to_string();
-                if controls.send(id.clone(), text) {
-                    chat.submitted = Some(id);
+                let sent = self.store.engine().send(&chat.id, &id, &text, Value::Null);
+                match sent
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| chat.refresh(&self.store).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => {
+                        chat.draft.clear();
+                        self.set_input(String::new(), window, cx);
+                    }
+                    Err(error) => chat.error = Some(error),
                 }
             }
             cx.notify();
             return;
         }
-        let prompt = if chat.pending() {
-            if let Some(turn) = chat.transcript.turns.last_mut() {
-                turn.partial.clear();
-                turn.thinking.clear();
+        let prompt = if text.trim().is_empty() {
+            if !chat.resumable {
+                return;
             }
             None
         } else {
-            if text.trim().is_empty() {
-                return;
-            }
-            let id = Uuid::new_v4().to_string();
-            chat.submitted = Some(id.clone());
-            Some((id, text))
+            Some((Uuid::new_v4().to_string(), text))
         };
         self.start(index, prompt, window, cx);
     }
@@ -306,11 +309,19 @@ impl Desktop {
     /// Stop the running turn. A pending approval is denied so the turn can end.
     fn stop(&mut self, cx: &mut Context<Self>) {
         let chat = &mut self.chats[self.active];
-        if let Some(controls) = &chat.controls {
-            controls.stop();
-            chat.stopping = true;
-            if let Some((_, answer)) = chat.approval.take() {
-                let _ = answer.send(false);
+        if chat.busy && !chat.stopping {
+            match self
+                .store
+                .engine()
+                .control(&chat.id, Control::new(Action::Stop))
+            {
+                Ok(()) => {
+                    chat.stopping = true;
+                    if let Some((_, answer)) = chat.approval.take() {
+                        let _ = answer.send(false);
+                    }
+                }
+                Err(error) => chat.error = Some(error.to_string()),
             }
         }
         cx.notify();
@@ -326,15 +337,19 @@ impl Desktop {
         let chat = &mut self.chats[index];
         chat.error = None;
         chat.busy = true;
-        let controls = Arc::new(Controls::default());
-        chat.controls = Some(Arc::clone(&controls));
+        chat.stopping = false;
+        // A new message runs at once; resuming may first wait for a
+        // continuation the transcript already shows.
+        if prompt.is_some() {
+            chat.transcript.retry = None;
+        }
+        chat.submitted = prompt.as_ref().map(|(id, _)| id.clone());
         let request = Request {
+            chats: Arc::clone(&self.store),
             accounts: self.accounts.clone(),
             chat: chat.id.clone(),
             options: (!chat.saved).then(|| self.options.clone()),
-            sequence: chat.transcript.sequence,
             prompt,
-            controls,
         };
         let (updates, receiver) = async_channel::unbounded();
         let worker = std::thread::Builder::new()
@@ -345,7 +360,6 @@ impl Desktop {
             });
         if let Err(error) = worker {
             chat.busy = false;
-            chat.controls = None;
             chat.submitted = None;
             chat.error = Some(error.to_string());
             cx.notify();
@@ -389,59 +403,59 @@ impl Desktop {
     ) {
         let chat = &mut self.chats[index];
         match event {
-            Update::Saved(record) => {
-                chat.retry = None;
-                if let Item::Event(Event::Bound { binding }) = &record.item {
-                    chat.saved = true;
-                    if let Ok(binding) = serde_json::from_value::<Binding>(binding.clone()) {
-                        chat.profile = binding.model;
+            Update::Created { profile } => {
+                chat.saved = true;
+                chat.profile = profile;
+            }
+            Update::Changed => {
+                if let Err(error) = chat.refresh(&self.store) {
+                    chat.error = Some(error.to_string());
+                }
+                let sent = chat
+                    .submitted
+                    .as_deref()
+                    .is_some_and(|id| chat.transcript.turns.iter().any(|turn| turn.id == id));
+                if sent {
+                    chat.draft.clear();
+                    chat.submitted = None;
+                    if self.active == index {
+                        self.set_input(String::new(), window, cx);
                     }
                 }
-                if let Some((id, text)) = operator_input(&record.item) {
-                    if chat.transcript.turns.is_empty() {
-                        chat.title = preview(text);
-                    }
-                    if chat.submitted.as_deref() == Some(id) {
-                        chat.draft.clear();
-                        chat.submitted = None;
-                        if self.active == index {
-                            self.input
-                                .update(cx, |input, cx| input.set_value("", window, cx));
-                        }
-                    }
-                }
-                chat.transcript.apply(record);
             }
             Update::Output(delta) => {
-                chat.retry = None;
-                if let Some(turn) = chat.transcript.turns.last_mut() {
+                chat.transcript.retry = None;
+                if let Some(turn) = chat.transcript.streaming() {
                     match delta.channel {
                         OutputChannel::Text => turn.partial.push_str(&delta.text),
                         OutputChannel::Reasoning => turn.thinking.push_str(&delta.text),
                     }
                 }
             }
-            Update::Retrying(status) => {
-                if let Some(turn) = chat.transcript.turns.last_mut() {
-                    turn.partial.clear();
-                    turn.thinking.clear();
-                }
-                chat.retry = Some(status);
-            }
             Update::Approval { preview, answer } => chat.approval = Some((preview, answer)),
             Update::Finished(result) => {
-                let queued = chat
-                    .controls
-                    .take()
-                    .and_then(|controls| controls.take_next());
                 chat.busy = false;
                 chat.stopping = false;
-                chat.retry = None;
                 chat.approval = None;
-                chat.error = result.err();
-                match queued.filter(|_| chat.error.is_none()) {
-                    Some(prompt) => self.start(index, Some(prompt), window, cx),
-                    None => chat.submitted = None,
+                chat.submitted = None;
+                let refreshed = if chat.saved {
+                    chat.refresh(&self.store).map_err(|e| e.to_string())
+                } else {
+                    Ok(())
+                };
+                chat.transcript.retry = None;
+                chat.error = match (result, refreshed) {
+                    (Err(error), _) | (_, Err(error)) => Some(error),
+                    (Ok(Finish::Done), Ok(())) => None,
+                    (Ok(Finish::Paused), Ok(())) => Some(PAUSED.into()),
+                    (Ok(Finish::Blocked(reason)), Ok(())) => Some(format!(
+                        "The provider rejected the request: {reason}. Send a new message to continue."
+                    )),
+                    (Ok(Finish::Failed(reason)), Ok(())) => Some(reason),
+                };
+                // A message sent as the run ended still needs a turn.
+                if chat.error.is_none() && chat.resumable {
+                    self.start(index, None, window, cx);
                 }
             }
         }

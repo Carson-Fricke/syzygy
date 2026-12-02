@@ -1,16 +1,20 @@
-//! Drive a captured Codex exchange through the turn engine and a restart.
+//! Drive a captured Codex exchange through the conversation engine and a
+//! restart.
 
 use super::*;
-use crate::fixtures::Host;
+use crate::fixtures::{Host, research};
 use serde_json::{Value, json};
-use std::thread;
-use syzygy_conversation::{MemoryLog, RunOutcome, Timeline};
-use syzygy_runtime_contracts::model::{ToolCall, ToolOutput};
+use std::{
+    sync::{Arc, atomic::AtomicUsize, atomic::Ordering},
+    thread,
+};
+use syzygy_runtime_engine::{Engine, Error as EngineError, Settings as EngineSettings, Turned};
+use syzygy_runtime_storage::{Log, MemoryLog, Metadata};
 use tempfile::tempdir;
 use tiny_http::{Header, Response, Server};
 
 #[test]
-fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
+fn a_restarted_host_continues_the_codex_exchange_from_the_log() {
     let fixture: Value = serde_json::from_str(include_str!("../codex_wire.json")).unwrap();
     let server = Server::http("127.0.0.1:0").unwrap();
     let mut client = ChatGpt::new().unwrap();
@@ -45,19 +49,7 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
         "scope":"chatgpt.tokens.use.direct", "expires_at":u64::MAX
     }))
     .unwrap();
-    let namespace = &fixture["requests"][0]["tools"][0];
-    let function = &namespace["tools"][0];
     let options = RequestOptions {
-        tools: vec![ToolNamespace {
-            name: namespace["name"].as_str().unwrap().into(),
-            description: namespace["description"].as_str().unwrap().into(),
-            tools: vec![Tool::Function(FunctionTool {
-                name: function["name"].as_str().unwrap().into(),
-                description: function["description"].as_str().unwrap().into(),
-                parameters: function["parameters"].clone(),
-                strict: false,
-            })],
-        }],
         reasoning_effort: Some("medium".into()),
         ..Default::default()
     };
@@ -69,48 +61,44 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
     let home = tempdir().unwrap();
     let accounts = AccountStore::at(home.path().join("account")).unwrap();
     accounts.save(&session).unwrap();
-    let provider = ResponsesProvider::new(client, accounts, "gpt-5.4", settings).unwrap();
-    let log = MemoryLog::default();
-    let mut timeline = Timeline::new(&log);
-    timeline
-        .start("chat", "turn", "Read the result for trial-7.")
-        .unwrap();
-    let mut lost = Host::new(|call: &ToolCall| {
-        assert_eq!(call.call_id, "call_fixture");
-        Err("executor connection lost after dispatch".into())
-    });
-    let first = timeline
-        .run("chat", &provider, &options, &mut lost)
-        .unwrap();
-    assert_eq!(
-        first,
-        RunOutcome::Uncertain {
-            call_id: "call_fixture".into()
-        }
-    );
+    let provider: Arc<dyn Provider> =
+        Arc::new(ResponsesProvider::new(client, accounts, "gpt-5.4", settings).unwrap());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let log: Arc<dyn Log> = Arc::new(MemoryLog::default());
 
-    let mut restored = Timeline::new(&log);
-    let never_dispatch = |_: &ToolCall| -> Result<ToolOutput, String> {
-        panic!("previously claimed tool must never be redispatched")
-    };
-    assert_eq!(
-        restored
-            .run("chat", &provider, &options, &mut Host::new(never_dispatch))
-            .unwrap(),
-        first
+    // The first host runs the call, then stops before the follow-up request.
+    let mut stopping = Host::new(
+        Arc::clone(&provider),
+        research(&fixture, &runs),
+        options.clone(),
     );
-    restored
-        .resolve(
-            "chat",
-            "call_fixture",
-            ToolOutput::Text(r#"{"passed":true}"#.into()),
-        )
+    stopping.requests = Some(1);
+    let first = Engine::new(
+        Arc::clone(&log),
+        "tests",
+        Arc::new(stopping),
+        EngineSettings::default(),
+    )
+    .unwrap();
+    first
+        .create_chat("chat", Metadata::new(), Default::default())
         .unwrap();
-    let mut host = Host::new(never_dispatch);
-    let last = restored
-        .run("chat", &provider, &options, &mut host)
+    first
+        .send("chat", "turn", "Read the result for trial-7.", Value::Null)
         .unwrap();
-    assert_eq!(last, RunOutcome::Complete);
+    assert!(matches!(first.turn("chat"), Err(EngineError::Host(_))));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    // A new host builds the follow-up request, with the reasoning and call it
+    // replays natively, from the log alone.
+    let host = Arc::new(Host::new(
+        Arc::clone(&provider),
+        research(&fixture, &runs),
+        options,
+    ));
+    let restarted = Engine::new(log, "tests", host.clone(), EngineSettings::default()).unwrap();
+    assert!(matches!(restarted.turn("chat").unwrap(), Turned::Ran(_)));
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the call never runs again");
     assert_eq!(json!(host.text()), fixture["text_deltas"]);
     worker.join().unwrap();
 }

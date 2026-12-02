@@ -1,6 +1,6 @@
-//! The turn engine over PostgreSQL survives lost acknowledgements, reopening,
-//! competing sessions and a process exiting mid-tool, and never runs a
-//! claimed call twice.
+//! The conversation engine over PostgreSQL survives lost acknowledgements,
+//! reopening, competing workers and a process exiting mid-call, and never
+//! runs a claimed call twice.
 
 mod support;
 
@@ -15,20 +15,24 @@ use std::{
     time::Duration,
 };
 
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use support::{Schema, log_in};
-use syzygy_adapter_postgres::PostgresLog;
-use syzygy_conversation::{
-    Body, Capabilities, Error, Frame, FrameStream, Incoming, Item, Message, ModelItem, ModelReply,
-    OutputDelta, Provider, ProviderError, RequestOptions, RunOutcome, Source, Status, Timeline,
-    ToolCall, ToolInput, ToolOutput, TurnHost,
+use syzygy_runtime_contracts::model::{
+    Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
+    RequestOptions, ToolCall, ToolInput, ToolOutput,
 };
-use syzygy_runtime_storage::{Appended, Entry, Hold, Log, LogError, NewEntry, Query, Watch, Write};
+use syzygy_runtime_engine::{
+    Activity, Conversation, Ended, Engine, Error, Host, HostError, Model, Operation, Settings,
+    ToolContext, ToolOutcome, ToolSet, ToolSpec, TurnOutcome, Turned, Window,
+};
+use syzygy_runtime_storage::{
+    Appended, Entry, Hold, Log, LogError, Metadata, NewEntry, Query, Watch, Write,
+};
 
-/// A scripted provider. Its replies go straight to the timeline's own checks.
-struct Model<F>(F);
+/// A scripted model. Its replies go straight to the engine's own checks.
+struct Scripted<F>(F);
 
-impl<F: Fn(&[ModelItem]) -> ModelReply + Send + Sync> Provider for Model<F> {
+impl<F: Fn(&[ModelItem]) -> ModelReply + Send + Sync> Provider for Scripted<F> {
     fn connection(&self) -> &str {
         "scripted"
     }
@@ -47,19 +51,48 @@ impl<F: Fn(&[ModelItem]) -> ModelReply + Send + Sync> Provider for Model<F> {
     }
 }
 
-/// A host that executes calls with a closure and ignores streamed output.
-struct Tools<F>(F);
-
-fn tools<F: FnMut(&ToolCall) -> Result<ToolOutput, String>>(execute: F) -> Tools<F> {
-    Tools(execute)
+/// The model and one `write` tool, run by `write`.
+struct Agent {
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolSet>,
 }
 
-impl<F: FnMut(&ToolCall) -> Result<ToolOutput, String>> TurnHost for Tools<F> {
-    fn execute(&mut self, call: &ToolCall) -> Result<ToolOutput, String> {
-        self.0(call)
+impl Host for Agent {
+    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
+        Ok(Model {
+            provider: Arc::clone(&self.provider),
+            profile: "scripted".into(),
+            options: RequestOptions::default(),
+        })
     }
 
-    fn output(&mut self, _: OutputDelta) {}
+    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+        Ok(Arc::clone(&self.tools))
+    }
+}
+
+fn engine(
+    log: impl Log + 'static,
+    model: impl Fn(&[ModelItem]) -> ModelReply + Send + Sync + 'static,
+    write: impl Fn() -> ToolOutcome + Send + Sync + 'static,
+) -> Engine {
+    let mut tools = ToolSet::new("workspace", "Tools for tests.");
+    let spec = ToolSpec {
+        name: "write".into(),
+        description: "Write one receipt.".into(),
+        parameters: json!({"type": "object"}),
+        operation: Operation::Write,
+    };
+    tools
+        .add(spec, move |_: &ToolContext, _: &Map<String, Value>| {
+            Ok(write())
+        })
+        .unwrap();
+    let agent = Agent {
+        provider: Arc::new(Scripted(model)),
+        tools: Arc::new(tools),
+    };
+    Engine::new(Arc::new(log), "tests", Arc::new(agent), Settings::default()).unwrap()
 }
 
 fn reply(id: &str, calls: &[&str]) -> ModelReply {
@@ -70,10 +103,10 @@ fn reply(id: &str, calls: &[&str]) -> ModelReply {
             .iter()
             .map(|id| ToolCall {
                 call_id: (*id).to_owned(),
-                name: "read_file".into(),
+                name: "write".into(),
                 namespace: Some("workspace".into()),
                 input: ToolInput::Function {
-                    arguments: r#"{"path":"a.rs"}"#.into(),
+                    arguments: "{}".into(),
                 },
             })
             .collect(),
@@ -81,10 +114,28 @@ fn reply(id: &str, calls: &[&str]) -> ModelReply {
     }
 }
 
+fn never() -> ToolOutcome {
+    panic!("a claimed call must never run again")
+}
+
+fn ran(turned: Turned) -> TurnOutcome {
+    match turned {
+        Turned::Ran(outcome) => outcome,
+        Turned::Busy => panic!("the conversation was busy"),
+    }
+}
+
+/// The structured result of the message with this id.
+fn result(engine: &Engine, id: &str) -> Map<String, Value> {
+    let messages = engine.messages("chat", Window::default()).unwrap();
+    let message = messages.iter().find(|message| message.id() == id).unwrap();
+    message.message.content().result().unwrap().clone()
+}
+
 /// A store that commits an entry but loses the acknowledgement for each
 /// entry `lost` picks.
 struct LoseAck {
-    inner: PostgresLog,
+    inner: Box<dyn Log>,
     lost: fn(&NewEntry) -> bool,
 }
 
@@ -121,226 +172,182 @@ impl Log for LoseAck {
 }
 
 #[test]
-fn lost_input_acknowledgement_joins_one_durable_runnable_record_after_reopen() {
+fn lost_input_acknowledgement_joins_one_durable_message_after_reopen() {
     let schema = Schema::new();
-    let mut first = Timeline::new(LoseAck {
-        inner: schema.log(),
+    let lossy = LoseAck {
+        inner: Box::new(schema.log()),
         lost: |entry| entry.id == "turn-1",
-    });
-    first.bind("chat", &json!({"workspace":"project"})).unwrap();
+    };
+    let first = engine(lossy, |_| reply("r1", &[]), never);
+    first
+        .create_chat("chat", Metadata::new(), Map::new())
+        .unwrap();
     assert!(matches!(
-        first.start("chat", "turn-1", "hello"),
+        first.send("chat", "turn-1", "hello", Value::Null),
         Err(Error::Store(_))
     ));
     drop(first);
-    let mut reopened = Timeline::new(schema.log());
-    assert_eq!(reopened.status("chat").unwrap(), Status::Runnable);
-    assert_eq!(reopened.start("chat", "turn-1", "hello").unwrap(), 3);
+    let reopened = engine(schema.log(), |_| reply("r1", &[]), never);
+    assert_eq!(reopened.activity("chat").unwrap(), Activity::Runnable);
+    let joined = reopened
+        .send("chat", "turn-1", "hello", Value::Null)
+        .unwrap();
+    assert_eq!((joined.position, joined.new), (2, false));
     assert!(matches!(
-        reopened.start("chat", "turn-1", "different"),
-        Err(Error::Conflict)
+        reopened.send("chat", "turn-1", "different", Value::Null),
+        Err(Error::Conflict(_))
     ));
-    assert!(matches!(
-        reopened.bind("chat", &json!({"workspace":"different"})),
-        Err(Error::Conflict)
-    ));
-    let page = reopened.records("chat", 2, 20).unwrap();
-    assert_eq!(page.len(), 1);
-    assert!(matches!(
-        &page[0].item,
-        Item::Message(Message {
-            body: Body::Incoming(Incoming { source: Source::Operator, text, .. }),
-            ..
-        }) if text == "hello"
-    ));
+    let messages = reopened.messages("chat", Window::default()).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].message.content().text(), "hello");
 }
 
 #[test]
-fn unknown_claim_stops_dispatch_until_explicit_reconciliation_and_survives_reopen() {
+fn a_claim_whose_acknowledgement_was_lost_is_sealed_and_never_run() {
     let schema = Schema::new();
-    let mut timeline = Timeline::new(LoseAck {
-        inner: schema.log(),
-        lost: |entry| entry.id.starts_with("started:"),
-    });
-    timeline.start("chat", "turn-1", "do two things").unwrap();
-    let provider = Model(|_: &[ModelItem]| reply("r1", &["c1", "c2"]));
-    assert!(matches!(
-        timeline.run(
-            "chat",
-            &provider,
-            &RequestOptions::default(),
-            &mut tools(|_| panic!("claim acknowledgement was lost"))
-        ),
-        Err(Error::Store(_))
-    ));
-    drop(timeline);
-    let mut reopened = Timeline::new(schema.log());
-    assert_eq!(
-        reopened.status("chat").unwrap(),
-        Status::Uncertain {
-            call_id: "c1".into()
-        }
-    );
-    assert_eq!(
-        reopened
-            .run(
-                "chat",
-                &provider,
-                &RequestOptions::default(),
-                &mut tools(|_| panic!("cannot repeat tool"))
-            )
-            .unwrap(),
-        RunOutcome::Uncertain {
-            call_id: "c1".into()
-        }
-    );
-    assert!(
-        reopened
-            .resolve("chat", "c2", ToolOutput::Text("wrong call".into()))
-            .is_err()
-    );
-    let outcome = ToolOutput::Text("verified first result".into());
-    reopened.resolve("chat", "c1", outcome.clone()).unwrap();
-    reopened.resolve("chat", "c1", outcome.clone()).unwrap();
-    assert!(matches!(
-        reopened.resolve("chat", "c1", ToolOutput::Text("changed".into())),
-        Err(Error::Conflict)
-    ));
-    let follow_up = Model(|history: &[ModelItem]| {
+    let lossy = LoseAck {
+        inner: Box::new(schema.log()),
+        lost: |entry| entry.id.starts_with("call:"),
+    };
+    let first = engine(lossy, |_| reply("r1", &["c1", "c2"]), never);
+    first
+        .create_chat("chat", Metadata::new(), Map::new())
+        .unwrap();
+    first
+        .send("chat", "turn-1", "do two things", Value::Null)
+        .unwrap();
+    assert!(matches!(first.turn("chat"), Err(Error::Store(_))));
+    drop(first);
+
+    let follow_up = |history: &[ModelItem]| {
         let [
             ModelItem::User(_),
             ModelItem::Assistant {
                 reply: saved,
                 results,
             },
+            ModelItem::User(notice),
+            ModelItem::User(_),
         ] = history
         else {
-            panic!("unexpected history");
+            panic!("unexpected history {history:?}");
         };
-        assert_eq!(saved.replay, json!({"provider_evidence":"r1"}));
-        assert_eq!(results[0].call_id, "c1");
-        assert_eq!(results[0].output, outcome);
-        assert_eq!(results[1].call_id, "c2");
-        reply("r2", &[])
-    });
-    let result = reopened
-        .run(
-            "chat",
-            &follow_up,
-            &RequestOptions::default(),
-            &mut tools(|call| {
-                assert_eq!(call.call_id, "c2");
-                Ok(ToolOutput::Text("second result".into()))
-            }),
-        )
+        assert_eq!(saved.replay, json!({"provider_evidence": "r1"}));
+        assert!(notice.contains("Execution was interrupted."));
+        let ids: Vec<_> = results
+            .iter()
+            .map(|result| result.call_id.as_str())
+            .collect();
+        assert_eq!(ids, ["c1", "c2"]);
+        let ToolOutput::Text(first) = &results[0].output else {
+            panic!("tool output is text");
+        };
+        assert!(first.contains("unknown_outcome"));
+        // A reply that reuses a call id is refused before any call runs.
+        reply("r2", &["new", "c1"])
+    };
+    let reopened = engine(schema.log(), follow_up, never);
+    assert_eq!(reopened.activity("chat").unwrap(), Activity::InFlight);
+    let outcome = ran(reopened.turn("chat").unwrap());
+    assert!(outcome.recovered);
+    assert_eq!((outcome.calls, outcome.requests), (0, 0));
+    assert_eq!(
+        result(&reopened, "result:c1")["failure"]["kind"],
+        "interrupted"
+    );
+    assert_eq!(
+        result(&reopened, "result:c1")["failure"]["certainty"],
+        "unknown_outcome"
+    );
+    assert_eq!(
+        result(&reopened, "result:c2")["failure"]["certainty"],
+        "not_started"
+    );
+    assert_eq!(reopened.activity("chat").unwrap(), Activity::Idle);
+    assert_eq!(reopened.chats().unwrap()[0].id, "chat");
+
+    reopened
+        .send("chat", "turn-2", "what next?", Value::Null)
         .unwrap();
-    assert_eq!(result, RunOutcome::Complete);
-    drop(reopened);
-    let mut final_open = Timeline::new(schema.log());
-    assert_eq!(final_open.status("chat").unwrap(), Status::Complete);
-    assert_eq!(final_open.chats().unwrap(), vec!["chat"]);
-    final_open.start("chat", "turn-2", "what next?").unwrap();
-    let last = Model(|history: &[ModelItem]| {
-        assert!(matches!(
-            history,
-            [
-                ModelItem::User(_),
-                ModelItem::Assistant { .. },
-                ModelItem::Assistant { .. },
-                ModelItem::User(_)
-            ]
-        ));
-        reply("r3", &["new", "c1"])
-    });
-    assert!(matches!(
-        final_open.run(
-            "chat",
-            &last,
-            &RequestOptions::default(),
-            &mut tools(|_| panic!("all calls must be validated first"))
-        ),
-        Err(Error::Invalid(_))
-    ));
-    assert_eq!(final_open.status("chat").unwrap(), Status::Runnable);
+    let outcome = ran(reopened.turn("chat").unwrap());
+    assert!(matches!(outcome.ended, Ended::Scheduled(_)));
+    assert_eq!(outcome.calls, 0);
 }
 
 #[test]
-fn competing_sessions_never_run_the_same_call_twice() {
+fn competing_workers_never_run_the_same_call_twice() {
     let schema = Schema::new();
-    let mut timeline = Timeline::new(schema.log());
-    timeline.start("chat", "turn", "please run").unwrap();
+    let setup = engine(schema.log(), |_| reply("r1", &[]), never);
+    setup
+        .create_chat("chat", Metadata::new(), Map::new())
+        .unwrap();
+    setup
+        .send("chat", "turn", "please run", Value::Null)
+        .unwrap();
     let effects = Arc::new(AtomicUsize::new(0));
     let workers: Vec<_> = (0..2)
         .map(|_| {
-            let mut worker = Timeline::new(schema.log());
-            let effects = effects.clone();
+            let log = schema.log();
+            let effects = Arc::clone(&effects);
             thread::spawn(move || {
-                let provider = Model(|history: &[ModelItem]| {
+                let model = |history: &[ModelItem]| {
                     if matches!(history.last(), Some(ModelItem::User(_))) {
                         reply("r1", &["call"])
                     } else {
                         reply("r2", &[])
                     }
-                });
-                let outcome = worker.run(
-                    "chat",
-                    &provider,
-                    &RequestOptions::default(),
-                    &mut tools(|_| {
-                        effects.fetch_add(1, Ordering::SeqCst);
-                        thread::sleep(Duration::from_millis(50));
-                        Ok(ToolOutput::Text("ok".into()))
-                    }),
-                );
-                // The other session either finds the turn done, loses the race to
-                // write, or finds the winner's claim still running.
-                match outcome {
-                    Ok(RunOutcome::Complete) => true,
-                    Err(Error::Conflict) | Ok(RunOutcome::Uncertain { .. }) => false,
-                    other => panic!("unexpected worker result {other:?}"),
-                }
+                };
+                let write = move || {
+                    effects.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(50));
+                    ToolOutcome::ok("ok")
+                };
+                // The other worker finds the turn running, or finds it done.
+                engine(log, model, write).turn("chat").unwrap()
             })
         })
         .collect();
-    let finished: Vec<bool> = workers
+    let finished: Vec<Turned> = workers
         .into_iter()
         .map(|worker| worker.join().unwrap())
         .collect();
-    assert!(finished.contains(&true));
+    assert!(
+        finished
+            .iter()
+            .any(|turned| matches!(turned, Turned::Ran(outcome) if outcome.calls == 1))
+    );
     assert_eq!(effects.load(Ordering::SeqCst), 1);
-    assert_eq!(timeline.status("chat").unwrap(), Status::Complete);
+    assert_eq!(setup.activity("chat").unwrap(), Activity::Idle);
 }
 
 #[test]
-fn process_exit_after_an_external_effect_preserves_the_claim() {
+fn a_process_exiting_mid_call_leaves_the_call_sealed_and_never_repeated() {
     const SCHEMA: &str = "SYZYGY_TEST_INTERRUPTED_TOOL_SCHEMA";
     const RECEIPT: &str = "SYZYGY_TEST_INTERRUPTED_TOOL_RECEIPT";
     if let (Ok(schema), Ok(receipt)) = (env::var(SCHEMA), env::var(RECEIPT)) {
-        let mut worker = Timeline::new(log_in(&schema));
-        let provider = Model(|_: &[ModelItem]| reply("r1", &["write"]));
-        worker
-            .run(
-                "chat",
-                &provider,
-                &RequestOptions::default(),
-                &mut tools(|_| {
-                    std::fs::write(&receipt, "done").unwrap();
-                    std::process::exit(47);
-                }),
-            )
-            .unwrap();
-        panic!("fixture should exit while executing the tool");
+        let write = move || {
+            std::fs::write(&receipt, "done").unwrap();
+            std::process::exit(47);
+        };
+        let worker = engine(log_in(&schema), |_| reply("r1", &["write"]), write);
+        worker.turn("chat").unwrap();
+        panic!("fixture should exit while running the call");
     }
     let schema = Schema::new();
     let directory = tempfile::tempdir().unwrap();
     let receipt = directory.path().join("external-receipt");
-    let mut timeline = Timeline::new(schema.log());
-    timeline.start("chat", "turn", "write one receipt").unwrap();
-    drop(timeline);
+    let setup = engine(schema.log(), |_| reply("r1", &[]), never);
+    setup
+        .create_chat("chat", Metadata::new(), Map::new())
+        .unwrap();
+    setup
+        .send("chat", "turn", "write one receipt", Value::Null)
+        .unwrap();
+    drop(setup);
     let status = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
-            "process_exit_after_an_external_effect_preserves_the_claim",
+            "a_process_exiting_mid_call_leaves_the_call_sealed_and_never_repeated",
         ])
         .env(SCHEMA, &schema.name)
         .env(RECEIPT, &receipt)
@@ -352,34 +359,29 @@ fn process_exit_after_an_external_effect_preserves_the_claim() {
         "{}",
         String::from_utf8_lossy(&status.stderr)
     );
-    let mut resumed = Timeline::new(schema.log());
-    let provider = Model(|_: &[ModelItem]| reply("r2", &[]));
+    let follow_up = |history: &[ModelItem]| {
+        let Some(ModelItem::Assistant { results, .. }) = history.get(1) else {
+            panic!("unexpected history {history:?}");
+        };
+        let ToolOutput::Text(sealed) = &results[0].output else {
+            panic!("tool output is text");
+        };
+        assert!(sealed.contains("interrupted"));
+        reply("r2", &[])
+    };
+    let resumed = engine(schema.log(), follow_up, never);
+    assert_eq!(resumed.activity("chat").unwrap(), Activity::InFlight);
+    let outcome = ran(resumed.turn("chat").unwrap());
+    assert!(outcome.recovered);
+    assert_eq!((outcome.calls, outcome.requests), (0, 0));
+    assert_eq!(std::fs::read_to_string(&receipt).unwrap(), "done");
     assert_eq!(
-        resumed
-            .run(
-                "chat",
-                &provider,
-                &RequestOptions::default(),
-                &mut tools(|_| panic!("must not repeat"))
-            )
-            .unwrap(),
-        RunOutcome::Uncertain {
-            call_id: "write".into()
-        }
+        result(&resumed, "result:write")["failure"]["certainty"],
+        "unknown_outcome"
     );
-    let receipt = std::fs::read_to_string(&receipt).unwrap();
+    assert_eq!(resumed.activity("chat").unwrap(), Activity::Idle);
     resumed
-        .resolve("chat", "write", ToolOutput::Text(receipt))
+        .send("chat", "turn-2", "Did it work?", Value::Null)
         .unwrap();
-    assert_eq!(
-        resumed
-            .run(
-                "chat",
-                &provider,
-                &RequestOptions::default(),
-                &mut tools(|_| panic!("already complete"))
-            )
-            .unwrap(),
-        RunOutcome::Complete
-    );
+    assert_eq!(ran(resumed.turn("chat").unwrap()).ended, Ended::Idle);
 }

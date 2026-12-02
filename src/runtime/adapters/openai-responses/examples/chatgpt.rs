@@ -3,18 +3,22 @@
 use std::{
     error::Error,
     io::{self, Write},
+    sync::Arc,
 };
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use syzygy_adapter_openai_responses::{
-    AccountStore, ChatGpt, FunctionTool, RequestOptions, ResponsesProvider, Settings, Tool,
-    ToolNamespace,
+    AccountStore, ChatGpt, RequestOptions, ResponsesProvider, Settings,
 };
-use syzygy_conversation::{MemoryLog, RunOutcome, Timeline, TurnHost};
 use syzygy_runtime_contracts::{
-    OutputChannel, OutputDelta,
-    model::{ToolCall, ToolInput, ToolOutput},
+    OutputChannel,
+    model::{Capabilities, Frame, FrameStream, ModelItem, Provider, ProviderError},
 };
+use syzygy_runtime_engine::{
+    Conversation, Engine, Host, HostError, Model, Operation, ToolContext, ToolOutcome, ToolSet,
+    ToolSpec,
+};
+use syzygy_runtime_storage::{MemoryLog, Metadata};
 
 fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut args = std::env::args_os().skip(1);
@@ -46,66 +50,101 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         return Ok(());
     };
 
-    let options = RequestOptions {
-        instructions: Some(
-            "Use the research tool to read sample trial results when needed.".into(),
-        ),
-        tools: vec![ToolNamespace {
-            name: "research".into(),
-            description: "Read sample trial results".into(),
-            tools: vec![Tool::Function(FunctionTool {
-                name: "read_trial".into(),
-                description: "Read one sample trial by ID".into(),
-                strict: true,
-                parameters: json!({
-                    "type":"object",
-                    "properties":{"trial":{"type":"string"}},
-                    "required":["trial"],
-                    "additionalProperties":false
-                }),
-            })],
-        }],
-        ..RequestOptions::default()
-    };
     let provider = ResponsesProvider::new(client, accounts, &model, Settings::default())?;
-    let mut timeline = Timeline::new(MemoryLog::default());
-    timeline.start("sample", "first", &prompt)?;
-    match timeline.run("sample", &provider, &options, &mut Sample)? {
-        RunOutcome::Complete | RunOutcome::Stopped => {
-            println!();
-            Ok(())
-        }
-        RunOutcome::Uncertain { call_id } => {
-            Err(format!("tool outcome requires reconciliation: {call_id}").into())
-        }
-    }
+    let sample = Sample {
+        provider: Arc::new(provider),
+        tools: Arc::new(research()?),
+    };
+    let engine = Engine::new(
+        Arc::new(MemoryLog::default()),
+        "sample",
+        Arc::new(sample),
+        Default::default(),
+    )?;
+    engine.create_chat("sample", Metadata::new(), Map::new())?;
+    engine.send("sample", "first", &prompt, Value::Null)?;
+    engine.turn("sample")?;
+    println!();
+    Ok(())
 }
 
-/// Prints the answer and serves one sample trial.
-struct Sample;
-
-impl TurnHost for Sample {
-    fn execute(&mut self, call: &ToolCall) -> Result<ToolOutput, String> {
-        let ToolInput::Function { arguments } = &call.input else {
-            return Err("unexpected custom tool call".into());
-        };
-        if call.namespace.as_deref() != Some("research") || call.name != "read_trial" {
-            return Err("unexpected tool call".into());
-        }
-        let arguments: Value =
-            serde_json::from_str(arguments).map_err(|error| error.to_string())?;
+/// The sample research tool: it reads one sample trial by ID.
+fn research() -> Result<ToolSet, Box<dyn Error + Send + Sync>> {
+    let mut tools = ToolSet::new("research", "Read sample trial results");
+    let spec = ToolSpec {
+        name: "read_trial".into(),
+        description: "Read one sample trial by ID".into(),
+        parameters: json!({
+            "type":"object",
+            "properties":{"trial":{"type":"string"}},
+            "required":["trial"],
+            "additionalProperties":false
+        }),
+        operation: Operation::Read,
+    };
+    let read = |_: &ToolContext, arguments: &Map<String, Value>| {
         let output = if arguments["trial"] == "trial-7" {
             json!({"trial":"trial-7", "passed":true})
         } else {
             json!({"error":"unknown sample trial"})
         };
-        Ok(ToolOutput::Text(output.to_string()))
+        Ok(ToolOutcome::ok(output.to_string()))
+    };
+    tools.add(spec, read)?;
+    Ok(tools)
+}
+
+/// Serves the sample's model and tool, and prints the answer as it streams.
+struct Sample {
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolSet>,
+}
+
+impl Host for Sample {
+    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
+        Ok(Model {
+            provider: Arc::new(Printed(Arc::clone(&self.provider))),
+            profile: "sample".into(),
+            options: RequestOptions {
+                instructions: Some(
+                    "Use the research tool to read sample trial results when needed.".into(),
+                ),
+                ..RequestOptions::default()
+            },
+        })
     }
 
-    fn output(&mut self, delta: OutputDelta) {
-        if delta.channel == OutputChannel::Text {
-            print!("{}", delta.text);
-            let _ = io::stdout().flush();
-        }
+    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+        Ok(Arc::clone(&self.tools))
+    }
+}
+
+/// The provider, printing its streamed text.
+struct Printed(Arc<dyn Provider>);
+
+impl Provider for Printed {
+    fn connection(&self) -> &str {
+        self.0.connection()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+
+    fn stream(
+        &self,
+        history: &[ModelItem],
+        options: &RequestOptions,
+    ) -> Result<FrameStream, ProviderError> {
+        Ok(Box::new(self.0.stream(history, options)?.inspect(
+            |frame| {
+                if let Ok(Frame::Delta(delta)) = frame
+                    && delta.channel == OutputChannel::Text
+                {
+                    print!("{}", delta.text);
+                    let _ = io::stdout().flush();
+                }
+            },
+        )))
     }
 }
