@@ -1,7 +1,5 @@
-//! PostgreSQL storage: the runtime's append-only log, and the document
-//! tables in `documents` for hosts that keep records.
+//! PostgreSQL storage for the runtime's append-only log.
 
-pub mod documents;
 mod log;
 mod pool;
 

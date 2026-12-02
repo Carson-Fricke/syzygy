@@ -7,8 +7,8 @@ use std::{
 };
 
 use super::{
-    Appended, Changed, Entry, Found, Hold, Log, LogError, Plan, Query, Watch, Write, combine, plan,
-    require, selects, validate,
+    Appended, Changed, Entry, Found, Hold, Holding, Log, LogError, Plan, Query, Watch, Write,
+    combine, plan, require, selects, validate,
 };
 
 #[derive(Default)]
@@ -169,6 +169,8 @@ struct Release {
     key: String,
     holds: Arc<Mutex<HashSet<String>>>,
 }
+
+impl Holding for Release {}
 
 impl Drop for Release {
     fn drop(&mut self) {

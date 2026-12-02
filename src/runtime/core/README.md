@@ -7,7 +7,7 @@ policies. The `config` module resolves agent profiles. The
 tool types, with the checks every completed reply passes. The `conversation`
 module drives turns over the append-only log that `storage` defines. The provider adapters use the model contracts and the shared provider
 projection code for replay and streaming.
-Enable the `postgres` feature for the PostgreSQL log and document stores, `responses` for
+Enable the `postgres` feature for the PostgreSQL log, `responses` for
 ChatGPT subscriptions, `claude-code` for Claude Code subscriptions, and
 `openrouter` for OpenRouter. Hosts can select a profile independently for each agent.
 

@@ -393,8 +393,8 @@ fn queries_select_entries(log: &dyn Log) {
 }
 
 fn holds_are_exclusive(log: &dyn Log) {
-    let held = log.hold("conformance-key").unwrap();
-    assert!(held.is_some());
+    let mut held = log.hold("conformance-key").unwrap();
+    assert!(held.as_mut().is_some_and(|held| held.alive()));
     assert!(log.hold("conformance-key").unwrap().is_none());
     assert!(log.hold("conformance-other-key").unwrap().is_some());
     drop(held);

@@ -292,17 +292,31 @@ pub trait Watch: Send {
     fn wait(&mut self, timeout: Duration) -> Result<Vec<Changed>, LogError>;
 }
 
+/// What keeps a key held. Dropping it releases the key.
+pub trait Holding: Send {
+    /// Whether the key is still held. A store whose holds end with a
+    /// connection checks that connection.
+    fn alive(&mut self) -> bool {
+        true
+    }
+}
+
 /// Exclusive use of a key, released when dropped.
 pub struct Hold {
-    _guard: Box<dyn Send>,
+    guard: Box<dyn Holding>,
 }
 
 impl Hold {
-    /// A hold whose `guard` releases the key when dropped.
-    pub fn new(guard: impl Send + 'static) -> Self {
+    pub fn new(guard: impl Holding + 'static) -> Self {
         Self {
-            _guard: Box::new(guard),
+            guard: Box::new(guard),
         }
+    }
+
+    /// Whether this hold is still in force. Check before work that another
+    /// holder must not duplicate.
+    pub fn alive(&mut self) -> bool {
+        self.guard.alive()
     }
 }
 

@@ -23,8 +23,8 @@ use postgres::{
 };
 use serde_json::{Value, json};
 use syzygy_runtime_storage::{
-    AppendFailure, Appended, CONVERSATION, Changed, Entry, Found, Hold, Log, LogError, Metadata,
-    Plan, Query, Watch, Write, append_transaction, combine, plan, validate,
+    AppendFailure, Appended, CONVERSATION, Changed, Entry, Found, Hold, Holding, Log, LogError,
+    Metadata, Plan, Query, Watch, Write, append_transaction, combine, plan, validate,
 };
 
 use crate::{lock_key, pool::Pool};
@@ -81,7 +81,12 @@ pub struct PostgresLog {
 impl PostgresLog {
     /// Connect with a `postgresql://` URL and the default settings.
     pub fn connect(url: &str) -> Result<Self, LogError> {
-        Self::open(url.parse().map_err(store)?, Settings::default())
+        Self::connect_with(url, Settings::default())
+    }
+
+    /// Connect with a `postgresql://` URL and these settings.
+    pub fn connect_with(url: &str, settings: Settings) -> Result<Self, LogError> {
+        Self::open(url.parse().map_err(store)?, settings)
     }
 
     /// Connect with a prepared configuration, such as one that sets a schema
@@ -104,7 +109,7 @@ impl PostgresLog {
             settings.checkout,
             settings.statement_timeout,
         );
-        let mut client = pool.get().map_err(store)?;
+        let mut client = pool.get()?;
         let schema: String = client
             .query_one("SELECT current_schema()", &[])
             .map_err(store)?
@@ -144,10 +149,7 @@ impl PostgresLog {
         workspace: &str,
         writes: &[Write<'_>],
     ) -> Result<Vec<Appended>, AppendFailure<LogError>> {
-        let mut client = self
-            .pool
-            .get()
-            .map_err(|error| AppendFailure::Rejected(store(error)))?;
+        let mut client = self.pool.get().map_err(AppendFailure::Rejected)?;
         let result = self.attempt(&mut client, workspace, writes);
         if result.is_err() && client.batch_execute("ROLLBACK").is_err() {
             client.discard();
@@ -320,7 +322,7 @@ impl PostgresLog {
         workspace: &str,
         writes: &[Write<'_>],
     ) -> Result<Option<Vec<Appended>>, LogError> {
-        let mut client = self.pool.get().map_err(store)?;
+        let mut client = self.pool.get()?;
         let (mut joined, mut missing) = (Vec::new(), 0);
         for write in writes {
             let ids: Vec<&str> = write
@@ -429,7 +431,7 @@ impl Log for PostgresLog {
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
             sql += &format!(" LIMIT {}", params.bind(limit));
         }
-        let mut client = self.pool.get().map_err(store)?;
+        let mut client = self.pool.get()?;
         client
             .query(&sql, &params.refs())
             .map_err(store)?
@@ -442,7 +444,7 @@ impl Log for PostgresLog {
         if key.trim().is_empty() {
             return Err(LogError::Invalid("a log hold key is nonblank".into()));
         }
-        let mut client = self.pool.connect().map_err(store)?;
+        let mut client = self.pool.connect()?;
         // Notice a vanished holder within about half a minute, where the
         // server's platform supports it.
         let _ = client.batch_execute(
@@ -458,7 +460,7 @@ impl Log for PostgresLog {
     }
 
     fn watch(&self) -> Result<Box<dyn Watch>, LogError> {
-        let mut client = self.pool.connect().map_err(store)?;
+        let mut client = self.pool.connect()?;
         client
             .batch_execute(&format!("LISTEN {}", self.channel))
             .map_err(store)?;
@@ -478,7 +480,7 @@ impl Log for PostgresLog {
         if conversations.is_empty() {
             return Ok(());
         }
-        let mut client = self.pool.get().map_err(store)?;
+        let mut client = self.pool.get()?;
         let removed = (|| {
             client.batch_execute("BEGIN")?;
             self.lock(&mut client, workspace, conversations.iter().copied())?;
@@ -580,6 +582,13 @@ fn notice(workspace: &str, conversation: &str) -> String {
 struct SessionLock {
     client: Client,
     lock: i64,
+}
+
+impl Holding for SessionLock {
+    /// The lock lasts as long as its session, so check the connection.
+    fn alive(&mut self) -> bool {
+        self.client.is_valid(Duration::from_secs(5)).is_ok()
+    }
 }
 
 impl Drop for SessionLock {

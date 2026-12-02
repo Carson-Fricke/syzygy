@@ -1,10 +1,9 @@
 # Native storage rules
 
 Defines the append-only log every runtime record lives in, an in-memory log,
-and the conformance check every log adapter runs. Also owns bounded append,
-definite-conflict retry, and exact-identity reconciliation over the
-transactional catalogs hosts still keep; the storage adapter executes each
-prepared attempt against its database.
+and the conformance check every log adapter runs. Also owns retried appends
+that never replay an unknown outcome, exact-identity reconciliation, and local
+projection files.
 
 - `Cargo.toml` declares the storage library.
 - `src/` contains durable identity and append contracts.

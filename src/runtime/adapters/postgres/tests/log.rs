@@ -140,7 +140,8 @@ fn a_hold_ends_when_its_connection_dies() {
     let schema = Schema::new();
     let log = schema.log();
     let key = format!("work-{}", Uuid::new_v4().simple());
-    let held = log.hold(&key).unwrap().expect("nobody holds a new key");
+    let mut held = log.hold(&key).unwrap().expect("nobody holds a new key");
+    assert!(held.alive());
     assert!(log.hold(&key).unwrap().is_none());
 
     // End the holder's session the way a vanished process would.
@@ -167,5 +168,6 @@ fn a_hold_ends_when_its_connection_dies() {
         thread::sleep(Duration::from_millis(50));
     }
     assert!(retaken.is_some(), "the hold ends with its connection");
+    assert!(!held.alive(), "a hold knows its connection ended");
     drop(held);
 }

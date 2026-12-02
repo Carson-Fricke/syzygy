@@ -145,8 +145,8 @@ chat's messages, binding and tool claims. Hosts supply a `Log` and a
 `TurnHost` that executes tools, receives output, and can stop a turn.
 Features `responses`, `claude-code`, and `openrouter` expose their provider crates
 through `runtime::responses`, `runtime::claude_code`, and `runtime::openrouter`.
-The `postgres` feature exposes the PostgreSQL stores in `runtime::postgres`:
-`PostgresLog`, and `documents` for hosts that still keep records, such as FCA.
+The `postgres` feature exposes `runtime::postgres::PostgresLog`, the log in
+PostgreSQL.
 `runtime::storage::MemoryLog` keeps a log in memory for tests and short-lived
 hosts.
 

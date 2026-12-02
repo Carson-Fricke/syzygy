@@ -9,7 +9,7 @@ use std::{
 
 use postgres::{Client, Config, NoTls};
 
-use crate::documents::StoreError;
+use syzygy_runtime_storage::LogError;
 
 pub(crate) struct Pool {
     config: Config,
@@ -55,23 +55,25 @@ impl Pool {
     }
 
     /// A connection of its own, outside the pool.
-    pub(crate) fn connect(&self) -> Result<Client, StoreError> {
-        let mut client = self.config.connect(NoTls)?;
-        client.batch_execute(&format!(
-            "SET statement_timeout = {}",
-            self.statement_timeout.as_millis()
-        ))?;
+    pub(crate) fn connect(&self) -> Result<Client, LogError> {
+        let mut client = self.config.connect(NoTls).map_err(store)?;
+        client
+            .batch_execute(&format!(
+                "SET statement_timeout = {}",
+                self.statement_timeout.as_millis()
+            ))
+            .map_err(store)?;
         Ok(client)
     }
 
     /// A pooled connection, waiting up to the checkout time for one to come
     /// free when all are in use.
-    pub(crate) fn get(self: &Arc<Self>) -> Result<Pooled, StoreError> {
+    pub(crate) fn get(self: &Arc<Self>) -> Result<Pooled, LogError> {
         let deadline = Instant::now() + self.checkout;
         let mut state = self.state();
         loop {
             if state.closed {
-                return Err(StoreError::unavailable("the document store is closed"));
+                return Err(unavailable("the log is closed"));
             }
             while let Some(client) = state.idle.pop() {
                 if !client.is_closed() {
@@ -92,7 +94,7 @@ impl Pool {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(StoreError::unavailable(
+                return Err(unavailable(
                     "no pooled PostgreSQL connection came free in time",
                 ));
             }
@@ -170,4 +172,12 @@ impl Drop for Pooled {
     fn drop(&mut self) {
         self.pool.release(self.client.take());
     }
+}
+
+fn unavailable(message: &str) -> LogError {
+    LogError::Store(message.into())
+}
+
+fn store(error: postgres::Error) -> LogError {
+    LogError::Store(Box::new(error))
 }
