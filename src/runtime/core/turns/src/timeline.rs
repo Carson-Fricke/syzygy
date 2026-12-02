@@ -2,13 +2,16 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 use syzygy_runtime_contracts::ToolCorrelation;
-use syzygy_runtime_storage::{Appended, ConversationLog, NewEntry};
+use syzygy_runtime_storage::{Appended, CONVERSATION, Log, Metadata, NewEntry, Query, Write};
 
 use crate::{
     Body, Error, Event, Incoming, Item, Message, ModelItem, ModelReply, Outgoing, Provider, Record,
     RequestOptions, RunOutcome, Source, ToolOutput, ToolResult, TurnHost,
     step::{Response, respond},
 };
+
+/// The log workspace `Timeline::new` keeps chats in.
+pub const WORKSPACE: &str = "syzygy";
 
 const PAGE_SIZE: usize = 128;
 const MAX_MODEL_STEPS: usize = 32;
@@ -17,6 +20,7 @@ const NOT_RUN: &str = "Not run: the user stopped the turn before this tool start
 
 pub struct Timeline<S> {
     store: S,
+    workspace: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,18 +31,40 @@ pub enum Status {
     Uncertain { call_id: String },
 }
 
-impl<S: ConversationLog> Timeline<S> {
+impl<S: Log> Timeline<S> {
+    /// A timeline over the chats in the log's `WORKSPACE`.
     pub fn new(store: S) -> Self {
-        Self { store }
+        Self::in_workspace(store, WORKSPACE)
     }
 
+    pub fn in_workspace(store: S, workspace: impl Into<String>) -> Self {
+        Self {
+            store,
+            workspace: workspace.into(),
+        }
+    }
+
+    /// Every chat with at least one item, in name order.
     pub fn chats(&self) -> Result<Vec<String>, Error> {
-        Ok(self.store.conversations()?)
+        let mut chats: Vec<String> = self
+            .store
+            .read(&Query::workspace(&self.workspace).kinds(&[CONVERSATION]))?
+            .into_iter()
+            .filter(|entry| entry.parent().is_none())
+            .map(|entry| entry.conversation)
+            .collect();
+        chats.sort();
+        Ok(chats)
     }
 
+    /// Up to `limit` items after the `after` position, oldest first.
     pub fn records(&self, chat: &str, after: u64, limit: usize) -> Result<Vec<Record>, Error> {
         self.store
-            .read_after(chat, after, limit)?
+            .read(
+                &Query::conversation(&self.workspace, chat)
+                    .after(after.max(1))
+                    .limit(limit),
+            )?
             .into_iter()
             .map(Record::try_from)
             .collect()
@@ -199,6 +225,18 @@ impl<S: ConversationLog> Timeline<S> {
     fn load(&self, chat: &str) -> Result<State, Error> {
         require_id(chat)?;
         let mut state = State::default();
+        let created = self
+            .store
+            .read(&Query::conversation(&self.workspace, chat).before(2))?;
+        match created.first() {
+            None => return Ok(state),
+            Some(entry) if entry.kind == CONVERSATION => state.sequence = 1,
+            Some(_) => {
+                return Err(Error::Invalid(
+                    "a chat's log does not start by creating its conversation".into(),
+                ));
+            }
+        }
         loop {
             let page = self.records(chat, state.sequence, PAGE_SIZE)?;
             let count = page.len();
@@ -224,24 +262,33 @@ impl<S: ConversationLog> Timeline<S> {
     /// Append `item` only if nothing landed since `state` was read, so two
     /// sessions can never interleave a turn.
     fn append(&mut self, chat: &str, state: &mut State, item: Item) -> Result<Appended, Error> {
-        let (id, kind, body) = (item.id(), item.kind(), item.body()?);
+        let mut entries = Vec::with_capacity(2);
         let after = state.sequence;
+        if after == 0 {
+            // A chat's first item also creates its conversation.
+            entries.push(NewEntry::conversation(None, Metadata::new()));
+            state.sequence = 1;
+        }
+        entries.push(item.entry()?);
         state.apply(item)?;
         let appended = self.store.append(
-            chat,
-            Some(after),
-            NewEntry {
-                id: &id,
-                kind,
-                body: &body,
-            },
+            &self.workspace,
+            &[Write {
+                conversation: chat,
+                after: Some(after),
+                entries: &entries,
+            }],
         )?;
-        if appended.sequence != state.sequence {
+        let landed = appended
+            .last()
+            .copied()
+            .ok_or_else(|| Error::Invalid("store acknowledged no entries".into()))?;
+        if landed.position != state.sequence {
             return Err(Error::Invalid(
                 "store acknowledged a different timeline position".into(),
             ));
         }
-        Ok(appended)
+        Ok(landed)
     }
 }
 
@@ -359,7 +406,7 @@ impl State {
             .checked_add(1)
             .ok_or_else(|| Error::Invalid("conversation sequence exhausted".into()))?;
         match item {
-            Item::Event(Event::Bound { binding }) if self.sequence == 0 => {
+            Item::Event(Event::Bound { binding }) if self.sequence == 1 => {
                 self.binding = Some(binding);
             }
             Item::Message(Message {

@@ -19,11 +19,11 @@ use serde_json::json;
 use support::{Schema, log_in};
 use syzygy_adapter_postgres::PostgresLog;
 use syzygy_conversation::{
-    Body, Capabilities, ConversationLog, Error, Frame, FrameStream, Incoming, Item, Message,
-    ModelItem, ModelReply, OutputDelta, Provider, ProviderError, RequestOptions, RunOutcome,
-    Source, Status, Timeline, ToolCall, ToolInput, ToolOutput, TurnHost,
+    Body, Capabilities, Error, Frame, FrameStream, Incoming, Item, Message, ModelItem, ModelReply,
+    OutputDelta, Provider, ProviderError, RequestOptions, RunOutcome, Source, Status, Timeline,
+    ToolCall, ToolInput, ToolOutput, TurnHost,
 };
-use syzygy_runtime_storage::{Appended, Entry, LogError, NewEntry};
+use syzygy_runtime_storage::{Appended, Entry, Hold, Log, LogError, NewEntry, Query, Watch, Write};
 
 /// A scripted provider. Its replies go straight to the timeline's own checks.
 struct Model<F>(F);
@@ -85,18 +85,17 @@ fn reply(id: &str, calls: &[&str]) -> ModelReply {
 /// entry `lost` picks.
 struct LoseAck {
     inner: PostgresLog,
-    lost: fn(&NewEntry<'_>) -> bool,
+    lost: fn(&NewEntry) -> bool,
 }
 
-impl ConversationLog for LoseAck {
-    fn append(
-        &mut self,
-        conversation: &str,
-        after: Option<u64>,
-        entry: NewEntry<'_>,
-    ) -> Result<Appended, LogError> {
-        let appended = self.inner.append(conversation, after, entry)?;
-        if (self.lost)(&entry) {
+impl Log for LoseAck {
+    fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {
+        let appended = self.inner.append(workspace, writes)?;
+        if writes
+            .iter()
+            .flat_map(|write| write.entries)
+            .any(|entry| (self.lost)(entry))
+        {
             return Err(LogError::Store(
                 io::Error::other("acknowledgement lost").into(),
             ));
@@ -104,17 +103,20 @@ impl ConversationLog for LoseAck {
         Ok(appended)
     }
 
-    fn read_after(
-        &self,
-        conversation: &str,
-        after: u64,
-        limit: usize,
-    ) -> Result<Vec<Entry>, LogError> {
-        self.inner.read_after(conversation, after, limit)
+    fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {
+        self.inner.read(query)
     }
 
-    fn conversations(&self) -> Result<Vec<String>, LogError> {
-        self.inner.conversations()
+    fn hold(&self, key: &str) -> Result<Option<Hold>, LogError> {
+        self.inner.hold(key)
+    }
+
+    fn watch(&self) -> Result<Box<dyn Watch>, LogError> {
+        self.inner.watch()
+    }
+
+    fn remove(&self, workspace: &str, conversations: &[&str]) -> Result<(), LogError> {
+        self.inner.remove(workspace, conversations)
     }
 }
 
@@ -133,7 +135,7 @@ fn lost_input_acknowledgement_joins_one_durable_runnable_record_after_reopen() {
     drop(first);
     let mut reopened = Timeline::new(schema.log());
     assert_eq!(reopened.status("chat").unwrap(), Status::Runnable);
-    assert_eq!(reopened.start("chat", "turn-1", "hello").unwrap(), 2);
+    assert_eq!(reopened.start("chat", "turn-1", "hello").unwrap(), 3);
     assert!(matches!(
         reopened.start("chat", "turn-1", "different"),
         Err(Error::Conflict)
@@ -142,7 +144,7 @@ fn lost_input_acknowledgement_joins_one_durable_runnable_record_after_reopen() {
         reopened.bind("chat", &json!({"workspace":"different"})),
         Err(Error::Conflict)
     ));
-    let page = reopened.records("chat", 1, 20).unwrap();
+    let page = reopened.records("chat", 2, 20).unwrap();
     assert_eq!(page.len(), 1);
     assert!(matches!(
         &page[0].item,

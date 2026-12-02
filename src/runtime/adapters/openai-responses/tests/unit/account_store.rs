@@ -7,11 +7,12 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use syzygy_conversation::{ConversationLog, MemoryLog, RunOutcome, Timeline};
+use syzygy_conversation::{Log, MemoryLog, RunOutcome, Timeline, WORKSPACE};
 use syzygy_runtime_contracts::{
     OutputChannel,
     model::{ToolCall, ToolOutput},
 };
+use syzygy_runtime_storage::Query;
 use tempfile::tempdir;
 use tiny_http::Server;
 
@@ -82,8 +83,8 @@ fn saved_grant_rotates_once_and_resumed_history_contains_only_replay_evidence() 
         );
     }
 
-    let mut log = MemoryLog::default();
-    let mut timeline = Timeline::new(&mut log);
+    let log = MemoryLog::default();
+    let mut timeline = Timeline::new(&log);
     timeline
         .bind(
             "chat",
@@ -124,7 +125,7 @@ fn saved_grant_rotates_once_and_resumed_history_contains_only_replay_evidence() 
     account.forget().unwrap();
     assert!(!grant_path.exists());
     assert!(AccountStore::at(&home).unwrap().session(&client).is_err());
-    let entries = log.read_after("chat", 0, 100).unwrap();
+    let entries = log.read(&Query::conversation(WORKSPACE, "chat")).unwrap();
     let stored =
         serde_json::to_string(&entries.iter().map(|entry| &entry.body).collect::<Vec<_>>())
             .unwrap();

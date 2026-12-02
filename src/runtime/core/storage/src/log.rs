@@ -1,34 +1,135 @@
-//! A conversation's append-only log. The writer names each entry and the store
-//! numbers it. A writer that decided from what it read names the last entry it
-//! saw, so its append fails if anything landed since.
+//! The append-only log every runtime record lives in.
+//!
+//! A workspace holds conversations, and a conversation is a log. Its entries
+//! are numbered 1, 2, 3, … in the order they land, and the first one records
+//! the conversation itself: its parent and its metadata. Every entry has an id
+//! unique within its conversation, a kind, string metadata, a JSON body, and
+//! optionally the id of an earlier entry in the same conversation that it
+//! answers. Entries never change. State is read back with queries, such as
+//! the entries nothing has answered yet.
+//!
+//! A writer that decided from what it read names the newest position it saw,
+//! so its append fails with `Stale` if anything landed since. Appending
+//! entries that already landed joins them instead of adding them again, so a
+//! write whose outcome is unknown is checked by repeating it.
 
-use std::{collections::HashMap, error::Error as StdError, fmt};
+mod memory;
 
-use serde_json::Value;
+pub use memory::MemoryLog;
 
-/// An entry a writer proposes. Retrying with the same id, kind and body joins
-/// the first write instead of adding another entry.
-#[derive(Clone, Copy, Debug)]
-pub struct NewEntry<'a> {
-    pub id: &'a str,
-    pub kind: &'a str,
-    pub body: &'a Value,
-}
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    error::Error as StdError,
+    fmt,
+    sync::Arc,
+    time::Duration,
+};
 
-/// A committed entry and the position the store gave it.
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// The kind and id of every conversation's first entry.
+pub const CONVERSATION: &str = "syzygy.conversation";
+
+/// String metadata on an entry. A conversation's metadata is its first
+/// entry's.
+pub type Metadata = BTreeMap<String, String>;
+
+/// An entry a writer proposes.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Entry {
-    pub sequence: u64,
+pub struct NewEntry {
     pub id: String,
     pub kind: String,
+    /// An earlier entry of the same conversation that this one answers.
+    pub answers: Option<String>,
+    pub metadata: Metadata,
     pub body: Value,
 }
 
-/// Where an append landed.
+impl NewEntry {
+    pub fn new(id: impl Into<String>, kind: impl Into<String>, body: Value) -> Self {
+        Self {
+            id: id.into(),
+            kind: kind.into(),
+            answers: None,
+            metadata: Metadata::new(),
+            body,
+        }
+    }
+
+    /// The first entry of a new conversation.
+    pub fn conversation(parent: Option<&str>, metadata: Metadata) -> Self {
+        let mut body = Map::new();
+        if let Some(parent) = parent {
+            body.insert("parent".into(), Value::String(parent.into()));
+        }
+        Self {
+            metadata,
+            ..Self::new(CONVERSATION, CONVERSATION, Value::Object(body))
+        }
+    }
+
+    pub fn answering(self, id: impl Into<String>) -> Self {
+        Self {
+            answers: Some(id.into()),
+            ..self
+        }
+    }
+
+    pub fn with(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), value.into());
+        self
+    }
+}
+
+/// A stored entry and the position its conversation gave it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub workspace: String,
+    pub conversation: String,
+    pub position: u64,
+    pub id: String,
+    pub kind: String,
+    pub answers: Option<String>,
+    pub metadata: Metadata,
+    pub body: Value,
+}
+
+impl Entry {
+    /// The parent a conversation's first entry names.
+    pub fn parent(&self) -> Option<&str> {
+        if self.kind == CONVERSATION {
+            self.body.get("parent").and_then(Value::as_str)
+        } else {
+            None
+        }
+    }
+
+    /// Whether this is the entry `proposed` describes.
+    pub fn matches(&self, proposed: &NewEntry) -> bool {
+        self.id == proposed.id
+            && self.kind == proposed.kind
+            && self.answers == proposed.answers
+            && self.metadata == proposed.metadata
+            && self.body == proposed.body
+    }
+}
+
+/// Entries for one conversation, appended in order.
+#[derive(Clone, Copy, Debug)]
+pub struct Write<'a> {
+    pub conversation: &'a str,
+    /// Land only while the conversation's newest position is still this one,
+    /// zero for a conversation that has no entries yet.
+    pub after: Option<u64>,
+    pub entries: &'a [NewEntry],
+}
+
+/// Where an entry landed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Appended {
-    pub sequence: u64,
-    /// False when the entry was already committed, possibly by an earlier
+    pub position: u64,
+    /// False when the entry had already landed, perhaps from an earlier
     /// attempt whose outcome was unknown. A joined entry never grants
     /// permission to repeat the effect it records.
     pub new: bool,
@@ -36,11 +137,13 @@ pub struct Appended {
 
 #[derive(Debug)]
 pub enum LogError {
-    /// The entry id was already committed with a different kind or body.
+    /// An entry id already landed with different content.
     Reused,
-    /// Another entry landed after the one the writer expected to follow.
+    /// Another entry landed after the position the writer expected.
     Stale,
-    /// The store failed, or could not tell whether a write committed.
+    /// The append or query breaks a rule of the log.
+    Invalid(String),
+    /// The store failed, or could not tell whether a write landed.
     Store(Box<dyn StdError + Send + Sync>),
 }
 
@@ -49,7 +152,8 @@ impl fmt::Display for LogError {
         match self {
             Self::Reused => f.write_str("a log entry id was reused for different content"),
             Self::Stale => f.write_str("the conversation changed since it was read"),
-            Self::Store(error) => write!(f, "conversation storage failed: {error}"),
+            Self::Invalid(message) => f.write_str(message),
+            Self::Store(error) => write!(f, "log storage failed: {error}"),
         }
     }
 }
@@ -58,127 +162,405 @@ impl StdError for LogError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             Self::Store(error) => Some(error.as_ref()),
-            Self::Reused | Self::Stale => None,
+            _ => None,
         }
     }
 }
 
-pub trait ConversationLog {
-    /// Append to `conversation`. With `after`, the append lands only while the
-    /// last entry is still that sequence, with zero meaning an empty log. An
-    /// entry already committed under the same id joins regardless. A write
-    /// whose outcome is unknown is checked by reading its id back, never by
-    /// writing it again.
-    fn append(
-        &mut self,
-        conversation: &str,
-        after: Option<u64>,
-        entry: NewEntry<'_>,
-    ) -> Result<Appended, LogError>;
-
-    /// Up to `limit` entries after the `after` sequence, oldest first.
-    fn read_after(
-        &self,
-        conversation: &str,
-        after: u64,
-        limit: usize,
-    ) -> Result<Vec<Entry>, LogError>;
-
-    /// Every conversation with at least one entry, in name order.
-    fn conversations(&self) -> Result<Vec<String>, LogError>;
+/// Which entries a read returns. They come back in the order they landed:
+/// by position within a conversation, and in commit order across
+/// conversations, unless `newest_first` reverses it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Query<'a> {
+    /// One workspace, or every workspace when `None`.
+    pub workspace: Option<&'a str>,
+    pub conversation: Option<&'a str>,
+    /// Any of these kinds, or every kind when empty.
+    pub kinds: &'a [&'a str],
+    /// Any of these ids, or every id when empty.
+    pub ids: &'a [&'a str],
+    /// Metadata an entry must carry: every pair.
+    pub metadata: &'a [(&'a str, &'a str)],
+    /// The first entries of conversations whose parent is this one.
+    pub parent: Option<&'a str>,
+    /// Entries that answer this id in their conversation.
+    pub answers: Option<&'a str>,
+    /// Entries nothing has answered yet: no entry of these kinds names them
+    /// in `answers`, or no entry at all when the list is empty.
+    pub unanswered: Option<&'a [&'a str]>,
+    /// Positions after this one.
+    pub after: Option<u64>,
+    /// Positions before this one.
+    pub before: Option<u64>,
+    pub newest_first: bool,
+    pub limit: Option<usize>,
 }
 
-/// A log held in memory, for tests and short-lived hosts.
-#[derive(Default)]
-pub struct MemoryLog {
-    entries: HashMap<String, Vec<Entry>>,
+impl<'a> Query<'a> {
+    pub fn everywhere() -> Self {
+        Self::default()
+    }
+
+    pub fn workspace(workspace: &'a str) -> Self {
+        Self {
+            workspace: Some(workspace),
+            ..Self::default()
+        }
+    }
+
+    pub fn conversation(workspace: &'a str, conversation: &'a str) -> Self {
+        Self {
+            conversation: Some(conversation),
+            ..Self::workspace(workspace)
+        }
+    }
+
+    pub fn kinds(self, kinds: &'a [&'a str]) -> Self {
+        Self { kinds, ..self }
+    }
+
+    pub fn ids(self, ids: &'a [&'a str]) -> Self {
+        Self { ids, ..self }
+    }
+
+    pub fn metadata(self, metadata: &'a [(&'a str, &'a str)]) -> Self {
+        Self { metadata, ..self }
+    }
+
+    pub fn children_of(self, parent: &'a str) -> Self {
+        Self {
+            parent: Some(parent),
+            ..self
+        }
+    }
+
+    pub fn answering(self, id: &'a str) -> Self {
+        Self {
+            answers: Some(id),
+            ..self
+        }
+    }
+
+    pub fn unanswered(self, by: &'a [&'a str]) -> Self {
+        Self {
+            unanswered: Some(by),
+            ..self
+        }
+    }
+
+    pub fn after(self, position: u64) -> Self {
+        Self {
+            after: Some(position),
+            ..self
+        }
+    }
+
+    pub fn before(self, position: u64) -> Self {
+        Self {
+            before: Some(position),
+            ..self
+        }
+    }
+
+    pub fn newest_first(self) -> Self {
+        Self {
+            newest_first: true,
+            ..self
+        }
+    }
+
+    pub fn limit(self, limit: usize) -> Self {
+        Self {
+            limit: Some(limit),
+            ..self
+        }
+    }
 }
 
-impl ConversationLog for MemoryLog {
-    fn append(
-        &mut self,
-        conversation: &str,
-        after: Option<u64>,
-        entry: NewEntry<'_>,
-    ) -> Result<Appended, LogError> {
-        let entries = self.entries.entry(conversation.to_owned()).or_default();
-        if let Some(existing) = entries.iter().find(|existing| existing.id == entry.id) {
-            return if existing.kind == entry.kind && existing.body == *entry.body {
-                Ok(Appended {
-                    sequence: existing.sequence,
-                    new: false,
-                })
-            } else {
-                Err(LogError::Reused)
-            };
+/// A conversation that changed.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct Changed {
+    pub workspace: String,
+    pub conversation: String,
+}
+
+/// A feed of changed conversations.
+pub trait Watch: Send {
+    /// Wait up to `timeout` for a change, then return every change seen so
+    /// far, each conversation once. Readers re-read what changed; a feed may
+    /// also report a conversation that did not.
+    fn wait(&mut self, timeout: Duration) -> Result<Vec<Changed>, LogError>;
+}
+
+/// Exclusive use of a key, released when dropped.
+pub struct Hold {
+    _guard: Box<dyn Send>,
+}
+
+impl Hold {
+    /// A hold whose `guard` releases the key when dropped.
+    pub fn new(guard: impl Send + 'static) -> Self {
+        Self {
+            _guard: Box::new(guard),
         }
-        let last = entries.len() as u64;
-        if after.is_some_and(|after| after != last) {
-            return Err(LogError::Stale);
-        }
-        entries.push(Entry {
-            sequence: last + 1,
-            id: entry.id.to_owned(),
-            kind: entry.kind.to_owned(),
-            body: entry.body.clone(),
-        });
-        Ok(Appended {
-            sequence: last + 1,
-            new: true,
-        })
+    }
+}
+
+pub trait Log: Send + Sync {
+    /// Append every write as one unit: all of them land or none does. Each
+    /// write's entries land in order at its conversation's next positions,
+    /// and a write to a new conversation starts with its `CONVERSATION`
+    /// entry. Entries that already landed with the same content join instead
+    /// of landing again, even after the conversation moved on; the same ids
+    /// with different content fail with `Reused`.
+    fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError>;
+
+    fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError>;
+
+    /// Hold `key` until the result is dropped, or until this process or its
+    /// connection to the store dies. `None` while someone else holds it.
+    fn hold(&self, key: &str) -> Result<Option<Hold>, LogError>;
+
+    /// Changes from now on.
+    fn watch(&self) -> Result<Box<dyn Watch>, LogError>;
+
+    /// Delete these conversations and every entry in them.
+    fn remove(&self, workspace: &str, conversations: &[&str]) -> Result<(), LogError>;
+}
+
+impl<L: Log + ?Sized> Log for &L {
+    fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {
+        (**self).append(workspace, writes)
     }
 
-    fn read_after(
-        &self,
-        conversation: &str,
-        after: u64,
-        limit: usize,
-    ) -> Result<Vec<Entry>, LogError> {
-        Ok(self
-            .entries
-            .get(conversation)
-            .into_iter()
-            .flatten()
-            .filter(|entry| entry.sequence > after)
-            .take(limit)
-            .cloned()
-            .collect())
+    fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {
+        (**self).read(query)
     }
 
-    fn conversations(&self) -> Result<Vec<String>, LogError> {
-        let mut conversations: Vec<String> = self
-            .entries
+    fn hold(&self, key: &str) -> Result<Option<Hold>, LogError> {
+        (**self).hold(key)
+    }
+
+    fn watch(&self) -> Result<Box<dyn Watch>, LogError> {
+        (**self).watch()
+    }
+
+    fn remove(&self, workspace: &str, conversations: &[&str]) -> Result<(), LogError> {
+        (**self).remove(workspace, conversations)
+    }
+}
+
+impl<L: Log + ?Sized> Log for Arc<L> {
+    fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {
+        (**self).append(workspace, writes)
+    }
+
+    fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {
+        (**self).read(query)
+    }
+
+    fn hold(&self, key: &str) -> Result<Option<Hold>, LogError> {
+        (**self).hold(key)
+    }
+
+    fn watch(&self) -> Result<Box<dyn Watch>, LogError> {
+        (**self).watch()
+    }
+
+    fn remove(&self, workspace: &str, conversations: &[&str]) -> Result<(), LogError> {
+        (**self).remove(workspace, conversations)
+    }
+}
+
+/// Check an append before reading the store: every name is nonblank, ids
+/// are distinct within a write, a `CONVERSATION` entry comes first and is
+/// well formed, no conversation is written twice, and metadata has no NUL
+/// characters, which PostgreSQL cannot store in JSON.
+pub fn validate(workspace: &str, writes: &[Write<'_>]) -> Result<(), LogError> {
+    require(workspace, "workspace")?;
+    let mut conversations = HashSet::new();
+    for write in writes {
+        require(write.conversation, "conversation")?;
+        if !conversations.insert(write.conversation) {
+            return Err(invalid("an append writes each conversation once"));
+        }
+        if write.entries.is_empty() {
+            return Err(invalid("a write has at least one entry"));
+        }
+        let mut ids = HashSet::new();
+        for (index, entry) in write.entries.iter().enumerate() {
+            require(&entry.id, "entry id")?;
+            require(&entry.kind, "entry kind")?;
+            if !ids.insert(entry.id.as_str()) {
+                return Err(invalid("entry ids within a write are distinct"));
+            }
+            if let Some(answers) = &entry.answers {
+                require(answers, "answered id")?;
+            }
+            for (key, value) in &entry.metadata {
+                require(key, "metadata key")?;
+                if key.contains('\0') || value.contains('\0') {
+                    return Err(invalid("metadata cannot contain NUL characters"));
+                }
+            }
+            let creates = entry.kind == CONVERSATION || entry.id == CONVERSATION;
+            if creates {
+                creation(write.conversation, entry, index)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn creation(conversation: &str, entry: &NewEntry, index: usize) -> Result<(), LogError> {
+    if index != 0 || entry.kind != CONVERSATION || entry.id != CONVERSATION {
+        return Err(invalid(
+            "only a write's first entry creates its conversation",
+        ));
+    }
+    let Value::Object(body) = &entry.body else {
+        return Err(invalid("a conversation's first entry holds an object"));
+    };
+    match (body.get("parent"), body.len()) {
+        (None, 0) => Ok(()),
+        (Some(Value::String(parent)), 1) if !parent.trim().is_empty() && parent != conversation => {
+            Ok(())
+        }
+        _ => Err(invalid(
+            "a conversation's first entry names at most another conversation as its parent",
+        )),
+    }
+}
+
+/// What a store found for one write before deciding how to carry it out.
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    /// The conversation's newest position, zero when it has no entries.
+    pub newest: u64,
+    /// Stored entries of the conversation whose ids the write's entries or
+    /// their `answers` name.
+    pub entries: Vec<Entry>,
+}
+
+/// How a store carries out one write.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Plan {
+    /// Every entry already landed with the same content.
+    Join(Vec<Appended>),
+    /// Store the entries from this position on.
+    Append(u64),
+}
+
+/// Decide one write from what the store found.
+pub fn plan(write: &Write<'_>, found: &Found) -> Result<Plan, LogError> {
+    let stored: HashMap<&str, &Entry> = found
+        .entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect();
+    let landed: Vec<_> = write
+        .entries
+        .iter()
+        .filter_map(|entry| stored.get(entry.id.as_str()).map(|stored| (entry, *stored)))
+        .collect();
+    if !landed.is_empty() {
+        let same = landed.len() == write.entries.len()
+            && landed.iter().all(|(entry, stored)| stored.matches(entry));
+        return if same {
+            Ok(Plan::Join(
+                landed
+                    .iter()
+                    .map(|(_, stored)| Appended {
+                        position: stored.position,
+                        new: false,
+                    })
+                    .collect(),
+            ))
+        } else {
+            Err(LogError::Reused)
+        };
+    }
+    if write.after.is_some_and(|after| after != found.newest) {
+        return Err(LogError::Stale);
+    }
+    if found.newest == 0 && write.entries[0].kind != CONVERSATION {
+        return Err(invalid(format!(
+            "conversation {:?} does not exist; its first entry must create it",
+            write.conversation
+        )));
+    }
+    let mut known: HashSet<&str> = stored.keys().copied().collect();
+    for entry in write.entries {
+        if let Some(answers) = &entry.answers
+            && !known.contains(answers.as_str())
+        {
+            return Err(invalid(format!(
+                "entry {:?} answers {answers:?}, which is not in its conversation",
+                entry.id
+            )));
+        }
+        known.insert(&entry.id);
+    }
+    Ok(Plan::Append(found.newest + 1))
+}
+
+/// The joined positions when every write of an append already landed, or
+/// `None` when every write is new. A mix reuses ids from another append.
+pub fn combine(plans: &[Plan]) -> Result<Option<Vec<Appended>>, LogError> {
+    let joined = plans
+        .iter()
+        .filter(|plan| matches!(plan, Plan::Join(_)))
+        .count();
+    if joined == 0 {
+        return Ok(None);
+    }
+    if joined < plans.len() {
+        return Err(LogError::Reused);
+    }
+    Ok(Some(
+        plans
             .iter()
-            .filter(|(_, entries)| !entries.is_empty())
-            .map(|(conversation, _)| conversation.clone())
-            .collect();
-        conversations.sort();
-        Ok(conversations)
+            .flat_map(|plan| match plan {
+                Plan::Join(appended) => appended.clone(),
+                Plan::Append(_) => Vec::new(),
+            })
+            .collect(),
+    ))
+}
+
+/// Whether `entry` satisfies every condition of `query` other than
+/// `unanswered`, ordering and the limit, which need the rest of the log.
+pub fn selects(query: &Query<'_>, entry: &Entry) -> bool {
+    query
+        .workspace
+        .is_none_or(|workspace| entry.workspace == workspace)
+        && query
+            .conversation
+            .is_none_or(|conversation| entry.conversation == conversation)
+        && (query.kinds.is_empty() || query.kinds.contains(&entry.kind.as_str()))
+        && (query.ids.is_empty() || query.ids.contains(&entry.id.as_str()))
+        && query
+            .metadata
+            .iter()
+            .all(|(key, value)| entry.metadata.get(*key).map(String::as_str) == Some(*value))
+        && query
+            .parent
+            .is_none_or(|parent| entry.parent() == Some(parent))
+        && query
+            .answers
+            .is_none_or(|answers| entry.answers.as_deref() == Some(answers))
+        && query.after.is_none_or(|after| entry.position > after)
+        && query.before.is_none_or(|before| entry.position < before)
+}
+
+fn require(value: &str, name: &str) -> Result<(), LogError> {
+    if value.trim().is_empty() {
+        Err(invalid(format!("a log {name} is nonblank")))
+    } else {
+        Ok(())
     }
 }
 
-/// A borrowed log works like the log itself, so a host can keep its store
-/// across several timelines.
-impl<L: ConversationLog + ?Sized> ConversationLog for &mut L {
-    fn append(
-        &mut self,
-        conversation: &str,
-        after: Option<u64>,
-        entry: NewEntry<'_>,
-    ) -> Result<Appended, LogError> {
-        (**self).append(conversation, after, entry)
-    }
-
-    fn read_after(
-        &self,
-        conversation: &str,
-        after: u64,
-        limit: usize,
-    ) -> Result<Vec<Entry>, LogError> {
-        (**self).read_after(conversation, after, limit)
-    }
-
-    fn conversations(&self) -> Result<Vec<String>, LogError> {
-        (**self).conversations()
-    }
+fn invalid(message: impl Into<String>) -> LogError {
+    LogError::Invalid(message.into())
 }

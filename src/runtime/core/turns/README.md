@@ -1,10 +1,12 @@
 # Conversation runtime
 
-`Timeline` drives one active turn per chat over a conversation log. A host
-supplies a store that implements `ConversationLog`, a model
-`Provider`, and a `TurnHost` that executes tools, receives streamed output,
-and can stop the turn. The log holds the conversation's messages, defined in
-the shared contracts, and two engine events: the chat's binding and each tool
+`Timeline` drives one active turn per chat over the runtime's `Log`. A host
+supplies the log, a model `Provider`, and a `TurnHost` that executes tools,
+receives streamed output, and can stop the turn. Each chat is a conversation
+in the log's `WORKSPACE`, or in the workspace `Timeline::in_workspace` names.
+Its first item also writes the entry that creates the conversation, so items
+start at position 2. The log holds the conversation's messages, defined in the
+shared contracts, and two engine events: the chat's binding and each tool
 claim. Every write names the last entry the engine read, so it fails cleanly
 with `Conflict` if another session wrote to the chat in between.
 

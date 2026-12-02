@@ -10,9 +10,7 @@ use providers::Profile;
 use runtime::{
     config::{AgentCatalog, ModelProfile},
     contracts::model::{Provider, RequestOptions, ToolOutput},
-    conversation::{
-        Body, ConversationLog, Event, Incoming, Item, Message, Outgoing, Source, Timeline,
-    },
+    conversation::{Body, Event, Incoming, Item, Log, Message, Outgoing, Source, Timeline},
     postgres::PostgresLog,
     responses::{AccountStore, ChatGpt},
 };
@@ -381,7 +379,7 @@ fn open_timeline() -> Result<Timeline<PostgresLog>> {
     Ok(Timeline::new(database()?))
 }
 
-fn load_binding(timeline: &Timeline<impl ConversationLog>, chat: &str) -> Result<Binding> {
+fn load_binding(timeline: &Timeline<impl Log>, chat: &str) -> Result<Binding> {
     Ok(serde_json::from_value(
         timeline.binding(chat)?.ok_or("unknown chat")?,
     )?)

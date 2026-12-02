@@ -4,11 +4,11 @@ use super::super::{
 use async_channel::Sender;
 use runtime::{
     conversation::{
-        ConversationLog, OutputDelta, ProviderError, Record, RunOutcome, Status, Timeline,
-        ToolCall, ToolOutput, TurnHost,
+        Log, OutputDelta, ProviderError, Record, RunOutcome, Status, Timeline, ToolCall,
+        ToolOutput, TurnHost,
     },
     postgres::PostgresLog,
-    storage::{Appended, Entry, LogError, NewEntry},
+    storage::{Appended, Entry, Hold, LogError, Query, Watch, Write},
 };
 use std::{
     io,
@@ -85,37 +85,52 @@ struct WatchedStore {
     updates: Sender<Update>,
 }
 
-impl ConversationLog for WatchedStore {
+impl Log for WatchedStore {
     fn append(
-        &mut self,
-        conversation: &str,
-        after: Option<u64>,
-        entry: NewEntry<'_>,
-    ) -> std::result::Result<Appended, LogError> {
-        let appended = self.inner.append(conversation, after, entry)?;
-        let committed = Entry {
-            sequence: appended.sequence,
-            id: entry.id.to_owned(),
-            kind: entry.kind.to_owned(),
-            body: entry.body.clone(),
-        };
-        if let Ok(record) = Record::try_from(committed) {
-            let _ = self.updates.send_blocking(Update::Saved(record));
+        &self,
+        workspace: &str,
+        writes: &[Write<'_>],
+    ) -> std::result::Result<Vec<Appended>, LogError> {
+        let appended = self.inner.append(workspace, writes)?;
+        let entries = writes.iter().flat_map(|write| {
+            write
+                .entries
+                .iter()
+                .map(move |entry| (write.conversation, entry))
+        });
+        for ((conversation, entry), landed) in entries.zip(&appended) {
+            let committed = Entry {
+                workspace: workspace.to_owned(),
+                conversation: conversation.to_owned(),
+                position: landed.position,
+                id: entry.id.clone(),
+                kind: entry.kind.clone(),
+                answers: entry.answers.clone(),
+                metadata: entry.metadata.clone(),
+                body: entry.body.clone(),
+            };
+            // A conversation's first entry is not a record the window shows.
+            if let Ok(record) = Record::try_from(committed) {
+                let _ = self.updates.send_blocking(Update::Saved(record));
+            }
         }
         Ok(appended)
     }
 
-    fn read_after(
-        &self,
-        conversation: &str,
-        after: u64,
-        limit: usize,
-    ) -> std::result::Result<Vec<Entry>, LogError> {
-        self.inner.read_after(conversation, after, limit)
+    fn read(&self, query: &Query<'_>) -> std::result::Result<Vec<Entry>, LogError> {
+        self.inner.read(query)
     }
 
-    fn conversations(&self) -> std::result::Result<Vec<String>, LogError> {
-        self.inner.conversations()
+    fn hold(&self, key: &str) -> std::result::Result<Option<Hold>, LogError> {
+        self.inner.hold(key)
+    }
+
+    fn watch(&self) -> std::result::Result<Box<dyn Watch>, LogError> {
+        self.inner.watch()
+    }
+
+    fn remove(&self, workspace: &str, conversations: &[&str]) -> std::result::Result<(), LogError> {
+        self.inner.remove(workspace, conversations)
     }
 }
 
@@ -156,7 +171,7 @@ impl TurnHost for Window<'_> {
 }
 
 pub(super) fn replay(
-    timeline: &Timeline<impl ConversationLog>,
+    timeline: &Timeline<impl Log>,
     chat: &str,
     mut after: u64,
     mut accept: impl FnMut(Record),

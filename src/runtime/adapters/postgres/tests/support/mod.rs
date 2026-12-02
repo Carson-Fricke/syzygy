@@ -3,7 +3,7 @@
 use std::{env, fs, path::Path};
 
 use postgres::{Client, Config, NoTls};
-use syzygy_adapter_postgres::PostgresLog;
+use syzygy_adapter_postgres::{PostgresLog, Settings};
 use uuid::Uuid;
 
 /// The test database from `SYZYGY_TEST_DATABASE_URL`, or from the `.env` file
@@ -29,7 +29,7 @@ pub fn database_url() -> String {
 pub fn log_in(schema: &str) -> PostgresLog {
     let mut config: Config = database_url().parse().unwrap();
     config.options(&format!("-c search_path={schema}"));
-    PostgresLog::open(config).unwrap()
+    PostgresLog::open(config, Settings::default()).unwrap()
 }
 
 /// A schema that exists for one test and is dropped afterwards.

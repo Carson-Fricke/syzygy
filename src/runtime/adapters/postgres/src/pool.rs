@@ -9,9 +9,9 @@ use std::{
 
 use postgres::{Client, Config, NoTls};
 
-use super::StoreError;
+use crate::documents::StoreError;
 
-pub(super) struct Pool {
+pub(crate) struct Pool {
     config: Config,
     statement_timeout: Duration,
     limit: usize,
@@ -27,7 +27,7 @@ struct State {
 }
 
 impl Pool {
-    pub(super) fn new(
+    pub(crate) fn new(
         mut config: Config,
         limit: usize,
         checkout: Duration,
@@ -55,7 +55,7 @@ impl Pool {
     }
 
     /// A connection of its own, outside the pool.
-    pub(super) fn connect(&self) -> Result<Client, StoreError> {
+    pub(crate) fn connect(&self) -> Result<Client, StoreError> {
         let mut client = self.config.connect(NoTls)?;
         client.batch_execute(&format!(
             "SET statement_timeout = {}",
@@ -66,7 +66,7 @@ impl Pool {
 
     /// A pooled connection, waiting up to the checkout time for one to come
     /// free when all are in use.
-    pub(super) fn get(self: &Arc<Self>) -> Result<Pooled, StoreError> {
+    pub(crate) fn get(self: &Arc<Self>) -> Result<Pooled, StoreError> {
         let deadline = Instant::now() + self.checkout;
         let mut state = self.state();
         loop {
@@ -124,7 +124,7 @@ impl Pool {
 
     /// Close the idle connections and refuse later checkouts. Connections in
     /// use close when they come back.
-    pub(super) fn close(&self) {
+    pub(crate) fn close(&self) {
         let mut state = self.state();
         state.closed = true;
         state.open -= state.idle.len();
@@ -135,7 +135,7 @@ impl Pool {
 }
 
 /// A connection on loan from the pool; it goes back when dropped.
-pub(super) struct Pooled {
+pub(crate) struct Pooled {
     client: Option<Client>,
     pool: Arc<Pool>,
 }
@@ -143,7 +143,7 @@ pub(super) struct Pooled {
 impl Pooled {
     /// Close this connection instead of returning it, after a failure left
     /// its session in an unknown state.
-    pub(super) fn discard(&mut self) {
+    pub(crate) fn discard(&mut self) {
         self.client.take();
     }
 }

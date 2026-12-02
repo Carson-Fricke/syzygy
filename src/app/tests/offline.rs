@@ -9,9 +9,9 @@ use std::{
 
 use postgres::{Client, NoTls};
 use runtime::{
-    conversation::{ConversationLog, Status, Timeline},
+    conversation::{Log, Status, Timeline, WORKSPACE},
     postgres::PostgresLog,
-    storage::NewEntry,
+    storage::{NewEntry, Write},
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -61,9 +61,18 @@ impl Schema {
 
     /// Commit entries the way an interrupted run would have left them.
     fn seed(&self, chat: &str, entries: &[(&str, &str, Value)]) {
-        let mut log = PostgresLog::connect(&self.url).unwrap();
+        let log = PostgresLog::connect(&self.url).unwrap();
         for (id, kind, body) in entries {
-            log.append(chat, None, NewEntry { id, kind, body }).unwrap();
+            let entry = [NewEntry::new(*id, *kind, body.clone())];
+            log.append(
+                WORKSPACE,
+                &[Write {
+                    conversation: chat,
+                    after: None,
+                    entries: &entry,
+                }],
+            )
+            .unwrap();
         }
     }
 

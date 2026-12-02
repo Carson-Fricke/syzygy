@@ -8,7 +8,7 @@ use std::{error::Error as StdError, fmt, time::Duration};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use syzygy_runtime_contracts::{message, model};
-use syzygy_runtime_storage::{Entry, LogError};
+use syzygy_runtime_storage::{CONVERSATION, Entry, LogError, NewEntry};
 
 pub use message::{Body, Incoming, Message, Outgoing, Source};
 pub use model::{
@@ -16,8 +16,8 @@ pub use model::{
     Provider, ProviderError, RequestOptions, ToolCall, ToolChoice, ToolInput, ToolOutput,
     ToolResult,
 };
-pub use syzygy_runtime_storage::{ConversationLog, MemoryLog};
-pub use timeline::{Status, Timeline};
+pub use syzygy_runtime_storage::{Log, MemoryLog};
+pub use timeline::{Status, Timeline, WORKSPACE};
 
 /// What the engine records besides messages.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,7 +36,8 @@ pub enum Item {
     Event(Event),
 }
 
-/// An item and the position the store gave it.
+/// An item and the position the store gave it. A chat's first item is at
+/// position 2, after the entry that created its conversation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub sequence: u64,
@@ -70,6 +71,11 @@ impl Item {
         }
         .map_err(|error| Error::Store(Box::new(error)))
     }
+
+    /// The log entry that records this item.
+    fn entry(&self) -> Result<NewEntry, Error> {
+        Ok(NewEntry::new(self.id(), self.kind(), self.body()?))
+    }
 }
 
 impl TryFrom<Entry> for Record {
@@ -78,6 +84,11 @@ impl TryFrom<Entry> for Record {
     /// Read a stored entry back, checking that its id matches its content.
     fn try_from(entry: Entry) -> Result<Self, Error> {
         let item = match entry.kind.as_str() {
+            CONVERSATION => {
+                return Err(Error::Invalid(
+                    "a conversation's first entry is not a timeline item".into(),
+                ));
+            }
             MESSAGE => Item::Message(serde_json::from_value(entry.body).map_err(unreadable)?),
             EVENT => Item::Event(serde_json::from_value(entry.body).map_err(unreadable)?),
             other => return Err(Error::Invalid(format!("unknown log entry kind {other:?}"))),
@@ -88,7 +99,7 @@ impl TryFrom<Entry> for Record {
             ));
         }
         Ok(Self {
-            sequence: entry.sequence,
+            sequence: entry.position,
             item,
         })
     }
@@ -133,6 +144,7 @@ impl From<LogError> for Error {
     fn from(error: LogError) -> Self {
         match error {
             LogError::Reused | LogError::Stale => Self::Conflict,
+            LogError::Invalid(message) => Self::Invalid(message),
             LogError::Store(error) => Self::Store(error),
         }
     }

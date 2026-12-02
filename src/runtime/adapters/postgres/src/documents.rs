@@ -14,10 +14,12 @@
 //! Connections use no TLS, so point the store at a loopback or otherwise
 //! trusted server.
 
-mod pool;
-
 use std::{error::Error as StdError, fmt, sync::Arc, time::Duration};
 
+use crate::{
+    lock_key,
+    pool::{Pool, Pooled},
+};
 use bytes::BytesMut;
 use postgres::{
     Client, Config, Row,
@@ -25,9 +27,6 @@ use postgres::{
     fallible_iterator::FallibleIterator,
     types::{FromSql, IsNull, ToSql, Type, to_sql_checked},
 };
-use sha2::{Digest, Sha256};
-
-use self::pool::{Pool, Pooled};
 
 /// How a document store reaches and uses its table.
 #[derive(Clone, Debug)]
@@ -89,14 +88,14 @@ impl StoreError {
         self.kind
     }
 
-    fn rejected(message: impl Into<String>) -> Self {
+    pub(crate) fn rejected(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::Rejected,
             source: message.into().into(),
         }
     }
 
-    fn unavailable(message: impl Into<String>) -> Self {
+    pub(crate) fn unavailable(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::Unavailable,
             source: message.into().into(),
@@ -462,13 +461,6 @@ impl Listener {
         }
         Ok(payloads)
     }
-}
-
-/// A lock name's key: the first eight bytes of its SHA-256, big-endian, as
-/// FCA has always derived workspace locks.
-fn lock_key(name: &str) -> i64 {
-    let digest = Sha256::digest(name.as_bytes());
-    i64::from_be_bytes(digest[..8].try_into().expect("SHA-256 has eight bytes"))
 }
 
 fn read(client: &mut Client, table: &str, key: Key<'_>) -> Result<Option<Document>, StoreError> {

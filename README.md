@@ -136,14 +136,17 @@ names the default agent whose profile serves any agent the catalog does not map.
 implements: a credential-free `connection`, its `capabilities`, and a `stream`
 of reasoning and text deltas that ends in one checked reply. Failures carry a
 kind that says whether to retry, sign in again, or give up. Dropping a stream
-cancels the request. `runtime::conversation` drives turns over a conversation
-log of messages, the chat's binding and tool claims. Hosts supply a store that
-implements `runtime::storage::ConversationLog`, and a `TurnHost` that executes
-tools, receives output, and can stop a turn.
+cancels the request. `runtime::storage::Log` is the append-only log every
+runtime record lives in: each conversation is a log of entries that never
+change, created by its first entry with an optional parent and string
+metadata, and state is read back with queries such as the entries nothing has
+answered yet. `runtime::conversation` drives turns over that log, writing a
+chat's messages, binding and tool claims. Hosts supply a `Log` and a
+`TurnHost` that executes tools, receives output, and can stop a turn.
 Features `responses`, `claude-code`, and `openrouter` expose their provider crates
 through `runtime::responses`, `runtime::claude_code`, and `runtime::openrouter`.
-The `postgres` feature exposes the PostgreSQL stores in `runtime::postgres`: the
-conversation log, and `documents` for hosts that keep records, such as FCA.
+The `postgres` feature exposes the PostgreSQL stores in `runtime::postgres`:
+`PostgresLog`, and `documents` for hosts that still keep records, such as FCA.
 `runtime::storage::MemoryLog` keeps a log in memory for tests and short-lived
 hosts.
 

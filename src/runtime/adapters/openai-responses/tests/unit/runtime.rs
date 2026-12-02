@@ -70,8 +70,8 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
     let accounts = AccountStore::at(home.path().join("account")).unwrap();
     accounts.save(&session).unwrap();
     let provider = ResponsesProvider::new(client, accounts, "gpt-5.4", settings).unwrap();
-    let mut log = MemoryLog::default();
-    let mut timeline = Timeline::new(&mut log);
+    let log = MemoryLog::default();
+    let mut timeline = Timeline::new(&log);
     timeline
         .start("chat", "turn", "Read the result for trial-7.")
         .unwrap();
@@ -89,7 +89,7 @@ fn interrupted_tool_is_reconciled_before_codex_wire_replay() {
         }
     );
 
-    let mut restored = Timeline::new(&mut log);
+    let mut restored = Timeline::new(&log);
     let never_dispatch = |_: &ToolCall| -> Result<ToolOutput, String> {
         panic!("previously claimed tool must never be redispatched")
     };

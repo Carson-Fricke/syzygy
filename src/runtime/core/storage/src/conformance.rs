@@ -1,75 +1,478 @@
-//! The guarantees every conversation log must keep, as one check that an
-//! adapter's tests can run against its own store.
+//! The guarantees every log keeps, as one check an adapter's tests can run
+//! against a fresh store. It panics on the first broken guarantee, so call it
+//! from a test.
+
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::{Appended, ConversationLog, LogError, NewEntry};
+use crate::{Appended, Entry, Log, LogError, Metadata, NewEntry, Query, Write};
 
-fn entry<'a>(id: &'a str, body: &'a Value) -> NewEntry<'a> {
-    NewEntry {
-        id,
-        kind: "message",
-        body,
-    }
+const WORKSPACE: &str = "conformance";
+const OTHER: &str = "conformance-other";
+
+pub fn check_log(log: &dyn Log) {
+    numbering_and_joins(log);
+    conversations_start_with_their_first_entry(log);
+    expected_positions(log);
+    appends_are_atomic(log);
+    answers_name_earlier_entries(log);
+    queries_select_entries(log);
+    holds_are_exclusive(log);
+    watches_report_changes(log);
+    removal_deletes_conversations(log);
 }
 
-fn landed(sequence: u64, new: bool) -> Appended {
-    Appended { sequence, new }
-}
-
-/// Check numbering, retry joins, reuse rejection, the expected-position check
-/// and reads on a conversation nobody else writes. Panics on the first broken
-/// guarantee, so call it from a test.
-pub fn check_log<L: ConversationLog>(log: &mut L, conversation: &str) {
-    let one = json!({"text":"one"});
-    let two = json!({"text":"two"});
-    let three = json!({"text":"three"});
-
+fn numbering_and_joins(log: &dyn Log) {
+    let first = [created(None), message("one", "one")];
     assert_eq!(
-        log.append(conversation, Some(0), entry("one", &one))
+        log.append(WORKSPACE, &[write("numbering", Some(0), &first)])
             .unwrap(),
-        landed(1, true)
+        landed(&[(1, true), (2, true)])
+    );
+    let second = [message("two", "two")];
+    assert_eq!(
+        log.append(WORKSPACE, &[write("numbering", None, &second)])
+            .unwrap(),
+        landed(&[(3, true)])
     );
     assert_eq!(
-        log.append(conversation, Some(0), entry("one", &one))
+        log.append(WORKSPACE, &[write("numbering", Some(0), &first)])
             .unwrap(),
-        landed(1, false),
-        "an identical retry joins the first write even after the log moved on"
+        landed(&[(1, false), (2, false)]),
+        "a retry joins the first attempt even after the conversation moved on"
     );
     assert!(matches!(
-        log.append(conversation, None, entry("one", &two)),
+        log.append(
+            WORKSPACE,
+            &[write("numbering", None, &[message("one", "changed")])]
+        ),
         Err(LogError::Reused)
     ));
+    assert!(
+        matches!(
+            log.append(
+                WORKSPACE,
+                &[write(
+                    "numbering",
+                    None,
+                    &[message("two", "two"), message("three", "three")]
+                )]
+            ),
+            Err(LogError::Reused)
+        ),
+        "a write that repeats only some landed entries reuses their ids"
+    );
+    let entries = conversation(log, WORKSPACE, "numbering");
+    let ids: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.position, entry.id.as_str()))
+        .collect();
+    assert_eq!(ids, [(1, crate::CONVERSATION), (2, "one"), (3, "two")]);
+    assert_eq!(entries[1].body, json!({"text": "one"}));
+    assert_eq!(entries[1].kind, "message");
+    assert_eq!(entries[0].workspace, WORKSPACE);
+    assert_eq!(entries[0].conversation, "numbering");
+}
+
+fn conversations_start_with_their_first_entry(log: &dyn Log) {
+    assert!(matches!(
+        log.append(WORKSPACE, &[write("missing", None, &[message("a", "a")])]),
+        Err(LogError::Invalid(_))
+    ));
+    assert!(matches!(
+        log.append(
+            WORKSPACE,
+            &[write("late", None, &[message("a", "a"), created(None)])]
+        ),
+        Err(LogError::Invalid(_))
+    ));
+    let mut malformed = created(None);
+    malformed.body = json!({"parent": "x", "extra": true});
+    assert!(matches!(
+        log.append(WORKSPACE, &[write("malformed", None, &[malformed])]),
+        Err(LogError::Invalid(_))
+    ));
+    assert!(matches!(
+        log.append(
+            WORKSPACE,
+            &[write("itself", None, &[created(Some("itself"))])]
+        ),
+        Err(LogError::Invalid(_))
+    ));
+    let labelled = [created(None).with("purpose", "ledger")];
+    log.append(WORKSPACE, &[write("created", None, &labelled)])
+        .unwrap();
     assert_eq!(
-        log.append(conversation, Some(1), entry("two", &two))
+        log.append(WORKSPACE, &[write("created", None, &labelled)])
             .unwrap(),
-        landed(2, true)
+        landed(&[(1, false)])
+    );
+    assert!(
+        matches!(
+            log.append(WORKSPACE, &[write("created", None, &[created(None)])]),
+            Err(LogError::Reused)
+        ),
+        "a conversation is created once"
     );
     assert!(matches!(
-        log.append(conversation, Some(1), entry("three", &three)),
+        log.append("  ", &[write("blank", None, &[created(None)])]),
+        Err(LogError::Invalid(_))
+    ));
+    let mut nul = created(None);
+    nul.metadata.insert("key".into(), "a\0b".into());
+    assert!(matches!(
+        log.append(WORKSPACE, &[write("nul", None, &[nul])]),
+        Err(LogError::Invalid(_))
+    ));
+}
+
+fn expected_positions(log: &dyn Log) {
+    log.append(
+        WORKSPACE,
+        &[write(
+            "expected",
+            Some(0),
+            &[created(None), message("a", "a")],
+        )],
+    )
+    .unwrap();
+    assert!(matches!(
+        log.append(
+            WORKSPACE,
+            &[write("expected", Some(1), &[message("b", "b")])]
+        ),
         Err(LogError::Stale)
     ));
     assert_eq!(
-        log.append(conversation, None, entry("three", &three))
-            .unwrap(),
-        landed(3, true)
+        log.append(
+            WORKSPACE,
+            &[write("expected", Some(2), &[message("b", "b")])]
+        )
+        .unwrap(),
+        landed(&[(3, true)])
+    );
+    assert!(
+        matches!(
+            log.append(
+                WORKSPACE,
+                &[write("expected", Some(2), &[message("c", "c")])]
+            ),
+            Err(LogError::Stale)
+        ),
+        "only one of two writers that read the same position lands"
+    );
+    assert!(matches!(
+        log.append(WORKSPACE, &[write("fresh", Some(1), &[created(None)])]),
+        Err(LogError::Stale)
+    ));
+}
+
+fn appends_are_atomic(log: &dyn Log) {
+    log.append(
+        WORKSPACE,
+        &[
+            write("atomic-a", None, &[created(None)]),
+            write("atomic-b", None, &[created(None)]),
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        log.append(
+            WORKSPACE,
+            &[
+                write("atomic-a", None, &[message("x", "x")]),
+                write("atomic-b", Some(5), &[message("y", "y")]),
+            ],
+        ),
+        Err(LogError::Stale)
+    ));
+    assert_eq!(
+        conversation(log, WORKSPACE, "atomic-a").len(),
+        1,
+        "nothing of a failed append lands"
+    );
+    assert_eq!(
+        log.append(
+            WORKSPACE,
+            &[
+                write("atomic-a", Some(1), &[message("x", "x")]),
+                write("atomic-b", Some(1), &[message("y", "y"), message("z", "z")]),
+            ],
+        )
+        .unwrap(),
+        landed(&[(2, true), (2, true), (3, true)])
+    );
+    assert!(matches!(
+        log.append(
+            WORKSPACE,
+            &[
+                write("atomic-a", None, &[message("p", "p")]),
+                write("atomic-a", None, &[message("q", "q")]),
+            ],
+        ),
+        Err(LogError::Invalid(_))
+    ));
+    assert!(matches!(
+        log.append(
+            WORKSPACE,
+            &[write(
+                "atomic-a",
+                None,
+                &[message("r", "r"), message("r", "s")]
+            )]
+        ),
+        Err(LogError::Invalid(_))
+    ));
+}
+
+fn answers_name_earlier_entries(log: &dyn Log) {
+    log.append(
+        WORKSPACE,
+        &[write(
+            "answers",
+            None,
+            &[created(None), message("request", "?")],
+        )],
+    )
+    .unwrap();
+    log.append(
+        WORKSPACE,
+        &[write(
+            "answers",
+            None,
+            &[message("reply", "!").answering("request")],
+        )],
+    )
+    .unwrap();
+    assert!(matches!(
+        log.append(
+            WORKSPACE,
+            &[write(
+                "answers",
+                None,
+                &[message("stray", "?").answering("nowhere")]
+            )]
+        ),
+        Err(LogError::Invalid(_))
+    ));
+    log.append(
+        WORKSPACE,
+        &[write(
+            "answers",
+            None,
+            &[
+                message("asked", "?"),
+                message("told", "!").answering("asked"),
+            ],
+        )],
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            log.append(
+                WORKSPACE,
+                &[write(
+                    "elsewhere",
+                    None,
+                    &[created(None), message("x", "?").answering("request")]
+                )]
+            ),
+            Err(LogError::Invalid(_))
+        ),
+        "an entry answers only entries of its own conversation"
+    );
+}
+
+fn queries_select_entries(log: &dyn Log) {
+    let entries = [
+        created(None),
+        NewEntry::new("j1", "job.started", json!(1)).with("tool", "a"),
+        NewEntry::new("j2", "job.started", json!(2)).with("tool", "b"),
+        NewEntry::new("j3", "job.started", json!(3)).with("tool", "a"),
+        NewEntry::new("f1", "job.finished", Value::Null).answering("j1"),
+        NewEntry::new("n2", "note", Value::Null).answering("j2"),
+    ];
+    log.append(WORKSPACE, &[write("queries", None, &entries)])
+        .unwrap();
+    log.append(
+        OTHER,
+        &[write(
+            "queries",
+            None,
+            &[created(None), NewEntry::new("j1", "job.started", json!(9))],
+        )],
+    )
+    .unwrap();
+    let ids = |query: Query<'_>| -> Vec<String> {
+        log.read(&query)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect()
+    };
+    let here = Query::conversation(WORKSPACE, "queries");
+    assert_eq!(ids(here.kinds(&["job.started"])), ["j1", "j2", "j3"]);
+    assert_eq!(
+        ids(here.kinds(&["job.started"]).unanswered(&[])),
+        ["j3"],
+        "any answer settles an entry"
+    );
+    assert_eq!(
+        ids(here.kinds(&["job.started"]).unanswered(&["job.finished"])),
+        ["j2", "j3"]
+    );
+    assert_eq!(ids(here.metadata(&[("tool", "a")])), ["j1", "j3"]);
+    assert_eq!(
+        ids(here.metadata(&[("tool", "a"), ("tool", "b")])),
+        Vec::<String>::new()
+    );
+    assert_eq!(ids(here.ids(&["j2", "f1"])), ["j2", "f1"]);
+    assert_eq!(ids(here.answering("j1")), ["f1"]);
+    assert_eq!(ids(here.after(4)), ["f1", "n2"]);
+    assert_eq!(ids(here.before(3)), [crate::CONVERSATION, "j1"]);
+    assert_eq!(ids(here.newest_first().limit(2)), ["n2", "f1"]);
+    assert_eq!(ids(here.after(2).before(5)), ["j2", "j3"]);
+    assert_eq!(ids(Query::workspace(OTHER).kinds(&["job.started"])), ["j1"]);
+    let everywhere: Vec<_> = log
+        .read(&Query::everywhere().ids(&["j1"]).kinds(&["job.started"]))
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.workspace, entry.body))
+        .collect();
+    assert_eq!(
+        everywhere,
+        [
+            (WORKSPACE.to_owned(), json!(1)),
+            (OTHER.to_owned(), json!(9))
+        ]
     );
 
-    let all = log.read_after(conversation, 0, 10).unwrap();
-    let ids: Vec<_> = all
-        .iter()
-        .map(|entry| (entry.sequence, entry.id.as_str()))
+    log.append(
+        WORKSPACE,
+        &[
+            write("child-1", None, &[created(Some("queries"))]),
+            write(
+                "child-2",
+                None,
+                &[created(Some("queries")).with("purpose", "status")],
+            ),
+            write("orphan", None, &[created(None)]),
+        ],
+    )
+    .unwrap();
+    let children: Vec<_> = log
+        .read(&Query::workspace(WORKSPACE).children_of("queries"))
+        .unwrap()
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.conversation.clone(),
+                entry.parent().map(str::to_owned),
+            )
+        })
         .collect();
-    assert_eq!(ids, [(1, "one"), (2, "two"), (3, "three")]);
-    assert_eq!(all[1].body, two);
-    assert_eq!(all[1].kind, "message");
-    assert_eq!(log.read_after(conversation, 2, 10).unwrap().len(), 1);
-    assert_eq!(log.read_after(conversation, 0, 2).unwrap().len(), 2);
-    assert!(
-        log.conversations()
-            .unwrap()
-            .iter()
-            .any(|id| id == conversation)
+    assert_eq!(
+        children,
+        [
+            ("child-1".to_owned(), Some("queries".to_owned())),
+            ("child-2".to_owned(), Some("queries".to_owned())),
+        ]
     );
-    assert!(log.read_after("missing", 0, 10).unwrap().is_empty());
+    let ledgers: Vec<_> = log
+        .read(
+            &Query::workspace(WORKSPACE)
+                .kinds(&[crate::CONVERSATION])
+                .metadata(&[("purpose", "status")]),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.conversation)
+        .collect();
+    assert_eq!(ledgers, ["child-2"]);
+}
+
+fn holds_are_exclusive(log: &dyn Log) {
+    let held = log.hold("conformance-key").unwrap();
+    assert!(held.is_some());
+    assert!(log.hold("conformance-key").unwrap().is_none());
+    assert!(log.hold("conformance-other-key").unwrap().is_some());
+    drop(held);
+    assert!(
+        log.hold("conformance-key").unwrap().is_some(),
+        "dropping a hold releases it"
+    );
+    assert!(matches!(log.hold(" "), Err(LogError::Invalid(_))));
+}
+
+fn watches_report_changes(log: &dyn Log) {
+    let mut watch = log.watch().unwrap();
+    log.append(WORKSPACE, &[write("watched", None, &[created(None)])])
+        .unwrap();
+    log.append(
+        WORKSPACE,
+        &[write("watched", None, &[message("seen", "seen")])],
+    )
+    .unwrap();
+    let mut changes = Vec::new();
+    for _ in 0..50 {
+        changes.extend(watch.wait(Duration::from_millis(100)).unwrap());
+        if !changes.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        changes
+            .iter()
+            .any(|changed| { changed.workspace == WORKSPACE && changed.conversation == "watched" })
+    );
+}
+
+fn removal_deletes_conversations(log: &dyn Log) {
+    log.append(
+        WORKSPACE,
+        &[
+            write("gone", None, &[created(None), message("a", "a")]),
+            write("kept", None, &[created(None)]),
+        ],
+    )
+    .unwrap();
+    log.remove(WORKSPACE, &["gone"]).unwrap();
+    assert!(conversation(log, WORKSPACE, "gone").is_empty());
+    assert_eq!(conversation(log, WORKSPACE, "kept").len(), 1);
+    assert!(
+        matches!(
+            log.append(WORKSPACE, &[write("gone", None, &[message("b", "b")])]),
+            Err(LogError::Invalid(_))
+        ),
+        "a removed conversation no longer exists"
+    );
+}
+
+fn created(parent: Option<&str>) -> NewEntry {
+    NewEntry::conversation(parent, Metadata::new())
+}
+
+fn message(id: &str, text: &str) -> NewEntry {
+    NewEntry::new(id, "message", json!({"text": text}))
+}
+
+fn write<'a>(conversation: &'a str, after: Option<u64>, entries: &'a [NewEntry]) -> Write<'a> {
+    Write {
+        conversation,
+        after,
+        entries,
+    }
+}
+
+fn landed(positions: &[(u64, bool)]) -> Vec<Appended> {
+    positions
+        .iter()
+        .map(|&(position, new)| Appended { position, new })
+        .collect()
+}
+
+fn conversation(log: &dyn Log, workspace: &str, conversation: &str) -> Vec<Entry> {
+    log.read(&Query::conversation(workspace, conversation))
+        .unwrap()
 }
