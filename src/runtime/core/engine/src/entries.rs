@@ -1,0 +1,338 @@
+//! The entries the engine writes: their kinds, ids, metadata and bodies.
+//!
+//! | kind        | id                         | answers              |
+//! |-------------|----------------------------|----------------------|
+//! | `spec`      | `spec`                     |                      |
+//! | `launch`    | `launch`                   |                      |
+//! | `chat`      | `chat:<update>`            |                      |
+//! | `message`   | the message id             | `call:` or `pending:`|
+//! | `call`      | `call:<call id>`           |                      |
+//! | `pending`   | `pending:<handle>`         |                      |
+//! | `model`     | `model:<invocation>`       |                      |
+//! | `model.end` | `model:<invocation>:end`   | `model:<invocation>` |
+//! | `output`    | `output:<invocation>:<n>`  |                      |
+//! | `status`    | `status:<n>`               |                      |
+//! | `control`   | `control:<request>`        |                      |
+//!
+//! Messages the engine writes have ids `reply:<invocation>` (a reply, or a
+//! partial one sealed as interrupted), `result:<call id>` (one per call,
+//! answering its claim when it ran) and `notice:...`: `notice:recovery:<invocation>`
+//! before an in-turn retry, `notice:status:<n>` with a `retry` or `blocked`
+//! status, `notice:yield:<position>` at the iteration limit and
+//! `notice:interrupted:<position>` after a recovery. Notices to a
+//! supervisor are `report:recovery:...` and `report:blocked:...`. An
+//! invocation is named by the position its `model` entry holds.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use syzygy_runtime_contracts::{MessageDirection, OutputChannel, session::SessionMessage};
+use syzygy_runtime_storage::{CONVERSATION, Entry, NewEntry};
+
+use crate::Error;
+
+/// The kinds of entry the engine writes.
+pub mod kinds {
+    pub const MESSAGE: &str = "message";
+    pub const CALL: &str = "call";
+    pub const PENDING: &str = "pending";
+    pub const MODEL: &str = "model";
+    pub const MODEL_END: &str = "model.end";
+    pub const OUTPUT: &str = "output";
+    pub const STATUS: &str = "status";
+    pub const CONTROL: &str = "control";
+    pub const CHAT: &str = "chat";
+    pub const SPEC: &str = "spec";
+    pub const LAUNCH: &str = "launch";
+}
+
+/// Message sources, recorded in each message entry's `source` metadata.
+pub mod sources {
+    /// The person driving the conversation. Only operator input steers.
+    pub const OPERATOR: &str = "operator";
+    pub const TOOL: &str = "tool";
+    pub const MODEL: &str = "model";
+    /// The engine's own notices.
+    pub const RUNTIME: &str = "runtime";
+    /// A notice about a child conversation, delivered to its supervisor.
+    pub const CHILD: &str = "child";
+}
+
+use kinds::*;
+
+/// Id prefixes the engine writes under. Hosts may not deliver messages with
+/// them.
+const RESERVED: [&str; 12] = [
+    "call:",
+    "pending:",
+    "model:",
+    "output:",
+    "status:",
+    "control:",
+    "chat:",
+    "reply:",
+    "result:",
+    "notice:",
+    "report:",
+    "checkpoint:",
+];
+
+pub(crate) fn reserved(id: &str) -> bool {
+    RESERVED.iter().any(|prefix| id.starts_with(prefix))
+        || [SPEC, LAUNCH, CONVERSATION].contains(&id)
+}
+
+/// The id prefix of the notice a recovery writes after sealing a dead
+/// turn's work. Results recorded before it never wake the conversation.
+pub(crate) const RECOVERED: &str = "notice:interrupted:";
+
+pub(crate) fn reply_id(invocation: &str) -> String {
+    format!("reply:{invocation}")
+}
+
+pub(crate) fn result_id(call_id: &str) -> String {
+    format!("result:{call_id}")
+}
+
+pub(crate) fn call_id(call_id: &str) -> String {
+    format!("call:{call_id}")
+}
+
+pub(crate) fn pending_id(handle: &str) -> String {
+    format!("pending:{handle}")
+}
+
+pub(crate) fn hold_key(workspace: &str, conversation: &str) -> String {
+    format!("turn:{workspace}:{conversation}")
+}
+
+/// A message as the log holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredMessage {
+    /// The message at its log position.
+    pub message: SessionMessage,
+    /// Opaque host data delivered with the message.
+    pub data: Value,
+    pub source: String,
+    pub actor: Option<String>,
+    /// Whether the message makes its conversation runnable.
+    pub wake: bool,
+    /// The `call:` or `pending:` entry it answers.
+    pub answers: Option<String>,
+}
+
+impl StoredMessage {
+    pub(crate) fn read(entry: &Entry) -> Result<Self, Error> {
+        let message = entry.body.get("message").cloned().ok_or_else(|| {
+            Error::Invalid(format!("message entry {:?} has no message", entry.id))
+        })?;
+        let message: SessionMessage = serde_json::from_value(message).map_err(|error| {
+            Error::Invalid(format!("unreadable message {:?}: {error}", entry.id))
+        })?;
+        let metadata = |key: &str| entry.metadata.get(key).cloned();
+        Ok(Self {
+            message: message.at(entry.position),
+            data: entry.body.get("data").cloned().unwrap_or(Value::Null),
+            source: metadata("source").unwrap_or_default(),
+            actor: metadata("actor"),
+            wake: metadata("wake").as_deref() == Some("true"),
+            answers: entry.answers.clone(),
+        })
+    }
+
+    pub fn position(&self) -> u64 {
+        self.message.position()
+    }
+
+    pub fn id(&self) -> &str {
+        self.message.message_id()
+    }
+
+    pub fn incoming(&self) -> bool {
+        self.message.direction() == MessageDirection::Incoming
+    }
+
+    pub fn outgoing(&self) -> bool {
+        self.message.direction() == MessageDirection::Outgoing
+    }
+
+    /// A field of the content's structured result.
+    pub fn result(&self, key: &str) -> Option<&Value> {
+        self.message.content().result()?.get(key)
+    }
+
+    /// Whether this message wakes its conversation and was sent by the
+    /// operator, so it steers a running model request.
+    pub fn steers(&self) -> bool {
+        self.incoming() && self.wake && self.source == sources::OPERATOR
+    }
+
+    /// An outgoing message sealed before its model request completed.
+    pub fn interrupted(&self) -> bool {
+        self.result("interrupted").and_then(Value::as_bool) == Some(true)
+    }
+}
+
+/// How a message entry is filed.
+pub(crate) struct Meta<'a> {
+    pub source: &'a str,
+    pub actor: Option<&'a str>,
+    pub wake: bool,
+    pub answers: Option<String>,
+}
+
+/// The entry for a message. Its position is the entry's, so the body leaves
+/// it out and a repeated delivery is the same entry.
+pub(crate) fn message(
+    message: &SessionMessage,
+    data: &Value,
+    meta: Meta<'_>,
+) -> Result<NewEntry, Error> {
+    let mut body = serde_json::to_value(message)
+        .map_err(|error| Error::Invalid(format!("unserializable message: {error}")))?;
+    if let Value::Object(fields) = &mut body {
+        fields.remove("position");
+    }
+    let mut entry = NewEntry::new(
+        message.message_id(),
+        MESSAGE,
+        json!({"message": body, "data": data}),
+    )
+    .with("direction", message.direction().as_str())
+    .with("source", meta.source);
+    if let Some(actor) = meta.actor {
+        entry = entry.with("actor", actor);
+    }
+    if meta.wake {
+        entry = entry.with("wake", "true");
+    }
+    entry.answers = meta.answers;
+    Ok(entry)
+}
+
+fn body<T: Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
+/// A model request started: the input position it covers, a digest of the
+/// exact request and the host profile that served it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ModelStart {
+    pub invocation: String,
+    pub through: u64,
+    pub snapshot: String,
+    pub profile: String,
+}
+
+/// How a model request ended: `completed`, `failed` or `interrupted`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct ModelEnd {
+    pub invocation: String,
+    pub outcome: String,
+    /// Why it was interrupted: steered, stopped, cancelled or recovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The outgoing message it wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Value>,
+    /// When the next request may go, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<u64>,
+    /// The in-turn retry this failure led to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<usize>,
+    /// The automatic continuation this failure led to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<u32>,
+    /// The failure blocked the conversation at its input position.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
+}
+
+impl ModelEnd {
+    pub fn new(invocation: &str, outcome: &str) -> Self {
+        Self {
+            invocation: invocation.to_owned(),
+            outcome: outcome.to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
+pub(crate) fn model_start(start: &ModelStart) -> NewEntry {
+    NewEntry::new(format!("model:{}", start.invocation), MODEL, body(start))
+        .with("profile", start.profile.as_str())
+}
+
+pub(crate) fn model_end(end: &ModelEnd) -> NewEntry {
+    NewEntry::new(
+        format!("model:{}:end", end.invocation),
+        MODEL_END,
+        body(end),
+    )
+    .answering(format!("model:{}", end.invocation))
+    .with("outcome", end.outcome.as_str())
+}
+
+/// Streamed output that became durable before its reply.
+pub(crate) fn output(
+    invocation: &str,
+    n: usize,
+    channel: OutputChannel,
+    offset: usize,
+    text: &str,
+) -> NewEntry {
+    let body = json!({"invocation": invocation, "channel": channel.as_str(), "offset": offset, "text": text});
+    NewEntry::new(format!("output:{invocation}:{n}"), OUTPUT, body).with("invocation", invocation)
+}
+
+/// A call claimed just before it runs.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct CallBody {
+    pub call_id: String,
+    pub tool: String,
+    /// The outgoing message that requested it.
+    pub message: String,
+    pub invocation: String,
+}
+
+pub(crate) fn call(body: &CallBody) -> NewEntry {
+    NewEntry::new(call_id(&body.call_id), CALL, self::body(body)).with("tool", body.tool.as_str())
+}
+
+/// An asynchronous return the conversation awaits.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct PendingBody {
+    pub handle: String,
+    pub kind: String,
+    pub call_id: String,
+    pub tool: String,
+    #[serde(default)]
+    pub detail: Value,
+}
+
+pub(crate) fn pending(body: &PendingBody) -> NewEntry {
+    NewEntry::new(pending_id(&body.handle), PENDING, self::body(body))
+        .with("kind", body.kind.as_str())
+        .with("tool", body.tool.as_str())
+}
+
+/// A lifecycle or scheduling fact. Its body has a `state`; the newest
+/// status is the current one.
+pub(crate) fn status(n: usize, body: Value) -> NewEntry {
+    let state = body
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    NewEntry::new(format!("status:{n}"), STATUS, body).with("state", state)
+}
+
+pub(crate) fn control(request: &str, action: &str, body: Value) -> NewEntry {
+    NewEntry::new(format!("control:{request}"), CONTROL, body).with("action", action)
+}
+
+pub(crate) fn chat(update: &str, changes: Map<String, Value>) -> NewEntry {
+    NewEntry::new(format!("chat:{update}"), CHAT, Value::Object(changes))
+}

@@ -1,0 +1,541 @@
+//! Tools a conversation may call, and running one call.
+//!
+//! A host builds a [`ToolSet`] per conversation: each tool's name,
+//! description, argument schema, what it does, and its handler. A call's
+//! arguments are recovered from fenced or embedded JSON when the model
+//! wrapped them, checked against the schema, and only then handed to the
+//! handler with trusted context. A tool that answers later returns a
+//! [`Pending`] handle; the conversation waits for the result, which the host
+//! delivers with `Engine::answer`.
+//!
+//! Engine control tools (spawning agents, launching workflows, completing,
+//! asking the operator, compacting) are [`Tool`]s too. They use the engine
+//! handle in the context, end the turn with a terminal outcome, and land
+//! their writes atomically with the call's result as [`Effect`]s. The host
+//! registers them under names it chooses.
+
+use std::{collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
+
+use serde_json::{Map, Value, json};
+use syzygy_runtime_contracts::{
+    model::{FunctionTool, Tool as Advertised, ToolNamespace, valid_tool_name},
+    session::ToolRequest,
+};
+use syzygy_runtime_storage::NewEntry;
+use syzygy_tool_dispatch::{
+    ArgumentSchema, Catalog, Certainty, Dispatched, Operation, Refusal, Registered, Settlement,
+    first_document,
+};
+
+use crate::{Engine, Error, Kind, canonical_json};
+
+const NOT_AN_OBJECT: &str = "tool arguments were not a JSON object, even after tolerant recovery of fenced or embedded JSON; send one raw JSON object";
+
+/// A tool's handler. It runs only for arguments that fit the tool's schema.
+/// An error means the handler failed instead of reporting a failure, so its
+/// effects are unknown unless the tool only reads.
+pub trait Tool: Send + Sync {
+    fn call(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<ToolOutcome, ToolError>;
+}
+
+impl<F> Tool for F
+where
+    F: Fn(&ToolContext, &Map<String, Value>) -> Result<ToolOutcome, ToolError> + Send + Sync,
+{
+    fn call(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<ToolOutcome, ToolError> {
+        self(context, arguments)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolError(pub String);
+
+impl fmt::Display for ToolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+impl From<String> for ToolError {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
+}
+
+impl From<&str> for ToolError {
+    fn from(message: &str) -> Self {
+        Self(message.to_owned())
+    }
+}
+
+/// How a tool is offered to the model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// A JSON Schema 2020-12 object schema for the arguments.
+    pub parameters: Value,
+    pub operation: Operation,
+}
+
+struct Handler {
+    definition: FunctionTool,
+    tool: Arc<dyn Tool>,
+}
+
+/// The tools one conversation may call, in one namespace the host names.
+pub struct ToolSet {
+    namespace: String,
+    description: String,
+    catalog: Catalog<Registered<Handler>>,
+}
+
+impl ToolSet {
+    pub fn new(namespace: impl Into<String>, description: impl Into<String>) -> Self {
+        Self::with_policy(namespace, description, None)
+    }
+
+    /// A set that offers and runs only the `allowed` tools.
+    pub fn with_policy(
+        namespace: impl Into<String>,
+        description: impl Into<String>,
+        allowed: Option<BTreeSet<String>>,
+    ) -> Self {
+        Self {
+            namespace: namespace.into(),
+            description: description.into(),
+            catalog: Catalog::new(allowed),
+        }
+    }
+
+    pub fn add(&mut self, spec: ToolSpec, tool: impl Tool + 'static) -> Result<(), Error> {
+        if !valid_tool_name(&spec.name) {
+            return Err(Error::Invalid(format!("invalid tool name {:?}", spec.name)));
+        }
+        let schema = ArgumentSchema::cached(&spec.parameters)
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        let handler = Handler {
+            definition: FunctionTool {
+                name: spec.name.clone(),
+                description: spec.description,
+                parameters: spec.parameters,
+                strict: false,
+            },
+            tool: Arc::new(tool),
+        };
+        let registered = Registered {
+            schema,
+            operation: spec.operation,
+            handler,
+        };
+        if self.catalog.insert(spec.name.clone(), registered) {
+            Ok(())
+        } else {
+            Err(Error::Invalid(format!("duplicate tool {:?}", spec.name)))
+        }
+    }
+
+    /// The tools the model is offered: those the policy permits.
+    pub fn advertised(&self) -> Vec<ToolNamespace> {
+        let tools: Vec<Advertised> = self
+            .catalog
+            .advertised()
+            .map(|tool| Advertised::Function(tool.handler.definition.clone()))
+            .collect();
+        if tools.is_empty() {
+            return Vec::new();
+        }
+        vec![ToolNamespace {
+            name: self.namespace.clone(),
+            description: self.description.clone(),
+            tools,
+        }]
+    }
+}
+
+/// Trusted facts about a call, from the engine rather than the model.
+#[derive(Clone)]
+pub struct ToolContext {
+    /// The engine running the call, for tools that act on conversations.
+    pub engine: Engine,
+    pub workspace: String,
+    /// The root conversation this one descends from, or itself.
+    pub chat: String,
+    pub conversation: String,
+    pub kind: Kind,
+    /// This conversation when it is an agent.
+    pub agent: Option<String>,
+    /// The nearest workflow run this conversation belongs to.
+    pub workflow: Option<String>,
+    /// The `actor` the conversation's first entry names.
+    pub actor: Option<String>,
+    /// The model request that asked for the call.
+    pub invocation: String,
+    /// The outgoing message that holds the request.
+    pub request_message: String,
+    pub call_id: String,
+    pub tool: String,
+    /// Unique to this call across the workspace. A tool that submits work
+    /// elsewhere passes it on, so a repeated submission joins the first.
+    pub idempotency_key: String,
+}
+
+impl fmt::Debug for ToolContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolContext")
+            .field("workspace", &self.workspace)
+            .field("conversation", &self.conversation)
+            .field("call_id", &self.call_id)
+            .field("tool", &self.tool)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a tool reports.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolOutcome {
+    pub ok: bool,
+    /// What the model reads. Text longer than 512 characters moves into the
+    /// result's `text`, and the message says `<tool> result`.
+    pub text: String,
+    /// Structured data, such as typed datums, kept with the result.
+    pub result: Map<String, Value>,
+    /// Why it failed, when `ok` is false.
+    pub failure: Option<ToolFailure>,
+    /// The call ends the turn: later calls in the batch are skipped and the
+    /// result does not wake the conversation.
+    pub terminal: bool,
+    /// The real result arrives later, answering this handle.
+    pub pending: Option<Pending>,
+    /// Entries that land atomically with the call's result.
+    pub effects: Vec<Effect>,
+}
+
+impl ToolOutcome {
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn failed(failure: ToolFailure) -> Self {
+        Self {
+            text: failure.message.clone(),
+            failure: Some(failure),
+            ..Self::default()
+        }
+    }
+
+    /// Accepted work whose result arrives later: `text` is the receipt the
+    /// model reads now, such as the job's handle.
+    pub fn pending(text: impl Into<String>, pending: Pending) -> Self {
+        Self {
+            pending: Some(pending),
+            ..Self::ok(text)
+        }
+    }
+
+    pub fn with_result(mut self, result: Map<String, Value>) -> Self {
+        self.result = result;
+        self
+    }
+
+    pub fn terminal(mut self) -> Self {
+        self.terminal = true;
+        self
+    }
+
+    pub fn with_effect(mut self, effect: Effect) -> Self {
+        self.effects.push(effect);
+        self
+    }
+}
+
+/// A failure the tool observed and reports.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolFailure {
+    pub kind: String,
+    pub message: String,
+    /// What the tool knows about its effects. Unset means it observed the
+    /// failure; a read never leaves its effects unknown.
+    pub certainty: Option<Certainty>,
+    pub detail: Map<String, Value>,
+}
+
+impl ToolFailure {
+    pub fn new(kind: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            message: message.into(),
+            certainty: None,
+            detail: Map::new(),
+        }
+    }
+}
+
+/// An asynchronous return: the handle its result will answer, and what
+/// kind of work it is, such as a job, a child or a workflow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pending {
+    pub handle: String,
+    pub kind: String,
+    pub detail: Value,
+}
+
+impl Pending {
+    pub fn new(handle: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self {
+            handle: handle.into(),
+            kind: kind.into(),
+            detail: Value::Null,
+        }
+    }
+}
+
+/// Entries for a conversation that land in the same append as something
+/// else, such as a child conversation's creation with the call that spawned
+/// it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Effect {
+    pub conversation: String,
+    pub entries: Vec<NewEntry>,
+}
+
+/// One call's settled outcome.
+pub(crate) struct Execution {
+    pub ok: bool,
+    pub text: String,
+    pub result: Map<String, Value>,
+    pub failure: Option<Value>,
+    /// The violations, when the arguments broke the schema.
+    pub invalid: Option<String>,
+    pub terminal: bool,
+    pub pending: Option<Pending>,
+    pub effects: Vec<Effect>,
+    pub operation: Option<Operation>,
+    pub arguments: Option<Map<String, Value>>,
+}
+
+impl Execution {
+    pub fn failure(
+        kind: &str,
+        message: String,
+        tool: &str,
+        settlement: Settlement,
+        detail: Map<String, Value>,
+    ) -> Self {
+        let mut failure = Map::new();
+        failure.insert("kind".into(), kind.into());
+        failure.insert("message".into(), message.clone().into());
+        failure.insert("tool".into(), tool.into());
+        failure.insert("certainty".into(), certainty(settlement.certainty).into());
+        failure.insert("retry_safe".into(), settlement.retry_safe.into());
+        for (key, value) in detail {
+            failure.entry(key).or_insert(value);
+        }
+        Self {
+            ok: false,
+            text: message,
+            result: Map::new(),
+            failure: Some(Value::Object(failure)),
+            invalid: None,
+            terminal: false,
+            pending: None,
+            effects: Vec::new(),
+            operation: None,
+            arguments: None,
+        }
+    }
+
+    /// A call that never ran.
+    pub fn skipped(kind: &str, message: &str, tool: &str) -> Self {
+        Self::failure(
+            kind,
+            message.into(),
+            tool,
+            Operation::default().raised(false),
+            Map::new(),
+        )
+    }
+
+    /// A call that ran but whose result was never recorded.
+    pub fn interrupted(tool: &str) -> Self {
+        let settlement = Settlement {
+            certainty: Certainty::UnknownOutcome,
+            retry_safe: false,
+        };
+        let message = "tool execution was interrupted before its result was recorded; check its effects before repeating it";
+        Self::failure("interrupted", message.into(), tool, settlement, Map::new())
+    }
+}
+
+pub(crate) fn certainty(certainty: Certainty) -> &'static str {
+    match certainty {
+        Certainty::NotStarted => "not_started",
+        Certainty::ObservedFailure => "observed_failure",
+        Certainty::UnknownOutcome => "unknown_outcome",
+    }
+}
+
+fn operation_name(operation: Operation) -> &'static str {
+    match operation {
+        Operation::Read => "read",
+        Operation::Write => "write",
+        Operation::Execute => "execute",
+        Operation::Interact => "interact",
+    }
+}
+
+/// The JSON object a model meant, even when it wrapped it in prose or a
+/// fence. Empty arguments are an empty object.
+pub(crate) fn arguments(raw: &str) -> Option<Map<String, Value>> {
+    let raw = raw.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c));
+    if raw.is_empty() {
+        return Some(Map::new());
+    }
+    let document = match serde_json::from_str::<Value>(raw) {
+        Ok(document) => Some(document),
+        Err(_) => first_document(raw, |candidate| {
+            Ok::<_, Infallible>(serde_json::from_str::<Value>(candidate).ok())
+        })
+        .unwrap_or(None),
+    };
+    match document {
+        Some(Value::Object(arguments)) => Some(arguments),
+        _ => None,
+    }
+}
+
+/// Run one call: recover its arguments, check them, run the handler and
+/// settle what it reports.
+pub(crate) fn execute(tools: &ToolSet, request: &ToolRequest, context: &ToolContext) -> Execution {
+    let name = request.name();
+    let Some(arguments) = arguments(request.arguments()) else {
+        return Execution::failure(
+            "tool",
+            NOT_AN_OBJECT.into(),
+            name,
+            Operation::default().raised(false),
+            Map::new(),
+        );
+    };
+    let operation = tools.catalog.get(name).map(|tool| tool.operation);
+    let value = Value::Object(arguments.clone());
+    let dispatched = tools.catalog.dispatch(
+        name,
+        &value,
+        || true,
+        |handler| handler.tool.call(context, &arguments),
+    );
+    let mut execution = match dispatched {
+        Dispatched::Finished(outcome) => settle(outcome, operation.unwrap_or_default(), name),
+        Dispatched::Refused(refusal) => refused(&refusal, name),
+        Dispatched::Failed { error, settlement } => {
+            Execution::failure("tool", error.0, name, settlement, Map::new())
+        }
+    };
+    execution.operation = operation;
+    execution.arguments = Some(arguments);
+    execution
+}
+
+fn refused(refusal: &Refusal, name: &str) -> Execution {
+    let mut detail = Map::new();
+    let mut invalid = None;
+    if let Refusal::InvalidArguments(violations) = refusal {
+        let list: Vec<Value> = violations
+            .iter()
+            .map(|violation| json!({"path": violation.path, "message": violation.message}))
+            .collect();
+        invalid = Some(canonical_json(&Value::Array(list.clone())));
+        detail.insert("violations".into(), Value::Array(list));
+    }
+    let mut execution = Execution::failure(
+        refusal.kind(),
+        refusal.message(name),
+        name,
+        refusal.settlement(),
+        detail,
+    );
+    execution.invalid = invalid;
+    execution
+}
+
+fn settle(outcome: ToolOutcome, operation: Operation, name: &str) -> Execution {
+    if !outcome.ok {
+        let failure = outcome
+            .failure
+            .unwrap_or_else(|| ToolFailure::new("tool", outcome.text.clone()));
+        let settlement = operation.reported(failure.certainty);
+        let mut execution = Execution::failure(
+            &failure.kind,
+            failure.message,
+            name,
+            settlement,
+            failure.detail,
+        );
+        if !outcome.text.is_empty() {
+            execution.text = outcome.text;
+        }
+        execution.result = outcome.result;
+        execution.effects = outcome.effects;
+        return execution;
+    }
+    Execution {
+        ok: true,
+        text: outcome.text,
+        result: outcome.result,
+        failure: None,
+        invalid: None,
+        terminal: outcome.terminal,
+        pending: outcome.pending,
+        effects: outcome.effects,
+        operation: None,
+        arguments: None,
+    }
+}
+
+/// The result message's text and structured result for a call.
+pub(crate) fn receipt(name: &str, execution: &Execution) -> (String, Map<String, Value>) {
+    let mut result = execution.result.clone();
+    let text = if execution.text.chars().count() <= 512 {
+        execution.text.clone()
+    } else {
+        result
+            .entry("text")
+            .or_insert_with(|| execution.text.clone().into());
+        format!("{name} result")
+    };
+    result.insert("ok".into(), execution.ok.into());
+    if let Some(failure) = &execution.failure {
+        result.insert("failure".into(), failure.clone());
+    }
+    if let Some(operation) = execution.operation {
+        result.insert("operation".into(), operation_name(operation).into());
+    }
+    if let Some(arguments) = &execution.arguments {
+        result.insert("arguments".into(), Value::Object(arguments.clone()));
+    }
+    if execution.terminal {
+        result.insert("terminal".into(), true.into());
+    }
+    if let Some(pending) = &execution.pending {
+        result.insert(
+            "pending".into(),
+            json!({"handle": pending.handle, "kind": pending.kind}),
+        );
+    }
+    (text, result)
+}

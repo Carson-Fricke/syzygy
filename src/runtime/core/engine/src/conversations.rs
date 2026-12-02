@@ -1,0 +1,610 @@
+//! Creating, reading and deleting conversations, and delivering messages to
+//! them.
+
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Map, Value, json};
+use syzygy_runtime_contracts::{
+    MessageDirection,
+    session::{MessageContent, SessionMessage},
+};
+use syzygy_runtime_storage::{
+    CONVERSATION, Entry, LogError, Metadata, NewEntry, Query, Watch, Write, acquire_mutation,
+};
+use syzygy_subagent_tree::subtree_order;
+use uuid::Uuid;
+
+use crate::{
+    Activity, Conversation, Effect, Engine, Error, Kind,
+    entries::{self, Meta, StoredMessage, kinds::*, sources},
+    state,
+};
+
+/// A message to deliver: incoming input, or an instruction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delivery {
+    /// Its position is ignored: the log assigns it.
+    pub message: SessionMessage,
+    /// Opaque host data kept with the message.
+    pub data: Value,
+    /// Who sent it, such as `operator`, `agent` or `parent`. Only operator
+    /// input steers a running model request.
+    pub source: String,
+    pub actor: Option<String>,
+    /// Whether it makes the conversation runnable.
+    pub wake: bool,
+}
+
+impl Delivery {
+    /// A waking delivery with no host data.
+    pub fn new(message: SessionMessage, source: impl Into<String>) -> Self {
+        Self {
+            message,
+            data: Value::Null,
+            source: source.into(),
+            actor: None,
+            wake: true,
+        }
+    }
+
+    pub fn data(mut self, data: Value) -> Self {
+        self.data = data;
+        self
+    }
+
+    pub fn actor(mut self, actor: impl Into<String>) -> Self {
+        self.actor = Some(actor.into());
+        self
+    }
+
+    /// Kept in the history without waking the conversation.
+    pub fn quiet(mut self) -> Self {
+        self.wake = false;
+        self
+    }
+}
+
+/// Where a delivered message landed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Delivered {
+    pub position: u64,
+    /// False when the same message had already been delivered.
+    pub new: bool,
+}
+
+/// A conversation to create.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewConversation {
+    pub id: String,
+    pub kind: Kind,
+    /// Required for agents and workflows, absent for chats.
+    pub parent: Option<String>,
+    pub metadata: Metadata,
+    /// The second entry: an agent's `spec` or a workflow's `launch`.
+    pub spec: Option<Value>,
+    /// Messages that land with the creation, such as an agent's assignment.
+    pub messages: Vec<Delivery>,
+    /// Entries elsewhere that land in the same append, such as the
+    /// parent's `pending` entry for this child.
+    pub effects: Vec<Effect>,
+}
+
+impl NewConversation {
+    pub fn chat(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind: Kind::Chat,
+            parent: None,
+            metadata: Metadata::new(),
+            spec: None,
+            messages: Vec::new(),
+            effects: Vec::new(),
+        }
+    }
+
+    pub fn child(
+        id: impl Into<String>,
+        kind: Kind,
+        parent: impl Into<String>,
+        spec: Value,
+    ) -> Self {
+        Self {
+            kind,
+            parent: Some(parent.into()),
+            spec: Some(spec),
+            ..Self::chat(id)
+        }
+    }
+}
+
+/// A root conversation and its attributes, such as a title, an archived
+/// flag or links.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chat {
+    pub id: String,
+    pub metadata: Metadata,
+    pub attributes: Map<String, Value>,
+}
+
+/// A window of a conversation's entries.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Window {
+    pub after: Option<u64>,
+    pub before: Option<u64>,
+    pub limit: Option<usize>,
+    pub newest_first: bool,
+}
+
+/// A request to a conversation and its running turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Control {
+    /// The request's id; a repeated request joins the first.
+    pub id: String,
+    pub action: Action,
+    pub detail: Value,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    /// End the running work at its next boundary. Earlier input is not
+    /// resumed; new input starts again.
+    Stop,
+    /// End the conversation for good.
+    Cancel,
+    /// Record a new steering epoch for the conversation's workflow.
+    Steer { epoch: u64 },
+}
+
+impl Control {
+    /// A request with a fresh id. A host that may repeat a request, such as
+    /// after a failure whose outcome is unknown, gives it a stable id with
+    /// `with_id` so the repeat joins the first; a second stop would
+    /// otherwise also stop input sent in between.
+    pub fn new(action: Action) -> Self {
+        Self {
+            id: Uuid::new_v4().simple().to_string(),
+            action,
+            detail: Value::Null,
+        }
+    }
+
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = id.into();
+        self
+    }
+}
+
+impl Action {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Cancel => "cancel",
+            Self::Steer { .. } => "steer",
+        }
+    }
+}
+
+impl Engine {
+    /// Create a conversation with its first entries. Creating it again with
+    /// the same content joins the first creation.
+    pub fn create(&self, new: NewConversation) -> Result<bool, Error> {
+        self.create_with(new, Vec::new())
+    }
+
+    /// Create a chat with its first attributes.
+    pub fn create_chat(
+        &self,
+        id: &str,
+        metadata: Metadata,
+        attributes: Map<String, Value>,
+    ) -> Result<bool, Error> {
+        let new = NewConversation {
+            metadata,
+            ..NewConversation::chat(id)
+        };
+        let first = (!attributes.is_empty()).then(|| entries::chat("0", attributes));
+        self.create_with(new, first.into_iter().collect())
+    }
+
+    fn create_with(&self, new: NewConversation, extra: Vec<NewEntry>) -> Result<bool, Error> {
+        let id = new.id.trim();
+        if id.is_empty() || id != new.id {
+            return Err(Error::Invalid(
+                "a conversation id is nonblank text without surrounding space".into(),
+            ));
+        }
+        let second = match (new.kind, &new.parent, &new.spec) {
+            (Kind::Chat, None, None) => None,
+            (Kind::Agent, Some(_), Some(spec)) => Some(NewEntry::new(SPEC, SPEC, spec.clone())),
+            (Kind::Workflow, Some(_), Some(launch)) => {
+                Some(NewEntry::new(LAUNCH, LAUNCH, launch.clone()))
+            }
+            (Kind::Chat, ..) => {
+                return Err(Error::Invalid("a chat has no parent and no spec".into()));
+            }
+            _ => {
+                return Err(Error::Invalid(
+                    "agents and workflows have a parent and a spec".into(),
+                ));
+            }
+        };
+        if let Some(parent) = &new.parent {
+            self.conversation(parent)?;
+        }
+        let mut metadata = new.metadata;
+        metadata.insert("kind".into(), new.kind.as_str().into());
+        let mut first = vec![NewEntry::conversation(new.parent.as_deref(), metadata)];
+        first.extend(second);
+        for delivery in &new.messages {
+            first.push(delivery_entry(delivery, None)?);
+        }
+        first.extend(extra);
+        let mut writes = vec![Write {
+            conversation: &new.id,
+            after: None,
+            entries: &first,
+        }];
+        writes.extend(new.effects.iter().map(|effect| Write {
+            conversation: &effect.conversation,
+            after: None,
+            entries: &effect.entries,
+        }));
+        let appended = self.log().append(self.workspace(), &writes)?;
+        Ok(appended.first().is_some_and(|appended| appended.new))
+    }
+
+    /// Change a chat's attributes. A null value removes one.
+    pub fn update_chat(&self, chat: &str, changes: Map<String, Value>) -> Result<(), Error> {
+        self.chat(chat)?;
+        let entry = entries::chat(&Uuid::new_v4().simple().to_string(), changes);
+        self.log().append(
+            self.workspace(),
+            &[Write {
+                conversation: chat,
+                after: None,
+                entries: &[entry],
+            }],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat(&self, chat: &str) -> Result<Chat, Error> {
+        let conversation = self.conversation(chat)?;
+        if conversation.kind != Kind::Chat {
+            return Err(Error::NotFound(format!("chat {chat:?}")));
+        }
+        let updates = self
+            .log()
+            .read(&Query::conversation(self.workspace(), chat).kinds(&[CHAT]))?;
+        let mut attributes = Map::new();
+        fold(&mut attributes, &updates);
+        Ok(Chat {
+            id: conversation.id,
+            metadata: conversation.metadata,
+            attributes,
+        })
+    }
+
+    /// Every chat in the workspace, oldest first.
+    pub fn chats(&self) -> Result<Vec<Chat>, Error> {
+        let workspace = Query::workspace(self.workspace());
+        let created = self.log().read(
+            &workspace
+                .kinds(&[CONVERSATION])
+                .metadata(&[("kind", "chat")]),
+        )?;
+        let mut updates: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
+        for update in self.log().read(&workspace.kinds(&[CHAT]))? {
+            updates
+                .entry(update.conversation.clone())
+                .or_default()
+                .push(update);
+        }
+        Ok(created
+            .into_iter()
+            .map(|entry| {
+                let mut attributes = Map::new();
+                if let Some(updates) = updates.get(&entry.conversation) {
+                    fold(&mut attributes, updates);
+                }
+                Chat {
+                    id: entry.conversation,
+                    metadata: entry.metadata,
+                    attributes,
+                }
+            })
+            .collect())
+    }
+
+    pub fn conversation(&self, id: &str) -> Result<Conversation, Error> {
+        let entries = self
+            .log()
+            .read(&Query::conversation(self.workspace(), id).before(3))?;
+        let first = entries
+            .first()
+            .filter(|entry| entry.kind == CONVERSATION)
+            .ok_or_else(|| Error::NotFound(format!("conversation {id:?}")))?;
+        let kind = first
+            .metadata
+            .get("kind")
+            .and_then(|kind| Kind::from_name(kind))
+            .ok_or_else(|| {
+                Error::Invalid(format!("conversation {id:?} was not created by the engine"))
+            })?;
+        let spec = entries
+            .get(1)
+            .filter(|entry| entry.kind == SPEC || entry.kind == LAUNCH)
+            .map(|entry| entry.body.clone());
+        Ok(Conversation {
+            workspace: self.workspace().to_owned(),
+            id: id.to_owned(),
+            kind,
+            parent: first.parent().map(str::to_owned),
+            metadata: first.metadata.clone(),
+            spec,
+        })
+    }
+
+    /// The conversation and its descendants, each parent before its
+    /// children.
+    pub fn tree(&self, root: &str) -> Result<Vec<String>, Error> {
+        let created = self
+            .log()
+            .read(&Query::workspace(self.workspace()).kinds(&[CONVERSATION]))?;
+        let records: Vec<(&str, Option<&str>)> = created
+            .iter()
+            .map(|entry| (entry.conversation.as_str(), entry.parent()))
+            .collect();
+        let order = subtree_order(records, std::iter::once(root));
+        if order.is_empty() {
+            return Err(Error::NotFound(format!("conversation {root:?}")));
+        }
+        Ok(order.into_iter().map(str::to_owned).collect())
+    }
+
+    /// Cancel the conversation and its descendants, wait for their running
+    /// turns to stop, then remove every entry they hold.
+    pub fn delete(&self, conversation: &str) -> Result<(), Error> {
+        let tree = self.tree(conversation)?;
+        for id in &tree {
+            self.control(id, Control::new(Action::Cancel).with_id("delete"))?;
+        }
+        let mut holds = Vec::new();
+        for id in &tree {
+            let key = entries::hold_key(self.workspace(), id);
+            holds.extend(acquire_mutation(|| self.log().hold(&key), thread::sleep)?);
+        }
+        let ids: Vec<&str> = tree.iter().map(String::as_str).collect();
+        self.log().remove(self.workspace(), &ids)?;
+        Ok(())
+    }
+
+    /// Operator input. Sending the same id and text again joins the first.
+    pub fn send(
+        &self,
+        conversation: &str,
+        message_id: &str,
+        text: &str,
+        data: Value,
+    ) -> Result<Delivered, Error> {
+        if text.trim().is_empty() {
+            return Err(Error::Invalid("operator input is empty".into()));
+        }
+        let content = MessageContent::new(text, sources::OPERATOR, None, None, Vec::new())?;
+        let message =
+            SessionMessage::new(message_id, MessageDirection::Incoming, Arc::new(content), 0)?;
+        self.deliver(
+            conversation,
+            Delivery::new(message, sources::OPERATOR).data(data),
+        )
+    }
+
+    /// Deliver any incoming message or instruction. Its id makes it
+    /// idempotent: the same message again joins the first delivery, and
+    /// different content under the same id is a conflict.
+    pub fn deliver(&self, conversation: &str, delivery: Delivery) -> Result<Delivered, Error> {
+        self.conversation(conversation)?;
+        let entry = delivery_entry(&delivery, None)?;
+        self.append_one(conversation, entry)
+    }
+
+    /// Deliver the result of an asynchronous return, answering its
+    /// `pending` entry, which makes the conversation runnable.
+    pub fn answer(
+        &self,
+        conversation: &str,
+        handle: &str,
+        delivery: Delivery,
+    ) -> Result<Delivered, Error> {
+        let pending = entries::pending_id(handle);
+        let entry = delivery_entry(&delivery, Some(pending.clone()))?;
+        let here = Query::conversation(self.workspace(), conversation);
+        // A fast job can answer before the call that started it records its
+        // handle; wait for that while a call is running.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let newest = self
+                .log()
+                .read(&here.newest_first().limit(1))?
+                .first()
+                .map(|entry| entry.position)
+                .ok_or_else(|| Error::NotFound(format!("conversation {conversation:?}")))?;
+            if self.log().read(&here.ids(&[&pending]))?.is_empty() {
+                let running = !self
+                    .log()
+                    .read(&here.kinds(&[CALL]).unanswered(&[]))?
+                    .is_empty();
+                if running && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                return Err(Error::NotFound(format!(
+                    "pending return {handle:?} in {conversation:?}"
+                )));
+            }
+            let answered = self.log().read(&here.answering(&pending))?;
+            if answered
+                .iter()
+                .any(|entry| entry.id != delivery.message.message_id())
+            {
+                return Err(Error::Conflict(format!(
+                    "pending return {handle:?} already has a result"
+                )));
+            }
+            // Land only after what was checked, so two different answers
+            // cannot both land.
+            let write = Write {
+                conversation,
+                after: Some(newest),
+                entries: std::slice::from_ref(&entry),
+            };
+            match self.log().append(self.workspace(), &[write]) {
+                Ok(appended) => {
+                    return Ok(Delivered {
+                        position: appended[0].position,
+                        new: appended[0].new,
+                    });
+                }
+                Err(LogError::Stale) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Messages in a window of positions.
+    pub fn messages(
+        &self,
+        conversation: &str,
+        window: Window,
+    ) -> Result<Vec<StoredMessage>, Error> {
+        self.entries_of(conversation, window, &[MESSAGE])?
+            .iter()
+            .map(StoredMessage::read)
+            .collect()
+    }
+
+    /// Every entry in a window of positions.
+    pub fn entries(&self, conversation: &str, window: Window) -> Result<Vec<Entry>, Error> {
+        self.entries_of(conversation, window, &[])
+    }
+
+    /// Ask the conversation, and any turn running it, to stop, cancel or
+    /// steer. The same request id again joins the first.
+    pub fn control(&self, conversation: &str, control: Control) -> Result<(), Error> {
+        let mut body = json!({"action": control.action.name(), "detail": control.detail});
+        if let Action::Steer { epoch } = control.action {
+            body["epoch"] = epoch.into();
+        }
+        let entry = entries::control(&control.id, control.action.name(), body);
+        self.append_one(conversation, entry).map(drop)
+    }
+
+    /// What the conversation is doing now.
+    pub fn activity(&self, conversation: &str) -> Result<Activity, Error> {
+        Ok(state::load(self, conversation)?.next(self.now()).activity())
+    }
+
+    /// Changed conversations, from now on.
+    pub fn watch(&self) -> Result<Box<dyn Watch>, Error> {
+        Ok(self.log().watch()?)
+    }
+
+    fn entries_of(
+        &self,
+        conversation: &str,
+        window: Window,
+        kinds: &[&str],
+    ) -> Result<Vec<Entry>, Error> {
+        let mut query = Query::conversation(self.workspace(), conversation).kinds(kinds);
+        query.after = window.after;
+        query.before = window.before;
+        query.limit = window.limit;
+        query.newest_first = window.newest_first;
+        Ok(self.log().read(&query)?)
+    }
+
+    fn append_one(&self, conversation: &str, entry: NewEntry) -> Result<Delivered, Error> {
+        let appended = self
+            .log()
+            .append(
+                self.workspace(),
+                &[Write {
+                    conversation,
+                    after: None,
+                    entries: &[entry],
+                }],
+            )
+            .map_err(|error| match error {
+                LogError::Invalid(message) if message.contains("does not exist") => {
+                    Error::NotFound(format!("conversation {conversation:?}"))
+                }
+                error => error.into(),
+            })?;
+        let landed = appended[0];
+        Ok(Delivered {
+            position: landed.position,
+            new: landed.new,
+        })
+    }
+}
+
+/// The entry for a delivered message, after checking it is one a host may
+/// deliver.
+fn delivery_entry(delivery: &Delivery, answers: Option<String>) -> Result<NewEntry, Error> {
+    let message = &delivery.message;
+    if message.direction() == MessageDirection::Outgoing {
+        return Err(Error::Invalid(
+            "only the engine writes outgoing messages".into(),
+        ));
+    }
+    if message.content().correlation().is_some() {
+        return Err(Error::Invalid("only the engine writes tool results".into()));
+    }
+    if entries::reserved(message.message_id()) {
+        return Err(Error::Invalid(format!(
+            "message id {:?} is reserved for the engine",
+            message.message_id()
+        )));
+    }
+    entries::message(
+        message,
+        &delivery.data,
+        Meta {
+            source: &delivery.source,
+            actor: delivery.actor.as_deref(),
+            wake: delivery.wake && message.direction() == MessageDirection::Incoming,
+            answers,
+        },
+    )
+}
+
+impl Effect {
+    /// A message delivered to `conversation` in the same append as the
+    /// call that makes it, such as a message to another agent.
+    pub fn delivery(conversation: impl Into<String>, delivery: &Delivery) -> Result<Self, Error> {
+        Ok(Self {
+            conversation: conversation.into(),
+            entries: vec![delivery_entry(delivery, None)?],
+        })
+    }
+}
+
+/// Apply attribute updates in order; null removes an attribute.
+fn fold(attributes: &mut Map<String, Value>, updates: &[Entry]) {
+    for update in updates {
+        if let Value::Object(changes) = &update.body {
+            for (key, value) in changes {
+                if value.is_null() {
+                    attributes.remove(key);
+                } else {
+                    attributes.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+}

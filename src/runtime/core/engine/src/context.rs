@@ -1,0 +1,333 @@
+//! What the model sees: a conversation's messages projected for a provider,
+//! with FCA's rules. A reply and its results form one tool group when every
+//! call has a result and the reply's native replay evidence belongs to the
+//! current profile and connection; otherwise the reply is shown as evidence.
+//! Interrupted partial replies are shown as evidence of what arrived.
+//!
+//! Context assembly starts from the conversation's first message. Compaction
+//! will start it from the newest checkpoint instead.
+
+use std::{collections::HashMap, fmt::Write as _};
+
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use syzygy_provider_projection::{Continuation, IncompleteReason, Item, Message, Request, project};
+use syzygy_runtime_contracts::{
+    MessageDirection,
+    model::{ModelItem, ModelReply, RequestOptions, ToolCall, ToolInput, ToolOutput, ToolResult},
+    session::{SessionMessage, ToolRequest},
+};
+
+use crate::{Error, Host, entries::StoredMessage, state::State};
+
+const STEERED: &str = "Model output interrupted by operator steering.\n";
+const FAILED: &str = "Model output interrupted by provider failure; partial evidence only.\n";
+const STOPPED: &str = "Model output stopped before it completed.\n";
+
+/// The profile and connection a request goes to. Replay evidence from any
+/// other is never sent.
+#[derive(Clone, Copy)]
+pub(crate) struct Origin<'a> {
+    pub profile: &'a str,
+    pub connection: &'a str,
+}
+
+/// The model's history: every message at or before `through`, each reply
+/// placed right after the input its request covered.
+pub(crate) fn assemble(
+    state: &State,
+    through: u64,
+    origin: Origin<'_>,
+    host: &dyn Host,
+) -> Result<Vec<ModelItem>, Error> {
+    let covered: HashMap<&str, u64> = state
+        .runs
+        .iter()
+        .map(|run| (run.start.invocation.as_str(), run.start.through))
+        .collect();
+    let anchor = |message: &StoredMessage| {
+        let invocation = message.result("invocation").and_then(Value::as_str);
+        match invocation.and_then(|invocation| covered.get(invocation)) {
+            Some(through) if message.outgoing() => *through,
+            _ => message.position(),
+        }
+    };
+    let mut scope: Vec<&StoredMessage> = state
+        .messages
+        .iter()
+        .filter(|message| message.position() <= through)
+        .collect();
+    scope.sort_by_key(|message| (anchor(message), message.position()));
+    let shape: Vec<Message> = scope
+        .iter()
+        .map(|message| planned(message, origin))
+        .collect();
+    let plan = project(&shape).map_err(|error| Error::Invalid(error.to_string()))?;
+    let mut items = Vec::with_capacity(plan.len());
+    for item in plan {
+        items.push(match item {
+            Item::Ordinary { index } => ordinary(scope[index], origin, host),
+            Item::Incomplete { index, reason } => incomplete(scope[index], reason),
+            Item::Group { index, results } => group(&scope, index, &results, origin, host),
+        });
+    }
+    Ok(items)
+}
+
+fn planned(message: &StoredMessage, origin: Origin<'_>) -> Message {
+    let content = message.message.content();
+    let requests: Vec<Request> = content
+        .requests()
+        .iter()
+        .map(|request| Request {
+            id: request.id().to_owned(),
+            name: request.name().to_owned(),
+        })
+        .collect();
+    let continuation = if requests.is_empty() || replayable(message, origin) {
+        Continuation::Local
+    } else {
+        Continuation::Foreign
+    };
+    Message {
+        message_id: message.id().to_owned(),
+        requests,
+        correlation: content.correlation().cloned(),
+        continuation,
+    }
+}
+
+/// Whether a reply's native evidence can go back to the provider it came
+/// from: the same profile, and the same connection when the evidence names
+/// one.
+fn replayable(message: &StoredMessage, origin: Origin<'_>) -> bool {
+    if message.result("profile").and_then(Value::as_str) != Some(origin.profile) {
+        return false;
+    }
+    match message.result("replay") {
+        Some(Value::Object(fields)) => fields
+            .get("connection")
+            .and_then(Value::as_str)
+            .is_none_or(|connection| connection == origin.connection),
+        _ => true,
+    }
+}
+
+fn reply(
+    message: &StoredMessage,
+    text: String,
+    calls: Vec<ToolCall>,
+    origin: Origin<'_>,
+) -> ModelReply {
+    let replay = match message.result("replay") {
+        Some(replay) if !message.interrupted() && replayable(message, origin) => replay.clone(),
+        _ => Value::Null,
+    };
+    let id = message
+        .result("reply")
+        .and_then(Value::as_str)
+        .unwrap_or(message.id());
+    ModelReply {
+        id: id.to_owned(),
+        text,
+        calls,
+        replay,
+    }
+}
+
+fn ordinary(message: &StoredMessage, origin: Origin<'_>, host: &dyn Host) -> ModelItem {
+    let content = message.message.content();
+    match message.message.direction() {
+        MessageDirection::Instruction => ModelItem::Developer(content.text().to_owned()),
+        MessageDirection::Incoming => ModelItem::User(host.render(&message.message, None)),
+        MessageDirection::Outgoing => {
+            let text = if message.interrupted() {
+                interrupted(message)
+            } else {
+                content.text().to_owned()
+            };
+            ModelItem::Assistant {
+                reply: reply(message, text, Vec::new(), origin),
+                results: Vec::new(),
+            }
+        }
+    }
+}
+
+/// A partial reply as evidence: what streamed before it was cut off.
+fn interrupted(message: &StoredMessage) -> String {
+    let headline = if message
+        .result("failure")
+        .is_some_and(|failure| !failure.is_null())
+    {
+        FAILED
+    } else if message.result("stopped").and_then(Value::as_bool) == Some(true) {
+        STOPPED
+    } else {
+        STEERED
+    };
+    let reasoning = message
+        .result("reasoning")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let text = message.message.content().text();
+    format!("{headline}Reasoning so far:\n{reasoning}\nPartial answer:\n{text}")
+}
+
+fn incomplete(message: &StoredMessage, reason: IncompleteReason) -> ModelItem {
+    let label = match reason {
+        IncompleteReason::ReusedIds => {
+            "Incomplete request group (duplicate/reused request IDs) / runtime evidence:\n"
+        }
+        IncompleteReason::MissingResults => {
+            "Incomplete request group (missing results) / runtime evidence:\n"
+        }
+        IncompleteReason::ForeignOrigin => "Prior-model request / runtime evidence:\n",
+    };
+    let mut value = serde_json::to_value(&message.message).unwrap_or(Value::Null);
+    if let Some(Value::Object(result)) = value.pointer_mut("/content/result") {
+        result.remove("replay");
+    }
+    ModelItem::User(format!("{label}{}", canonical_json(&value)))
+}
+
+fn group(
+    scope: &[&StoredMessage],
+    index: usize,
+    results: &[Vec<usize>],
+    origin: Origin<'_>,
+    host: &dyn Host,
+) -> ModelItem {
+    let message = scope[index];
+    let content = message.message.content();
+    let namespaces = message.result("calls").and_then(Value::as_array);
+    let calls = content
+        .requests()
+        .iter()
+        .enumerate()
+        .map(|(position, request)| {
+            let shape = namespaces.and_then(|calls| calls.get(position));
+            let namespace = shape
+                .and_then(|shape| shape.get("namespace"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let arguments = request.arguments().to_owned();
+            let input = if shape
+                .and_then(|shape| shape.get("custom"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                ToolInput::Custom { input: arguments }
+            } else {
+                ToolInput::Function { arguments }
+            };
+            ToolCall {
+                call_id: request.id().to_owned(),
+                namespace,
+                name: request.name().to_owned(),
+                input,
+            }
+        })
+        .collect();
+    let results = content
+        .requests()
+        .iter()
+        .zip(results)
+        .map(|(request, receipts)| {
+            let evidence: Vec<String> = receipts
+                .iter()
+                .map(|receipt| host.render(&scope[*receipt].message, Some(request)))
+                .collect();
+            ToolResult {
+                call_id: request.id().to_owned(),
+                output: ToolOutput::Text(evidence.join("\n")),
+            }
+        })
+        .collect();
+    ModelItem::Assistant {
+        reply: reply(message, content.text().to_owned(), calls, origin),
+        results,
+    }
+}
+
+/// FCA's rendering of an incoming message: its content as canonical JSON,
+/// without requests or native replay evidence. A tool result leaves out the
+/// arguments when they repeat the call's own.
+pub fn render(message: &SessionMessage, request: Option<&ToolRequest>) -> String {
+    let mut value = serde_json::to_value(message.content()).unwrap_or(Value::Null);
+    if let Value::Object(fields) = &mut value {
+        fields.remove("requests");
+        if let Some(Value::Object(result)) = fields.get_mut("result") {
+            result.remove("replay");
+            let repeated = request
+                .and_then(|request| serde_json::from_str::<Value>(request.arguments()).ok())
+                .filter(Value::is_object)
+                .is_some_and(|arguments| result.get("arguments") == Some(&arguments));
+            if repeated {
+                result.remove("arguments");
+            }
+        }
+    }
+    canonical_json(&value)
+}
+
+/// JSON with sorted keys, no spaces and only ASCII characters, as Python's
+/// `json.dumps(value, sort_keys=True, separators=(",", ":"))` writes it.
+pub fn canonical_json(value: &Value) -> String {
+    fn sorted(value: &Value) -> Value {
+        match value {
+            Value::Object(fields) => {
+                let mut entries: Vec<_> = fields.iter().collect();
+                entries.sort_by(|left, right| left.0.cmp(right.0));
+                Value::Object(
+                    entries
+                        .into_iter()
+                        .map(|(key, value)| (key.clone(), sorted(value)))
+                        .collect::<Map<_, _>>(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    let text = sorted(value).to_string();
+    let mut ascii = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_ascii() {
+            ascii.push(character);
+        } else {
+            let mut units = [0; 2];
+            for unit in character.encode_utf16(&mut units) {
+                let _ = write!(ascii, "\\u{unit:04x}");
+            }
+        }
+    }
+    ascii
+}
+
+/// A digest of everything a request sends.
+pub(crate) fn snapshot(history: &[ModelItem], options: &RequestOptions) -> String {
+    let items: Vec<Value> = history
+        .iter()
+        .map(|item| match item {
+            ModelItem::Developer(text) => json!({"developer": text}),
+            ModelItem::User(text) => json!({"user": text}),
+            ModelItem::Assistant { reply, results } => {
+                json!({"assistant": reply, "results": results})
+            }
+        })
+        .collect();
+    let request = json!({
+        "items": items,
+        "instructions": options.instructions,
+        "tools": options.tools,
+        "tool_choice": options.tool_choice,
+        "max_output_tokens": options.max_output_tokens,
+        "output_format": options.output_format.as_ref().map(|format| format!("{format:?}")),
+        "reasoning_effort": options.reasoning_effort,
+    });
+    format!(
+        "sha256:{:x}",
+        Sha256::digest(request.to_string().as_bytes())
+    )
+}

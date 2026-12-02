@@ -5561,6 +5561,7 @@ dependencies = [
  "syzygy-conversation",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
+ "syzygy-runtime-engine",
  "syzygy-runtime-storage",
  "syzygy-session-inbox",
  "syzygy-session-policy",
@@ -6784,6 +6785,25 @@ dependencies = [
  "indexmap",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "syzygy-runtime-engine"
+version = "0.1.0"
+dependencies = [
+ "postgres",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "syzygy-adapter-postgres",
+ "syzygy-provider-projection",
+ "syzygy-runtime-contracts",
+ "syzygy-runtime-storage",
+ "syzygy-session-policy",
+ "syzygy-subagent-tree",
+ "syzygy-tool-dispatch",
+ "syzygy-worker-execution",
+ "uuid",
 ]
 
 [[package]]

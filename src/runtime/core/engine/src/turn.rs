@@ -1,0 +1,925 @@
+//! One turn of one conversation, under its hold: seal what a dead turn left
+//! open, run unstarted calls, make model requests while work is due, and end
+//! when nothing is left to do now.
+
+use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use serde_json::{Map, Value, json};
+use syzygy_runtime_contracts::{
+    MessageDirection,
+    session::{self, MessageContent, SessionMessage, ToolRequest},
+};
+use syzygy_runtime_storage::{Hold, LogError, NewEntry, Query, Write};
+use syzygy_session_policy::{SessionPolicy, wait_for_recovery};
+
+use crate::{
+    Conversation, Effect, Engine, Error, Kind, ToolContext,
+    entries::{
+        self, CallBody, Meta, ModelEnd, PendingBody, RECOVERED, hold_key, kinds::*, sources,
+    },
+    model::partial,
+    state::{self, Schedule, State},
+    time,
+    tools::{self, Execution},
+};
+
+const SCHEMA_LOOP: &str = "Repeated tool argument schema failures. The rejected calls did not execute; inspect the tool schema and model provider before retrying.";
+const SLICE_FINISHED: &str = "Execution slice finished with work remaining";
+const INTERRUPTED: &str = "Execution was interrupted. Previously dispatched work may still be running. Inspect retained job IDs and results before intentionally starting new work.";
+
+/// Whether a turn ran.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Turned {
+    /// Another worker holds the conversation.
+    Busy,
+    Ran(TurnOutcome),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TurnOutcome {
+    pub ended: Ended,
+    /// Model requests made.
+    pub requests: usize,
+    /// Tool calls run.
+    pub calls: usize,
+    /// The turn sealed what a dead turn left open.
+    pub recovered: bool,
+}
+
+/// Why a turn ended.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Ended {
+    /// Nothing is left to do until something arrives.
+    #[default]
+    Idle,
+    /// Tool results or asynchronous returns are outstanding.
+    Waiting,
+    /// An automatic continuation is due at this time.
+    Scheduled(SystemTime),
+    /// The provider rejected a request; new input resumes it.
+    Blocked,
+    NeedsInput,
+    Stopped,
+    Cancelled,
+    /// A terminal tool result ended the turn.
+    Completed,
+    /// The turn made its limit of model requests; more work is ready.
+    Yielded,
+}
+
+pub(crate) enum Next {
+    Continue,
+    Sleep(Duration),
+    End(Ended),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Interrupt {
+    Steered,
+    Stopped,
+    Cancelled,
+}
+
+impl Interrupt {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Steered => "steered",
+            Self::Stopped => "stopped",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Entries other writers landed while this turn ran.
+#[derive(Default)]
+pub(crate) struct Seen {
+    pub operator: bool,
+    pub stop: bool,
+    pub cancel: bool,
+}
+
+impl Seen {
+    pub fn interrupt(&self) -> Option<Interrupt> {
+        if self.cancel {
+            Some(Interrupt::Cancelled)
+        } else if self.stop {
+            Some(Interrupt::Stopped)
+        } else if self.operator {
+            Some(Interrupt::Steered)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Skip {
+    Terminal,
+    Cancelled,
+    Stopped,
+}
+
+pub(crate) struct Turn<'e> {
+    pub engine: &'e Engine,
+    pub conversation: Conversation,
+    hold: Hold,
+    /// The newest position this turn knows the conversation holds.
+    pub newest: u64,
+    pub policy: SessionPolicy,
+    pub seen: Seen,
+    pub outcome: TurnOutcome,
+    /// The root conversation and the nearest workflow, once looked up.
+    scope: Option<(String, Option<String>)>,
+}
+
+impl Engine {
+    /// Run one turn of the conversation unless another worker holds it.
+    pub fn turn(&self, conversation: &str) -> Result<Turned, Error> {
+        let Some(hold) = self.log().hold(&hold_key(self.workspace(), conversation))? else {
+            return Ok(Turned::Busy);
+        };
+        let conversation = self.conversation(conversation)?;
+        let turn = Turn {
+            engine: self,
+            conversation,
+            hold,
+            newest: 0,
+            policy: SessionPolicy::default(),
+            seen: Seen::default(),
+            outcome: TurnOutcome::default(),
+            scope: None,
+        };
+        turn.run().map(Turned::Ran)
+    }
+}
+
+impl Turn<'_> {
+    fn run(mut self) -> Result<TurnOutcome, Error> {
+        let mut state = self.load()?;
+        if state.next(self.engine.now()) == Schedule::Recover {
+            self.recover(&state)?;
+            self.outcome.recovered = true;
+            state = self.load()?;
+        }
+        loop {
+            self.alive()?;
+            let next = match state.next(self.engine.now()) {
+                // This turn closes what it opens before going on, so an open
+                // request or call now is another worker's.
+                Schedule::Recover => return Err(Error::Lost),
+                Schedule::Calls => self.calls(&state)?,
+                Schedule::Model
+                    if self.outcome.requests >= self.engine.settings().max_iterations =>
+                {
+                    self.yield_turn(&state)?
+                }
+                Schedule::Model => {
+                    self.outcome.requests += 1;
+                    self.generate(&state)?
+                }
+                Schedule::Wait(at) => Next::End(Ended::Scheduled(time(at))),
+                Schedule::Blocked => Next::End(Ended::Blocked),
+                Schedule::NeedsInput => Next::End(Ended::NeedsInput),
+                Schedule::Waiting => Next::End(Ended::Waiting),
+                Schedule::Idle => Next::End(Ended::Idle),
+                Schedule::Cancelled => Next::End(Ended::Cancelled),
+            };
+            match next {
+                Next::Continue => {}
+                Next::Sleep(delay) => self.pause(delay)?,
+                Next::End(ended) => return Ok(self.finish(ended)),
+            }
+            state = self.load()?;
+        }
+    }
+
+    /// The end of the turn. Agent completion hooks in here: a final text
+    /// reply completes a text-mode agent, and an explicit-mode agent that
+    /// ended without its completion call gets a repair notice.
+    fn finish(mut self, ended: Ended) -> TurnOutcome {
+        self.outcome.ended = ended;
+        self.outcome
+    }
+
+    fn load(&mut self) -> Result<State, Error> {
+        let state = state::load(self.engine, &self.conversation.id)?;
+        self.newest = state.newest;
+        self.seen = Seen::default();
+        Ok(state)
+    }
+
+    pub(crate) fn alive(&mut self) -> Result<(), Error> {
+        if self.hold.alive() {
+            Ok(())
+        } else {
+            Err(Error::Lost)
+        }
+    }
+
+    /// Read what other writers landed since this turn last looked, and
+    /// return how many entries that was. Entries only a turn of this
+    /// conversation writes mean another worker runs it now, so this turn has
+    /// lost it, whatever its hold says.
+    pub(crate) fn observe(&mut self) -> Result<usize, Error> {
+        let here = Query::conversation(self.engine.workspace(), &self.conversation.id);
+        let landed = self.engine.log().read(&here.after(self.newest))?;
+        for entry in &landed {
+            self.newest = self.newest.max(entry.position);
+            let metadata = |key: &str| entry.metadata.get(key).map(String::as_str);
+            let turn_message = ["reply:", "result:", "notice:"]
+                .iter()
+                .any(|prefix| entry.id.starts_with(prefix));
+            match entry.kind.as_str() {
+                MODEL | MODEL_END | CALL | OUTPUT | PENDING => return Err(Error::Lost),
+                MESSAGE if turn_message => return Err(Error::Lost),
+                MESSAGE => {
+                    if metadata("direction") == Some("incoming")
+                        && metadata("wake") == Some("true")
+                        && metadata("source") == Some(sources::OPERATOR)
+                    {
+                        self.seen.operator = true;
+                    }
+                }
+                CONTROL => match metadata("action") {
+                    Some("stop") => self.seen.stop = true,
+                    Some("cancel") => self.seen.cancel = true,
+                    _ => {}
+                },
+                STATUS => {
+                    if matches!(
+                        metadata("state"),
+                        Some("completed" | "failed" | "cancelled")
+                    ) {
+                        self.seen.cancel = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(landed.len())
+    }
+
+    /// Append after the newest position this turn knows, observing whatever
+    /// landed meanwhile, until the entries land.
+    pub(crate) fn write(&mut self, own: &[NewEntry], effects: &[Effect]) -> Result<(), Error> {
+        while !self.try_write(own, effects)? {}
+        Ok(())
+    }
+
+    /// One attempt: false when other entries landed first. They are
+    /// observed before returning.
+    pub(crate) fn try_write(
+        &mut self,
+        own: &[NewEntry],
+        effects: &[Effect],
+    ) -> Result<bool, Error> {
+        let mut writes = vec![Write {
+            conversation: &self.conversation.id,
+            after: Some(self.newest),
+            entries: own,
+        }];
+        writes.extend(effects.iter().map(|effect| Write {
+            conversation: &effect.conversation,
+            after: None,
+            entries: &effect.entries,
+        }));
+        let result = self.engine.log().append(self.engine.workspace(), &writes);
+        drop(writes);
+        match result {
+            Ok(appended) => {
+                let landed = appended
+                    .iter()
+                    .take(own.len())
+                    .map(|landed| landed.position)
+                    .max();
+                self.newest = self.newest.max(landed.unwrap_or_default());
+                Ok(true)
+            }
+            Err(LogError::Stale) => {
+                if self.observe()? > 0 {
+                    return Ok(false);
+                }
+                // Nothing newer, yet the position moved: the conversation
+                // was removed, or removed and made again.
+                let here = Query::conversation(self.engine.workspace(), &self.conversation.id);
+                if self.engine.log().read(&here.limit(1))?.is_empty() {
+                    Err(Error::NotFound(format!(
+                        "conversation {:?}",
+                        self.conversation.id
+                    )))
+                } else {
+                    Err(Error::Lost)
+                }
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Wait before an in-turn retry, ending early for new input, a stop or a
+    /// cancel.
+    fn pause(&mut self, delay: Duration) -> Result<(), Error> {
+        let clock = Arc::clone(&self.engine.settings().clock);
+        let turn = RefCell::new(self);
+        wait_for_recovery(
+            delay.as_secs_f64(),
+            || turn.borrow_mut().alive(),
+            || {
+                let mut turn = turn.borrow_mut();
+                turn.observe()?;
+                Ok(turn.seen.interrupt().is_some())
+            },
+            |seconds| {
+                clock.sleep(Duration::from_secs_f64(seconds));
+                Ok(())
+            },
+        )
+    }
+
+    /// Seal what a dead turn left open, never repeating it: a model request
+    /// ends interrupted with the output that became durable, a claimed call
+    /// gets an interrupted result, and calls that never started are
+    /// skipped. Nothing here wakes the conversation.
+    fn recover(&mut self, state: &State) -> Result<(), Error> {
+        let failure = json!({
+            "kind": "execution_interrupted",
+            "message": "Model execution was interrupted.",
+            "certainty": "unknown_outcome",
+            "retry_safe": false,
+        });
+        let mut own = Vec::new();
+        for run in state.open_runs() {
+            let invocation = &run.start.invocation;
+            let (text, reasoning) = self.fragments(invocation)?;
+            let mut end = ModelEnd::new(invocation, "interrupted");
+            end.reason = Some("recovered".into());
+            end.failure = Some(failure.clone());
+            if !blank(&text) || !blank(&reasoning) {
+                let message = partial(
+                    invocation,
+                    &run.start.profile,
+                    &text,
+                    &reasoning,
+                    Some(&failure),
+                    false,
+                )?;
+                end.reply = Some(message.message_id().to_owned());
+                own.push(self.model_message(&message)?);
+            }
+            own.push(entries::model_end(&end));
+        }
+        for claim in state.open_calls() {
+            let request = ToolRequest::new(&claim.body.call_id, &claim.body.tool, "")?;
+            let interrupted = Execution::interrupted(request.name());
+            own.push(self.receipt(&claim.body.message, &request, &interrupted, true, false)?);
+        }
+        if let Some((reply, requests)) = state.unstarted() {
+            for request in requests {
+                let skipped = Execution::skipped(
+                    "interrupted",
+                    "tool call not started: execution was interrupted",
+                    request.name(),
+                );
+                own.push(self.receipt(reply.id(), request, &skipped, false, false)?);
+            }
+        }
+        own.push(notice(
+            format!("{RECOVERED}{}", state.newest),
+            INTERRUPTED.into(),
+            None,
+        )?);
+        self.write(&own, &[])
+    }
+
+    /// The output an invocation made durable, as (text, reasoning).
+    fn fragments(&self, invocation: &str) -> Result<(String, String), Error> {
+        let filter = [("invocation", invocation)];
+        let query = Query::conversation(self.engine.workspace(), &self.conversation.id)
+            .kinds(&[OUTPUT])
+            .metadata(&filter);
+        let (mut text, mut reasoning) = (String::new(), String::new());
+        for entry in self.engine.log().read(&query)? {
+            let fragment = entry
+                .body
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match entry.body.get("channel").and_then(Value::as_str) {
+                Some("reasoning") => reasoning.push_str(fragment),
+                _ => text.push_str(fragment),
+            }
+        }
+        Ok((text, reasoning))
+    }
+
+    /// Run the newest reply's unstarted calls in order. Each is claimed,
+    /// run with trusted context and answered by one result. A terminal
+    /// result, a stop or a cancel skips the rest.
+    fn calls(&mut self, state: &State) -> Result<Next, Error> {
+        let Some((reply, requests)) = state.unstarted() else {
+            return Ok(Next::Continue);
+        };
+        let reply_id = reply.id().to_owned();
+        let invocation = reply
+            .result("invocation")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut skip = if state.cancelled() {
+            Some(Skip::Cancelled)
+        } else if state.barrier() > reply.position() {
+            Some(Skip::Stopped)
+        } else {
+            None
+        };
+        let tools = match skip {
+            None => Some(
+                self.engine
+                    .host()
+                    .tools(&self.conversation)
+                    .map_err(Error::host)?,
+            ),
+            Some(_) => None,
+        };
+        let operator = state
+            .pending_input()
+            .any(|message| message.source == sources::OPERATOR);
+        let mut signature = Vec::new();
+        let mut structural = true;
+        for (index, request) in requests.iter().enumerate() {
+            let claim = CallBody {
+                call_id: request.id().to_owned(),
+                tool: request.name().to_owned(),
+                message: reply_id.clone(),
+                invocation: invocation.clone(),
+            };
+            let mut context = None;
+            if skip.is_none() {
+                context = Some(self.context(&claim)?);
+                self.alive()?;
+                skip = self.claim(&claim)?;
+            }
+            let (None, Some(tools), Some(context)) = (skip, tools.as_deref(), context) else {
+                structural = false;
+                let entry = self.skipped(&reply_id, request, skip.unwrap_or(Skip::Cancelled))?;
+                self.write(&[entry], &[])?;
+                continue;
+            };
+            let execution = tools::execute(tools, request, &context);
+            self.outcome.calls += 1;
+            match &execution.invalid {
+                Some(violations) => signature.push((request.name().to_owned(), violations.clone())),
+                None => structural = false,
+            }
+            if execution.terminal {
+                // The rest are skipped in the same append, so the batch is
+                // over even if this worker dies next.
+                let rest = requests[index + 1..]
+                    .iter()
+                    .map(|request| self.skipped(&reply_id, request, Skip::Terminal))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.settle(&reply_id, request, execution, rest)?;
+                return Ok(Next::End(Ended::Completed));
+            }
+            self.settle(&reply_id, request, execution, Vec::new())?;
+        }
+        match skip.or_else(|| self.stopping()) {
+            Some(Skip::Cancelled) => return Ok(Next::End(Ended::Cancelled)),
+            Some(Skip::Stopped) => return Ok(Next::End(Ended::Stopped)),
+            Some(Skip::Terminal) => return Ok(Next::End(Ended::Completed)),
+            None => {}
+        }
+        // A batch of nothing but schema failures counts toward the loop
+        // limit, unless the operator has spoken since.
+        let signature = if structural && !operator && !self.seen.operator {
+            signature
+        } else {
+            Vec::new()
+        };
+        let names: BTreeSet<String> = signature.iter().map(|(name, _)| name.clone()).collect();
+        if self.policy.observe_tool_failures(signature) {
+            let failure = json!({
+                "kind": "tool_schema_loop",
+                "message": SCHEMA_LOOP,
+                "certainty": "not_started",
+                "retry_safe": false,
+                "tools": names,
+            });
+            let schedule = self.continuation(state, None);
+            let covered = self.newest;
+            return self.continue_later(state, failure, schedule, covered, Vec::new());
+        }
+        Ok(Next::Continue)
+    }
+
+    /// A stop or cancel this turn has seen.
+    fn stopping(&self) -> Option<Skip> {
+        match self.seen.interrupt() {
+            Some(Interrupt::Cancelled) => Some(Skip::Cancelled),
+            Some(Interrupt::Stopped) => Some(Skip::Stopped),
+            _ => None,
+        }
+    }
+
+    /// Claim a call just before it runs, unless a stop or cancel landed
+    /// first: then return why it is skipped.
+    fn claim(&mut self, claim: &CallBody) -> Result<Option<Skip>, Error> {
+        let entry = entries::call(claim);
+        loop {
+            if let Some(skip) = self.stopping() {
+                return Ok(Some(skip));
+            }
+            if self.try_write(std::slice::from_ref(&entry), &[])? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// The result for a call that never ran.
+    fn skipped(
+        &self,
+        reply_id: &str,
+        request: &ToolRequest,
+        skip: Skip,
+    ) -> Result<NewEntry, Error> {
+        let (kind, message) = match skip {
+            Skip::Terminal => ("skipped", "tool call skipped after terminal completion"),
+            Skip::Cancelled => ("cancelled", "tool call cancelled before execution"),
+            Skip::Stopped => ("stopped", "tool call stopped before execution"),
+        };
+        let skipped = Execution::skipped(kind, message, request.name());
+        self.receipt(reply_id, request, &skipped, false, false)
+    }
+
+    /// Record a call's result, its pending return, its effects and `rest`
+    /// in one append.
+    fn settle(
+        &mut self,
+        reply_id: &str,
+        request: &ToolRequest,
+        execution: Execution,
+        rest: Vec<NewEntry>,
+    ) -> Result<(), Error> {
+        let wake = !execution.terminal;
+        let mut own = vec![self.receipt(reply_id, request, &execution, true, wake)?];
+        if let Some(pending) = &execution.pending {
+            own.push(entries::pending(&PendingBody {
+                handle: pending.handle.clone(),
+                kind: pending.kind.clone(),
+                call_id: request.id().to_owned(),
+                tool: request.name().to_owned(),
+                detail: pending.detail.clone(),
+            }));
+        }
+        let mut others: Vec<Effect> = Vec::new();
+        for effect in execution.effects {
+            if effect.conversation == self.conversation.id {
+                own.extend(effect.entries);
+            } else if let Some(merged) = others
+                .iter_mut()
+                .find(|other| other.conversation == effect.conversation)
+            {
+                merged.entries.extend(effect.entries);
+            } else {
+                others.push(effect);
+            }
+        }
+        own.extend(rest);
+        self.write(&own, &others)
+    }
+
+    /// The result message for one request.
+    fn receipt(
+        &self,
+        reply_id: &str,
+        request: &ToolRequest,
+        execution: &Execution,
+        claimed: bool,
+        wake: bool,
+    ) -> Result<NewEntry, Error> {
+        let (text, result) = tools::receipt(request.name(), execution);
+        let correlation = session::correlation(reply_id, request.id(), request.name())?;
+        let content = MessageContent::new(
+            text,
+            sources::TOOL,
+            Some(correlation),
+            Some(result),
+            Vec::new(),
+        )?;
+        let message = SessionMessage::new(
+            entries::result_id(request.id()),
+            MessageDirection::Incoming,
+            Arc::new(content),
+            0,
+        )?;
+        entries::message(
+            &message,
+            &Value::Null,
+            Meta {
+                source: sources::TOOL,
+                actor: None,
+                wake,
+                answers: claimed.then(|| entries::call_id(request.id())),
+            },
+        )
+    }
+
+    /// The entry for a message the model wrote.
+    pub(crate) fn model_message(&self, message: &SessionMessage) -> Result<NewEntry, Error> {
+        entries::message(
+            message,
+            &Value::Null,
+            Meta {
+                source: sources::MODEL,
+                actor: self.conversation.metadata.get("actor").map(String::as_str),
+                wake: false,
+                answers: None,
+            },
+        )
+    }
+
+    fn context(&mut self, claim: &CallBody) -> Result<ToolContext, Error> {
+        let (chat, workflow) = self.scope()?;
+        let conversation = &self.conversation;
+        Ok(ToolContext {
+            engine: self.engine.clone(),
+            workspace: conversation.workspace.clone(),
+            chat,
+            conversation: conversation.id.clone(),
+            kind: conversation.kind,
+            agent: (conversation.kind == Kind::Agent).then(|| conversation.id.clone()),
+            workflow,
+            actor: conversation.metadata.get("actor").cloned(),
+            invocation: claim.invocation.clone(),
+            request_message: claim.message.clone(),
+            call_id: claim.call_id.clone(),
+            tool: claim.tool.clone(),
+            idempotency_key: format!(
+                "{}:{}:{}",
+                conversation.workspace, conversation.id, claim.call_id
+            ),
+        })
+    }
+
+    /// The root conversation and the nearest workflow run.
+    fn scope(&mut self) -> Result<(String, Option<String>), Error> {
+        if let Some(scope) = &self.scope {
+            return Ok(scope.clone());
+        }
+        let mut current = self.conversation.clone();
+        let mut workflow = None;
+        for _ in 0..256 {
+            if workflow.is_none() && current.kind == Kind::Workflow {
+                workflow = Some(current.id.clone());
+            }
+            let Some(parent) = current.parent.clone() else {
+                let scope = (current.id, workflow);
+                self.scope = Some(scope.clone());
+                return Ok(scope);
+            };
+            current = self.engine.conversation(&parent)?;
+        }
+        Err(Error::Invalid("conversations nest too deeply".into()))
+    }
+
+    /// The conversation told about this one's interruptions: the spec's
+    /// `returns_to`, or the parent.
+    fn supervisor(&self) -> Option<String> {
+        let returns = self
+            .conversation
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.get("returns_to"));
+        returns
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.conversation.parent.clone())
+    }
+
+    /// A notice for the supervising conversation, which wakes it. Its id
+    /// makes a repeated notice join the first.
+    fn report(
+        &self,
+        id: String,
+        text: String,
+        result: Map<String, Value>,
+    ) -> Result<Option<Effect>, Error> {
+        let Some(supervisor) = self.supervisor() else {
+            return Ok(None);
+        };
+        let content = MessageContent::new(text, sources::RUNTIME, None, Some(result), Vec::new())?;
+        let message = SessionMessage::new(id, MessageDirection::Incoming, Arc::new(content), 0)?;
+        let entry = entries::message(
+            &message,
+            &Value::Null,
+            Meta {
+                source: sources::CHILD,
+                actor: None,
+                wake: true,
+                answers: None,
+            },
+        )?;
+        Ok(Some(Effect {
+            conversation: supervisor,
+            entries: vec![entry],
+        }))
+    }
+
+    /// Write `own` with the supervisor's notice in the same append. A
+    /// supervisor that is gone needs no notice.
+    fn write_reporting(&mut self, own: &[NewEntry], report: Option<Effect>) -> Result<(), Error> {
+        let Some(report) = report else {
+            return self.write(own, &[]);
+        };
+        match self.write(own, std::slice::from_ref(&report)) {
+            Err(Error::Invalid(_)) => self.write(own, &[]),
+            written => written,
+        }
+    }
+
+    /// The next continuation's attempt and time: 30·2^(n−1) seconds, at
+    /// most 300, or longer when the provider asked, up to a day.
+    pub(crate) fn continuation(&self, state: &State, retry_after: Option<Duration>) -> (u32, u64) {
+        let settings = self.engine.settings();
+        let attempt = state.continuation_attempt();
+        let requested = retry_after
+            .unwrap_or_default()
+            .min(Duration::from_secs(86_400));
+        let delay = settings
+            .continuation
+            .saturating_mul(2_u32.pow(attempt.clamp(1, 5) - 1))
+            .min(settings.continuation_cap)
+            .max(requested);
+        (attempt, self.engine.later(delay))
+    }
+
+    /// Continue automatically later: a notice the model will read, a
+    /// `retry` status that holds the work until its time unless input past
+    /// `covered` arrives, and a notice to the supervisor at attempts 1, 4,
+    /// 16 and 64.
+    pub(crate) fn continue_later(
+        &mut self,
+        state: &State,
+        failure: Value,
+        (attempt, at): (u32, u64),
+        covered: u64,
+        mut own: Vec<NewEntry>,
+    ) -> Result<Next, Error> {
+        let n = state.statuses.len() + 1;
+        let detail = failure
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(SLICE_FINISHED);
+        let mut result = Map::new();
+        result.insert(
+            "continuation".into(),
+            json!({"attempt": attempt, "resume_at": seconds(at)}),
+        );
+        result.insert("failure".into(), failure.clone());
+        own.push(notice(
+            format!("notice:status:{n}"),
+            continuation_text(detail),
+            Some(result),
+        )?);
+        own.push(entries::status(
+            n,
+            json!({"state": "retry", "at": at, "attempt": attempt, "position": covered, "failure": failure}),
+        ));
+        let reported = failure.get("kind").and_then(Value::as_str) != Some("completion_required");
+        let report = if matches!(attempt, 1 | 4 | 16 | 64) && reported {
+            let child = &self.conversation.id;
+            let text = format!(
+                "Child {child} encountered a technical interruption and is automatically continuing.                 Inspect retained outcomes and redirect if useful; do not duplicate pending submissions."
+            );
+            let mut result = Map::new();
+            result.insert(
+                "childRecovery".into(),
+                json!({"sub_agent_id": child, "failure": failure}),
+            );
+            self.report(format!("report:recovery:{child}:status:{n}"), text, result)?
+        } else {
+            None
+        };
+        self.write_reporting(&own, report)?;
+        Ok(Next::Continue)
+    }
+
+    /// Block at the input position a rejected request covered: only input
+    /// past it resumes the conversation. The supervisor is told once.
+    pub(crate) fn block(
+        &mut self,
+        state: &State,
+        covered: u64,
+        failure: Value,
+        mut own: Vec<NewEntry>,
+    ) -> Result<Next, Error> {
+        let n = state.statuses.len() + 1;
+        let notice_id = format!("notice:status:{n}");
+        let message = failure
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("the provider rejected the request")
+            .to_owned();
+        let rejection = rejection(&failure);
+        let text = format!(
+            "Reply interrupted: {message}. The provider rejected the request as a client error ({rejection}),             which automatic retry cannot fix, so this conversation is blocked and will not continue automatically.             It resumes when a new message arrives."
+        );
+        let mut result = Map::new();
+        result.insert("failure".into(), failure.clone());
+        result.insert("blocked".into(), json!({"input_position": covered}));
+        own.push(notice(notice_id.clone(), text, Some(result))?);
+        own.push(entries::status(n, json!({"state": "blocked", "position": covered, "failure": failure, "notice": notice_id})));
+        let child = &self.conversation.id;
+        let role = self
+            .conversation
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or(self.conversation.kind.as_str());
+        let text = format!(
+            "Child {role} ({child}) is blocked: the provider rejected its model request as a client error ({rejection}): {message}.             It will not continue automatically. It resumes when it receives a new message, for example             after the cause is fixed; it can also be redirected or cancelled. Its retained results and             pending job IDs remain available; do not duplicate its submissions."
+        );
+        let mut result = Map::new();
+        result.insert(
+            "childBlocked".into(),
+            json!({"sub_agent_id": child, "role": role, "failure": failure, "evidence_message_id": notice_id}),
+        );
+        let report = self.report(format!("report:blocked:{child}:status:{n}"), text, result)?;
+        self.write_reporting(&own, report)?;
+        Ok(Next::Continue)
+    }
+
+    /// Stop at the iteration limit with work still ready; a worker picks the
+    /// conversation up again after other ready work.
+    fn yield_turn(&mut self, state: &State) -> Result<Next, Error> {
+        let mut result = Map::new();
+        result.insert(
+            "continuation".into(),
+            json!({"attempt": 1, "resume_at": seconds(self.engine.now())}),
+        );
+        let entry = notice(
+            format!("notice:yield:{}", state.newest),
+            continuation_text(SLICE_FINISHED),
+            Some(result),
+        )?;
+        self.write(&[entry], &[])?;
+        Ok(Next::End(Ended::Yielded))
+    }
+}
+
+/// A runtime notice the model reads with its next request. It never wakes
+/// the conversation by itself.
+pub(crate) fn notice(
+    id: String,
+    text: String,
+    result: Option<Map<String, Value>>,
+) -> Result<NewEntry, Error> {
+    let content = MessageContent::new(text, sources::RUNTIME, None, result, Vec::new())?;
+    let message = SessionMessage::new(id, MessageDirection::Incoming, Arc::new(content), 0)?;
+    entries::message(
+        &message,
+        &Value::Null,
+        Meta {
+            source: sources::RUNTIME,
+            actor: None,
+            wake: false,
+            answers: None,
+        },
+    )
+}
+
+fn continuation_text(detail: &str) -> String {
+    format!(
+        "Automatically continuing this task: {detail}. \
+        Resume from retained results and pending job IDs; reconcile uncertain mutations before any new submission. \
+        Repair rejected arguments from their exact violations. If an approach repeatedly fails, change it, \
+        use smaller executable steps, or return a scoped technical blocker to your supervisor. \
+        Routine recovery requires no operator response."
+    )
+}
+
+fn rejection(failure: &Value) -> String {
+    let kind = failure
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("provider_rejected");
+    match failure.get("status").filter(|status| !status.is_null()) {
+        Some(status) => format!("{kind}, HTTP {status}"),
+        None => kind.to_owned(),
+    }
+}
+
+fn seconds(millis: u64) -> f64 {
+    millis as f64 / 1000.0
+}
+
+/// Blank as FCA judges it: only whitespace and information separators.
+pub(crate) fn blank(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+}

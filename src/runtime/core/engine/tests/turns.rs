@@ -1,0 +1,840 @@
+//! Turns on the in-memory log: replies, tool calls, asynchronous results,
+//! steering, recovery after a crash, provider retries, continuations and
+//! blocks, idempotent delivery, and the ways a batch of calls ends early.
+
+mod support;
+
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, atomic::Ordering},
+    thread,
+    time::{Duration, UNIX_EPOCH},
+};
+
+use serde_json::{Map, Value, json};
+use support::{Gate, Step, fixture, fixture_with, incoming, reply, texts_of};
+use syzygy_runtime_contracts::model::{ModelItem, ProviderError};
+use syzygy_runtime_engine::{
+    Action, Activity, Control, Ended, Error, Kind, NewConversation, Window, kinds,
+};
+use syzygy_runtime_storage::{Log, MemoryLog, Metadata, NewEntry, Write};
+
+fn memory() -> Arc<dyn Log> {
+    Arc::new(MemoryLog::default())
+}
+
+#[test]
+fn a_plain_reply_streams_durable_output_and_replays_natively() {
+    support::plain_reply(memory());
+}
+
+#[test]
+fn tool_calls_are_checked_claimed_and_answered_once_each() {
+    support::tool_calls(memory());
+}
+
+#[test]
+fn an_asynchronous_result_arriving_later_wakes_the_conversation() {
+    support::async_result(memory());
+}
+
+#[test]
+fn operator_input_steers_a_running_request() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let gate = Gate::new();
+    f.script.then(vec![
+        Step::Text("Partial "),
+        Step::Gate(Arc::clone(&gate)),
+        Step::Text("answer"),
+        Step::Complete(reply("r1", "Partial answer that never lands", &[])),
+    ]);
+    f.script.reply("r2", "Answering the new question.", &[]);
+    f.engine
+        .send("chat", "input-1", "First question", Value::Null)
+        .unwrap();
+    let engine = f.engine.clone();
+    let running = thread::spawn(move || engine.turn("chat"));
+    gate.reached();
+    f.engine
+        .send("chat", "input-2", "Actually, another question", Value::Null)
+        .unwrap();
+    gate.open();
+    let outcome = match running.join().unwrap().unwrap() {
+        syzygy_runtime_engine::Turned::Ran(outcome) => outcome,
+        busy => panic!("{busy:?}"),
+    };
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Idle, 2));
+
+    let ends: Vec<_> = f
+        .engine
+        .entries("chat", Window::default())
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.kind == kinds::MODEL_END)
+        .map(|entry| (entry.body["outcome"].clone(), entry.body["reason"].clone()))
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            (json!("interrupted"), json!("steered")),
+            (json!("completed"), Value::Null)
+        ]
+    );
+    let partial = f.result("chat", "reply:3");
+    assert_eq!(partial["interrupted"], true);
+    assert!(partial.get("failure").is_none());
+    let texts = f.texts("chat");
+    assert!(texts.contains(&("reply:3".into(), "Partial answer".into())));
+
+    let second = &f.script.requests()[1];
+    let seen = texts_of(second);
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(seen[0].contains("First question"));
+    assert_eq!(
+        seen[1],
+        "Model output interrupted by operator steering.\nReasoning so far:\n\nPartial answer:\nPartial answer"
+    );
+    assert!(
+        seen[2].contains("another question"),
+        "the steering input follows the partial reply"
+    );
+}
+
+#[test]
+fn a_stop_ends_the_running_request_and_nothing_resumes() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let gate = Gate::new();
+    f.script.then(vec![
+        Step::Text("Working"),
+        Step::Gate(Arc::clone(&gate)),
+        Step::Text(" on it"),
+    ]);
+    f.engine
+        .send("chat", "input-1", "Do a long thing", Value::Null)
+        .unwrap();
+    let engine = f.engine.clone();
+    let running = thread::spawn(move || engine.turn("chat"));
+    gate.reached();
+    f.engine
+        .control("chat", Control::new(Action::Stop))
+        .unwrap();
+    gate.open();
+    let outcome = running.join().unwrap().unwrap();
+    assert!(
+        matches!(outcome, syzygy_runtime_engine::Turned::Ran(ref ran) if ran.ended == Ended::Stopped)
+    );
+    assert_eq!(f.newest("chat", kinds::MODEL_END)["reason"], "stopped");
+    assert_eq!(f.result("chat", "reply:3")["stopped"], true);
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    assert_eq!(f.turn("chat").requests, 0);
+}
+
+#[test]
+fn a_crashed_request_is_sealed_as_interrupted_and_never_replayed() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.then(vec![Step::Text("Half an ans"), Step::Panic]);
+    f.engine
+        .send("chat", "input-1", "Question", Value::Null)
+        .unwrap();
+    let crashed = catch_unwind(AssertUnwindSafe(|| f.engine.turn("chat")));
+    assert!(crashed.is_err());
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::InFlight);
+
+    let outcome = f.turn("chat");
+    assert!(outcome.recovered);
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Idle, 0));
+    assert_eq!(f.script.count(), 1, "the request was not repeated");
+    let end = f.newest("chat", kinds::MODEL_END);
+    assert_eq!(
+        (end["outcome"].clone(), end["reason"].clone()),
+        (json!("interrupted"), json!("recovered"))
+    );
+    let partial = f.result("chat", "reply:3");
+    assert_eq!(partial["interrupted"], true);
+    assert_eq!(partial["failure"]["kind"], "execution_interrupted");
+    let texts = f.texts("chat");
+    assert!(texts.contains(&("reply:3".into(), "Half an ans".into())));
+    assert!(
+        texts
+            .iter()
+            .any(|(id, text)| id.starts_with("notice:interrupted:")
+                && text.starts_with("Execution was interrupted."))
+    );
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+
+    f.script.reply("r2", "Picking up.", &[]);
+    f.engine
+        .send("chat", "input-2", "Go on", Value::Null)
+        .unwrap();
+    f.turn("chat");
+    let seen = texts_of(&f.script.requests()[1]);
+    assert!(
+        seen.iter()
+            .any(|text| text.starts_with("Model output interrupted by provider failure"))
+    );
+}
+
+#[test]
+fn a_crashed_call_is_answered_as_interrupted_and_the_rest_are_skipped() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply(
+        "r1",
+        "Three steps.",
+        &[
+            ("c1", "count", "{}"),
+            ("c2", "crash", "{}"),
+            ("c3", "count", "{}"),
+        ],
+    );
+    f.engine.send("chat", "input-1", "Go", Value::Null).unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| f.engine.turn("chat"))).is_err());
+    assert_eq!(f.runs.load(Ordering::SeqCst), 1);
+
+    let outcome = f.turn("chat");
+    assert!(outcome.recovered);
+    assert_eq!(
+        (outcome.calls, outcome.requests),
+        (0, 0),
+        "nothing ran again"
+    );
+    assert_eq!(f.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(f.result("chat", "result:c1")["ok"], true);
+    let crashed = f.result("chat", "result:c2");
+    assert_eq!(crashed["failure"]["kind"], "interrupted");
+    assert_eq!(crashed["failure"]["certainty"], "unknown_outcome");
+    let skipped = f.result("chat", "result:c3");
+    assert_eq!(skipped["failure"]["certainty"], "not_started");
+    let answering: Vec<_> = f
+        .engine
+        .entries("chat", Window::default())
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.id.starts_with("result:"))
+        .map(|entry| (entry.id, entry.answers, entry.metadata.get("wake").cloned()))
+        .collect();
+    assert_eq!(
+        answering,
+        [
+            (
+                "result:c1".into(),
+                Some("call:c1".into()),
+                Some("true".into())
+            ),
+            ("result:c2".into(), Some("call:c2".into()), None),
+            ("result:c3".into(), None, None),
+        ]
+    );
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+}
+
+#[test]
+fn provider_failures_retry_in_the_turn_then_continue_later() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let unavailable = || ProviderError::transient("overloaded").with_status(503);
+    for _ in 0..4 {
+        f.script.then(vec![Step::Fail(unavailable())]);
+    }
+    f.engine
+        .send("chat", "input-1", "Hello?", Value::Null)
+        .unwrap();
+    let start = f.clock.millis();
+    let outcome = f.turn("chat");
+    assert_eq!(outcome.requests, 4, "one request and three in-turn retries");
+    assert_eq!(
+        f.clock.millis() - start,
+        7_000,
+        "the retries waited 1, 2 and 4 seconds"
+    );
+    let Ended::Scheduled(at) = outcome.ended else {
+        panic!("{:?}", outcome.ended);
+    };
+    let status = f.newest("chat", kinds::STATUS);
+    assert_eq!(
+        (status["state"].clone(), status["attempt"].clone()),
+        (json!("retry"), json!(1))
+    );
+    assert_eq!(status["at"], f.clock.millis() + 30_000);
+    assert_eq!(status["failure"]["status"], 503);
+    assert_eq!(Activity::Scheduled(at), f.engine.activity("chat").unwrap());
+    let texts = f.texts("chat");
+    let notices: Vec<_> = texts
+        .iter()
+        .filter(|(id, _)| id.starts_with("notice:"))
+        .collect();
+    assert_eq!(notices.len(), 4);
+    assert!(notices[0].1.starts_with("Model provider interrupted generation. Automatically continuing this agent in 1s (recovery 1/3)."));
+    assert!(
+        notices[3]
+            .1
+            .starts_with("Automatically continuing this task: overloaded.")
+    );
+
+    assert_eq!(
+        f.turn("chat").requests,
+        0,
+        "nothing runs before the continuation is due"
+    );
+    f.clock.advance(Duration::from_secs(30));
+    for _ in 0..4 {
+        f.script.then(vec![Step::Fail(unavailable())]);
+    }
+    f.turn("chat");
+    let status = f.newest("chat", kinds::STATUS);
+    assert_eq!(
+        status["attempt"], 2,
+        "a second failed continuation backs off further"
+    );
+    assert_eq!(status["at"], f.clock.millis() + 60_000);
+
+    f.clock.advance(Duration::from_secs(60));
+    f.script.reply("r1", "Back again.", &[]);
+    let outcome = f.turn("chat");
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Idle, 1));
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    assert_eq!(f.script.unplayed(), 0);
+}
+
+#[test]
+fn a_retry_cut_off_by_a_dead_worker_waits_for_its_time() {
+    let log = memory();
+    let f = fixture(Arc::clone(&log));
+    f.chat("chat");
+    f.engine
+        .send("chat", "input-1", "Hello", Value::Null)
+        .unwrap();
+    // What a worker leaves when it dies while waiting to retry a request.
+    let retry_at = f.clock.millis() + 4_000;
+    let start = NewEntry::new(
+        "model:3",
+        kinds::MODEL,
+        json!({"invocation": "3", "through": 2, "snapshot": "sha256:0", "profile": "test-profile"}),
+    );
+    let end = NewEntry::new(
+        "model:3:end",
+        kinds::MODEL_END,
+        json!({"invocation": "3", "outcome": "failed", "recovery": 1, "retry_at": retry_at}),
+    )
+    .answering("model:3");
+    let write = Write {
+        conversation: "chat",
+        after: Some(2),
+        entries: &[start, end],
+    };
+    log.append("tests", &[write]).unwrap();
+    assert_eq!(
+        f.engine.activity("chat").unwrap(),
+        Activity::Scheduled(UNIX_EPOCH + Duration::from_millis(retry_at))
+    );
+    assert!(matches!(f.turn("chat").ended, Ended::Scheduled(_)));
+    f.clock.advance(Duration::from_secs(4));
+    f.script.reply("r1", "Here now.", &[]);
+    assert_eq!(f.turn("chat").requests, 1);
+}
+
+#[test]
+fn a_client_error_blocks_until_new_input_and_tells_the_supervisor() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let child = NewConversation {
+        messages: vec![incoming("assignment", "Summarise the notes.", "parent")],
+        ..NewConversation::child(
+            "child",
+            Kind::Agent,
+            "chat",
+            json!({"role": "researcher", "returns_to": "chat"}),
+        )
+    };
+    assert!(f.engine.create(child).unwrap());
+    f.script.then(vec![Step::Refuse(
+        ProviderError::rejected("context too long").with_status(400),
+    )]);
+    let outcome = f.turn("child");
+    assert_eq!(
+        (outcome.ended, outcome.requests),
+        (Ended::Blocked, 1),
+        "client errors are not retried"
+    );
+    let status = f.newest("child", kinds::STATUS);
+    assert_eq!(
+        (status["state"].clone(), status["position"].clone()),
+        (json!("blocked"), json!(3))
+    );
+    assert_eq!(f.engine.activity("child").unwrap(), Activity::Blocked);
+    let texts = f.texts("child");
+    assert!(texts.iter().any(|(_, text)| text.starts_with(
+        "Reply interrupted: context too long. The provider rejected the request as a client error (provider_rejected, HTTP 400)"
+    )));
+    let told = f.texts("chat");
+    assert_eq!(told.len(), 1);
+    assert!(
+        told[0]
+            .1
+            .starts_with("Child researcher (child) is blocked:")
+    );
+    assert_eq!(
+        f.engine.activity("chat").unwrap(),
+        Activity::Runnable,
+        "the notice wakes the supervisor"
+    );
+
+    assert_eq!(
+        f.turn("child").requests,
+        0,
+        "a blocked conversation makes no request"
+    );
+    f.clock.advance(Duration::from_secs(3_600));
+    assert_eq!(
+        f.turn("child").requests,
+        0,
+        "time alone does not unblock it"
+    );
+    f.script.reply("r1", "Shorter now.", &[]);
+    f.engine
+        .deliver(
+            "child",
+            incoming("redirect", "Use only the first page.", "parent"),
+        )
+        .unwrap();
+    let outcome = f.turn("child");
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Idle, 1));
+}
+
+#[test]
+fn continuations_tell_the_supervisor_at_the_first_attempt() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let child = NewConversation {
+        messages: vec![incoming("assignment", "Check the build.", "parent")],
+        ..NewConversation::child("child", Kind::Agent, "chat", json!({"role": "builder"}))
+    };
+    f.engine.create(child).unwrap();
+    for _ in 0..4 {
+        f.script.then(vec![Step::Fail(ProviderError::disconnected(
+            "connection reset",
+        ))]);
+    }
+    assert!(matches!(f.turn("child").ended, Ended::Scheduled(_)));
+    let told = f.texts("chat");
+    assert_eq!(told.len(), 1);
+    assert!(told[0].1.starts_with(
+        "Child child encountered a technical interruption and is automatically continuing."
+    ));
+    let notice = f.result("chat", &told[0].0);
+    assert_eq!(
+        notice["childRecovery"]["failure"]["kind"],
+        "provider_unreachable"
+    );
+}
+
+#[test]
+fn delivery_is_idempotent_by_message_id() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let first = f
+        .engine
+        .send("chat", "input-1", "Hello", json!({"client": "a"}))
+        .unwrap();
+    let again = f
+        .engine
+        .send("chat", "input-1", "Hello", json!({"client": "a"}))
+        .unwrap();
+    assert_eq!((first.position, first.new), (again.position, !again.new));
+    assert!(matches!(
+        f.engine
+            .send("chat", "input-1", "Changed", json!({"client": "a"})),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        f.engine
+            .send("chat", "input-1", "Hello", json!({"client": "b"})),
+        Err(Error::Conflict(_))
+    ));
+    let delivered = f
+        .engine
+        .deliver(
+            "chat",
+            incoming("note-1", "For the record.", "agent").quiet(),
+        )
+        .unwrap();
+    assert_eq!(
+        f.engine
+            .deliver(
+                "chat",
+                incoming("note-1", "For the record.", "agent").quiet()
+            )
+            .unwrap()
+            .position,
+        delivered.position
+    );
+    assert!(matches!(
+        f.engine
+            .deliver("chat", incoming("reply:9", "Spoofed.", "agent")),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        f.engine.send("missing", "input-1", "Hello", Value::Null),
+        Err(Error::NotFound(_))
+    ));
+
+    let messages = f.engine.messages("chat", Window::default()).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].data, json!({"client": "a"}));
+    assert_eq!(
+        (
+            messages[0].position(),
+            messages[0].wake,
+            messages[0].source.as_str()
+        ),
+        (2, true, "operator")
+    );
+    assert_eq!((messages[1].position(), messages[1].wake), (3, false));
+    let after = f
+        .engine
+        .messages(
+            "chat",
+            Window {
+                after: Some(2),
+                ..Window::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    let before = f
+        .engine
+        .messages(
+            "chat",
+            Window {
+                before: Some(3),
+                ..Window::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(before[0].id(), "input-1");
+}
+
+#[test]
+fn three_identical_schema_failures_end_the_turn_with_a_continuation() {
+    let f = fixture(memory());
+    f.chat("chat");
+    for n in 1..=3 {
+        let call = format!("c{n}");
+        f.script.then(vec![Step::Complete(reply(
+            &format!("r{n}"),
+            "Trying.",
+            &[(&call, "echo", r#"{"text": 1}"#)],
+        ))]);
+    }
+    f.engine
+        .send("chat", "input-1", "Echo something", Value::Null)
+        .unwrap();
+    let outcome = f.turn("chat");
+    assert_eq!(outcome.requests, 3);
+    assert!(matches!(outcome.ended, Ended::Scheduled(_)));
+    let status = f.newest("chat", kinds::STATUS);
+    assert_eq!(status["failure"]["kind"], "tool_schema_loop");
+    assert_eq!(status["failure"]["tools"], json!(["echo"]));
+}
+
+#[test]
+fn a_terminal_result_or_a_cancel_skips_the_remaining_calls() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply(
+        "r1",
+        "Finishing.",
+        &[
+            ("c1", "count", "{}"),
+            ("c2", "finish", "{}"),
+            ("c3", "count", "{}"),
+        ],
+    );
+    f.engine
+        .send("chat", "input-1", "Wrap up", Value::Null)
+        .unwrap();
+    let outcome = f.turn("chat");
+    assert_eq!(outcome.ended, Ended::Completed);
+    assert_eq!(f.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(f.result("chat", "result:c2")["terminal"], true);
+    assert_eq!(f.result("chat", "result:c3")["failure"]["kind"], "skipped");
+    let ids = f.ids("chat");
+    let terminal = ids.iter().position(|id| id == "result:c2").unwrap();
+    assert_eq!(
+        ids[terminal + 1],
+        "result:c3",
+        "the rest is skipped in the same append"
+    );
+    assert_eq!(
+        f.engine.activity("chat").unwrap(),
+        Activity::Idle,
+        "no result of a batch a terminal result ended wakes the conversation"
+    );
+
+    f.chat("other");
+    f.script.reply(
+        "r2",
+        "Cancelling.",
+        &[("c4", "cancel", "{}"), ("c5", "count", "{}")],
+    );
+    f.engine
+        .send("other", "input-1", "Stop everything", Value::Null)
+        .unwrap();
+    assert_eq!(f.turn("other").ended, Ended::Cancelled);
+    assert_eq!(
+        f.result("other", "result:c5")["failure"]["kind"],
+        "cancelled"
+    );
+    assert_eq!(f.engine.activity("other").unwrap(), Activity::Cancelled);
+    assert_eq!(f.runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_stop_during_a_tool_call_ends_the_batch_and_its_results_wake_nothing() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply(
+        "r1",
+        "Working.",
+        &[("c1", "stop", "{}"), ("c2", "count", "{}")],
+    );
+    f.engine.send("chat", "input-1", "Go", Value::Null).unwrap();
+    assert_eq!(f.turn("chat").ended, Ended::Stopped);
+    assert_eq!(f.result("chat", "result:c2")["failure"]["kind"], "stopped");
+    assert_eq!(f.runs.load(Ordering::SeqCst), 0);
+
+    f.chat("last");
+    f.script.reply("r2", "Working.", &[("c3", "stop", "{}")]);
+    f.engine.send("last", "input-1", "Go", Value::Null).unwrap();
+    assert_eq!(
+        f.turn("last").ended,
+        Ended::Stopped,
+        "a stop during the last call ends the turn"
+    );
+    assert_eq!(
+        f.engine.activity("last").unwrap(),
+        Activity::Idle,
+        "its result wakes nothing"
+    );
+    assert_eq!(f.turn("last").requests, 0);
+    assert_eq!(f.script.count(), 2);
+}
+
+#[test]
+fn a_turn_whose_conversation_is_removed_fails_instead_of_spinning() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply("r1", "Removing.", &[("c1", "vanish", "{}")]);
+    f.engine.send("chat", "input-1", "Go", Value::Null).unwrap();
+    assert!(matches!(f.engine.turn("chat"), Err(Error::NotFound(_))));
+}
+
+#[test]
+fn a_turn_stops_writing_once_another_worker_writes_as_a_turn() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply(
+        "r1",
+        "Racing.",
+        &[("c1", "usurp", "{}"), ("c2", "count", "{}")],
+    );
+    f.engine.send("chat", "input-1", "Go", Value::Null).unwrap();
+    assert!(matches!(f.engine.turn("chat"), Err(Error::Lost)));
+    assert_eq!(
+        f.runs.load(Ordering::SeqCst),
+        0,
+        "nothing ran after the turn was lost"
+    );
+    assert!(!f.ids("chat").contains(&"result:c1".to_owned()));
+}
+
+#[test]
+fn input_that_lands_during_a_failing_request_resumes_a_block_at_once() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let gate = Gate::new();
+    f.script.then(vec![
+        Step::Text("Par"),
+        Step::Gate(Arc::clone(&gate)),
+        Step::Fail(ProviderError::rejected("bad request").with_status(400)),
+    ]);
+    f.script.reply("r2", "Answering the new message.", &[]);
+    f.engine
+        .send("chat", "input-1", "First", Value::Null)
+        .unwrap();
+    let engine = f.engine.clone();
+    let running = thread::spawn(move || engine.turn("chat"));
+    gate.reached();
+    f.engine
+        .send("chat", "input-2", "Second", Value::Null)
+        .unwrap();
+    gate.open();
+    let outcome = match running.join().unwrap().unwrap() {
+        syzygy_runtime_engine::Turned::Ran(outcome) => outcome,
+        busy => panic!("{busy:?}"),
+    };
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Idle, 2));
+    let status = f.newest("chat", kinds::STATUS);
+    assert_eq!(
+        (status["state"].clone(), status["position"].clone()),
+        (json!("blocked"), json!(2))
+    );
+    let seen = texts_of(&f.script.requests()[1]);
+    assert!(seen.iter().any(|text| text.contains("Second")));
+    assert!(
+        seen.iter()
+            .any(|text| text.starts_with("Model output interrupted by provider failure"))
+    );
+}
+
+#[test]
+fn an_answer_that_arrives_before_its_handle_is_recorded_waits_for_it() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply("r1", "Submitting.", &[("c1", "fast", "{}")]);
+    f.script.reply("r2", "Submitted.", &[]);
+    f.script.reply("r3", "Got the result.", &[]);
+    f.engine.send("chat", "input-1", "Go", Value::Null).unwrap();
+    f.turn("chat");
+    let answered = support::lock(&f.answers)
+        .pop()
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+    assert!(answered.new);
+    for _ in 0..3 {
+        if f.engine.activity("chat").unwrap() == Activity::Idle {
+            break;
+        }
+        f.turn("chat");
+    }
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    let messages = f.engine.messages("chat", Window::default()).unwrap();
+    let result = messages
+        .iter()
+        .find(|stored| stored.id() == "fast-result")
+        .unwrap();
+    assert_eq!(result.answers.as_deref(), Some("pending:job-c1"));
+    let last = f.script.requests().pop().unwrap();
+    assert!(
+        texts_of(&last)
+            .iter()
+            .any(|text| text.contains("Fast result."))
+    );
+}
+
+#[test]
+fn the_iteration_limit_yields_with_work_still_ready() {
+    let f = fixture_with(memory(), |settings| settings.max_iterations = 2);
+    f.chat("chat");
+    for n in 1..=3 {
+        let call = format!("c{n}");
+        f.script.then(vec![Step::Complete(reply(
+            &format!("r{n}"),
+            "Again.",
+            &[(&call, "echo", r#"{"text":"x"}"#)],
+        ))]);
+    }
+    f.engine
+        .send("chat", "input-1", "Loop", Value::Null)
+        .unwrap();
+    let outcome = f.turn("chat");
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Yielded, 2));
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+    assert!(f.texts("chat").iter().any(|(_, text)| text.starts_with(
+        "Automatically continuing this task: Execution slice finished with work remaining."
+    )));
+}
+
+#[test]
+fn chats_keep_their_newest_attributes_and_deletion_removes_the_tree() {
+    let f = fixture(memory());
+    let mut attributes = Map::new();
+    attributes.insert("title".into(), json!("Notes"));
+    assert!(
+        f.engine
+            .create_chat("chat", Metadata::new(), attributes.clone())
+            .unwrap()
+    );
+    assert!(
+        !f.engine
+            .create_chat("chat", Metadata::new(), attributes)
+            .unwrap(),
+        "creating again joins"
+    );
+    let mut changes = Map::new();
+    changes.insert("archived".into(), json!(true));
+    f.engine.update_chat("chat", changes).unwrap();
+    let mut changes = Map::new();
+    changes.insert("title".into(), Value::Null);
+    f.engine.update_chat("chat", changes).unwrap();
+    let chats = f.engine.chats().unwrap();
+    assert_eq!(chats.len(), 1);
+    assert_eq!(
+        Value::Object(chats[0].attributes.clone()),
+        json!({"archived": true})
+    );
+
+    f.engine
+        .create(NewConversation::child(
+            "child",
+            Kind::Agent,
+            "chat",
+            json!({"role": "helper"}),
+        ))
+        .unwrap();
+    f.engine
+        .create(NewConversation::child(
+            "run",
+            Kind::Workflow,
+            "child",
+            json!({"definition": "review"}),
+        ))
+        .unwrap();
+    assert_eq!(f.engine.tree("chat").unwrap(), ["chat", "child", "run"]);
+    assert!(matches!(
+        f.engine.create(NewConversation::child(
+            "orphan",
+            Kind::Agent,
+            "missing",
+            json!({})
+        )),
+        Err(Error::NotFound(_))
+    ));
+    f.engine.delete("chat").unwrap();
+    for id in ["chat", "child", "run"] {
+        assert!(matches!(f.engine.conversation(id), Err(Error::NotFound(_))));
+    }
+    assert!(f.engine.chats().unwrap().is_empty());
+}
+
+#[test]
+fn the_model_sees_a_failed_partial_reply_as_evidence() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.then(vec![
+        Step::Reasoning("Planning"),
+        Step::Text("Part"),
+        Step::Fail(ProviderError::rejected("bad request").with_status(400)),
+    ]);
+    f.engine.send("chat", "input-1", "Go", Value::Null).unwrap();
+    assert_eq!(f.turn("chat").ended, Ended::Blocked);
+    f.script
+        .reply("r2", "Better.", &[("c1", "echo", r#"{"text":"x"}"#)]);
+    f.script.reply("r3", "Done.", &[]);
+    f.engine
+        .send("chat", "input-2", "Try again", Value::Null)
+        .unwrap();
+    f.turn("chat");
+    let seen = texts_of(&f.script.requests()[1]);
+    assert_eq!(
+        seen[1],
+        "Model output interrupted by provider failure; partial evidence only.\nReasoning so far:\nPlanning\nPartial answer:\nPart"
+    );
+    let third = &f.script.requests()[2];
+    assert!(matches!(&third[4], ModelItem::Assistant { results, .. } if results.len() == 1));
+}

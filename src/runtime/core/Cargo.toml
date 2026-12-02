@@ -21,6 +21,7 @@ syzygy-agent-config.workspace = true
 syzygy-conversation.workspace = true
 syzygy-provider-projection.workspace = true
 syzygy-runtime-contracts.workspace = true
+syzygy-runtime-engine.workspace = true
 syzygy-runtime-storage.workspace = true
 syzygy-session-inbox.workspace = true
 syzygy-session-policy.workspace = true

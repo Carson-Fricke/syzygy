@@ -1,0 +1,464 @@
+//! One model request. Its `model` entry lands exactly after the snapshot it
+//! covers; streamed output becomes durable as `output` entries; the reply
+//! commits only if no operator input, stop or cancel landed since. Operator
+//! input steers: the partial reply is sealed and the turn goes again with
+//! the new input. A provider failure is retried in the turn after 1, 2 and 4
+//! seconds (longer when the provider asks, up to 60), then continues
+//! automatically later, or blocks on a client-error rejection.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Map, Value, json};
+use syzygy_runtime_contracts::{
+    MessageDirection, OutputChannel, OutputDelta,
+    model::{
+        Frame, ModelItem, ModelReply, Provider, ProviderError, RequestOptions, ToolCall, ToolInput,
+        checked_stream,
+    },
+    session::{MessageContent, SessionMessage, ToolRequest},
+};
+use syzygy_runtime_storage::{LogError, Write};
+use syzygy_session_policy::OutputBuffer;
+
+use crate::{
+    Error,
+    context::{self, Origin},
+    entries::{self, ModelEnd, ModelStart, sources},
+    state::State,
+    turn::{Interrupt, Next, Turn, blank, notice},
+};
+
+const EMPTY: &str = "provider returned an empty completion without requests";
+
+/// One request in flight and the output it has streamed.
+pub(crate) struct Invocation {
+    pub id: String,
+    pub through: u64,
+    pub profile: String,
+    buffer: OutputBuffer,
+    fragments: usize,
+    flushed: Instant,
+}
+
+impl Invocation {
+    fn new(start: &ModelStart) -> Self {
+        Self {
+            id: start.invocation.clone(),
+            through: start.through,
+            profile: start.profile.clone(),
+            buffer: OutputBuffer::default(),
+            fragments: 0,
+            flushed: Instant::now(),
+        }
+    }
+
+    fn record(&mut self, delta: OutputDelta) {
+        self.buffer.record_partial(delta.channel, &delta.text);
+        self.buffer.enqueue(delta.channel, delta.text);
+    }
+
+    /// Whether output waits that should become durable now.
+    fn due(&self, every: Duration) -> bool {
+        self.buffer.has_pending() && (self.buffer.should_flush() || self.flushed.elapsed() >= every)
+    }
+
+    fn text(&self) -> &str {
+        self.buffer.partial(OutputChannel::Text)
+    }
+
+    fn reasoning(&self) -> &str {
+        self.buffer.partial(OutputChannel::Reasoning)
+    }
+}
+
+enum Streamed {
+    Completed(ModelReply),
+    Failed(ProviderError),
+    Interrupted(Interrupt),
+}
+
+impl Turn<'_> {
+    pub(crate) fn generate(&mut self, state: &State) -> Result<Next, Error> {
+        let engine = self.engine;
+        let host = engine.host();
+        let model = host.model(&self.conversation).map_err(Error::host)?;
+        let tools = host.tools(&self.conversation).map_err(Error::host)?;
+        let origin = Origin {
+            profile: &model.profile,
+            connection: model.provider.connection(),
+        };
+        let through = state.newest;
+        let history = context::assemble(state, through, origin, host)?;
+        let mut options = model.options.clone();
+        options.tools = tools.advertised();
+        let start = ModelStart {
+            invocation: (through + 1).to_string(),
+            through,
+            snapshot: context::snapshot(&history, &options),
+            profile: model.profile.clone(),
+        };
+        let operator = state.pending_input().filter(|message| message.steers());
+        self.policy
+            .observe_operator_inputs(operator.map(|message| message.id().to_owned()).collect());
+        // The request covers exactly what was read: anything newer stays
+        // pending for the next request.
+        let write = Write {
+            conversation: &self.conversation.id,
+            after: Some(through),
+            entries: &[entries::model_start(&start)],
+        };
+        match engine.log().append(engine.workspace(), &[write]) {
+            Ok(_) => self.newest = through + 1,
+            Err(LogError::Stale) => return Ok(Next::Continue),
+            Err(error) => return Err(error.into()),
+        }
+        self.seen.operator = false;
+        let mut invocation = Invocation::new(&start);
+        match self.stream(&mut invocation, model.provider.as_ref(), &history, &options)? {
+            Streamed::Completed(reply) => self.complete(state, invocation, reply),
+            Streamed::Failed(error) => self.fail(state, invocation, error),
+            Streamed::Interrupted(interrupt) => self.interrupt(invocation, None, interrupt),
+        }
+    }
+
+    fn stream(
+        &mut self,
+        invocation: &mut Invocation,
+        provider: &dyn Provider,
+        history: &[ModelItem],
+        options: &RequestOptions,
+    ) -> Result<Streamed, Error> {
+        if let Err(error) = provider.capabilities().check(options) {
+            return Ok(Streamed::Failed(error));
+        }
+        let frames = match provider.stream(history, options) {
+            Ok(frames) => checked_stream(history, frames),
+            Err(error) => return Ok(Streamed::Failed(error)),
+        };
+        let (poll, flush) = (self.engine.settings().poll, self.engine.settings().flush);
+        let mut polled = Instant::now();
+        for frame in frames {
+            match frame {
+                Ok(Frame::Delta(delta)) => invocation.record(delta),
+                Ok(Frame::Completed(reply)) => return Ok(Streamed::Completed(reply)),
+                Err(error) => return Ok(Streamed::Failed(error)),
+            }
+            if invocation.due(flush) {
+                self.flush(invocation)?;
+            }
+            if polled.elapsed() >= poll {
+                polled = Instant::now();
+                self.alive()?;
+                self.observe()?;
+                if let Some(interrupt) = self.seen.interrupt() {
+                    return Ok(Streamed::Interrupted(interrupt));
+                }
+            }
+        }
+        Ok(Streamed::Failed(ProviderError::transient(
+            "the provider stream ended before its reply completed",
+        )))
+    }
+
+    /// Make the output that waits durable, one `output` entry per batch.
+    fn flush(&mut self, invocation: &mut Invocation) -> Result<(), Error> {
+        while let Some(batch) = invocation.buffer.next_batch() {
+            invocation.fragments += 1;
+            let entry = entries::output(
+                &invocation.id,
+                invocation.fragments,
+                batch.channel,
+                batch.offset,
+                &batch.text,
+            );
+            self.write(&[entry], &[])?;
+            if !invocation.buffer.commit_batch(&batch) {
+                return Err(Error::Invalid(
+                    "streamed output changed while it was stored".into(),
+                ));
+            }
+        }
+        invocation.buffer.finish_flush();
+        invocation.flushed = Instant::now();
+        Ok(())
+    }
+
+    /// Commit the reply against the snapshot it answered, unless operator
+    /// input, a stop or a cancel landed since.
+    fn complete(
+        &mut self,
+        state: &State,
+        invocation: Invocation,
+        reply: ModelReply,
+    ) -> Result<Next, Error> {
+        if blank(&reply.text) && reply.calls.is_empty() {
+            return self.fail(state, invocation, ProviderError::invalid(EMPTY));
+        }
+        let used = state.requested();
+        if reply
+            .calls
+            .iter()
+            .any(|call| used.contains(call.call_id.as_str()))
+        {
+            return self.fail(
+                state,
+                invocation,
+                ProviderError::invalid("provider reused a tool call identity"),
+            );
+        }
+        let message = reply_message(&invocation, &reply)?;
+        let mut end = ModelEnd::new(&invocation.id, "completed");
+        end.reply = Some(message.message_id().to_owned());
+        let own = [self.model_message(&message)?, entries::model_end(&end)];
+        loop {
+            if let Some(interrupt) = self.seen.interrupt() {
+                return self.interrupt(invocation, Some(&reply), interrupt);
+            }
+            if self.try_write(&own, &[])? {
+                break;
+            }
+        }
+        self.policy.provider_succeeded();
+        Ok(Next::Continue)
+    }
+
+    /// Seal what arrived as an interrupted reply.
+    fn interrupt(
+        &mut self,
+        invocation: Invocation,
+        reply: Option<&ModelReply>,
+        interrupt: Interrupt,
+    ) -> Result<Next, Error> {
+        let text = reply.map_or(invocation.text(), |reply| reply.text.as_str());
+        let stopped = !matches!(interrupt, Interrupt::Steered);
+        let message = partial(
+            &invocation.id,
+            &invocation.profile,
+            text,
+            invocation.reasoning(),
+            None,
+            stopped,
+        )?;
+        let mut end = ModelEnd::new(&invocation.id, "interrupted");
+        end.reason = Some(interrupt.reason().into());
+        end.reply = Some(message.message_id().to_owned());
+        let own = [self.model_message(&message)?, entries::model_end(&end)];
+        self.write(&own, &[])?;
+        Ok(match interrupt {
+            Interrupt::Steered => Next::Continue,
+            Interrupt::Stopped => Next::End(crate::Ended::Stopped),
+            Interrupt::Cancelled => Next::End(crate::Ended::Cancelled),
+        })
+    }
+
+    fn fail(
+        &mut self,
+        state: &State,
+        invocation: Invocation,
+        error: ProviderError,
+    ) -> Result<Next, Error> {
+        if let Some(interrupt @ (Interrupt::Stopped | Interrupt::Cancelled)) = self.seen.interrupt()
+        {
+            return self.interrupt(invocation, None, interrupt);
+        }
+        let failure = provider_failure(&error);
+        let mut own = Vec::new();
+        let mut end = ModelEnd::new(&invocation.id, "failed");
+        end.failure = Some(failure.clone());
+        if !blank(invocation.text()) || !blank(invocation.reasoning()) {
+            let message = partial(
+                &invocation.id,
+                &invocation.profile,
+                invocation.text(),
+                invocation.reasoning(),
+                Some(&failure),
+                false,
+            )?;
+            end.reply = Some(message.message_id().to_owned());
+            own.push(self.model_message(&message)?);
+        }
+        let retry_after = error.retry_after();
+        let more = self.outcome.requests < self.engine.settings().max_iterations;
+        let recovery = self.policy.provider_recovery(
+            retry_after.map(|delay| delay.as_secs_f64()),
+            error.is_transient(),
+            more,
+        );
+        if let Some((delay, attempt, limit)) = recovery {
+            self.policy.record_provider_recovery();
+            let delay = Duration::from_secs_f64(delay);
+            end.recovery = Some(attempt);
+            end.retry_at = Some(self.engine.later(delay));
+            own.push(entries::model_end(&end));
+            own.push(recovery_notice(
+                &invocation.id,
+                &failure,
+                delay,
+                attempt,
+                limit,
+            )?);
+            self.write(&own, &[])?;
+            return Ok(Next::Sleep(delay));
+        }
+        if !error.is_transient()
+            && error
+                .status
+                .is_some_and(|status| (400..500).contains(&status))
+        {
+            end.blocked = true;
+            own.push(entries::model_end(&end));
+            return self.block(state, invocation.through, failure, own);
+        }
+        let (attempt, at) = self.continuation(state, retry_after);
+        end.continuation = Some(attempt);
+        end.retry_at = Some(at);
+        own.push(entries::model_end(&end));
+        self.continue_later(state, failure, (attempt, at), invocation.through, own)
+    }
+}
+
+/// The outgoing message for a completed reply. Its result keeps what a
+/// later request needs to replay it: the invocation, the host profile, the
+/// provider's reply id and native replay evidence, the reasoning, and each
+/// call's namespace and input kind.
+fn reply_message(invocation: &Invocation, reply: &ModelReply) -> Result<SessionMessage, Error> {
+    let requests = reply
+        .calls
+        .iter()
+        .map(|call| {
+            let arguments = match &call.input {
+                ToolInput::Function { arguments } => arguments,
+                ToolInput::Custom { input } => input,
+            };
+            ToolRequest::new(
+                call.call_id.as_str(),
+                call.name.as_str(),
+                arguments.as_str(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut result = Map::new();
+    result.insert("invocation".into(), invocation.id.clone().into());
+    result.insert("profile".into(), invocation.profile.clone().into());
+    result.insert("reply".into(), reply.id.clone().into());
+    if !reply.replay.is_null() {
+        result.insert("replay".into(), reply.replay.clone());
+    }
+    if !invocation.reasoning().is_empty() {
+        result.insert("reasoning".into(), invocation.reasoning().into());
+    }
+    let shaped = |call: &ToolCall| {
+        call.namespace.is_some() || matches!(call.input, ToolInput::Custom { .. })
+    };
+    if reply.calls.iter().any(shaped) {
+        let calls = reply
+            .calls
+            .iter()
+            .map(|call| json!({"namespace": call.namespace, "custom": matches!(call.input, ToolInput::Custom { .. })}))
+            .collect();
+        result.insert("calls".into(), Value::Array(calls));
+    }
+    let content = MessageContent::new(
+        reply.text.as_str(),
+        sources::MODEL,
+        None,
+        Some(result),
+        requests,
+    )?;
+    Ok(SessionMessage::new(
+        entries::reply_id(&invocation.id),
+        MessageDirection::Outgoing,
+        Arc::new(content),
+        0,
+    )?)
+}
+
+/// An interrupted reply: what streamed before it was cut off, by operator
+/// steering, a stop, a provider failure or a dead worker.
+pub(crate) fn partial(
+    invocation: &str,
+    profile: &str,
+    text: &str,
+    reasoning: &str,
+    failure: Option<&Value>,
+    stopped: bool,
+) -> Result<SessionMessage, Error> {
+    let fallback = if failure.is_some() {
+        "Model generation interrupted by provider failure."
+    } else if stopped {
+        "Model turn stopped before it completed."
+    } else {
+        "Model turn interrupted by new operator input."
+    };
+    let mut result = Map::new();
+    result.insert("invocation".into(), invocation.into());
+    result.insert("profile".into(), profile.into());
+    result.insert("reasoning".into(), reasoning.into());
+    result.insert("interrupted".into(), true.into());
+    if let Some(failure) = failure {
+        result.insert("failure".into(), failure.clone());
+    }
+    if stopped {
+        result.insert("stopped".into(), true.into());
+    }
+    let body = if blank(text) { fallback } else { text };
+    let content = MessageContent::new(body, sources::MODEL, None, Some(result), Vec::new())?;
+    Ok(SessionMessage::new(
+        entries::reply_id(invocation),
+        MessageDirection::Outgoing,
+        Arc::new(content),
+        0,
+    )?)
+}
+
+/// A provider failure in FCA's shape.
+fn provider_failure(error: &ProviderError) -> Value {
+    let unreachable = error.disconnected;
+    let mut failure = Map::new();
+    let kind = if unreachable {
+        "provider_unreachable"
+    } else {
+        "provider_rejected"
+    };
+    failure.insert("kind".into(), kind.into());
+    failure.insert("message".into(), error.message.clone().into());
+    let certainty = if unreachable {
+        "unknown_outcome"
+    } else {
+        "observed_failure"
+    };
+    failure.insert("certainty".into(), certainty.into());
+    failure.insert("retry_safe".into(), false.into());
+    if !unreachable {
+        failure.insert("status".into(), error.status.into());
+    }
+    if let Some(retry_after) = error.retry_after() {
+        failure.insert("retry_after".into(), retry_after.as_secs_f64().into());
+    }
+    failure.insert("recoverable".into(), error.is_transient().into());
+    Value::Object(failure)
+}
+
+fn recovery_notice(
+    invocation: &str,
+    failure: &Value,
+    delay: Duration,
+    attempt: usize,
+    limit: usize,
+) -> Result<syzygy_runtime_storage::NewEntry, Error> {
+    let seconds = delay.as_secs_f64();
+    let text = format!(
+        "Model provider interrupted generation. Automatically continuing this agent in {seconds}s (recovery {attempt}/{limit}). \
+        Continue the existing task from retained messages and tool results; reconcile retained job IDs rather than repeating submissions. \
+        If the response was unusable, take a smaller actionable step; author incrementally rather than reasoning through the entire program again."
+    );
+    let mut result = Map::new();
+    result.insert(
+        "providerRecovery".into(),
+        json!({"invocationId": invocation, "attempt": attempt, "delaySeconds": seconds, "failure": failure}),
+    );
+    notice(format!("notice:recovery:{invocation}"), text, Some(result))
+}

@@ -10,6 +10,7 @@ members = [
     "src/runtime/core",
     "src/runtime/core/config",
     "src/runtime/core/contracts",
+    "src/runtime/core/engine",
     "src/runtime/core/inbox",
     "src/runtime/core/scheduling",
     "src/runtime/core/sessions",
@@ -40,6 +41,7 @@ syzygy-agent-config = { path = "src/runtime/core/config" }
 syzygy-conversation = { path = "src/runtime/core/turns" }
 syzygy-provider-projection = { path = "src/runtime/adapters/shared/projection" }
 syzygy-runtime-contracts = { path = "src/runtime/core/contracts" }
+syzygy-runtime-engine = { path = "src/runtime/core/engine" }
 syzygy-runtime-storage = { path = "src/runtime/core/storage" }
 syzygy-session-inbox = { path = "src/runtime/core/inbox" }
 syzygy-session-policy = { path = "src/runtime/core/sessions" }

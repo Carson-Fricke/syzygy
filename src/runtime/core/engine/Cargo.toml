@@ -1,0 +1,22 @@
+[package]
+name = "syzygy-runtime-engine"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision", "preserve_order"] }
+sha2.workspace = true
+syzygy-provider-projection.workspace = true
+syzygy-runtime-contracts.workspace = true
+syzygy-runtime-storage.workspace = true
+syzygy-session-policy.workspace = true
+syzygy-subagent-tree.workspace = true
+syzygy-tool-dispatch.workspace = true
+syzygy-worker-execution.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+postgres = "0.19"
+syzygy-adapter-postgres.workspace = true

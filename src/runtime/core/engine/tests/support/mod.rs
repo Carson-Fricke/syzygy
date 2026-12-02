@@ -1,0 +1,831 @@
+//! A scripted provider, test tools, a manual clock, and scenarios that run
+//! on any log, shared by the engine's tests on `MemoryLog` and PostgreSQL.
+
+#![allow(dead_code)]
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::{Map, Value, json};
+use syzygy_runtime_contracts::{
+    MessageDirection, OutputChannel, OutputDelta,
+    model::{
+        Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
+        RequestOptions, ToolCall, ToolInput, ToolOutput,
+    },
+    session::{MessageContent, SessionMessage},
+};
+use syzygy_runtime_engine::{
+    Activity, Clock, Conversation, Delivered, Delivery, Ended, Engine, Error, Host, HostError,
+    Model, Operation, Pending, Settings, ToolContext, ToolOutcome, ToolSet, ToolSpec, TurnOutcome,
+    Turned, Window, Worker, WorkerOptions, kinds,
+};
+use syzygy_runtime_storage::{Log, Metadata, NewEntry, Write};
+
+pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A clock that moves only when told to, or when the engine sleeps.
+pub struct ManualClock(Mutex<SystemTime>);
+
+impl ManualClock {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(
+            UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        )))
+    }
+
+    pub fn advance(&self, by: Duration) {
+        *lock(&self.0) += by;
+    }
+
+    pub fn millis(&self) -> u64 {
+        lock(&self.0)
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> SystemTime {
+        *lock(&self.0)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.advance(duration);
+    }
+}
+
+/// A point a scripted response stops at until the test opens it.
+#[derive(Default)]
+pub struct Gate {
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    /// Wait until the provider reaches the gate.
+    pub fn reached(&self) {
+        let state = lock(&self.state);
+        let (state, timeout) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(10), |(reached, _)| !*reached)
+            .unwrap();
+        assert!(
+            state.0 && !timeout.timed_out(),
+            "the provider never reached the gate"
+        );
+    }
+
+    pub fn open(&self) {
+        lock(&self.state).1 = true;
+        self.changed.notify_all();
+    }
+
+    fn pass(&self) {
+        let mut state = lock(&self.state);
+        state.0 = true;
+        self.changed.notify_all();
+        let (state, timeout) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(10), |(_, open)| !*open)
+            .unwrap();
+        drop(state);
+        assert!(!timeout.timed_out(), "the test never opened the gate");
+    }
+}
+
+pub enum Step {
+    Text(&'static str),
+    Reasoning(&'static str),
+    Gate(Arc<Gate>),
+    Sleep(Duration),
+    Complete(ModelReply),
+    /// The stream breaks off with this error.
+    Fail(ProviderError),
+    /// The request is refused before it starts.
+    Refuse(ProviderError),
+    /// The process dies mid-stream.
+    Panic,
+}
+
+/// A provider that plays queued responses and records every request.
+#[derive(Default)]
+pub struct Script {
+    responses: Mutex<VecDeque<Vec<Step>>>,
+    requests: Mutex<Vec<Vec<ModelItem>>>,
+    options: Mutex<Vec<RequestOptions>>,
+}
+
+impl Script {
+    pub fn then(&self, steps: Vec<Step>) {
+        lock(&self.responses).push_back(steps);
+    }
+
+    /// Queue a reply that streams its text, then completes.
+    pub fn reply(&self, id: &str, text: &'static str, calls: &[(&str, &str, &str)]) {
+        self.then(vec![
+            Step::Text(text),
+            Step::Complete(reply(id, text, calls)),
+        ]);
+    }
+
+    pub fn requests(&self) -> Vec<Vec<ModelItem>> {
+        lock(&self.requests).clone()
+    }
+
+    pub fn options(&self) -> Vec<RequestOptions> {
+        lock(&self.options).clone()
+    }
+
+    pub fn count(&self) -> usize {
+        lock(&self.requests).len()
+    }
+
+    pub fn unplayed(&self) -> usize {
+        lock(&self.responses).len()
+    }
+}
+
+impl Provider for Script {
+    fn connection(&self) -> &str {
+        "test-connection"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn stream(
+        &self,
+        history: &[ModelItem],
+        options: &RequestOptions,
+    ) -> Result<FrameStream, ProviderError> {
+        lock(&self.requests).push(history.to_vec());
+        lock(&self.options).push(options.clone());
+        let steps = lock(&self.responses)
+            .pop_front()
+            .expect("the provider got a request no response was scripted for");
+        if let Some(Step::Refuse(error)) = steps.first() {
+            return Err(error.clone());
+        }
+        Ok(Box::new(Frames(steps.into())))
+    }
+}
+
+struct Frames(VecDeque<Step>);
+
+impl Iterator for Frames {
+    type Item = Result<Frame, ProviderError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let delta = |channel, text: &str| {
+                Some(Ok(Frame::Delta(OutputDelta {
+                    channel,
+                    text: text.to_owned(),
+                })))
+            };
+            match self.0.pop_front()? {
+                Step::Text(text) => return delta(OutputChannel::Text, text),
+                Step::Reasoning(text) => return delta(OutputChannel::Reasoning, text),
+                Step::Gate(gate) => gate.pass(),
+                Step::Sleep(duration) => std::thread::sleep(duration),
+                Step::Complete(reply) => return Some(Ok(Frame::Completed(reply))),
+                Step::Fail(error) | Step::Refuse(error) => return Some(Err(error)),
+                Step::Panic => panic!("the worker's process stopped mid-stream"),
+            }
+        }
+    }
+}
+
+/// A completed reply whose calls go to the test namespace.
+pub fn reply(id: &str, text: &str, calls: &[(&str, &str, &str)]) -> ModelReply {
+    ModelReply {
+        id: id.to_owned(),
+        text: text.to_owned(),
+        calls: calls
+            .iter()
+            .map(|(call_id, name, arguments)| ToolCall {
+                call_id: (*call_id).to_owned(),
+                namespace: Some("test".into()),
+                name: (*name).to_owned(),
+                input: ToolInput::Function {
+                    arguments: (*arguments).to_owned(),
+                },
+            })
+            .collect(),
+        replay: json!({"provider": "script", "model": "scripted", "connection": "test-connection", "native": id}),
+    }
+}
+
+/// How often each conversation's turn work overlapped another's: two model
+/// streams or tool calls of one conversation at once.
+#[derive(Default)]
+pub struct Overlap {
+    active: Mutex<HashMap<String, usize>>,
+    pub overlaps: AtomicUsize,
+    pub entered: AtomicUsize,
+}
+
+impl Overlap {
+    fn enter(self: &Arc<Self>, conversation: &str) -> Inside {
+        let mut active = lock(&self.active);
+        let count = active.entry(conversation.to_owned()).or_default();
+        *count += 1;
+        if *count > 1 {
+            self.overlaps.fetch_add(1, Ordering::SeqCst);
+        }
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        Inside {
+            overlap: Arc::clone(self),
+            conversation: conversation.to_owned(),
+        }
+    }
+}
+
+struct Inside {
+    overlap: Arc<Overlap>,
+    conversation: String,
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        *lock(&self.overlap.active)
+            .entry(self.conversation.clone())
+            .or_default() -= 1;
+    }
+}
+
+/// The script, seen by one conversation, with overlap tracking.
+struct Tracked {
+    script: Arc<Script>,
+    overlap: Arc<Overlap>,
+    conversation: String,
+}
+
+impl Provider for Tracked {
+    fn connection(&self) -> &str {
+        self.script.connection()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.script.capabilities()
+    }
+
+    fn stream(
+        &self,
+        history: &[ModelItem],
+        options: &RequestOptions,
+    ) -> Result<FrameStream, ProviderError> {
+        let inside = self.overlap.enter(&self.conversation);
+        let frames = self.script.stream(history, options)?;
+        Ok(Box::new(frames.inspect(move |_| {
+            let _ = &inside;
+        })))
+    }
+}
+
+pub struct TestHost {
+    pub script: Arc<Script>,
+    pub tools: Arc<ToolSet>,
+    pub overlap: Arc<Overlap>,
+}
+
+impl Host for TestHost {
+    fn model(&self, conversation: &Conversation) -> Result<Model, HostError> {
+        Ok(Model {
+            provider: Arc::new(Tracked {
+                script: Arc::clone(&self.script),
+                overlap: Arc::clone(&self.overlap),
+                conversation: conversation.id.clone(),
+            }),
+            profile: "test-profile".into(),
+            options: RequestOptions {
+                instructions: Some("Answer briefly.".into()),
+                ..RequestOptions::default()
+            },
+        })
+    }
+
+    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+        Ok(Arc::clone(&self.tools))
+    }
+}
+
+fn spec(name: &str, operation: Operation, parameters: Value) -> ToolSpec {
+    ToolSpec {
+        name: name.into(),
+        description: format!("The {name} test tool."),
+        parameters,
+        operation,
+    }
+}
+
+/// Answers that `fast` sent from threads of their own.
+pub type Answers = Arc<Mutex<Vec<std::thread::JoinHandle<Result<Delivered, Error>>>>>;
+
+/// The test tools: `echo` repeats its text, `submit` answers later, `fast`
+/// answers before its own result is recorded, `finish` ends the turn,
+/// `cancel` and `stop` act on their own conversation, `vanish` removes it,
+/// `usurp` writes as another worker would, `count` counts its runs, `crash`
+/// kills the process and `slow` takes its time.
+fn tools(runs: Arc<AtomicUsize>, overlap: Arc<Overlap>, answers: Answers) -> ToolSet {
+    let mut set = ToolSet::new("test", "Tools for tests.");
+    let text = json!({
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"],
+        "additionalProperties": false,
+    });
+    let none = json!({"type": "object"});
+    set.add(
+        spec("echo", Operation::Read, text),
+        |_: &ToolContext, arguments: &Map<String, Value>| {
+            Ok(ToolOutcome::ok(
+                arguments["text"].as_str().unwrap_or_default(),
+            ))
+        },
+    )
+    .unwrap();
+    set.add(
+        spec("submit", Operation::Execute, none.clone()),
+        |context: &ToolContext, _: &Map<String, Value>| {
+            let handle = format!("job-{}", context.call_id);
+            Ok(ToolOutcome::pending(
+                format!("Submitted {handle}."),
+                Pending::new(handle, "job"),
+            ))
+        },
+    )
+    .unwrap();
+    set.add(
+        spec("finish", Operation::Interact, none.clone()),
+        |_: &ToolContext, _: &Map<String, Value>| Ok(ToolOutcome::ok("Finished.").terminal()),
+    )
+    .unwrap();
+    set.add(
+        spec("cancel", Operation::Write, none.clone()),
+        |context: &ToolContext, _: &Map<String, Value>| {
+            let control =
+                syzygy_runtime_engine::Control::new(syzygy_runtime_engine::Action::Cancel);
+            context
+                .engine
+                .control(&context.conversation, control)
+                .unwrap();
+            Ok(ToolOutcome::ok("Cancelled."))
+        },
+    )
+    .unwrap();
+    let counted = Arc::clone(&runs);
+    set.add(
+        spec("count", Operation::Write, none.clone()),
+        move |_: &ToolContext, _: &Map<String, Value>| {
+            let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(ToolOutcome::ok(format!("Counted {n}.")))
+        },
+    )
+    .unwrap();
+    set.add(
+        spec("crash", Operation::Execute, none.clone()),
+        |_: &ToolContext, _: &Map<String, Value>| panic!("the worker's process stopped mid-call"),
+    )
+    .unwrap();
+    set.add(
+        spec("fast", Operation::Execute, none.clone()),
+        move |context: &ToolContext, _: &Map<String, Value>| {
+            let handle = format!("job-{}", context.call_id);
+            let (engine, conversation) = (context.engine.clone(), context.conversation.clone());
+            let answer = handle.clone();
+            lock(&answers).push(std::thread::spawn(move || {
+                engine.answer(
+                    &conversation,
+                    &answer,
+                    incoming("fast-result", "Fast result.", "tool"),
+                )
+            }));
+            Ok(ToolOutcome::pending(
+                format!("Submitted {handle}."),
+                Pending::new(handle, "job"),
+            ))
+        },
+    )
+    .unwrap();
+    set.add(
+        spec("stop", Operation::Write, none.clone()),
+        |context: &ToolContext, _: &Map<String, Value>| {
+            let control = syzygy_runtime_engine::Control::new(syzygy_runtime_engine::Action::Stop);
+            context
+                .engine
+                .control(&context.conversation, control)
+                .unwrap();
+            Ok(ToolOutcome::ok("Stopped."))
+        },
+    )
+    .unwrap();
+    set.add(
+        spec("vanish", Operation::Write, none.clone()),
+        |context: &ToolContext, _: &Map<String, Value>| {
+            let log = context.engine.log();
+            log.remove(&context.workspace, &[&context.conversation])
+                .unwrap();
+            Ok(ToolOutcome::ok("Gone."))
+        },
+    )
+    .unwrap();
+    set.add(
+        spec("usurp", Operation::Write, none.clone()),
+        |context: &ToolContext, _: &Map<String, Value>| {
+            let start = NewEntry::new(
+                "model:99",
+                kinds::MODEL,
+                json!({"invocation": "99", "through": 1, "snapshot": "sha256:0", "profile": "other"}),
+            );
+            let write = Write {
+                conversation: &context.conversation,
+                after: None,
+                entries: &[start],
+            };
+            context.engine.log().append(&context.workspace, &[write]).unwrap();
+            Ok(ToolOutcome::ok("Usurped."))
+        },
+    )
+    .unwrap();
+    set.add(
+        spec("slow", Operation::Execute, none),
+        move |context: &ToolContext, _: &Map<String, Value>| {
+            let _inside = overlap.enter(&context.conversation);
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(ToolOutcome::ok("Slow done."))
+        },
+    )
+    .unwrap();
+    set
+}
+
+pub struct Fixture {
+    pub engine: Engine,
+    pub script: Arc<Script>,
+    pub clock: Arc<ManualClock>,
+    /// How many times `count` ran.
+    pub runs: Arc<AtomicUsize>,
+    pub overlap: Arc<Overlap>,
+    pub answers: Answers,
+}
+
+pub fn fixture(log: Arc<dyn Log>) -> Fixture {
+    fixture_with(log, |_| {})
+}
+
+pub fn fixture_with(log: Arc<dyn Log>, adjust: impl FnOnce(&mut Settings)) -> Fixture {
+    let script = Arc::new(Script::default());
+    let clock = ManualClock::new();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let overlap = Arc::new(Overlap::default());
+    let answers = Answers::default();
+    let host = TestHost {
+        script: Arc::clone(&script),
+        tools: Arc::new(tools(
+            Arc::clone(&runs),
+            Arc::clone(&overlap),
+            Arc::clone(&answers),
+        )),
+        overlap: Arc::clone(&overlap),
+    };
+    let mut settings = Settings {
+        poll: Duration::ZERO,
+        flush: Duration::ZERO,
+        clock: Arc::clone(&clock) as Arc<dyn Clock>,
+        ..Settings::default()
+    };
+    adjust(&mut settings);
+    let engine = Engine::new(log, "tests", Arc::new(host), settings).unwrap();
+    Fixture {
+        engine,
+        script,
+        clock,
+        runs,
+        overlap,
+        answers,
+    }
+}
+
+impl Fixture {
+    pub fn chat(&self, id: &str) {
+        assert!(
+            self.engine
+                .create_chat(id, Metadata::new(), Map::new())
+                .unwrap()
+        );
+    }
+
+    pub fn turn(&self, conversation: &str) -> TurnOutcome {
+        match self.engine.turn(conversation).unwrap() {
+            Turned::Ran(outcome) => outcome,
+            Turned::Busy => panic!("the conversation was busy"),
+        }
+    }
+
+    /// Every entry id after the conversation's creation.
+    pub fn ids(&self, conversation: &str) -> Vec<String> {
+        self.engine
+            .entries(conversation, Window::default())
+            .unwrap()
+            .into_iter()
+            .skip(1)
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    /// Every message as (id, text).
+    pub fn texts(&self, conversation: &str) -> Vec<(String, String)> {
+        self.engine
+            .messages(conversation, Window::default())
+            .unwrap()
+            .into_iter()
+            .map(|stored| {
+                (
+                    stored.id().to_owned(),
+                    stored.message.content().text().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn result(&self, conversation: &str, id: &str) -> Map<String, Value> {
+        let messages = self
+            .engine
+            .messages(conversation, Window::default())
+            .unwrap();
+        let stored = messages.iter().find(|stored| stored.id() == id).unwrap();
+        stored
+            .message
+            .content()
+            .result()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The body of the newest entry of `kind`.
+    pub fn newest(&self, conversation: &str, kind: &str) -> Value {
+        let entries = self
+            .engine
+            .entries(conversation, Window::default())
+            .unwrap();
+        entries
+            .into_iter()
+            .rev()
+            .find(|entry| entry.kind == kind)
+            .unwrap()
+            .body
+    }
+}
+
+pub fn incoming(id: &str, text: &str, source: &str) -> Delivery {
+    let content = MessageContent::new(text, source, None, None, Vec::new()).unwrap();
+    let message =
+        SessionMessage::new(id, MessageDirection::Incoming, Arc::new(content), 0).unwrap();
+    Delivery::new(message, source)
+}
+
+pub fn texts_of(history: &[ModelItem]) -> Vec<String> {
+    history
+        .iter()
+        .map(|item| match item {
+            ModelItem::Developer(text) | ModelItem::User(text) => text.clone(),
+            ModelItem::Assistant { reply, .. } => reply.text.clone(),
+        })
+        .collect()
+}
+
+/// A plain reply: input, a streamed reply, durable output, and a second
+/// request that replays the first reply natively.
+pub fn plain_reply(log: Arc<dyn Log>) {
+    let f = fixture(log);
+    f.chat("chat");
+    f.script.then(vec![
+        Step::Reasoning("Thinking."),
+        Step::Text("Hel"),
+        Step::Text("lo"),
+        Step::Complete(reply("r1", "Hello", &[])),
+    ]);
+    let sent = f.engine.send("chat", "input-1", "Hi", Value::Null).unwrap();
+    assert_eq!((sent.position, sent.new), (2, true));
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+
+    let outcome = f.turn("chat");
+    assert_eq!(
+        (outcome.ended, outcome.requests, outcome.calls),
+        (Ended::Idle, 1, 0)
+    );
+    assert_eq!(
+        f.ids("chat"),
+        [
+            "input-1",
+            "model:3",
+            "output:3:1",
+            "output:3:2",
+            "output:3:3",
+            "reply:3",
+            "model:3:end"
+        ]
+    );
+    let requests = f.script.requests();
+    assert_eq!(
+        requests[0],
+        [ModelItem::User(
+            r#"{"correlation":null,"result":null,"source":"operator","text":"Hi"}"#.into()
+        )]
+    );
+    let options = &f.script.options()[0];
+    assert_eq!(options.instructions.as_deref(), Some("Answer briefly."));
+    assert_eq!(options.tools[0].name, "test");
+    let start = f.newest("chat", kinds::MODEL);
+    assert_eq!(start["through"], 2);
+    assert_eq!(start["profile"], "test-profile");
+    assert!(start["snapshot"].as_str().unwrap().starts_with("sha256:"));
+    let result = f.result("chat", "reply:3");
+    assert_eq!(result["reasoning"], "Thinking.");
+    assert_eq!(result["replay"]["native"], "r1");
+    assert_eq!(f.newest("chat", kinds::MODEL_END)["outcome"], "completed");
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    assert_eq!(
+        f.turn("chat").requests,
+        0,
+        "a finished conversation makes no request"
+    );
+
+    f.script.reply("r2", "Again", &[]);
+    f.engine
+        .send("chat", "input-2", "Once more", Value::Null)
+        .unwrap();
+    f.turn("chat");
+    let second = &f.script.requests()[1];
+    let ModelItem::Assistant { reply, .. } = &second[1] else {
+        panic!("the first reply was not replayed: {second:?}");
+    };
+    assert_eq!((reply.id.as_str(), reply.text.as_str()), ("r1", "Hello"));
+    assert_eq!(reply.replay["native"], "r1");
+    assert_eq!(second.len(), 3);
+}
+
+/// Tool calls: arguments are recovered and checked, each call gets one
+/// result, and the next request sees them as one tool group.
+pub fn tool_calls(log: Arc<dyn Log>) {
+    let f = fixture(log);
+    f.chat("chat");
+    f.script.reply(
+        "r1",
+        "Checking.",
+        &[
+            ("c1", "echo", r#"{"text":"one"}"#),
+            ("c2", "echo", "Here: ```json\n{\"text\": \"two\"}\n```"),
+            ("c3", "echo", r#"{"text": 3}"#),
+            ("c4", "echo", "[1, 2]"),
+            ("c5", "missing", "{}"),
+            ("c6", "count", ""),
+        ],
+    );
+    f.script.reply("r2", "Done.", &[]);
+    f.engine
+        .send("chat", "input-1", "Check things", Value::Null)
+        .unwrap();
+    let outcome = f.turn("chat");
+    assert_eq!(
+        (outcome.ended, outcome.requests, outcome.calls),
+        (Ended::Idle, 2, 6)
+    );
+    assert_eq!(f.runs.load(Ordering::SeqCst), 1);
+
+    let ids = f.ids("chat");
+    for call in ["c1", "c2", "c3", "c4", "c5", "c6"] {
+        let claim = ids
+            .iter()
+            .position(|id| *id == format!("call:{call}"))
+            .unwrap();
+        assert_eq!(
+            ids[claim + 1],
+            format!("result:{call}"),
+            "each result follows its claim"
+        );
+    }
+    let result = |call: &str| f.result("chat", &format!("result:{call}"));
+    assert_eq!(result("c1")["ok"], true);
+    assert_eq!(result("c1")["operation"], "read");
+    assert_eq!(result("c2")["ok"], true, "fenced arguments are recovered");
+    assert_eq!(result("c2")["arguments"], json!({"text": "two"}));
+    assert_eq!(result("c3")["failure"]["kind"], "invalid_arguments");
+    assert_eq!(result("c3")["failure"]["certainty"], "not_started");
+    assert!(result("c3")["failure"]["violations"].is_array());
+    assert_eq!(result("c4")["failure"]["kind"], "tool");
+    assert!(
+        result("c4")["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("tool arguments were not a JSON object")
+    );
+    assert_eq!(result("c5")["failure"]["kind"], "unknown_tool");
+    assert_eq!(result("c5")["failure"]["message"], "unknown tool: missing");
+    let texts = f.texts("chat");
+    assert!(texts.contains(&("result:c1".into(), "one".into())));
+    assert!(texts.contains(&("result:c6".into(), "Counted 1.".into())));
+
+    let second = &f.script.requests()[1];
+    let ModelItem::Assistant { reply, results } = &second[1] else {
+        panic!("the calls were not grouped: {second:?}");
+    };
+    assert_eq!(reply.calls.len(), 6);
+    assert_eq!(reply.calls[0].namespace.as_deref(), Some("test"));
+    assert_eq!(results.len(), 6);
+    let ToolOutput::Text(first) = &results[0].output else {
+        panic!("tool output is text");
+    };
+    assert!(first.contains(r#""text":"one""#));
+    assert!(
+        !first.contains("arguments"),
+        "arguments the call already shows are left out"
+    );
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+}
+
+/// An asynchronous result: the call is answered at once with a handle, the
+/// conversation waits, and the result arriving later wakes it.
+pub fn async_result(log: Arc<dyn Log>) {
+    let f = fixture(log);
+    f.chat("chat");
+    let mut worker = Worker::new(f.engine.clone(), WorkerOptions::default()).unwrap();
+    f.script
+        .reply("r1", "Submitting.", &[("c1", "submit", "{}")]);
+    f.script.reply("r2", "Waiting for the job.", &[]);
+    f.engine
+        .send("chat", "input-1", "Run the job", Value::Null)
+        .unwrap();
+    let ran = worker.step(Duration::from_millis(100)).unwrap();
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].result.as_ref().unwrap().ended, Ended::Waiting);
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Waiting);
+    assert_eq!(
+        f.result("chat", "result:c1")["pending"],
+        json!({"handle": "job-c1", "kind": "job"})
+    );
+    assert_eq!(f.newest("chat", kinds::PENDING)["call_id"], "c1");
+    assert!(
+        worker
+            .step(Duration::from_millis(50))
+            .unwrap()
+            .iter()
+            .all(|ran| ran.result.as_ref().unwrap().requests == 0)
+    );
+    assert_eq!(f.script.count(), 2);
+
+    f.script.reply("r3", "The job said 42.", &[]);
+    let answered = f
+        .engine
+        .answer("chat", "job-c1", incoming("job-1-result", "42", "tool"))
+        .unwrap();
+    assert!(answered.new);
+    let again = f
+        .engine
+        .answer("chat", "job-c1", incoming("job-1-result", "42", "tool"))
+        .unwrap();
+    assert_eq!(
+        again,
+        syzygy_runtime_engine::Delivered {
+            new: false,
+            ..answered
+        }
+    );
+    assert!(matches!(
+        f.engine
+            .answer("chat", "job-c1", incoming("job-1-other", "43", "tool")),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+    let mut ran = Vec::new();
+    for _ in 0..20 {
+        ran.extend(worker.step(Duration::from_millis(100)).unwrap());
+        if f.script.count() == 3 {
+            break;
+        }
+    }
+    assert_eq!(f.script.count(), 3, "the answer woke the conversation");
+    let third = &f.script.requests()[2];
+    assert!(
+        texts_of(third)
+            .iter()
+            .any(|text| text.contains(r#""text":"42""#))
+    );
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+}
