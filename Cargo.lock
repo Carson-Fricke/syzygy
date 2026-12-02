@@ -6780,6 +6780,7 @@ dependencies = [
 name = "syzygy-runtime-engine"
 version = "0.1.0"
 dependencies = [
+ "indexmap",
  "postgres",
  "serde",
  "serde_json",
@@ -6792,6 +6793,7 @@ dependencies = [
  "syzygy-subagent-tree",
  "syzygy-tool-dispatch",
  "syzygy-worker-execution",
+ "syzygy-workflow-graph",
  "uuid",
 ]
 

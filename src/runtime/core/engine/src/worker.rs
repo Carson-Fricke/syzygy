@@ -15,10 +15,7 @@ use std::{
 use syzygy_runtime_storage::{CONVERSATION, Metadata, Query, Watch};
 use syzygy_worker_execution::{Candidate, ReadyQueue};
 
-use crate::{
-    Engine, Error, Kind, TurnOutcome, Turned,
-    state::{self, Schedule},
-};
+use crate::{Engine, Error, Kind, TurnOutcome, Turned, state::Schedule};
 
 #[derive(Clone, Debug)]
 pub struct WorkerOptions {
@@ -217,8 +214,8 @@ impl Worker {
 
     fn examine(&mut self, conversation: String, ran: &mut Vec<Ran>) {
         let now = self.engine.now();
-        let next = match state::load(&self.engine, &conversation) {
-            Ok(state) => state.next(now),
+        let next = match self.engine.schedule(&conversation, now) {
+            Ok(next) => next,
             Err(Error::NotFound(_)) => {
                 self.accepted.remove(&conversation);
                 return;

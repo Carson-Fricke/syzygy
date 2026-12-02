@@ -414,18 +414,20 @@ fn watches_report_changes(log: &dyn Log) {
         &[write("watched", None, &[message("seen", "seen")])],
     )
     .unwrap();
-    let mut changes = Vec::new();
+    // Other logs may share the notice channel, so wait for this change
+    // rather than for the first one to arrive.
+    let mut seen = false;
     for _ in 0..50 {
-        changes.extend(watch.wait(Duration::from_millis(100)).unwrap());
-        if !changes.is_empty() {
+        let changes = watch.wait(Duration::from_millis(100)).unwrap();
+        if changes
+            .iter()
+            .any(|changed| changed.workspace == WORKSPACE && changed.conversation == "watched")
+        {
+            seen = true;
             break;
         }
     }
-    assert!(
-        changes
-            .iter()
-            .any(|changed| { changed.workspace == WORKSPACE && changed.conversation == "watched" })
-    );
+    assert!(seen, "the watch never reported the appended conversation");
 }
 
 fn removal_deletes_conversations(log: &dyn Log) {

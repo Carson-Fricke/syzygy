@@ -22,7 +22,6 @@ use uuid::Uuid;
 use crate::{
     Activity, Conversation, Effect, Engine, Error, Kind,
     entries::{self, Meta, StoredMessage, kinds::*, sources},
-    state,
 };
 
 /// A message to deliver: incoming input, or an instruction.
@@ -385,6 +384,8 @@ impl Engine {
     }
 
     /// Operator input. Sending the same id and text again joins the first.
+    /// An agent takes it only as its input policy allows, and a workflow run
+    /// takes steering instead.
     pub fn send(
         &self,
         conversation: &str,
@@ -395,6 +396,7 @@ impl Engine {
         if text.trim().is_empty() {
             return Err(Error::Invalid("operator input is empty".into()));
         }
+        crate::agents::admit(self, conversation, message_id)?;
         let content = MessageContent::new(text, sources::OPERATOR, None, None, Vec::new())?;
         let message =
             SessionMessage::new(message_id, MessageDirection::Incoming, Arc::new(content), 0)?;
@@ -506,7 +508,7 @@ impl Engine {
 
     /// What the conversation is doing now.
     pub fn activity(&self, conversation: &str) -> Result<Activity, Error> {
-        Ok(state::load(self, conversation)?.next(self.now()).activity())
+        Ok(self.schedule(conversation, self.now())?.activity())
     }
 
     /// Changed conversations, from now on.

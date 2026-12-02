@@ -139,12 +139,16 @@ pub(crate) struct Turn<'e> {
 }
 
 impl Engine {
-    /// Run one turn of the conversation unless another worker holds it.
+    /// Run one turn of the conversation unless another worker holds it. A
+    /// workflow run's turn is its driver.
     pub fn turn(&self, conversation: &str) -> Result<Turned, Error> {
         let Some(hold) = self.log().hold(&hold_key(self.workspace(), conversation))? else {
             return Ok(Turned::Busy);
         };
         let conversation = self.conversation(conversation)?;
+        if conversation.kind == Kind::Workflow {
+            return crate::workflows::drive(self, &conversation, hold).map(Turned::Ran);
+        }
         let turn = Turn {
             engine: self,
             conversation,
@@ -190,18 +194,19 @@ impl Turn<'_> {
             match next {
                 Next::Continue => {}
                 Next::Sleep(delay) => self.pause(delay)?,
-                Next::End(ended) => return Ok(self.finish(ended)),
+                Next::End(ended) => return self.finish(ended),
             }
             state = self.load()?;
         }
     }
 
-    /// The end of the turn. Agent completion hooks in here: a final text
-    /// reply completes a text-mode agent, and an explicit-mode agent that
-    /// ended without its completion call gets a repair notice.
-    fn finish(mut self, ended: Ended) -> TurnOutcome {
-        self.outcome.ended = ended;
-        self.outcome
+    /// The end of the turn, where agent completion hooks in
+    /// (`settle_agent`): a final text reply completes a text-mode agent, and
+    /// an explicit-mode phase root agent or one-shot agent that ended in
+    /// prose gets a repair continuation.
+    fn finish(mut self, ended: Ended) -> Result<TurnOutcome, Error> {
+        self.outcome.ended = self.settle_agent(ended)?;
+        Ok(self.outcome)
     }
 
     fn load(&mut self) -> Result<State, Error> {
@@ -905,7 +910,7 @@ pub(crate) fn notice(
     )
 }
 
-fn continuation_text(detail: &str) -> String {
+pub(crate) fn continuation_text(detail: &str) -> String {
     format!(
         "Automatically continuing this task: {detail}. \
         Resume from retained results and pending job IDs; reconcile uncertain mutations before any new submission. \

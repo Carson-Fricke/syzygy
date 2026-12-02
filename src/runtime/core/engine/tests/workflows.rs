@@ -1,0 +1,840 @@
+//! Workflow runs on the in-memory log: agent, deterministic and terminal
+//! phases along named routes, checked completions, unknown-outcome safety
+//! after a crash, steering epochs, stop and start, cancel and failure,
+//! phase participants, recovery by folding the ledger again, definition
+//! checks, and workers driving a run to the end.
+
+mod control;
+mod support;
+
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+    time::Duration,
+};
+
+use control::{Fixture, fixture, review};
+use serde_json::{Value, json};
+use support::{Step, lock, reply};
+use syzygy_runtime_engine::{
+    ActivePhase, Activity, AgentMessage, AgentSpec, Binding, CompletionMode, Definition, Ended,
+    Error, InputKind, Kind, Launch, Lifecycle, Phase, RunState, Steering, TurnOutcome, Turned,
+    Worker, WorkerOptions,
+};
+use syzygy_runtime_storage::{Log, MemoryLog, NewEntry, Write};
+
+fn memory() -> Arc<dyn Log> {
+    Arc::new(MemoryLog::default())
+}
+
+/// The run's root agent for a phase attempt.
+fn agent(run: &str, phase: &str, attempt: u64) -> String {
+    format!("{run}:{phase}:{attempt}")
+}
+
+/// A chat and a review run it launched, with its draft phase entered.
+fn drafting(f: &Fixture) -> (String, String) {
+    f.chat("chat");
+    let run = f
+        .engine
+        .launch("chat", Launch::new("review", json!({"topic": "logs"})))
+        .unwrap()
+        .id;
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    let writer = agent(&run, "draft", 1);
+    (run, writer)
+}
+
+/// One reply from `agent` that completes its phase.
+fn complete(f: &Fixture, agent: &str, call: &str, completion: Value) -> TurnOutcome {
+    let arguments = json!({"completion": completion}).to_string();
+    let calls = [(call, "phase_complete", arguments.as_str())];
+    f.script.then(vec![Step::Complete(reply(
+        &format!("reply-{call}"),
+        "Completing the phase.",
+        &calls,
+    ))]);
+    f.turn(agent)
+}
+
+fn steering(id: &str, text: &str) -> Steering {
+    Steering {
+        id: id.into(),
+        text: text.into(),
+        data: Value::Null,
+        actor: Some("operator-1".into()),
+    }
+}
+
+fn failure(f: &Fixture, conversation: &str, call: &str) -> String {
+    let result = f.result(conversation, &format!("result:{call}"));
+    result["failure"]["message"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_run_moves_through_agent_deterministic_and_terminal_phases_along_its_routes() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply(
+        "r1",
+        "Starting a review.",
+        &[(
+            "c1",
+            "launch",
+            r#"{"workflow": "review", "input": {"topic": "logs"}}"#,
+        )],
+    );
+    f.script.reply("r2", "The review runs.", &[]);
+    f.engine
+        .send("chat", "input-1", "Review the note", Value::Null)
+        .unwrap();
+    assert_eq!(f.turn("chat").ended, Ended::Waiting);
+    let run = f.handle("chat", "c1");
+    let launched = f.result("chat", "result:c1");
+    assert_eq!(launched["executionId"], run.as_str());
+    assert_eq!(
+        launched["pending"],
+        json!({"handle": run, "kind": "workflow"})
+    );
+    assert!(
+        f.texts("chat")
+            .contains(&("result:c1".into(), "Workflow 'review' started.".into()))
+    );
+    let conversation = f.engine.conversation(&run).unwrap();
+    assert_eq!(
+        (conversation.kind, conversation.parent.as_deref()),
+        (Kind::Workflow, Some("chat"))
+    );
+    let view = f.engine.run(&run).unwrap();
+    assert_eq!(
+        (view.state, view.chat.as_str()),
+        (RunState::Running, "chat")
+    );
+    assert_eq!(
+        view.active,
+        [ActivePhase {
+            phase: "draft".into(),
+            attempt: 1,
+            agent: None
+        }]
+    );
+    assert_eq!(f.engine.activity(&run).unwrap(), Activity::Runnable);
+
+    // The driver enters the draft phase: its root agent is a child of the run.
+    let outcome = f.turn(&run);
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Waiting, 0));
+    let writer = agent(&run, "draft", 1);
+    assert_eq!(
+        f.ids(&run),
+        [
+            "launch".to_owned(),
+            "phase:draft:1:entered".into(),
+            format!("pending:{writer}")
+        ]
+    );
+    let spec = AgentSpec::of(&f.engine.conversation(&writer).unwrap()).unwrap();
+    assert_eq!(
+        (spec.role.as_str(), spec.input, spec.completion),
+        ("writer", InputKind::OneShot, Some(CompletionMode::Explicit))
+    );
+    assert_eq!(spec.returns_to.as_deref(), Some(run.as_str()));
+    assert_eq!(
+        spec.workflow,
+        Some(Binding {
+            run: run.clone(),
+            phase: "draft".into(),
+            attempt: 1,
+            executor: true,
+            epoch: 0
+        })
+    );
+    assert_eq!(
+        f.texts(&writer),
+        [("assignment".to_owned(), "Draft the note.".to_owned())]
+    );
+    assert_eq!(f.engine.activity(&run).unwrap(), Activity::Waiting);
+
+    // The writer completes its phase along the route its completion names.
+    let outcome = complete(
+        &f,
+        &writer,
+        "c1",
+        json!({"target": "check", "text": "first draft"}),
+    );
+    assert_eq!(outcome.ended, Ended::Completed);
+    let done = f.entry(&run, "phase:draft:1:completed");
+    assert_eq!(
+        (done["route"].clone(), done["executor"].clone()),
+        (json!("check"), json!(writer))
+    );
+    assert_eq!(done["report"], json!({"phase": "draft", "route": "check"}));
+    assert_eq!(f.entry(&writer, "status:end")["state"], "completed");
+    assert_eq!(
+        f.answers(&run, &format!("return:{writer}")),
+        Some(format!("pending:{writer}"))
+    );
+    assert_eq!(f.result(&writer, "result:c1")["route"], "check");
+
+    // The check runs deterministically and sends the draft for revision.
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    assert_eq!(*lock(&f.extension.executed), ["check"]);
+    assert_eq!(f.entry(&run, "phase:check:1:completed")["route"], "revise");
+    let editor = agent(&run, "revise", 1);
+    assert_eq!(
+        f.texts(&editor),
+        [(
+            "assignment".to_owned(),
+            "Revise the draft: needs work.".to_owned()
+        )]
+    );
+    let view = f.engine.run(&run).unwrap();
+    assert_eq!(view.active[0].agent.as_deref(), Some(editor.as_str()));
+    assert_eq!(view.phase.as_deref(), Some("revise"));
+
+    // The revision passes a second check, and the run finishes.
+    let outcome = complete(
+        &f,
+        &editor,
+        "c2",
+        json!({"target": "check", "text": "revised draft"}),
+    );
+    assert_eq!(outcome.ended, Ended::Completed);
+    assert_eq!(f.turn(&run).ended, Ended::Completed);
+    assert_eq!(*lock(&f.extension.executed), ["check", "check"]);
+    let finished = f.entry(&run, "finished");
+    assert_eq!(
+        (
+            finished["outcome"].clone(),
+            finished["phase"].clone(),
+            finished["source"].clone()
+        ),
+        (json!("completed"), json!("done"), json!("check"))
+    );
+    assert_eq!(finished["output"]["verdict"], "fine");
+    assert_eq!(f.entry(&run, "status:end")["state"], "completed");
+    let back = format!("return:{run}");
+    assert_eq!(f.answers("chat", &back), Some(format!("pending:{run}")));
+    assert!(f.texts("chat").contains(&(
+        back.clone(),
+        format!("Workflow review ({run}) ended: completed.")
+    )));
+    assert_eq!(f.result("chat", &back)["output"]["verdict"], "fine");
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+    let view = f.engine.run(&run).unwrap();
+    assert_eq!(
+        (view.state, view.phase.as_deref()),
+        (RunState::Completed, Some("done"))
+    );
+    assert!(view.active.is_empty());
+
+    // Its events are its ledger entries, each at its cursor.
+    let events = f.engine.run_events(&run, None, None).unwrap();
+    assert_eq!((events[0].id.as_str(), events[0].position), ("launch", 2));
+    assert_eq!(events.last().unwrap().position, view.cursor);
+    let page = f
+        .engine
+        .run_events(&run, Some(events[2].position), Some(2))
+        .unwrap();
+    assert_eq!(page, events[3..5]);
+    assert_eq!(f.turn(&run).ended, Ended::Completed, "a finished run rests");
+}
+
+#[test]
+fn phase_completions_are_checked_before_they_are_accepted() {
+    let f = fixture(memory());
+    let (run, writer) = drafting(&f);
+    f.script.then(vec![Step::Complete(reply(
+        "r1",
+        "Trying.",
+        &[
+            (
+                "c1",
+                "phase_complete",
+                r#"{"completion": {"target": "nowhere", "text": "x"}}"#,
+            ),
+            (
+                "c2",
+                "phase_complete",
+                r#"{"completion": {"target": "check"}}"#,
+            ),
+            (
+                "c3",
+                "phase_complete",
+                r#"{"completion": {"target": "check", "text": "bad"}}"#,
+            ),
+            ("c4", "complete", r#"{"completion": {"answer": 1}}"#),
+            ("c5", "phase_complete", r#"{"completion": {}}"#),
+        ],
+    ))]);
+    f.script.then(vec![Step::Complete(reply(
+        "r2",
+        "Again.",
+        &[(
+            "c6",
+            "phase_complete",
+            r#"{"completion": {"text": "good", "target": "check"}}"#,
+        )],
+    ))]);
+    let outcome = f.turn(&writer);
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Completed, 2));
+    assert_eq!(
+        failure(&f, &writer, "c1"),
+        r#"phase "draft" cannot move to "nowhere"; allowed: check"#
+    );
+    assert_eq!(
+        failure(&f, &writer, "c2"),
+        "completion is missing required field(s): text"
+    );
+    assert_eq!(failure(&f, &writer, "c3"), "the draft is not acceptable");
+    assert_eq!(
+        failure(&f, &writer, "c4"),
+        "phase executors must request phase completion"
+    );
+    assert_eq!(
+        failure(&f, &writer, "c5"),
+        "completion must be a non-empty JSON object"
+    );
+    assert_eq!(
+        f.entry(&run, "phase:draft:1:completed")["completion"],
+        json!({"text": "good", "target": "check"})
+    );
+
+    // Only a phase's root agent completes it.
+    f.script.reply(
+        "r3",
+        "Me too.",
+        &[(
+            "c7",
+            "phase_complete",
+            r#"{"completion": {"text": "x", "target": "check"}}"#,
+        )],
+    );
+    f.script.reply("r4", "Done.", &[]);
+    f.engine
+        .send("chat", "input-1", "Complete it", Value::Null)
+        .unwrap();
+    f.turn("chat");
+    assert_eq!(
+        failure(&f, "chat", "c7"),
+        "phase completion requires the phase's root agent"
+    );
+}
+
+#[test]
+fn a_deterministic_phase_cut_off_by_a_crash_blocks_and_never_runs_again() {
+    let f = fixture(memory());
+    let (run, writer) = drafting(&f);
+    complete(
+        &f,
+        &writer,
+        "c1",
+        json!({"target": "check", "text": "first draft"}),
+    );
+    *lock(&f.extension.crash) = true;
+    assert!(catch_unwind(AssertUnwindSafe(|| f.engine.turn(&run))).is_err());
+    let ids = f.ids(&run);
+    assert!(ids.contains(&"phase:check:1:invoked".to_owned()));
+    assert!(!ids.contains(&"phase:check:1:completed".to_owned()));
+
+    // A restarted process folds the ledger again and blocks.
+    let engine = f.restarted();
+    let Turned::Ran(outcome) = engine.turn(&run).unwrap() else {
+        panic!("the run was busy");
+    };
+    assert_eq!(outcome.ended, Ended::Blocked);
+    assert_eq!(*lock(&f.extension.executed), ["check"], "never run again");
+    assert_eq!(engine.run(&run).unwrap().state, RunState::Blocked);
+    assert_eq!(engine.activity(&run).unwrap(), Activity::Blocked);
+    let blocked = f.ids(&run);
+    let reason = f.entry(&run, blocked.last().unwrap())["reason"].clone();
+    assert_eq!(
+        reason,
+        r#"phase "check" attempt 1 was invoked but its outcome is unknown; it is never run again"#
+    );
+    assert_eq!(f.turn(&run).ended, Ended::Blocked);
+    assert_eq!(f.ids(&run), blocked, "a block is recorded once");
+
+    // A replay-safe phase runs again instead.
+    let f = fixture(memory());
+    let mut safe = review(Arc::clone(&f.extension), "1");
+    safe.phases[1] = Phase::deterministic("check").replay_safe();
+    f.register(safe);
+    let (run, writer) = drafting(&f);
+    complete(
+        &f,
+        &writer,
+        "c1",
+        json!({"target": "check", "text": "revised draft"}),
+    );
+    *lock(&f.extension.crash) = true;
+    assert!(catch_unwind(AssertUnwindSafe(|| f.engine.turn(&run))).is_err());
+    let Turned::Ran(outcome) = f.restarted().turn(&run).unwrap() else {
+        panic!("the run was busy");
+    };
+    assert_eq!(outcome.ended, Ended::Completed);
+    assert_eq!(*lock(&f.extension.executed), ["check", "check"]);
+    assert_eq!(f.engine.run(&run).unwrap().state, RunState::Completed);
+}
+
+#[test]
+fn steering_moves_the_epoch_and_reaches_the_active_phase_agents() {
+    let f = fixture(memory());
+    let (run, writer) = drafting(&f);
+    // In one batch: a job is submitted, the operator steers, and then a
+    // completion derived before the steering is stale.
+    f.script.then(vec![Step::Complete(reply(
+        "r1",
+        "Working.",
+        &[
+            ("c1", "submit", "{}"),
+            ("c2", "steer", "{}"),
+            (
+                "c3",
+                "phase_complete",
+                r#"{"completion": {"target": "check", "text": "old plan"}}"#,
+            ),
+        ],
+    ))]);
+    f.script.then(vec![Step::Complete(reply(
+        "r2",
+        "Rederived.",
+        &[(
+            "c4",
+            "phase_complete",
+            r#"{"completion": {"target": "check", "text": "new plan"}}"#,
+        )],
+    ))]);
+    let outcome = f.turn(&writer);
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Completed, 2));
+    assert_eq!(
+        f.texts(&writer)
+            .into_iter()
+            .find(|(id, _)| id == "result:c2")
+            .unwrap()
+            .1,
+        "Steered to epoch 1."
+    );
+    assert_eq!(
+        failure(&f, &writer, "c3"),
+        "completion is stamped with intent epoch 0 but the execution is at epoch 1; re-derive the contract"
+    );
+    let copy = format!("steer:{run}:1");
+    let messages = f.engine.messages(&writer, Default::default()).unwrap();
+    let steered = messages.iter().find(|stored| stored.id() == copy).unwrap();
+    assert_eq!(
+        (
+            steered.message.content().text(),
+            steered.source.as_str(),
+            steered.actor.as_deref()
+        ),
+        ("Focus on the error paths.", "operator", Some("operator-1"))
+    );
+    assert!(
+        f.seen()
+            .iter()
+            .any(|text| text.contains("Focus on the error paths.")),
+        "the model rederived with the steering in view"
+    );
+    let done = f.entry(&run, "phase:draft:1:completed");
+    assert_eq!(
+        (done["epoch"].clone(), done["completion"]["text"].clone()),
+        (json!(1), json!("new plan"))
+    );
+    assert_eq!(
+        f.entry(&run, "control:steer:1")["detail"]["agents"],
+        json!([writer])
+    );
+    let view = f.engine.run(&run).unwrap();
+    assert_eq!(
+        (view.epoch, view.steering.as_slice()),
+        (1, ["steer-1".to_owned()].as_slice())
+    );
+    assert_eq!(view.jobs, ["job-c1"], "steering cancels no submitted job");
+    assert_eq!(
+        f.engine
+            .steer_workflow(&run, steering("steer-1", "Focus on the error paths."))
+            .unwrap(),
+        1,
+        "the same steering again joins the first"
+    );
+    assert_eq!(f.engine.run(&run).unwrap().epoch, 1);
+
+    // Agents entered after a steering start at its epoch.
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    let editor = agent(&run, "revise", 1);
+    let spec = AgentSpec::of(&f.engine.conversation(&editor).unwrap()).unwrap();
+    assert_eq!(spec.workflow.unwrap().epoch, 1);
+    assert_eq!(
+        f.engine
+            .steer_workflow(&run, steering("steer-2", "Shorter, please."))
+            .unwrap(),
+        2
+    );
+    assert!(f.ids(&editor).contains(&format!("steer:{run}:2")));
+    assert!(
+        !f.ids(&writer).contains(&format!("steer:{run}:2")),
+        "an agent whose phase completed is not steered"
+    );
+    assert_eq!(f.engine.activity(&editor).unwrap(), Activity::Runnable);
+}
+
+#[test]
+fn a_stopped_run_enters_no_new_phase_until_it_starts_again() {
+    let f = fixture(memory());
+    let (run, writer) = drafting(&f);
+    f.engine.stop_workflow(&run).unwrap();
+    assert_eq!(f.engine.run(&run).unwrap().state, RunState::Stopped);
+    // The phase already entered goes on.
+    complete(
+        &f,
+        &writer,
+        "c1",
+        json!({"target": "check", "text": "first draft"}),
+    );
+    assert_eq!(f.turn(&run).ended, Ended::Stopped);
+    assert!(lock(&f.extension.executed).is_empty());
+    assert_eq!(f.engine.activity(&run).unwrap(), Activity::Idle);
+    f.engine.start_workflow(&run).unwrap();
+    assert_eq!(f.engine.run(&run).unwrap().state, RunState::Running);
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    assert_eq!(*lock(&f.extension.executed), ["check"]);
+
+    // A run launched without starting waits for its start.
+    let mut launch = Launch::new("review", json!({}));
+    launch.start = false;
+    let queued = f.engine.launch("chat", launch).unwrap().id;
+    assert_eq!(f.engine.run(&queued).unwrap().state, RunState::Queued);
+    assert_eq!(f.turn(&queued).ended, Ended::Idle);
+    assert_eq!(f.ids(&queued), ["launch"]);
+    f.engine.start_workflow(&queued).unwrap();
+    assert_eq!(f.turn(&queued).ended, Ended::Waiting);
+    assert_eq!(f.engine.run(&queued).unwrap().active[0].attempt, 1);
+}
+
+#[test]
+fn cancelling_a_run_cancels_its_agents_and_a_phase_agent_that_ends_unfinished_fails_it() {
+    let f = fixture(memory());
+    let (run, writer) = drafting(&f);
+    assert_eq!(
+        f.engine.cancel_tree(&run).unwrap(),
+        [run.clone(), writer.clone()]
+    );
+    assert_eq!(f.engine.run(&run).unwrap().state, RunState::Cancelled);
+    assert_eq!(
+        f.engine.agent(&writer).unwrap().status,
+        Lifecycle::Cancelled
+    );
+    let back = format!("return:{run}");
+    assert_eq!(f.answers("chat", &back), Some(format!("pending:{run}")));
+    assert_eq!(f.result("chat", &back)["status"], "cancelled");
+    assert_eq!(
+        f.answers(&run, &format!("return:{writer}")),
+        Some(format!("pending:{writer}"))
+    );
+    assert_eq!(f.turn(&run).ended, Ended::Cancelled);
+    assert_eq!(f.engine.activity(&run).unwrap(), Activity::Cancelled);
+    assert!(matches!(
+        f.engine
+            .steer_workflow(&run, steering("steer-1", "Too late.")),
+        Err(Error::Invalid(_))
+    ));
+
+    // A phase agent that ends without completing its phase fails the run.
+    let run = f
+        .engine
+        .launch("chat", Launch::new("review", json!({})))
+        .unwrap()
+        .id;
+    f.turn(&run);
+    f.engine.cancel_tree(&agent(&run, "draft", 1)).unwrap();
+    assert_eq!(f.engine.activity(&run).unwrap(), Activity::Runnable);
+    assert_eq!(f.turn(&run).ended, Ended::Completed);
+    let finished = f.entry(&run, "finished");
+    assert_eq!(finished["outcome"], "failed");
+    assert!(
+        finished["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with(r#"phase "draft" attempt 1 ended without a completion"#)
+    );
+    assert_eq!(f.engine.run(&run).unwrap().state, RunState::Failed);
+    assert_eq!(
+        f.result("chat", &format!("return:{run}"))["status"],
+        "failed"
+    );
+
+    // The host can fail a run itself.
+    let run = f
+        .engine
+        .launch("chat", Launch::new("review", json!({})))
+        .unwrap()
+        .id;
+    f.turn(&run);
+    f.engine
+        .fail_workflow(&run, "the operator gave up")
+        .unwrap();
+    f.engine.fail_workflow(&run, "again").unwrap();
+    assert_eq!(f.entry(&run, "finished")["reason"], "the operator gave up");
+    assert_eq!(f.engine.run(&run).unwrap().state, RunState::Failed);
+    assert_eq!(
+        f.engine.agent(&agent(&run, "draft", 1)).unwrap().status,
+        Lifecycle::Cancelled,
+        "a finished run closes its open agents"
+    );
+
+    // A run that ended with an agent still open, as a crash between its end
+    // and that cleanup leaves it, closes the agent on its next turn.
+    let run = f
+        .engine
+        .launch("chat", Launch::new("review", json!({})))
+        .unwrap()
+        .id;
+    f.turn(&run);
+    let end =
+        NewEntry::new("status:end", "status", json!({"state": "failed"})).with("state", "failed");
+    let write = Write {
+        conversation: &run,
+        after: None,
+        entries: &[end],
+    };
+    f.log.append("tests", &[write]).unwrap();
+    assert_eq!(f.engine.activity(&run).unwrap(), Activity::Runnable);
+    assert_eq!(f.turn(&run).ended, Ended::Completed);
+    assert_eq!(
+        f.engine.agent(&agent(&run, "draft", 1)).unwrap().status,
+        Lifecycle::Cancelled
+    );
+    assert_eq!(f.engine.activity(&run).unwrap(), Activity::Cancelled);
+}
+
+#[test]
+fn phase_participants_work_beside_the_root_agent_until_its_attempt_completes() {
+    let f = fixture(memory());
+    *lock(&f.extension.critic) = true;
+    let (run, writer) = drafting(&f);
+    let critic = format!("{writer}:critic");
+    let entered = f.entry(&run, "phase:draft:1:entered");
+    assert_eq!(entered["participants"], json!([critic]));
+    assert!(f.ids(&run).contains(&format!("pending:{critic}")));
+    let spec = AgentSpec::of(&f.engine.conversation(&critic).unwrap()).unwrap();
+    assert_eq!(spec.owner.as_deref(), Some(writer.as_str()));
+    assert_eq!(spec.returns_to.as_deref(), Some(run.as_str()));
+    assert_eq!(
+        spec.workflow,
+        Some(Binding {
+            run: run.clone(),
+            phase: "draft".into(),
+            attempt: 1,
+            executor: false,
+            epoch: 0
+        })
+    );
+    let node = f.engine.agent(&critic).unwrap();
+    assert_eq!(
+        (node.phase.as_deref(), node.executor),
+        (Some("draft"), false)
+    );
+    let note = |text: &str| AgentMessage {
+        text: text.into(),
+        payload: Value::Null,
+        key: None,
+    };
+    let id = f
+        .engine
+        .message_agent(&critic, None, note("Too long."))
+        .unwrap();
+    assert!(
+        f.texts(&writer)
+            .iter()
+            .any(|(message, text)| *message == id && text == "Too long.")
+    );
+
+    f.engine
+        .steer_workflow(&run, steering("steer-1", "Be brief."))
+        .unwrap();
+    for agent in [&writer, &critic] {
+        assert!(f.ids(agent).contains(&format!("steer:{run}:1")));
+    }
+    f.engine
+        .message_agent(&critic, None, note("Still too long."))
+        .unwrap();
+
+    let outcome = complete(
+        &f,
+        &writer,
+        "c1",
+        json!({"target": "check", "text": "short"}),
+    );
+    assert_eq!(outcome.ended, Ended::Completed);
+    assert!(matches!(
+        f.engine.message_agent(&critic, None, note("Wait!")),
+        Err(Error::Invalid(reason)) if reason == "the target phase attempt has ended"
+    ));
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    assert_eq!(
+        f.engine.agent(&critic).unwrap().status,
+        Lifecycle::Cancelled,
+        "a completed attempt closes its participants"
+    );
+}
+
+#[test]
+fn a_restarted_driver_picks_up_from_the_ledger_alone() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let run = f
+        .engine
+        .launch("chat", Launch::new("review", json!({})))
+        .unwrap()
+        .id;
+    *lock(&f.extension.seed_crash) = true;
+    assert!(catch_unwind(AssertUnwindSafe(|| f.engine.turn(&run))).is_err());
+    assert_eq!(f.ids(&run), ["launch"], "nothing landed before the crash");
+
+    let engine = f.restarted();
+    let Turned::Ran(outcome) = engine.turn(&run).unwrap() else {
+        panic!("the run was busy");
+    };
+    assert_eq!(outcome.ended, Ended::Waiting);
+    assert_eq!(*lock(&f.extension.seeded), ["draft"]);
+    let writer = agent(&run, "draft", 1);
+    assert_eq!(
+        engine.run(&run).unwrap(),
+        f.engine.run(&run).unwrap(),
+        "every engine reads the same run"
+    );
+    complete(
+        &f,
+        &writer,
+        "c1",
+        json!({"target": "check", "text": "revised draft"}),
+    );
+    let Turned::Ran(outcome) = f.restarted().turn(&run).unwrap() else {
+        panic!("the run was busy");
+    };
+    assert_eq!(outcome.ended, Ended::Completed);
+    assert_eq!(f.engine.run(&run).unwrap().state, RunState::Completed);
+}
+
+#[test]
+fn definitions_are_validated_and_runs_keep_the_version_they_launched_under() {
+    let f = fixture(memory());
+    let extension = Arc::clone(&f.extension);
+    let base = || review(Arc::clone(&extension), "1");
+    let invalid = |definition: Definition| match definition.validate() {
+        Err(Error::Invalid(message)) => message,
+        other => panic!("{other:?}"),
+    };
+    assert!(base().validate().is_ok());
+    let mut orphan = base();
+    orphan.phases.push(Phase::deterministic("orphan"));
+    assert!(
+        invalid(orphan.route("orphan", "done", &["done"]))
+            .contains(r#"node "orphan" has unconnected inputs"#)
+    );
+    assert!(
+        invalid(base().route("draft", "skip", &["nowhere"])).contains("undeclared destination")
+    );
+    assert!(
+        invalid(base().route("done", "again", &["draft"]))
+            .contains("only terminal nodes have no routes")
+    );
+    let mut twice = base();
+    twice.phases.push(Phase::deterministic("check"));
+    assert!(invalid(twice).contains("declared twice"));
+    let mut defaulted = base();
+    defaulted.phases[0] = defaulted.phases[0].clone().with_route("nowhere");
+    assert!(invalid(defaulted).contains("which is not one of its routes"));
+    let endless = Definition::new("loop", "1", "a", vec![Phase::deterministic("a")]).route(
+        "a",
+        "again",
+        &["a"],
+    );
+    assert!(invalid(endless).contains("at least one terminal phase"));
+
+    f.chat("chat");
+    assert!(matches!(
+        f.engine.launch("chat", Launch::new("nope", json!({}))),
+        Err(Error::Invalid(message)) if message == "unknown workflow: nope"
+    ));
+    assert!(matches!(
+        f.engine.launch("chat", Launch::new("review", json!([1]))),
+        Err(Error::Invalid(_))
+    ));
+    let mut elsewhere = Launch::new("review", json!({}));
+    elsewhere.entry = Some("revise".into());
+    assert!(matches!(
+        f.engine.launch("chat", elsewhere),
+        Err(Error::Invalid(message)) if message.contains("cannot start at phase")
+    ));
+
+    // A run is driven only by the version it launched under.
+    let run = f
+        .engine
+        .launch("chat", Launch::new("review", json!({})))
+        .unwrap()
+        .id;
+    f.register(review(Arc::clone(&extension), "2"));
+    assert_eq!(f.turn(&run).ended, Ended::Blocked);
+    let view = f.engine.run(&run).unwrap();
+    assert_eq!(view.state, RunState::Blocked);
+    let blocked = f.ids(&run);
+    assert!(
+        f.entry(&run, blocked.last().unwrap())["reason"]
+            .as_str()
+            .unwrap()
+            .contains("registered at version 2 but the run was launched at version 1")
+    );
+    assert_eq!(f.turn(&run).ended, Ended::Blocked);
+    assert_eq!(f.ids(&run), blocked, "a block is recorded once");
+    f.register(review(extension, "1"));
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    assert_eq!(f.engine.run(&run).unwrap().state, RunState::Running);
+}
+
+#[test]
+fn workers_drive_a_run_and_its_agents_to_the_end() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let mut worker = Worker::new(f.engine.clone(), WorkerOptions::default()).unwrap();
+    f.script.reply(
+        "r1",
+        "Starting a review.",
+        &[(
+            "c1",
+            "launch",
+            r#"{"workflow": "review", "input": {"topic": "logs"}}"#,
+        )],
+    );
+    f.script.reply("r2", "The review runs.", &[]);
+    f.script.then(vec![Step::Complete(reply(
+        "r3",
+        "Drafted.",
+        &[(
+            "c2",
+            "phase_complete",
+            r#"{"completion": {"target": "check", "text": "revised draft"}}"#,
+        )],
+    ))]);
+    f.script.reply("r4", "The review is done.", &[]);
+    f.engine
+        .send("chat", "input-1", "Review the note", Value::Null)
+        .unwrap();
+    for _ in 0..50 {
+        for ran in worker.step(Duration::from_millis(20)).unwrap() {
+            ran.result.unwrap();
+        }
+        if f.script.unplayed() == 0 && f.engine.activity("chat").unwrap() == Activity::Idle {
+            break;
+        }
+    }
+    let run = f.handle("chat", "c1");
+    assert_eq!(f.engine.run(&run).unwrap().state, RunState::Completed);
+    assert_eq!(f.script.count(), 4);
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    assert!(
+        f.seen()
+            .iter()
+            .any(|text| text.contains(&format!("Workflow review ({run}) ended: completed.")))
+    );
+}
