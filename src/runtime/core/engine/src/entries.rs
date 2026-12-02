@@ -13,15 +13,23 @@
 //! | `output`    | `output:<invocation>:<n>`  |                      |
 //! | `status`    | `status:<n>`               |                      |
 //! | `control`   | `control:<request>`        |                      |
+//! | `checkpoint`| `checkpoint:<n>`           |                      |
 //!
 //! Messages the engine writes have ids `reply:<invocation>` (a reply, or a
 //! partial one sealed as interrupted), `result:<call id>` (one per call,
 //! answering its claim when it ran) and `notice:...`: `notice:recovery:<invocation>`
 //! before an in-turn retry, `notice:status:<n>` with a `retry` or `blocked`
-//! status, `notice:yield:<position>` at the iteration limit and
-//! `notice:interrupted:<position>` after a recovery. Notices to a
-//! supervisor are `report:recovery:...` and `report:blocked:...`. An
-//! invocation is named by the position its `model` entry holds.
+//! status, `notice:yield:<position>` at the iteration limit,
+//! `notice:interrupted:<position>` after a recovery, `notice:usage:<position>`
+//! for context usage and `notice:evidence:<invocation>` when optional
+//! evidence selection fails. Notices to a supervisor are
+//! `report:recovery:...` and `report:blocked:...`. An invocation is named by
+//! the position its `model` entry holds.
+//!
+//! A `model` entry with a `purpose` audits a request that is not one of the
+//! conversation's own: `summary` for a checkpoint's summary, and `evidence`
+//! for the evidence selection of summary `<invocation>`, filed as
+//! `model:<invocation>:evidence`. Neither consumes input.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -43,6 +51,7 @@ pub mod kinds {
     pub const CHAT: &str = "chat";
     pub const SPEC: &str = "spec";
     pub const LAUNCH: &str = "launch";
+    pub const CHECKPOINT: &str = "checkpoint";
 }
 
 /// Message sources, recorded in each message entry's `source` metadata.
@@ -221,6 +230,13 @@ pub(crate) struct ModelStart {
     pub through: u64,
     pub snapshot: String,
     pub profile: String,
+    /// Set for a request that is not the conversation's own: `summary` or
+    /// `evidence`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    /// What such a request was for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
 }
 
 /// How a model request ended: `completed`, `failed` or `interrupted`.
@@ -248,6 +264,10 @@ pub(crate) struct ModelEnd {
     /// The failure blocked the conversation at its input position.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+    /// What a summary or evidence request produced: the checkpoint and the
+    /// compaction requests it settled, or the ranking and selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
 }
 
 impl ModelEnd {
@@ -261,8 +281,12 @@ impl ModelEnd {
 }
 
 pub(crate) fn model_start(start: &ModelStart) -> NewEntry {
-    NewEntry::new(format!("model:{}", start.invocation), MODEL, body(start))
-        .with("profile", start.profile.as_str())
+    let entry = NewEntry::new(format!("model:{}", start.invocation), MODEL, body(start))
+        .with("profile", start.profile.as_str());
+    match &start.purpose {
+        Some(purpose) => entry.with("purpose", purpose.as_str()),
+        None => entry,
+    }
 }
 
 pub(crate) fn model_end(end: &ModelEnd) -> NewEntry {
@@ -335,4 +359,14 @@ pub(crate) fn control(request: &str, action: &str, body: Value) -> NewEntry {
 
 pub(crate) fn chat(update: &str, changes: Map<String, Value>) -> NewEntry {
     NewEntry::new(format!("chat:{update}"), CHAT, Value::Object(changes))
+}
+
+/// A context checkpoint: the summary that stands in for what it retired.
+pub(crate) fn checkpoint(checkpoint: &crate::Checkpoint) -> NewEntry {
+    NewEntry::new(
+        format!("checkpoint:{}", checkpoint.n),
+        CHECKPOINT,
+        body(checkpoint),
+    )
+    .with("invocation", checkpoint.invocation.as_str())
 }

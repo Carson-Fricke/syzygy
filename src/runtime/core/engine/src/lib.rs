@@ -21,6 +21,7 @@ use std::{
 use syzygy_runtime_contracts::session::MessageError;
 use syzygy_runtime_storage::{Log, LogError, Metadata};
 
+mod compaction;
 mod context;
 mod conversations;
 mod entries;
@@ -31,6 +32,10 @@ mod tools;
 mod turn;
 mod worker;
 
+pub use compaction::{
+    Checkpoint, Compaction, ContextPolicy, EvidenceRanker, estimate_tokens, retiring_prefix,
+    select_evidence,
+};
 pub use context::{canonical_json, render};
 pub use conversations::{Action, Chat, Control, Delivered, Delivery, NewConversation, Window};
 pub use entries::{StoredMessage, kinds, sources};

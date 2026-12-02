@@ -7,7 +7,7 @@ use syzygy_runtime_contracts::{
     session::{SessionMessage, ToolRequest},
 };
 
-use crate::{Conversation, ToolSet};
+use crate::{Compaction, Conversation, EvidenceRanker, ToolSet};
 
 pub type HostError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -35,5 +35,25 @@ pub trait Host: Send + Sync {
     /// message content as canonical JSON.
     fn render(&self, message: &SessionMessage, request: Option<&ToolRequest>) -> String {
         crate::render(message, request)
+    }
+
+    /// The conversation's context budgets and summary instructions. With
+    /// none, the default, every request carries the whole history: there
+    /// are no usage notices, checkpoints or capacity backstop.
+    fn compaction(&self, _conversation: &Conversation) -> Result<Option<Compaction>, HostError> {
+        Ok(None)
+    }
+
+    /// A ranker that picks retiring evidence to keep verbatim beside a
+    /// checkpoint's summary. The default has none.
+    fn evidence_ranker(&self, _conversation: &Conversation) -> Option<Arc<dyn EvidenceRanker>> {
+        None
+    }
+
+    /// An approximate token count for context budgets. The default is FCA's
+    /// estimate, a third of the text's UTF-8 bytes; a host may count with a
+    /// tokenizer instead, such as `syzygy_tool_dispatch::count_tokens`.
+    fn estimate_tokens(&self, text: &str) -> usize {
+        crate::estimate_tokens(text)
     }
 }

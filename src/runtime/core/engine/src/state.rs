@@ -23,7 +23,7 @@ use syzygy_runtime_contracts::session::ToolRequest;
 use syzygy_runtime_storage::Query;
 
 use crate::{
-    Engine, Error,
+    Checkpoint, Engine, Error,
     entries::{
         CallBody, ModelEnd, ModelStart, PendingBody, RECOVERED, StoredMessage, kinds::*, sources,
     },
@@ -44,7 +44,8 @@ pub enum Activity {
     Waiting,
     /// An automatic continuation is due at this time.
     Scheduled(SystemTime),
-    /// The provider rejected a request; new input resumes it.
+    /// The provider rejected a request, or the context could not be
+    /// compacted to fit; new input resumes it.
     Blocked,
     /// It asked the operator and waits for a reply.
     NeedsInput,
@@ -73,9 +74,14 @@ pub(crate) struct State {
     pub claims: Vec<Claim>,
     pub awaited: Vec<Awaited>,
     pub runs: Vec<Run>,
+    /// Summary and evidence requests: audited, but not the conversation's
+    /// own, so they consume no input.
+    pub audits: Vec<Run>,
     pub statuses: Vec<(u64, Value)>,
     /// Each control's position and action.
     pub controls: Vec<(u64, String)>,
+    /// Context checkpoints, oldest first.
+    pub checkpoints: Vec<Checkpoint>,
 }
 
 /// What a turn does next.
@@ -106,8 +112,9 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
         .first()
         .map(|entry| entry.position)
         .ok_or_else(|| Error::NotFound(format!("conversation {conversation:?}")))?;
-    let entries =
-        log.read(&here.kinds(&[MESSAGE, CALL, PENDING, MODEL, MODEL_END, STATUS, CONTROL]))?;
+    let entries = log.read(&here.kinds(&[
+        MESSAGE, CALL, PENDING, MODEL, MODEL_END, STATUS, CONTROL, CHECKPOINT,
+    ]))?;
     let mut state = State {
         newest,
         ..State::default()
@@ -134,11 +141,22 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
                     .map_err(|error| unreadable(&entry.id, error))?,
                 answered: false,
             }),
-            MODEL => state.runs.push(Run {
-                start: serde_json::from_value(body())
-                    .map_err(|error| unreadable(&entry.id, error))?,
-                end: None,
-            }),
+            MODEL => {
+                let run = Run {
+                    start: serde_json::from_value(body())
+                        .map_err(|error| unreadable(&entry.id, error))?,
+                    end: None,
+                };
+                match run.start.purpose {
+                    Some(_) => state.audits.push(run),
+                    None => state.runs.push(run),
+                }
+            }
+            CHECKPOINT => {
+                let checkpoint: Checkpoint =
+                    serde_json::from_value(body()).map_err(|error| unreadable(&entry.id, error))?;
+                state.checkpoints.push(checkpoint.at(entry.position));
+            }
             MODEL_END => {
                 let end: ModelEnd =
                     serde_json::from_value(body()).map_err(|error| unreadable(&entry.id, error))?;
@@ -152,7 +170,7 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
             _ => {}
         }
     }
-    for run in &mut state.runs {
+    for run in state.runs.iter_mut().chain(&mut state.audits) {
         run.end = ends.remove(&run.start.invocation);
     }
     for awaited in &mut state.awaited {
@@ -291,9 +309,14 @@ impl State {
             .collect()
     }
 
-    /// Model requests that never ended.
+    /// Model requests that never ended, summary and evidence requests
+    /// included.
     pub fn open_runs(&self) -> Vec<&Run> {
-        self.runs.iter().filter(|run| run.end.is_none()).collect()
+        self.runs
+            .iter()
+            .chain(&self.audits)
+            .filter(|run| run.end.is_none())
+            .collect()
     }
 
     pub fn outstanding(&self) -> bool {

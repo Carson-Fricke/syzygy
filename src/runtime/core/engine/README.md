@@ -46,16 +46,45 @@ as FCA words them.
 - `Worker` watches the log, scans at start and now and then, wakes retries at
   their time and runs turns, reopening its watch after a failure. Any number
   of workers can share a log.
+- Context compaction is FCA's, for a host that returns a `Compaction` (a
+  `ContextPolicy` with FCA's budgets, and its summary instructions). Before
+  each model request the engine estimates the whole request, instructions,
+  tools and replay evidence included, with `Host::estimate_tokens`: a third
+  of the UTF-8 bytes unless the host counts otherwise. From half the window
+  on, a `notice:usage:` notice reports the estimate once per 5% band; it
+  never wakes the conversation or covers input. When the model called the
+  compact tool (`ToolSet::add_compact`, under the host's name; its `focus`
+  reaches the summary as data) or the request would pass the input limit,
+  the oldest consumed history is summarised by the same model without tools,
+  under the summary budget, with the history sent as one item of data. Only
+  whole groups of requests and their results retire; pending input,
+  instructions and the recent tail never do, and a call still outstanding
+  may. Summary requests, and an optional `EvidenceRanker`'s selection of
+  groups to keep verbatim, are `model` entries with a `purpose`, so they
+  consume no input, and a selection is audited before it is sent. A valid
+  summary that shrinks the request lands with a `checkpoint:<n>` entry, and
+  from then on the model sees the instructions, the newest summary, the kept
+  evidence and everything after it; a late result whose request retired is
+  shown as evidence. Summaries that are empty, ask for tools, pass the budget
+  or do not shrink the request are rejected in the audit. A failed summary
+  changes nothing, and context that cannot be made to fit blocks the
+  conversation, with a notice, until new input arrives: nothing is truncated
+  or retried by itself. Oversized history compacts in chunks, one summary
+  request at a time, each counted against the turn's request limit.
 
 - `src/entries.rs` lists every entry kind, id and body.
 - `src/state.rs` derives pending input, outstanding calls and returns, and
   whether a conversation is runnable, waiting, scheduled or blocked.
 - `src/context.rs` projects messages for the provider with
-  `provider-projection`. Compaction will start it from a checkpoint.
+  `provider-projection`, from the newest checkpoint on.
+- `src/compaction.rs` holds the context policy, usage notices, checkpoints,
+  summary requests and their checks, the compact tool and the evidence
+  ranker port, and FCA's pure retiring and evidence rules.
 - `src/tools.rs`, `src/model.rs` and `src/turn.rs` run calls, model requests
   and turns; `src/turn.rs` ends each turn where agent completion will hook in.
 - `src/conversations.rs` creates, reads, controls and deletes conversations.
 - `src/worker.rs` runs turns as work arrives.
 - `tests/` runs the engine on `MemoryLog` with a scripted provider and test
   tools, and a few scenarios on PostgreSQL in the test database that
-  `scripts/postgres.ps1` starts.
+  `scripts/postgres.ps1` starts. `tests/compaction.rs` counts one token per
+  `~`, so its budgets are exact.

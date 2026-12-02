@@ -61,7 +61,8 @@ pub enum Ended {
     Waiting,
     /// An automatic continuation is due at this time.
     Scheduled(SystemTime),
-    /// The provider rejected a request; new input resumes it.
+    /// The provider rejected a request, or the context could not be
+    /// compacted to fit; new input resumes it.
     Blocked,
     NeedsInput,
     Stopped,
@@ -178,10 +179,7 @@ impl Turn<'_> {
                 {
                     self.yield_turn(&state)?
                 }
-                Schedule::Model => {
-                    self.outcome.requests += 1;
-                    self.generate(&state)?
-                }
+                Schedule::Model => self.generate(&state)?,
                 Schedule::Wait(at) => Next::End(Ended::Scheduled(time(at))),
                 Schedule::Blocked => Next::End(Ended::Blocked),
                 Schedule::NeedsInput => Next::End(Ended::NeedsInput),
@@ -343,7 +341,9 @@ impl Turn<'_> {
     /// Seal what a dead turn left open, never repeating it: a model request
     /// ends interrupted with the output that became durable, a claimed call
     /// gets an interrupted result, and calls that never started are
-    /// skipped. Nothing here wakes the conversation.
+    /// skipped. Nothing here wakes the conversation. A summary or evidence
+    /// request that was cut off interrupted none of the conversation's own
+    /// work, so its input stays pending and compaction is simply tried again.
     fn recover(&mut self, state: &State) -> Result<(), Error> {
         let failure = json!({
             "kind": "execution_interrupted",
@@ -352,12 +352,22 @@ impl Turn<'_> {
             "retry_safe": false,
         });
         let mut own = Vec::new();
+        let interrupted_work = state
+            .open_runs()
+            .iter()
+            .any(|run| run.start.purpose.is_none())
+            || !state.open_calls().is_empty()
+            || state.unstarted().is_some();
         for run in state.open_runs() {
             let invocation = &run.start.invocation;
-            let (text, reasoning) = self.fragments(invocation)?;
             let mut end = ModelEnd::new(invocation, "interrupted");
             end.reason = Some("recovered".into());
             end.failure = Some(failure.clone());
+            // A summary or evidence request leaves no reply behind.
+            let (text, reasoning) = match run.start.purpose {
+                None => self.fragments(invocation)?,
+                Some(_) => Default::default(),
+            };
             if !blank(&text) || !blank(&reasoning) {
                 let message = partial(
                     invocation,
@@ -387,11 +397,13 @@ impl Turn<'_> {
                 own.push(self.receipt(reply.id(), request, &skipped, false, false)?);
             }
         }
-        own.push(notice(
-            format!("{RECOVERED}{}", state.newest),
-            INTERRUPTED.into(),
-            None,
-        )?);
+        if interrupted_work {
+            own.push(notice(
+                format!("{RECOVERED}{}", state.newest),
+                INTERRUPTED.into(),
+                None,
+            )?);
+        }
         self.write(&own, &[])
     }
 

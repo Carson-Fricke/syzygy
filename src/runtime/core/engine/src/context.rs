@@ -4,8 +4,10 @@
 //! current profile and connection; otherwise the reply is shown as evidence.
 //! Interrupted partial replies are shown as evidence of what arrived.
 //!
-//! Context assembly starts from the conversation's first message. Compaction
-//! will start it from the newest checkpoint instead.
+//! Context assembly starts from the conversation's first message, or from
+//! its newest checkpoint: the instructions, the checkpoint's summary, the
+//! retired messages it kept verbatim, then every message after it. A result
+//! whose request a checkpoint retired is shown as incoming evidence.
 
 use std::{collections::HashMap, fmt::Write as _};
 
@@ -18,7 +20,7 @@ use syzygy_runtime_contracts::{
     session::{SessionMessage, ToolRequest},
 };
 
-use crate::{Error, Host, entries::StoredMessage, state::State};
+use crate::{Checkpoint, Error, Host, entries::StoredMessage, state::State};
 
 const STEERED: &str = "Model output interrupted by operator steering.\n";
 const FAILED: &str = "Model output interrupted by provider failure; partial evidence only.\n";
@@ -32,38 +34,88 @@ pub(crate) struct Origin<'a> {
     pub connection: &'a str,
 }
 
+/// The model's order of a conversation's messages: each reply right after
+/// the input its request covered, everything else by position. A message's
+/// key is (its anchor, its position).
+pub(crate) struct Order<'s> {
+    covered: HashMap<&'s str, u64>,
+}
+
+impl<'s> Order<'s> {
+    pub fn new(state: &'s State) -> Self {
+        let covered = state
+            .runs
+            .iter()
+            .map(|run| (run.start.invocation.as_str(), run.start.through))
+            .collect();
+        Self { covered }
+    }
+
+    pub fn key(&self, message: &StoredMessage) -> (u64, u64) {
+        let invocation = message.result("invocation").and_then(Value::as_str);
+        let anchor = match invocation.and_then(|invocation| self.covered.get(invocation)) {
+            Some(through) if message.outgoing() => *through,
+            _ => message.position(),
+        };
+        (anchor, message.position())
+    }
+}
+
 /// The model's history: every message at or before `through`, each reply
-/// placed right after the input its request covered.
+/// placed right after the input its request covered, as the newest
+/// checkpoint leaves it.
 pub(crate) fn assemble(
     state: &State,
     through: u64,
     origin: Origin<'_>,
     host: &dyn Host,
 ) -> Result<Vec<ModelItem>, Error> {
-    let covered: HashMap<&str, u64> = state
-        .runs
-        .iter()
-        .map(|run| (run.start.invocation.as_str(), run.start.through))
-        .collect();
-    let anchor = |message: &StoredMessage| {
-        let invocation = message.result("invocation").and_then(Value::as_str);
-        match invocation.and_then(|invocation| covered.get(invocation)) {
-            Some(through) if message.outgoing() => *through,
-            _ => message.position(),
-        }
-    };
+    assemble_view(state, state.checkpoints.last(), through, origin, host)
+}
+
+/// The model's history as `checkpoint` would leave it.
+pub(crate) fn assemble_view(
+    state: &State,
+    checkpoint: Option<&Checkpoint>,
+    through: u64,
+    origin: Origin<'_>,
+    host: &dyn Host,
+) -> Result<Vec<ModelItem>, Error> {
+    let order = Order::new(state);
     let mut scope: Vec<&StoredMessage> = state
         .messages
         .iter()
         .filter(|message| message.position() <= through)
+        .filter(|message| checkpoint.is_none_or(|checkpoint| checkpoint.keeps(message, &order)))
         .collect();
-    scope.sort_by_key(|message| (anchor(message), message.position()));
+    scope.sort_by_key(|message| order.key(message));
+    let mut items = Vec::new();
+    if let Some(checkpoint) = checkpoint {
+        scope.retain(|message| {
+            let instruction = message.message.direction() == MessageDirection::Instruction;
+            if instruction {
+                items.push(ModelItem::Developer(
+                    message.message.content().text().to_owned(),
+                ));
+            }
+            !instruction
+        });
+        items.push(ModelItem::Assistant {
+            reply: ModelReply {
+                id: format!("checkpoint:{}", checkpoint.n),
+                text: checkpoint.summary.clone(),
+                calls: Vec::new(),
+                replay: Value::Null,
+            },
+            results: Vec::new(),
+        });
+    }
     let shape: Vec<Message> = scope
         .iter()
         .map(|message| planned(message, origin))
         .collect();
     let plan = project(&shape).map_err(|error| Error::Invalid(error.to_string()))?;
-    let mut items = Vec::with_capacity(plan.len());
+    items.reserve(plan.len());
     for item in plan {
         items.push(match item {
             Item::Ordinary { index } => ordinary(scope[index], origin, host),
@@ -305,8 +357,8 @@ pub fn canonical_json(value: &Value) -> String {
     ascii
 }
 
-/// A digest of everything a request sends.
-pub(crate) fn snapshot(history: &[ModelItem], options: &RequestOptions) -> String {
+/// Everything a request sends, as JSON.
+fn request(history: &[ModelItem], options: &RequestOptions) -> String {
     let items: Vec<Value> = history
         .iter()
         .map(|item| match item {
@@ -317,7 +369,7 @@ pub(crate) fn snapshot(history: &[ModelItem], options: &RequestOptions) -> Strin
             }
         })
         .collect();
-    let request = json!({
+    json!({
         "items": items,
         "instructions": options.instructions,
         "tools": options.tools,
@@ -325,9 +377,20 @@ pub(crate) fn snapshot(history: &[ModelItem], options: &RequestOptions) -> Strin
         "max_output_tokens": options.max_output_tokens,
         "output_format": options.output_format.as_ref().map(|format| format!("{format:?}")),
         "reasoning_effort": options.reasoning_effort,
-    });
+    })
+    .to_string()
+}
+
+/// A digest of everything a request sends.
+pub(crate) fn snapshot(history: &[ModelItem], options: &RequestOptions) -> String {
     format!(
         "sha256:{:x}",
-        Sha256::digest(request.to_string().as_bytes())
+        Sha256::digest(request(history, options).as_bytes())
     )
+}
+
+/// The approximate size of everything a request sends: its instructions,
+/// tools, history and native replay evidence.
+pub(crate) fn estimate(host: &dyn Host, history: &[ModelItem], options: &RequestOptions) -> usize {
+    host.estimate_tokens(&request(history, options))
 }

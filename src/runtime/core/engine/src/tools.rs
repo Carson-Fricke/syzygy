@@ -98,6 +98,8 @@ pub struct ToolSet {
     namespace: String,
     description: String,
     catalog: Catalog<Registered<Handler>>,
+    /// The name the engine's compact tool goes by, when offered.
+    compact: Option<String>,
 }
 
 impl ToolSet {
@@ -115,7 +117,40 @@ impl ToolSet {
             namespace: namespace.into(),
             description: description.into(),
             catalog: Catalog::new(allowed),
+            compact: None,
         }
+    }
+
+    /// Offer the engine's compact tool under the host's name and
+    /// description. A call asks for a context checkpoint before the next
+    /// model request; its optional `focus` reaches the summary request as
+    /// data, never as instructions.
+    pub fn add_compact(
+        &mut self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Result<(), Error> {
+        let name = name.into();
+        let spec = ToolSpec {
+            name: name.clone(),
+            description: description.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"focus": {"type": "string"}},
+                "additionalProperties": false,
+            }),
+            operation: Operation::Write,
+        };
+        self.add(spec, crate::compaction::request)?;
+        self.compact = Some(name);
+        Ok(())
+    }
+
+    /// The compact tool's name, when the model is offered it.
+    pub(crate) fn compact_tool(&self) -> Option<&str> {
+        self.compact
+            .as_deref()
+            .filter(|name| self.catalog.permits(name))
     }
 
     pub fn add(&mut self, spec: ToolSpec, tool: impl Tool + 'static) -> Result<(), Error> {

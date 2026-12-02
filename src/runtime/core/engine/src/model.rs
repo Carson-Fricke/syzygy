@@ -44,7 +44,7 @@ pub(crate) struct Invocation {
 }
 
 impl Invocation {
-    fn new(start: &ModelStart) -> Self {
+    pub(crate) fn new(start: &ModelStart) -> Self {
         Self {
             id: start.invocation.clone(),
             through: start.through,
@@ -74,7 +74,7 @@ impl Invocation {
     }
 }
 
-enum Streamed {
+pub(crate) enum Streamed {
     Completed(ModelReply),
     Failed(ProviderError),
     Interrupted(Interrupt),
@@ -94,11 +94,19 @@ impl Turn<'_> {
         let history = context::assemble(state, through, origin, host)?;
         let mut options = model.options.clone();
         options.tools = tools.advertised();
+        // A checkpoint, a failure to fit or a usage notice comes first; the
+        // turn then reads the conversation again before any request.
+        if let Some(next) = self.prepare(state, &model, &tools, &history, &options)? {
+            return Ok(next);
+        }
+        self.outcome.requests += 1;
         let start = ModelStart {
             invocation: (through + 1).to_string(),
             through,
             snapshot: context::snapshot(&history, &options),
             profile: model.profile.clone(),
+            purpose: None,
+            detail: None,
         };
         let operator = state.pending_input().filter(|message| message.steers());
         self.policy
@@ -124,7 +132,7 @@ impl Turn<'_> {
         }
     }
 
-    fn stream(
+    pub(crate) fn stream(
         &mut self,
         invocation: &mut Invocation,
         provider: &dyn Provider,
@@ -415,7 +423,7 @@ pub(crate) fn partial(
 }
 
 /// A provider failure in FCA's shape.
-fn provider_failure(error: &ProviderError) -> Value {
+pub(crate) fn provider_failure(error: &ProviderError) -> Value {
     let unreachable = error.disconnected;
     let mut failure = Map::new();
     let kind = if unreachable {
