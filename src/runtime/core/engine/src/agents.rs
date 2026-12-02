@@ -1,0 +1,1564 @@
+//! Sub-agents: child conversations that a chat, an agent or a workflow run
+//! spawns.
+//!
+//! An agent's second entry is its `spec`: role, input kind, completion mode
+//! and contract, allowed tools, model profile, delegated budget, the
+//! conversation it returns to, the call that spawned it and, for a phase
+//! agent, its workflow binding. Spawning answers the call at once with the
+//! child's handle, and the conversation it returns to awaits
+//! `pending:<child>`; the child's first message, its assignment, starts its
+//! first turn. The child ends with one `status:end` entry, and the message
+//! `return:<child>` tells the conversation it returns to how it ended,
+//! answering that pending entry, which wakes it.
+//!
+//! The engine holds the mechanisms: spawn limits, completion on a text reply
+//! or through the completion tool, repair continuations, operator questions
+//! and the input policy, cancelling a subtree, messages between agents and
+//! the tree view. The host names and describes the control tools
+//! ([`SpawnTool`], [`CompleteTool`], [`AskTool`], [`MessageTool`]) and
+//! supplies roles, prompts, contracts and policy through its `Host` hooks.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use syzygy_runtime_contracts::{
+    MessageDirection,
+    model::Tool as Advertised,
+    session::{MessageContent, SessionMessage},
+};
+use syzygy_runtime_storage::{CONVERSATION, LogError, NewEntry, Query, Write};
+use syzygy_subagent_tree::subtree_order;
+use uuid::Uuid;
+
+use crate::{
+    Certainty, Conversation, Delivery, Denial, Effect, Engine, Error, Kind, Pending, Tool,
+    ToolContext, ToolError, ToolFailure, ToolOutcome, canonical_json,
+    entries::{self, END, Meta, PendingBody, kinds::*, sources},
+    state::{self, Holdoff, State},
+    time,
+    turn::{Ended, Turn, blank, continuation_text},
+    workflows::Ledger,
+};
+
+const SPAWNED: &str = "Sub-agent spawned; it runs asynchronously.";
+const PAUSED: &str = "Operator input requested; this turn is paused.";
+pub(crate) const COMPLETED: &str = "Completion recorded; the result was delivered to the caller.";
+const PENDING_RETURNS: &str = "Asynchronous job or child results are pending. End your response to wait; their completion resumes this conversation automatically. Request operator input after those results arrive if a human decision is still required. No operator pause was created.";
+const COMPLETION_REQUIRED: &str = "The turn ended without an accepted explicit completion. Use the advertised completion tool through a native tool call. Tool-call markup in answer text does not execute. Retain completed work and submit the current completion contract; do not repeat jobs or other completed mutations.";
+const KIND: &str = "kind must be 'conversation' or 'one_shot'";
+const TOOLS: &str = "allowed_tools must be a list of non-empty tool names";
+
+/// When the operator may write to an agent.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputKind {
+    /// Any time until it ends.
+    #[default]
+    Conversation,
+    /// Only while it waits for an answer to its own question.
+    OneShot,
+}
+
+impl InputKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::OneShot => "one_shot",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "conversation" => Some(Self::Conversation),
+            "one_shot" => Some(Self::OneShot),
+            _ => None,
+        }
+    }
+}
+
+/// How an agent completes.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionMode {
+    /// A turn that ends with a text reply completes it with that text.
+    Text,
+    /// Only its completion tool completes it.
+    Explicit,
+}
+
+/// The workflow phase attempt an agent serves.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Binding {
+    pub run: String,
+    pub phase: String,
+    pub attempt: u64,
+    /// The phase's root agent, the one that completes the phase.
+    #[serde(default)]
+    pub executor: bool,
+    /// The run's steering epoch when the agent was spawned.
+    #[serde(default)]
+    pub epoch: u64,
+}
+
+/// An agent's `spec`: what is fixed about it when it is spawned.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct AgentSpec {
+    pub role: String,
+    #[serde(default)]
+    pub input: InputKind,
+    /// Unset for an agent the engine does not complete, such as one a host
+    /// created directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<CompletionMode>,
+    /// The completion contract, such as a JSON schema, that the host checks
+    /// explicit completions against and advertises on the completion tool.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub contract: Value,
+    /// The tools it may call. Unset leaves them to the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    /// The host's model profile for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// What it may delegate to its own children.
+    #[serde(default)]
+    pub budget: u64,
+    /// Where its result goes; its parent when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returns_to: Option<String>,
+    /// The call that spawned it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<Binding>,
+    /// The agents it may message; the first is the default recipient.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_targets: Vec<String>,
+    /// For a phase participant, the phase's root agent it works beside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Opaque host data.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub data: Value,
+}
+
+impl AgentSpec {
+    /// A spec with FCA's default completion: a one-shot agent completes on a
+    /// text reply, a conversation agent only explicitly.
+    pub fn new(role: impl Into<String>, input: InputKind) -> Self {
+        let completion = match input {
+            InputKind::OneShot => CompletionMode::Text,
+            InputKind::Conversation => CompletionMode::Explicit,
+        };
+        Self {
+            role: role.into(),
+            input,
+            completion: Some(completion),
+            ..Self::default()
+        }
+    }
+
+    /// The spec of an agent conversation, when the engine can read one.
+    pub fn of(conversation: &Conversation) -> Option<Self> {
+        if conversation.kind != Kind::Agent {
+            return None;
+        }
+        serde_json::from_value(conversation.spec.clone()?).ok()
+    }
+}
+
+/// An agent's or a workflow run's lifecycle, as its entries show it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Lifecycle {
+    /// It has not made a model request or entered a phase yet.
+    Pending,
+    Running,
+    /// It asked the operator and waits for the answer.
+    NeedsInput,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl Lifecycle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::NeedsInput => "needs_input",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    pub(crate) fn ended(name: &str) -> Option<Self> {
+        match name {
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+/// An agent or a workflow run in a chat's tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentNode {
+    pub id: String,
+    /// `Agent` or `Workflow`.
+    pub kind: Kind,
+    /// An agent's role, or a run's workflow definition.
+    pub role: String,
+    pub input: Option<InputKind>,
+    pub completion: Option<CompletionMode>,
+    pub status: Lifecycle,
+    pub parent: Option<String>,
+    pub returns_to: Option<String>,
+    /// The workflow run it serves, or the run itself.
+    pub run: Option<String>,
+    pub phase: Option<String>,
+    pub attempt: Option<u64>,
+    /// Whether it is a phase's root agent.
+    pub executor: bool,
+    pub profile: Option<String>,
+    pub tools: Option<Vec<String>>,
+    pub budget: u64,
+    pub accepts_input: bool,
+    pub children: Vec<String>,
+}
+
+/// An agent to spawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spawn {
+    /// Its conversation id; the engine names one when unset.
+    pub id: Option<String>,
+    pub spec: AgentSpec,
+    /// Its first message, which starts its first turn.
+    pub assignment: Delivery,
+}
+
+/// A spawned agent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Spawned {
+    pub id: String,
+    /// False when the same spawn had already landed.
+    pub new: bool,
+    /// Requested tools the caller could not hand on.
+    pub dropped_tools: Vec<String>,
+}
+
+/// A message from one agent to another.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentMessage {
+    pub text: String,
+    /// A JSON object, or null.
+    pub payload: Value,
+    /// What makes a repeated message the same message; its text and payload
+    /// when unset.
+    pub key: Option<String>,
+}
+
+/// The terminal status the entries record, if any.
+pub(crate) fn ended(state: &State) -> Option<Lifecycle> {
+    state
+        .statuses
+        .iter()
+        .find_map(|(_, status)| Lifecycle::ended(status.get("state").and_then(Value::as_str)?))
+}
+
+pub(crate) fn lifecycle_of(state: &State) -> Lifecycle {
+    if let Some(end) = ended(state) {
+        return end;
+    }
+    if state.controls.iter().any(|(_, action)| action == "cancel") {
+        return Lifecycle::Cancelled;
+    }
+    if matches!(state.holdoff(), Some(Holdoff::NeedsInput)) {
+        return Lifecycle::NeedsInput;
+    }
+    if state.runs.is_empty() {
+        Lifecycle::Pending
+    } else {
+        Lifecycle::Running
+    }
+}
+
+pub(crate) fn lifecycle(engine: &Engine, conversation: &Conversation) -> Result<Lifecycle, Error> {
+    let lifecycle = lifecycle_of(&state::load(engine, &conversation.id)?);
+    if conversation.kind == Kind::Workflow && lifecycle == Lifecycle::Pending {
+        let here = Query::conversation(engine.workspace(), &conversation.id);
+        if !engine
+            .log()
+            .read(&here.kinds(&[PHASE]).limit(1))?
+            .is_empty()
+        {
+            return Ok(Lifecycle::Running);
+        }
+    }
+    Ok(lifecycle)
+}
+
+/// The one terminal status of an agent or a run.
+pub(crate) fn end_status(end: Lifecycle, result: &Value) -> NewEntry {
+    let mut body = json!({"state": end.as_str()});
+    if !result.is_null() {
+        body["result"] = result.clone();
+    }
+    NewEntry::new(END, STATUS, body).with("state", end.as_str())
+}
+
+/// Where a child's result goes: its spec's `returns_to`, or its parent.
+pub(crate) fn returns_to(child: &Conversation) -> Option<String> {
+    let returns = child.spec.as_ref().and_then(|spec| spec.get("returns_to"));
+    returns
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| child.parent.clone())
+}
+
+/// The message that tells the conversation a child returns to how it
+/// ended, answering the child's pending entry when it awaits one. None when
+/// that conversation is gone or was already told.
+pub(crate) fn return_effect(
+    engine: &Engine,
+    child: &Conversation,
+    end: Lifecycle,
+    result: &Value,
+) -> Result<Option<Effect>, Error> {
+    let Some(to) = returns_to(child) else {
+        return Ok(None);
+    };
+    let id = entries::return_id(&child.id);
+    let pending = entries::pending_id(&child.id);
+    let here = Query::conversation(engine.workspace(), &to);
+    let found = engine
+        .log()
+        .read(&here.ids(&[&id, &pending, CONVERSATION]))?;
+    if !found.iter().any(|entry| entry.kind == CONVERSATION)
+        || found.iter().any(|entry| entry.id == id)
+    {
+        return Ok(None);
+    }
+    let awaited = found.iter().any(|entry| entry.id == pending)
+        && engine.log().read(&here.answering(&pending))?.is_empty();
+    let field = |name: &str| {
+        child
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.get(name))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let status = end.as_str();
+    let mut fields = Map::new();
+    let text = if child.kind == Kind::Workflow {
+        let definition = field("definition");
+        fields.insert("executionId".into(), child.id.clone().into());
+        fields.insert("workflow".into(), definition.clone().into());
+        fields.insert("status".into(), status.into());
+        if let Value::Object(outcome) = result {
+            for (key, value) in outcome {
+                fields.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        format!("Workflow {definition} ({}) ended: {status}.", child.id)
+    } else {
+        let role = field("role");
+        fields.insert("subAgentId".into(), child.id.clone().into());
+        fields.insert("role".into(), role.clone().into());
+        fields.insert("status".into(), status.into());
+        if !result.is_null() {
+            fields.insert("result".into(), result.clone());
+        }
+        format!("Sub-agent {role} ({}) ended: {status}.", child.id)
+    };
+    let content = MessageContent::new(text, sources::CHILD, None, Some(fields), Vec::new())?;
+    let message = SessionMessage::new(id, MessageDirection::Incoming, Arc::new(content), 0)?;
+    let meta = Meta {
+        source: sources::CHILD,
+        actor: None,
+        wake: true,
+        answers: awaited.then_some(pending),
+    };
+    Ok(Some(Effect {
+        conversation: to,
+        entries: vec![entries::message(&message, &Value::Null, meta)?],
+    }))
+}
+
+/// An incoming message with no structured result.
+pub(crate) fn incoming(id: &str, text: &str, source: &str) -> Result<SessionMessage, Error> {
+    let content = MessageContent::new(text, source, None, None, Vec::new())?;
+    Ok(SessionMessage::new(
+        id,
+        MessageDirection::Incoming,
+        Arc::new(content),
+        0,
+    )?)
+}
+
+/// The conversations above this one, its parent first and its chat last.
+pub(crate) fn ancestors(
+    engine: &Engine,
+    conversation: &Conversation,
+) -> Result<Vec<String>, Error> {
+    let mut ancestors = Vec::new();
+    let mut parent = conversation.parent.clone();
+    while let Some(id) = parent {
+        if ancestors.len() >= 256 {
+            return Err(Error::Invalid("conversations nest too deeply".into()));
+        }
+        parent = engine.conversation(&id)?.parent;
+        ancestors.push(id);
+    }
+    Ok(ancestors)
+}
+
+/// The conversations whose parent this one is, oldest first.
+pub(crate) fn children(engine: &Engine, parent: &str) -> Result<Vec<Conversation>, Error> {
+    let query = Query::workspace(engine.workspace())
+        .kinds(&[CONVERSATION])
+        .children_of(parent);
+    engine
+        .log()
+        .read(&query)?
+        .iter()
+        .map(|entry| engine.conversation(&entry.conversation))
+        .collect()
+}
+
+/// What a conversation may delegate: an agent's or a run's budget. A chat's
+/// is unbounded.
+fn budget(conversation: &Conversation) -> Option<u64> {
+    let budget = conversation
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.get("budget"))
+        .and_then(Value::as_u64);
+    (conversation.kind != Kind::Chat).then(|| budget.unwrap_or(0))
+}
+
+/// Whether `caller` may take on one more child with `wanted` budget: it sits
+/// no deeper than the limit, has fewer pending or running children than the
+/// limit, and has that much budget left after what its unfinished children
+/// hold.
+pub(crate) fn check_limits(
+    engine: &Engine,
+    caller: &Conversation,
+    wanted: u64,
+) -> Result<Option<Denial>, Error> {
+    let settings = engine.settings();
+    if ancestors(engine, caller)?.len() > settings.max_depth {
+        let message = format!(
+            "sub-agent depth exceeds the maximum of {}",
+            settings.max_depth
+        );
+        return Ok(Some(Denial::new("depth", message)));
+    }
+    let mut active = 0;
+    let mut delegated = 0_u64;
+    for child in children(engine, &caller.id)? {
+        let status = lifecycle(engine, &child)?;
+        if matches!(status, Lifecycle::Pending | Lifecycle::Running) {
+            active += 1;
+        }
+        if !status.terminal() {
+            delegated = delegated.saturating_add(budget(&child).unwrap_or(0));
+        }
+    }
+    if active >= settings.max_children {
+        let message = format!(
+            "maximum of {} active children reached",
+            settings.max_children
+        );
+        return Ok(Some(Denial::new("children", message)));
+    }
+    if let Some(own) = budget(caller) {
+        let left = own.saturating_sub(delegated);
+        if wanted > left {
+            let message =
+                format!("child delegated budget {wanted} exceeds the {left} its parent has left");
+            return Ok(Some(Denial::new("budget", message)));
+        }
+    }
+    Ok(None)
+}
+
+/// The tools `caller` may hand on: an agent's own allowance, or what the
+/// host offers it. None for a workflow run, whose definition names its
+/// phases' tools.
+fn allowance(engine: &Engine, caller: &Conversation) -> Result<Option<BTreeSet<String>>, Error> {
+    if let Some(tools) = AgentSpec::of(caller).and_then(|spec| spec.tools) {
+        return Ok(Some(tools.into_iter().collect()));
+    }
+    if caller.kind == Kind::Workflow {
+        return Ok(None);
+    }
+    let set = engine.host().tools(caller).map_err(Error::host)?;
+    let names = set
+        .advertised()
+        .into_iter()
+        .flat_map(|namespace| namespace.tools)
+        .map(|tool| match tool {
+            Advertised::Function(function) => function.name,
+            Advertised::Custom { name, .. } => name,
+        })
+        .collect();
+    Ok(Some(names))
+}
+
+/// Narrow the requested tools to the allowance and return those dropped. A
+/// spec that names none gets the whole allowance.
+fn restrict(spec: &mut AgentSpec, allowance: Option<BTreeSet<String>>) -> Vec<String> {
+    let Some(allowed) = allowance else {
+        return Vec::new();
+    };
+    let Some(requested) = spec.tools.take() else {
+        spec.tools = Some(allowed.into_iter().collect());
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let (kept, dropped): (Vec<_>, Vec<_>) = requested
+        .into_iter()
+        .filter(|tool| seen.insert(tool.clone()))
+        .partition(|tool| allowed.contains(tool));
+    spec.tools = Some(kept);
+    dropped
+}
+
+/// The entries that create a child conversation. It inherits its parent's
+/// metadata, so workers that filter on it run the whole tree.
+pub(crate) fn creation(
+    id: &str,
+    parent: &Conversation,
+    kind: Kind,
+    second: NewEntry,
+    rest: Vec<NewEntry>,
+) -> Effect {
+    let mut metadata = parent.metadata.clone();
+    metadata.insert("kind".into(), kind.as_str().into());
+    let mut entries = vec![NewEntry::conversation(Some(&parent.id), metadata), second];
+    entries.extend(rest);
+    Effect {
+        conversation: id.to_owned(),
+        entries,
+    }
+}
+
+/// A child id made from the call that creates it, so writing the call's
+/// effects again names the same child.
+pub(crate) fn derived(prefix: &str, caller: &str, call: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(format!("{caller}\n{call}")));
+    format!("{prefix}-{}", &digest[..24])
+}
+
+pub(crate) fn fresh(prefix: &str) -> String {
+    format!("{prefix}-{}", Uuid::new_v4().simple())
+}
+
+pub(crate) fn valid_id(id: &str) -> Result<(), Error> {
+    if id.trim().is_empty() || id.trim() != id {
+        return Err(Error::Invalid(
+            "a conversation id is nonblank text without surrounding space".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A child ready to land: the entries that create it, the role and return
+/// target its spec settled on, and the tools it was refused.
+pub(crate) struct Child {
+    pub id: String,
+    pub role: String,
+    pub returns_to: String,
+    pub creation: Effect,
+    pub dropped: Vec<String>,
+}
+
+/// Check a spawn and build its child. The host's policy runs first when
+/// `authorize` is set, then the engine narrows the tools and checks the
+/// limits.
+pub(crate) fn prepare_spawn(
+    engine: &Engine,
+    caller: &Conversation,
+    id: String,
+    mut spec: AgentSpec,
+    assignment: &Delivery,
+    authorize: bool,
+) -> Result<Result<Child, Denial>, Error> {
+    if lifecycle(engine, caller)?.terminal() {
+        let message = format!("{} has ended and cannot spawn", caller.id);
+        return Ok(Err(Denial::new("ended", message)));
+    }
+    if authorize && let Err(denial) = engine.host().authorize_spawn(caller, &mut spec) {
+        return Ok(Err(denial));
+    }
+    spec.role = spec.role.trim().to_owned();
+    if spec.role.is_empty() {
+        return Ok(Err(Denial::new("role", "role must be non-empty text")));
+    }
+    let dropped = restrict(&mut spec, allowance(engine, caller)?);
+    if let Some(denial) = check_limits(engine, caller, spec.budget)? {
+        return Ok(Err(denial));
+    }
+    let returns_to = spec
+        .returns_to
+        .get_or_insert_with(|| caller.id.clone())
+        .clone();
+    let body = serde_json::to_value(&spec)
+        .map_err(|error| Error::Invalid(format!("unserializable spec: {error}")))?;
+    let first = Effect::delivery(&id, assignment)?.entries;
+    let creation = creation(
+        &id,
+        caller,
+        Kind::Agent,
+        NewEntry::new(SPEC, SPEC, body),
+        first,
+    );
+    Ok(Ok(Child {
+        id,
+        role: spec.role,
+        returns_to,
+        creation,
+        dropped,
+    }))
+}
+
+/// Whether an agent's input policy admits operator input now.
+fn admitted(spec: &AgentSpec, status: Lifecycle) -> bool {
+    !status.terminal() && (spec.input == InputKind::Conversation || status == Lifecycle::NeedsInput)
+}
+
+/// Check operator input for `conversation`: an agent takes it as its input
+/// policy and the host allow; a workflow run takes steering instead.
+pub(crate) fn admit(engine: &Engine, conversation: &str, message: &str) -> Result<(), Error> {
+    let target = engine.conversation(conversation)?;
+    match target.kind {
+        Kind::Chat => Ok(()),
+        Kind::Workflow => Err(Error::Invalid(format!(
+            "workflow run {conversation} takes steering, not operator input"
+        ))),
+        Kind::Agent => {
+            // A repeat joins the first delivery or conflicts with it.
+            let here = Query::conversation(engine.workspace(), conversation);
+            if !engine.log().read(&here.ids(&[message]))?.is_empty() {
+                return Ok(());
+            }
+            let spec = AgentSpec::of(&target).unwrap_or_default();
+            let status = lifecycle_of(&state::load(engine, conversation)?);
+            if engine
+                .host()
+                .accepts_input(&target, admitted(&spec, status))
+            {
+                Ok(())
+            } else {
+                Err(Error::Invalid(format!(
+                    "sub-agent {conversation} is not accepting input"
+                )))
+            }
+        }
+    }
+}
+
+/// The input position the model request `invocation` covered.
+pub(crate) fn covered_by(
+    engine: &Engine,
+    conversation: &str,
+    invocation: &str,
+) -> Result<Option<u64>, Error> {
+    let id = format!("model:{invocation}");
+    let here = Query::conversation(engine.workspace(), conversation);
+    let found = engine.log().read(&here.ids(&[&id]))?;
+    Ok(found
+        .first()
+        .and_then(|entry| entry.body.get("through"))
+        .and_then(Value::as_u64))
+}
+
+/// The steering epoch an agent's work stands on: that of the newest steering
+/// copy it had received by `through` (or at all), else the epoch it was
+/// spawned at.
+pub(crate) fn epoch_seen(
+    engine: &Engine,
+    agent: &str,
+    binding: &Binding,
+    current: u64,
+    through: Option<u64>,
+) -> Result<u64, Error> {
+    if current <= binding.epoch {
+        return Ok(binding.epoch);
+    }
+    let ids: Vec<String> = (binding.epoch + 1..=current)
+        .map(|epoch| format!("steer:{}:{epoch}", binding.run))
+        .collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let here = Query::conversation(engine.workspace(), agent);
+    let seen = engine
+        .log()
+        .read(&here.ids(&ids))?
+        .iter()
+        .filter(|entry| through.is_none_or(|through| entry.position <= through))
+        .filter_map(|entry| entry.id.rsplit(':').next()?.parse::<u64>().ok())
+        .max();
+    Ok(seen.unwrap_or(binding.epoch).max(binding.epoch))
+}
+
+/// Deliver an agent message after checking FCA's rules: the recipient is
+/// among the sender's declared targets, shares its parent, phase attempt and
+/// phase owner, and has not ended; a phase agent's attempt is still current
+/// and the run's steering has not moved past what the sender saw.
+pub(crate) fn send_message(
+    engine: &Engine,
+    from: &str,
+    to: Option<&str>,
+    message: AgentMessage,
+    through: Option<u64>,
+) -> Result<String, Error> {
+    let invalid = |message: &str| Error::Invalid(message.to_owned());
+    if message.text.trim().is_empty() {
+        return Err(invalid("an agent message needs text"));
+    }
+    if !(message.payload.is_null() || message.payload.is_object()) {
+        return Err(invalid("an agent message payload is a JSON object"));
+    }
+    let sender = engine.conversation(from)?;
+    let Some(spec) = AgentSpec::of(&sender) else {
+        return Err(invalid("only an agent sends agent messages"));
+    };
+    if lifecycle(engine, &sender)?.terminal() {
+        return Err(invalid("the sender has ended"));
+    }
+    let Some(first) = spec.message_targets.first() else {
+        return Err(invalid("agent messaging requires declared recipients"));
+    };
+    let to = to.unwrap_or(first);
+    if !spec.message_targets.iter().any(|target| target == to) {
+        return Err(invalid(
+            "the recipient is outside the sender's message routes",
+        ));
+    }
+    let outside = || invalid("the recipient is outside the sender's phase attempt");
+    let recipient = match engine.conversation(to) {
+        Ok(recipient) => recipient,
+        Err(Error::NotFound(_)) => return Err(outside()),
+        Err(error) => return Err(error),
+    };
+    let Some(theirs) = AgentSpec::of(&recipient) else {
+        return Err(outside());
+    };
+    let attempt = |spec: &AgentSpec| {
+        let binding = spec.workflow.as_ref()?;
+        Some(format!(
+            "{}:{}:{}",
+            binding.run, binding.phase, binding.attempt
+        ))
+    };
+    // Phase participants talk only within their phase owner's group: the
+    // owner and the participants that name it.
+    let group = |spec: &AgentSpec, id: &str| spec.owner.clone().unwrap_or_else(|| id.to_owned());
+    let grouped = spec.owner.is_some() || theirs.owner.is_some();
+    if recipient.parent != sender.parent
+        || attempt(&theirs) != attempt(&spec)
+        || (grouped && group(&theirs, to) != group(&spec, from))
+    {
+        return Err(outside());
+    }
+    let mut epoch = 0;
+    if let Some(binding) = &spec.workflow {
+        let ledger = Ledger::load(engine, &binding.run)?;
+        if ledger.closed()
+            || ledger
+                .completed_attempt(&binding.phase, binding.attempt)
+                .is_some()
+        {
+            return Err(invalid("the target phase attempt has ended"));
+        }
+        epoch = epoch_seen(engine, from, binding, ledger.epoch, through)?;
+        if epoch != ledger.epoch {
+            return Err(invalid("the target phase intent has changed"));
+        }
+    }
+    if lifecycle(engine, &recipient)?.terminal() {
+        return Err(invalid("the recipient has ended"));
+    }
+    let key = message
+        .key
+        .map_or_else(|| json!([message.text, message.payload]), Value::from);
+    let identity = json!([from, to, attempt(&spec), epoch, key]);
+    let id = format!(
+        "agent-message:{:x}",
+        Sha256::digest(canonical_json(&identity))
+    );
+    let mut result = Map::new();
+    result.insert("ok".into(), true.into());
+    result.insert("messageId".into(), id.clone().into());
+    result.insert("payload".into(), message.payload);
+    let content =
+        MessageContent::new(message.text, sources::AGENT, None, Some(result), Vec::new())?;
+    let message =
+        SessionMessage::new(id.clone(), MessageDirection::Incoming, Arc::new(content), 0)?;
+    let meta = Meta {
+        source: sources::AGENT,
+        actor: Some(from),
+        wake: true,
+        answers: None,
+    };
+    let entry = entries::message(&message, &Value::Null, meta)?;
+    let write = Write {
+        conversation: to,
+        after: None,
+        entries: &[entry],
+    };
+    engine.log().append(engine.workspace(), &[write])?;
+    Ok(id)
+}
+
+impl Engine {
+    /// Spawn an agent under `caller`. The conversation it returns to awaits
+    /// `pending:<child>` and is woken by its result. The host's spawn policy,
+    /// the tool allowance and the depth, children and budget limits apply.
+    pub fn spawn(&self, caller: &str, spawn: Spawn) -> Result<Spawned, Error> {
+        let caller = self.conversation(caller)?;
+        let id = spawn.id.unwrap_or_else(|| fresh("agent"));
+        valid_id(&id)?;
+        let child = prepare_spawn(self, &caller, id, spawn.spec, &spawn.assignment, true)?
+            .map_err(|denial| Error::Invalid(denial.message))?;
+        let pending = entries::pending(&PendingBody {
+            handle: child.id.clone(),
+            kind: Kind::Agent.as_str().into(),
+            call_id: String::new(),
+            tool: String::new(),
+            detail: json!({"role": child.role}),
+        });
+        let writes = [
+            Write {
+                conversation: &child.id,
+                after: None,
+                entries: &child.creation.entries,
+            },
+            Write {
+                conversation: &child.returns_to,
+                after: None,
+                entries: std::slice::from_ref(&pending),
+            },
+        ];
+        let appended = self.log().append(self.workspace(), &writes)?;
+        Ok(Spawned {
+            new: appended.first().is_some_and(|appended| appended.new),
+            id: child.id,
+            dropped_tools: child.dropped,
+        })
+    }
+
+    /// Send a message from one agent to another it may address; `to` unset
+    /// means its first declared target. Returns the message id, which a
+    /// repeat of the same message shares.
+    pub fn message_agent(
+        &self,
+        from: &str,
+        to: Option<&str>,
+        message: AgentMessage,
+    ) -> Result<String, Error> {
+        send_message(self, from, to, message, None)
+    }
+
+    /// Cancel a conversation and every descendant, parents first: each gets
+    /// a cancel control, an agent or run also its cancelled end, and the
+    /// conversation awaiting it its cancelled result. Returns the ids it
+    /// cancelled; ones that had already ended are left as they are.
+    pub fn cancel_tree(&self, root: &str) -> Result<Vec<String>, Error> {
+        let mut cancelled = Vec::new();
+        for id in self.tree(root)? {
+            if self.cancel_one(&id)? {
+                cancelled.push(id);
+            }
+        }
+        Ok(cancelled)
+    }
+
+    fn cancel_one(&self, id: &str) -> Result<bool, Error> {
+        let conversation = self.conversation(id)?;
+        let control = entries::control(
+            "cancel",
+            "cancel",
+            json!({"action": "cancel", "detail": null}),
+        );
+        let here = Query::conversation(self.workspace(), id);
+        let found = self.log().read(&here.ids(&[&control.id, END]))?;
+        if found.iter().any(|entry| entry.id == END) {
+            return Ok(false);
+        }
+        let mut own = Vec::new();
+        if !found.iter().any(|entry| entry.id == control.id) {
+            own.push(control);
+        }
+        let back = if conversation.kind == Kind::Chat {
+            None
+        } else {
+            own.push(end_status(Lifecycle::Cancelled, &Value::Null));
+            return_effect(self, &conversation, Lifecycle::Cancelled, &Value::Null)?
+        };
+        if own.is_empty() {
+            return Ok(false);
+        }
+        let mut writes = vec![Write {
+            conversation: id,
+            after: None,
+            entries: &own,
+        }];
+        if let Some(back) = &back {
+            writes.push(Write {
+                conversation: &back.conversation,
+                after: None,
+                entries: &back.entries,
+            });
+        }
+        match self.log().append(self.workspace(), &writes) {
+            Ok(_) => Ok(true),
+            // It ended another way meanwhile.
+            Err(LogError::Reused) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// One agent or workflow run as the tree shows it.
+    pub fn agent(&self, id: &str) -> Result<AgentNode, Error> {
+        let conversation = self.conversation(id)?;
+        if conversation.kind == Kind::Chat {
+            return Err(Error::NotFound(format!("agent {id:?}")));
+        }
+        let children = children(self, id)?
+            .into_iter()
+            .map(|child| child.id)
+            .collect();
+        node(self, &conversation, children)
+    }
+
+    /// Every agent and workflow run under `root`, such as a chat, each
+    /// parent before its children.
+    pub fn agents(&self, root: &str) -> Result<Vec<AgentNode>, Error> {
+        let created = self
+            .log()
+            .read(&Query::workspace(self.workspace()).kinds(&[CONVERSATION]))?;
+        let records: Vec<(&str, Option<&str>)> = created
+            .iter()
+            .map(|entry| (entry.conversation.as_str(), entry.parent()))
+            .collect();
+        let order = subtree_order(records.iter().copied(), std::iter::once(root));
+        if order.is_empty() {
+            return Err(Error::NotFound(format!("conversation {root:?}")));
+        }
+        let mut children: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (id, parent) in &records {
+            if let Some(parent) = parent {
+                children.entry(parent).or_default().push((*id).to_owned());
+            }
+        }
+        let mut nodes = Vec::new();
+        for id in order {
+            let conversation = self.conversation(id)?;
+            if conversation.kind != Kind::Chat {
+                let children = children.remove(id).unwrap_or_default();
+                nodes.push(node(self, &conversation, children)?);
+            }
+        }
+        Ok(nodes)
+    }
+}
+
+fn node(
+    engine: &Engine,
+    conversation: &Conversation,
+    children: Vec<String>,
+) -> Result<AgentNode, Error> {
+    let status = lifecycle(engine, conversation)?;
+    let raw = conversation.spec.clone().unwrap_or(Value::Null);
+    let text = |name: &str| raw.get(name).and_then(Value::as_str).map(str::to_owned);
+    if conversation.kind == Kind::Workflow {
+        return Ok(AgentNode {
+            id: conversation.id.clone(),
+            kind: Kind::Workflow,
+            role: text("definition").unwrap_or_default(),
+            input: None,
+            completion: None,
+            status,
+            parent: conversation.parent.clone(),
+            returns_to: returns_to(conversation),
+            run: Some(conversation.id.clone()),
+            phase: None,
+            attempt: None,
+            executor: false,
+            profile: None,
+            tools: None,
+            budget: budget(conversation).unwrap_or(0),
+            accepts_input: false,
+            children,
+        });
+    }
+    let spec = AgentSpec::of(conversation).unwrap_or_else(|| AgentSpec {
+        role: text("role").unwrap_or_default(),
+        ..AgentSpec::default()
+    });
+    let binding = spec.workflow.as_ref();
+    Ok(AgentNode {
+        id: conversation.id.clone(),
+        kind: Kind::Agent,
+        role: spec.role.clone(),
+        input: Some(spec.input),
+        completion: spec.completion,
+        status,
+        parent: conversation.parent.clone(),
+        returns_to: returns_to(conversation),
+        run: binding.map(|binding| binding.run.clone()),
+        phase: binding.map(|binding| binding.phase.clone()),
+        attempt: binding.map(|binding| binding.attempt),
+        executor: binding.is_some_and(|binding| binding.executor),
+        profile: spec.profile.clone(),
+        tools: spec.tools.clone(),
+        budget: spec.budget,
+        accepts_input: engine
+            .host()
+            .accepts_input(conversation, admitted(&spec, status)),
+        children,
+    })
+}
+
+/// What ends an idle agent's turn.
+pub(crate) enum Ending {
+    /// A text-mode agent's final reply completes it with this text.
+    Complete(String),
+    /// An explicit-mode agent ended in prose: ask for its completion tool.
+    Repair,
+}
+
+/// Whether an agent with nothing left to do is due to end: its turn ended in
+/// a final text reply with nothing outstanding, and a text-mode agent then
+/// completes, while an explicit-mode phase root agent or one-shot agent not
+/// yet asked about that reply gets a repair. Other explicit agents stay
+/// open, as FCA leaves them.
+pub(crate) fn ending(spec: &AgentSpec, state: &State) -> Option<Ending> {
+    let mode = spec.completion?;
+    if lifecycle_of(state).terminal()
+        || state.outstanding()
+        || state.pending_input().next().is_some()
+    {
+        return None;
+    }
+    let reply = state
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.outgoing())?;
+    let content = reply.message.content();
+    if reply.interrupted() || !content.requests().is_empty() || blank(content.text()) {
+        return None;
+    }
+    let executor = spec
+        .workflow
+        .as_ref()
+        .is_some_and(|binding| binding.executor);
+    match mode {
+        CompletionMode::Text => Some(Ending::Complete(content.text().to_owned())),
+        CompletionMode::Explicit if executor || spec.input == InputKind::OneShot => {
+            let asked = state.statuses.last().is_some_and(|(_, status)| {
+                status.pointer("/failure/kind").and_then(Value::as_str)
+                    == Some("completion_required")
+                    && status
+                        .get("position")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|position| position >= reply.position())
+            });
+            (!asked).then_some(Ending::Repair)
+        }
+        CompletionMode::Explicit => None,
+    }
+}
+
+impl Turn<'_> {
+    /// The end of an agent's turn: a completion or repair that is due (see
+    /// [`ending`]), and `NeedsInput` for a turn an operator question ended.
+    pub(crate) fn settle_agent(&mut self, ended: Ended) -> Result<Ended, Error> {
+        if !matches!(ended, Ended::Idle | Ended::Completed) {
+            return Ok(ended);
+        }
+        let Some(spec) = AgentSpec::of(&self.conversation).filter(|spec| spec.completion.is_some())
+        else {
+            return Ok(ended);
+        };
+        let state = state::load(self.engine, &self.conversation.id)?;
+        if ended == Ended::Completed {
+            let asked = lifecycle_of(&state) == Lifecycle::NeedsInput;
+            return Ok(if asked { Ended::NeedsInput } else { ended });
+        }
+        match ending(&spec, &state) {
+            Some(Ending::Complete(text)) => {
+                let result = json!({"summary": text});
+                self.end_agent(&state, Lifecycle::Completed, &result)
+            }
+            Some(Ending::Repair) => self.repair(&state),
+            None => Ok(ended),
+        }
+    }
+
+    /// Write the agent's end and its result for the conversation it returns
+    /// to, unless it ended another way first.
+    fn end_agent(&mut self, state: &State, end: Lifecycle, result: &Value) -> Result<Ended, Error> {
+        let own = [end_status(end, result)];
+        let mut back = return_effect(self.engine, &self.conversation, end, result)?;
+        self.newest = self.newest.max(state.newest);
+        loop {
+            match self.try_write(&own, back.as_slice()) {
+                Ok(true) => return Ok(Ended::Completed),
+                Ok(false) if self.seen.cancel => return Ok(Ended::Cancelled),
+                Ok(false) => {}
+                // The conversation it returns to is gone.
+                Err(Error::Invalid(_)) if back.is_some() => back = None,
+                // Another end landed first.
+                Err(Error::Conflict(_)) => return Ok(Ended::Cancelled),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Ask for the completion tool with a waking notice the model reads once
+    /// the continuation is due: 30 seconds for a first attempt, as FCA
+    /// continues.
+    fn repair(&mut self, state: &State) -> Result<Ended, Error> {
+        let failure = json!({
+            "kind": "completion_required",
+            "message": COMPLETION_REQUIRED,
+            "certainty": "not_started",
+            "retry_safe": true,
+        });
+        let (attempt, at) = self.continuation(state, None);
+        let mut result = Map::new();
+        result.insert(
+            "continuation".into(),
+            json!({"attempt": attempt, "resume_at": at as f64 / 1000.0}),
+        );
+        result.insert("failure".into(), failure.clone());
+        self.newest = self.newest.max(state.newest);
+        let mut statuses = state.statuses.len();
+        loop {
+            let n = statuses + 1;
+            let content = MessageContent::new(
+                continuation_text(COMPLETION_REQUIRED),
+                sources::RUNTIME,
+                None,
+                Some(result.clone()),
+                Vec::new(),
+            )?;
+            let message = SessionMessage::new(
+                format!("notice:status:{n}"),
+                MessageDirection::Incoming,
+                Arc::new(content),
+                0,
+            )?;
+            let meta = Meta {
+                source: sources::RUNTIME,
+                actor: None,
+                wake: true,
+                answers: None,
+            };
+            // The status covers the notice, so only input after it lifts
+            // the wait.
+            let status = entries::status(
+                n,
+                json!({"state": "retry", "at": at, "attempt": attempt, "position": self.newest + 1, "failure": failure}),
+            );
+            let own = [entries::message(&message, &Value::Null, meta)?, status];
+            if self.try_write(&own, &[])? {
+                return Ok(Ended::Scheduled(time(at)));
+            }
+            let state = state::load(self.engine, &self.conversation.id)?;
+            if lifecycle_of(&state).terminal() || state.pending_input().next().is_some() {
+                return Ok(Ended::Idle);
+            }
+            statuses = state.statuses.len();
+        }
+    }
+}
+
+fn text_argument(arguments: &Map<String, Value>, name: &str) -> Option<String> {
+    let text = arguments.get(name)?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// A request refused before anything ran.
+pub(crate) fn rejected(message: impl Into<String>) -> ToolOutcome {
+    let mut failure = ToolFailure::new("tool", message);
+    failure.certainty = Some(Certainty::NotStarted);
+    ToolOutcome::failed(failure)
+}
+
+pub(crate) fn denied(denial: Denial) -> ToolOutcome {
+    let mut failure = ToolFailure::new("denied", denial.message);
+    failure.certainty = Some(Certainty::NotStarted);
+    failure.detail.insert("code".into(), denial.code.into());
+    ToolOutcome::failed(failure)
+}
+
+pub(crate) fn tool_error(error: Error) -> ToolError {
+    ToolError(error.to_string())
+}
+
+/// A non-empty JSON object completion, the argument every completion tool
+/// takes.
+pub(crate) fn completion_argument(arguments: &Map<String, Value>) -> Option<&Value> {
+    arguments.get("completion").filter(|completion| {
+        completion
+            .as_object()
+            .is_some_and(|fields| !fields.is_empty())
+    })
+}
+
+/// The arguments of a completion tool: `{"completion": <contract>}`.
+pub(crate) fn completion_parameters(contract: Option<&Value>) -> Value {
+    let contract = contract
+        .filter(|contract| !contract.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "object"}));
+    json!({
+        "type": "object",
+        "properties": {"completion": contract},
+        "required": ["completion"],
+    })
+}
+
+/// Spawns a child agent under the calling conversation and answers at once
+/// with its handle; the child's result arrives later. Arguments: `role`,
+/// `task` (its assignment), and optionally `kind` (`conversation` or
+/// `one_shot`), `allowed_tools` and `delegated_budget`. The host's spawn
+/// policy and the engine's limits apply; a refusal is a `denied` failure.
+pub struct SpawnTool;
+
+impl SpawnTool {
+    /// The argument schema the host advertises for this tool.
+    pub fn parameters() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "role": {"type": "string"},
+                "kind": {"type": "string", "enum": ["conversation", "one_shot"]},
+                "task": {"type": "string"},
+                "allowed_tools": {"type": "array", "items": {"type": "string"}},
+                "delegated_budget": {"type": "integer"},
+            },
+            "required": ["role", "task"],
+        })
+    }
+}
+
+impl Tool for SpawnTool {
+    fn call(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<ToolOutcome, ToolError> {
+        let Some(role) = text_argument(arguments, "role") else {
+            return Ok(rejected("role must be non-empty text"));
+        };
+        let Some(task) = text_argument(arguments, "task") else {
+            return Ok(rejected("task must be non-empty text"));
+        };
+        let input = match arguments.get("kind") {
+            None | Some(Value::Null) => InputKind::Conversation,
+            Some(kind) => match kind.as_str().and_then(InputKind::from_name) {
+                Some(kind) => kind,
+                None => return Ok(rejected(KIND)),
+            },
+        };
+        let tools = match arguments.get("allowed_tools") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => {
+                let names: Option<Vec<String>> = items
+                    .iter()
+                    .map(|item| {
+                        let name = item.as_str()?.trim();
+                        (!name.is_empty()).then(|| name.to_owned())
+                    })
+                    .collect();
+                match names {
+                    Some(names) if names.is_empty() => None,
+                    Some(names) => Some(names),
+                    None => return Ok(rejected(TOOLS)),
+                }
+            }
+            Some(_) => return Ok(rejected(TOOLS)),
+        };
+        let budget = match arguments.get("delegated_budget") {
+            None | Some(Value::Null) => 0,
+            Some(value) => match value.as_u64() {
+                Some(budget) => budget,
+                None => {
+                    return Ok(rejected("delegated_budget must be a non-negative integer"));
+                }
+            },
+        };
+        let engine = &context.engine;
+        let caller = engine
+            .conversation(&context.conversation)
+            .map_err(tool_error)?;
+        let mut spec = AgentSpec::new(role, input);
+        spec.tools = tools;
+        spec.budget = budget;
+        spec.call = Some(context.call_id.clone());
+        // A helper of a phase agent serves the same attempt, though it does
+        // not complete the phase.
+        spec.workflow = AgentSpec::of(&caller)
+            .and_then(|spec| spec.workflow)
+            .map(|binding| Binding {
+                executor: false,
+                ..binding
+            });
+        let assignment = Delivery::new(
+            incoming("assignment", &task, sources::PARENT).map_err(tool_error)?,
+            sources::PARENT,
+        );
+        let id = derived("agent", &caller.id, &context.call_id);
+        let child = match prepare_spawn(engine, &caller, id, spec, &assignment, true)
+            .map_err(tool_error)?
+        {
+            Ok(child) => child,
+            Err(denial) => return Ok(denied(denial)),
+        };
+        let mut result = Map::new();
+        result.insert("sub_agent_id".into(), child.id.clone().into());
+        result.insert("status".into(), Lifecycle::Pending.as_str().into());
+        result.insert("kind".into(), input.as_str().into());
+        result.insert("role".into(), child.role.clone().into());
+        result.insert("task".into(), task.into());
+        if !child.dropped.is_empty() {
+            result.insert("dropped_tools".into(), child.dropped.into());
+        }
+        let detail = json!({"role": child.role});
+        // The conversation the child returns to awaits it: the caller, unless
+        // the host's policy sent the result elsewhere.
+        let outcome = if child.returns_to == caller.id {
+            let pending = Pending {
+                handle: child.id,
+                kind: Kind::Agent.as_str().into(),
+                detail,
+            };
+            ToolOutcome::pending(SPAWNED, pending)
+        } else {
+            let pending = entries::pending(&PendingBody {
+                handle: child.id,
+                kind: Kind::Agent.as_str().into(),
+                call_id: context.call_id.clone(),
+                tool: context.tool.clone(),
+                detail,
+            });
+            ToolOutcome::ok(SPAWNED).with_effect(Effect {
+                conversation: child.returns_to,
+                entries: vec![pending],
+            })
+        };
+        Ok(outcome.with_result(result).with_effect(child.creation))
+    }
+}
+
+/// Completes the calling agent with a result checked against its contract
+/// (`Host::validate_result`); the result goes to the conversation it returns
+/// to. A rejected completion is a failure the agent repairs. A phase's root
+/// agent uses `PhaseCompleteTool` instead. Argument: `completion`, an
+/// object.
+pub struct CompleteTool;
+
+impl CompleteTool {
+    /// The argument schema: `completion`, shaped by the agent's contract
+    /// when one is given.
+    pub fn parameters(contract: Option<&Value>) -> Value {
+        completion_parameters(contract)
+    }
+}
+
+impl Tool for CompleteTool {
+    fn call(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<ToolOutcome, ToolError> {
+        let engine = &context.engine;
+        let agent = engine
+            .conversation(&context.conversation)
+            .map_err(tool_error)?;
+        if agent.kind != Kind::Agent {
+            return Ok(rejected("completion requires a sub-agent caller"));
+        }
+        let spec = AgentSpec::of(&agent).unwrap_or_default();
+        if spec
+            .workflow
+            .as_ref()
+            .is_some_and(|binding| binding.executor)
+        {
+            return Ok(rejected("phase executors must request phase completion"));
+        }
+        let Some(completion) = completion_argument(arguments) else {
+            return Ok(rejected("completion must be a non-empty JSON object"));
+        };
+        let result = match engine.host().validate_result(&agent, completion) {
+            Ok(result) => result,
+            Err(reason) => return Ok(rejected(reason)),
+        };
+        let state = state::load(engine, &agent.id).map_err(tool_error)?;
+        if lifecycle_of(&state).terminal() {
+            return Ok(rejected("the agent has already ended"));
+        }
+        let back =
+            return_effect(engine, &agent, Lifecycle::Completed, &result).map_err(tool_error)?;
+        let mut fields = Map::new();
+        fields.insert("subAgentId".into(), agent.id.clone().into());
+        fields.insert("status".into(), Lifecycle::Completed.as_str().into());
+        fields.insert("result".into(), result.clone());
+        let end = Effect {
+            conversation: agent.id.clone(),
+            entries: vec![end_status(Lifecycle::Completed, &result)],
+        };
+        let mut outcome = ToolOutcome::ok(COMPLETED)
+            .terminal()
+            .with_result(fields)
+            .with_effect(end);
+        if let Some(back) = back {
+            outcome = outcome.with_effect(back);
+        }
+        Ok(outcome)
+    }
+}
+
+/// Asks the operator a question: the result carries the question, the
+/// conversation records `needs_input` and the turn ends until the operator
+/// answers. Refused while asynchronous returns are pending. Arguments:
+/// `message`, and optionally `reason`.
+pub struct AskTool;
+
+impl AskTool {
+    pub fn parameters() -> Value {
+        json!({
+            "type": "object",
+            "properties": {"message": {"type": "string"}, "reason": {"type": "string"}},
+            "required": ["message"],
+        })
+    }
+}
+
+impl Tool for AskTool {
+    fn call(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<ToolOutcome, ToolError> {
+        let state = state::load(&context.engine, &context.conversation).map_err(tool_error)?;
+        if state.awaited.iter().any(|awaited| !awaited.answered) {
+            let mut failure = ToolFailure::new("pending_returns", PENDING_RETURNS);
+            failure.certainty = Some(Certainty::NotStarted);
+            return Ok(ToolOutcome::failed(failure));
+        }
+        let Some(question) = text_argument(arguments, "message") else {
+            return Ok(rejected("message must be non-empty"));
+        };
+        let reason = match arguments.get("reason") {
+            None | Some(Value::Null) => String::new(),
+            Some(reason) => match reason.as_str().map(str::trim) {
+                Some(reason) if !reason.is_empty() => reason.to_owned(),
+                _ => return Ok(rejected("reason must be non-empty text when set")),
+            },
+        };
+        let status = entries::status(
+            state.statuses.len() + 1,
+            json!({"state": "needs_input", "question": question, "reason": reason}),
+        );
+        let mut result = Map::new();
+        result.insert(
+            "subAgentId".into(),
+            context.agent.clone().map_or(Value::Null, Value::from),
+        );
+        result.insert("question".into(), question.into());
+        result.insert("reason".into(), reason.into());
+        let asked = Effect {
+            conversation: context.conversation.clone(),
+            entries: vec![status],
+        };
+        Ok(ToolOutcome::ok(PAUSED)
+            .terminal()
+            .with_result(result)
+            .with_effect(asked))
+    }
+}
+
+/// Sends a message to another agent the caller may address
+/// (`Engine::message_agent`'s rules). Arguments: `text`, and optionally
+/// `payload` (an object), `recipient` (one of the declared targets) and
+/// `key`.
+pub struct MessageTool;
+
+impl MessageTool {
+    /// The argument schema; `recipient` is offered when there is a choice.
+    pub fn parameters(targets: &[String]) -> Value {
+        let mut properties = json!({
+            "text": {"type": "string"},
+            "payload": {"type": "object"},
+            "key": {"type": "string"},
+        });
+        let mut required = vec!["text"];
+        if targets.len() > 1 {
+            properties["recipient"] = json!({"type": "string", "enum": targets});
+            required.push("recipient");
+        }
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        })
+    }
+}
+
+impl Tool for MessageTool {
+    fn call(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<ToolOutcome, ToolError> {
+        let Some(text) = text_argument(arguments, "text") else {
+            return Ok(rejected("text must be non-empty"));
+        };
+        let message = AgentMessage {
+            text,
+            payload: arguments.get("payload").cloned().unwrap_or(Value::Null),
+            key: Some(
+                text_argument(arguments, "key").unwrap_or_else(|| context.idempotency_key.clone()),
+            ),
+        };
+        let recipient = text_argument(arguments, "recipient");
+        let engine = &context.engine;
+        let through =
+            covered_by(engine, &context.conversation, &context.invocation).map_err(tool_error)?;
+        match send_message(
+            engine,
+            &context.conversation,
+            recipient.as_deref(),
+            message,
+            through,
+        ) {
+            Ok(id) => {
+                let mut result = Map::new();
+                result.insert("messageId".into(), id.into());
+                Ok(ToolOutcome::ok("Message delivered.").with_result(result))
+            }
+            Err(Error::Invalid(reason)) => Ok(rejected(reason)),
+            Err(error) => Err(tool_error(error)),
+        }
+    }
+}

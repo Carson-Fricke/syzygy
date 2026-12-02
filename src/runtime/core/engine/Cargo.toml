@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+indexmap.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision", "preserve_order"] }
 sha2.workspace = true
@@ -15,6 +16,7 @@ syzygy-session-policy.workspace = true
 syzygy-subagent-tree.workspace = true
 syzygy-tool-dispatch.workspace = true
 syzygy-worker-execution.workspace = true
+syzygy-workflow-graph.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

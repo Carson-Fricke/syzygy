@@ -11,8 +11,18 @@
 //! | `model`     | `model:<invocation>`       |                      |
 //! | `model.end` | `model:<invocation>:end`   | `model:<invocation>` |
 //! | `output`    | `output:<invocation>:<n>`  |                      |
-//! | `status`    | `status:<n>`               |                      |
+//! | `status`    | `status:<n>`, `status:end` |                      |
 //! | `control`   | `control:<request>`        |                      |
+//! | `phase`     | `phase:<phase>:<n>:<event>`|                      |
+//! | `finished`  | `finished`                 |                      |
+//!
+//! `status:end` is the one terminal status of an agent or a workflow run:
+//! completed, failed or cancelled. The message `return:<child>` tells the
+//! conversation a child returns to how it ended, answering its
+//! `pending:<child>`. A workflow run's ledger holds `phase` entries (entered,
+//! invoked and completed, per attempt) and `finished`; steering copies to its
+//! phase agents are `steer:<run>:<epoch>`, and messages between agents are
+//! `agent-message:<digest>`.
 //!
 //! Messages the engine writes have ids `reply:<invocation>` (a reply, or a
 //! partial one sealed as interrupted), `result:<call id>` (one per call,
@@ -43,6 +53,10 @@ pub mod kinds {
     pub const CHAT: &str = "chat";
     pub const SPEC: &str = "spec";
     pub const LAUNCH: &str = "launch";
+    /// A workflow phase attempt entered, invoked or completed.
+    pub const PHASE: &str = "phase";
+    /// A workflow run's outcome.
+    pub const FINISHED: &str = "finished";
 }
 
 /// Message sources, recorded in each message entry's `source` metadata.
@@ -55,13 +69,18 @@ pub mod sources {
     pub const RUNTIME: &str = "runtime";
     /// A notice about a child conversation, delivered to its supervisor.
     pub const CHILD: &str = "child";
+    /// What the conversation that spawned an agent tells it, such as its
+    /// assignment.
+    pub const PARENT: &str = "parent";
+    /// A message from another agent.
+    pub const AGENT: &str = "agent_message";
 }
 
 use kinds::*;
 
 /// Id prefixes the engine writes under. Hosts may not deliver messages with
 /// them.
-const RESERVED: [&str; 12] = [
+const RESERVED: [&str; 16] = [
     "call:",
     "pending:",
     "model:",
@@ -74,12 +93,24 @@ const RESERVED: [&str; 12] = [
     "notice:",
     "report:",
     "checkpoint:",
+    "return:",
+    "phase:",
+    "steer:",
+    "agent-message:",
 ];
 
 pub(crate) fn reserved(id: &str) -> bool {
     RESERVED.iter().any(|prefix| id.starts_with(prefix))
-        || [SPEC, LAUNCH, CONVERSATION].contains(&id)
+        || [SPEC, LAUNCH, CONVERSATION, FINISHED].contains(&id)
 }
+
+/// The message that tells a conversation how its child ended.
+pub(crate) fn return_id(child: &str) -> String {
+    format!("return:{child}")
+}
+
+/// The id of the one terminal status of an agent or a workflow run.
+pub(crate) const END: &str = "status:end";
 
 /// The id prefix of the notice a recovery writes after sealing a dead
 /// turn's work. Results recorded before it never wake the conversation.

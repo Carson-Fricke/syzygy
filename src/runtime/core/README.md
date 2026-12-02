@@ -9,7 +9,10 @@ module drives turns over the append-only log that `storage` defines. The `engine
 module keeps chats, sub-agents and workflow runs as conversations on that log
 and runs their turns: messages, tool calls with asynchronous results, model
 requests with durable output and steering, provider retries and continuations,
-and workers that recover turns that died. The provider adapters use the model contracts and the shared provider
+and workers that recover turns that died. Sub-agents spawn within depth,
+children and budget limits and complete on a text reply or through a checked
+completion; workflow runs are ledgers a graph driver moves through the
+phases and routes of host-registered definitions. The provider adapters use the model contracts and the shared provider
 projection code for replay and streaming.
 Enable the `postgres` feature for the PostgreSQL log, `responses` for
 ChatGPT subscriptions, `claude-code` for Claude Code subscriptions, and

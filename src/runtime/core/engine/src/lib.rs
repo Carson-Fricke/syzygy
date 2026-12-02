@@ -9,6 +9,10 @@
 //! names the position it expects, so nothing interleaves. Fixed entry ids make
 //! every write safe to repeat. The host supplies the model, the tools and
 //! every prompt, name and description; the engine holds mechanisms only.
+//!
+//! Sub-agents are child conversations a call spawns, and workflow runs are
+//! child conversations used as ledgers whose turn is a graph driver instead
+//! of a model.
 
 use std::{
     error::Error as StdError,
@@ -21,6 +25,7 @@ use std::{
 use syzygy_runtime_contracts::session::MessageError;
 use syzygy_runtime_storage::{Log, LogError, Metadata};
 
+mod agents;
 mod context;
 mod conversations;
 mod entries;
@@ -30,11 +35,16 @@ mod state;
 mod tools;
 mod turn;
 mod worker;
+mod workflows;
 
+pub use agents::{
+    AgentMessage, AgentNode, AgentSpec, AskTool, Binding, CompleteTool, CompletionMode, InputKind,
+    Lifecycle, MessageTool, Spawn, SpawnTool, Spawned,
+};
 pub use context::{canonical_json, render};
 pub use conversations::{Action, Chat, Control, Delivered, Delivery, NewConversation, Window};
 pub use entries::{StoredMessage, kinds, sources};
-pub use host::{Host, HostError, Model};
+pub use host::{Denial, Host, HostError, Model};
 pub use state::Activity;
 pub use syzygy_tool_dispatch::{Certainty, Operation};
 pub use tools::{
@@ -42,6 +52,11 @@ pub use tools::{
 };
 pub use turn::{Ended, TurnOutcome, Turned};
 pub use worker::{Ran, Worker, WorkerOptions};
+pub use workflows::{
+    Accepted, ActivePhase, AgentPhase, Definition, Extension, Launch, LaunchTool, Launched,
+    Outcome, Phase, PhaseCompleteTool, PhaseCompletion, PhaseInput, PhaseKind, RunState, RunView,
+    Seed, Steering,
+};
 
 /// Conversations in one workspace of a log, run with one host's model and
 /// tools. Cloning is cheap; clones share everything.
@@ -69,6 +84,11 @@ impl Engine {
         if settings.max_iterations == 0 {
             return Err(Error::Invalid(
                 "a turn needs at least one model request".into(),
+            ));
+        }
+        if settings.max_depth == 0 || settings.max_children == 0 {
+            return Err(Error::Invalid(
+                "max_depth and max_children must be at least one".into(),
             ));
         }
         Ok(Self(Arc::new(Inner {
@@ -125,6 +145,12 @@ pub struct Settings {
     /// The longest continuation delay.
     pub continuation_cap: Duration,
     pub clock: Arc<dyn Clock>,
+    /// How many agent and workflow conversations may stand above a spawned
+    /// one: a chat's own children have none.
+    pub max_depth: usize,
+    /// How many pending or running agents and workflow runs one conversation
+    /// may have at once.
+    pub max_children: usize,
 }
 
 impl Default for Settings {
@@ -136,6 +162,8 @@ impl Default for Settings {
             continuation: Duration::from_secs(30),
             continuation_cap: Duration::from_secs(300),
             clock: Arc::new(SystemClock),
+            max_depth: 6,
+            max_children: 8,
         }
     }
 }

@@ -1,13 +1,15 @@
-//! What the host supplies for each conversation: its model and its tools.
+//! What the host supplies for each conversation: its model and its tools,
+//! and the policies and workflow definitions that agents and runs use.
 
 use std::sync::Arc;
 
+use serde_json::Value;
 use syzygy_runtime_contracts::{
     model::{Provider, RequestOptions},
     session::{SessionMessage, ToolRequest},
 };
 
-use crate::{Conversation, ToolSet};
+use crate::{AgentSpec, Conversation, Definition, ToolSet};
 
 pub type HostError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -23,6 +25,23 @@ pub struct Model {
     pub options: RequestOptions,
 }
 
+/// Why a spawn or launch was refused: a short code and the text the caller
+/// reads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Denial {
+    pub code: String,
+    pub message: String,
+}
+
+impl Denial {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
 /// The host's ports. The engine asks for them on every model request and
 /// tool batch, so a host can change them while a conversation runs.
 pub trait Host: Send + Sync {
@@ -35,5 +54,36 @@ pub trait Host: Send + Sync {
     /// message content as canonical JSON.
     fn render(&self, message: &SessionMessage, request: Option<&ToolRequest>) -> String {
         crate::render(message, request)
+    }
+
+    /// Adjust or refuse an agent that `caller` asks to spawn, before the
+    /// engine checks its limits: a role policy, tool allowances, budget
+    /// ceilings. The default allows it as asked.
+    fn authorize_spawn(&self, caller: &Conversation, spec: &mut AgentSpec) -> Result<(), Denial> {
+        let _ = (caller, spec);
+        Ok(())
+    }
+
+    /// Whether `agent` accepts operator input now. `admitted` is the
+    /// engine's rule: a conversation-kind agent accepts input until it ends,
+    /// a one-shot agent only while it waits for an answer to its question.
+    fn accepts_input(&self, agent: &Conversation, admitted: bool) -> bool {
+        let _ = agent;
+        admitted
+    }
+
+    /// Check an agent's explicit completion against the contract in its
+    /// spec. The value returned is the result its caller receives; an error
+    /// is the repair the agent reads.
+    fn validate_result(&self, agent: &Conversation, completion: &Value) -> Result<Value, String> {
+        let _ = agent;
+        Ok(completion.clone())
+    }
+
+    /// The registered workflow definition with this id. A run launched under
+    /// one version is never driven by another.
+    fn workflow(&self, id: &str) -> Result<Option<Arc<Definition>>, HostError> {
+        let _ = id;
+        Ok(None)
     }
 }
