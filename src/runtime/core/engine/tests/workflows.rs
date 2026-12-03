@@ -838,3 +838,41 @@ fn workers_drive_a_run_and_its_agents_to_the_end() {
             .any(|text| text.contains(&format!("Workflow review ({run}) ended: completed.")))
     );
 }
+
+#[test]
+fn a_host_can_finish_a_run_completed_and_steering_keeps_its_data() {
+    let f = fixture(memory());
+    let (run, writer) = drafting(&f);
+    let mut steered = steering("steer-1", "Mind the logs.");
+    steered.data = json!({"intent": "refocus"});
+    assert_eq!(f.engine.steer_workflow(&run, steered).unwrap(), 1);
+    assert_eq!(
+        f.entry(&run, "control:steer:1")["detail"]["data"],
+        json!({"intent": "refocus"})
+    );
+
+    let mut detail = serde_json::Map::new();
+    detail.insert("summary".into(), json!("done by hand"));
+    f.engine.finish_workflow(&run, true, detail).unwrap();
+    let finished = f.entry(&run, "finished");
+    assert_eq!(
+        (finished["outcome"].clone(), finished["summary"].clone()),
+        (json!("completed"), json!("done by hand"))
+    );
+    assert_eq!(f.engine.run(&run).unwrap().state, RunState::Completed);
+    assert_eq!(
+        f.engine.agent(&writer).unwrap().status,
+        Lifecycle::Cancelled,
+        "a finished run closes its open agents"
+    );
+    let returned = f.result("chat", &format!("return:{run}"));
+    assert!(returned.contains_key("workflow"), "{returned:?}");
+    f.engine
+        .finish_workflow(&run, false, serde_json::Map::new())
+        .unwrap();
+    assert_eq!(
+        f.engine.run(&run).unwrap().state,
+        RunState::Completed,
+        "a run that ended is left as it is"
+    );
+}

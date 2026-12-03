@@ -1955,10 +1955,28 @@ impl Engine {
 
     /// Fail a run that has not finished, with a reason for its caller.
     pub fn fail_workflow(&self, run: &str, reason: &str) -> Result<(), Error> {
-        Ledger::load(self, run)?;
         let mut body = Map::new();
         body.insert("reason".into(), reason.into());
-        finish(self, run, Lifecycle::Failed, body)
+        self.finish_workflow(run, false, body)
+    }
+
+    /// End a run that has not finished, completed or failed, without a
+    /// terminal phase: its `finished` entry carries `detail`, its caller
+    /// hears how it ended and its open agents are cancelled. A run that
+    /// already ended is left as it is.
+    pub fn finish_workflow(
+        &self,
+        run: &str,
+        completed: bool,
+        detail: Map<String, Value>,
+    ) -> Result<(), Error> {
+        Ledger::load(self, run)?;
+        let end = if completed {
+            Lifecycle::Completed
+        } else {
+            Lifecycle::Failed
+        };
+        finish(self, run, end, detail)
     }
 
     /// Steer a run: record the next epoch and deliver the steering message
@@ -1995,7 +2013,10 @@ impl Engine {
                     agents.push(child.id);
                 }
             }
-            let detail = json!({"message": steering.id, "agents": agents});
+            let mut detail = json!({"message": steering.id, "agents": agents});
+            if !steering.data.is_null() {
+                detail["data"] = steering.data.clone();
+            }
             let control = entries::control(
                 &format!("steer:{epoch}"),
                 "steer",
