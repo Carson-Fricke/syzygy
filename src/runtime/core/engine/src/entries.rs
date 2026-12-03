@@ -91,7 +91,7 @@ use kinds::*;
 
 /// Id prefixes the engine writes under. Hosts may not deliver messages with
 /// them.
-const RESERVED: [&str; 17] = [
+const RESERVED: [&str; 18] = [
     "call:",
     "pending:",
     "model:",
@@ -109,6 +109,7 @@ const RESERVED: [&str; 17] = [
     "steer:",
     "agent-message:",
     "acknowledged:",
+    "spec:",
 ];
 
 pub(crate) fn reserved(id: &str) -> bool {
@@ -124,6 +125,26 @@ pub mod ids {
 
     /// The one terminal status of an agent or a workflow run.
     pub const END: &str = "status:end";
+
+    /// The terminal status of an agent's `term`: [`END`] for its first, and
+    /// one of its own for each revisit that bound it again.
+    pub fn end(term: u64) -> String {
+        if term <= 1 {
+            END.to_owned()
+        } else {
+            format!("{END}:{term}")
+        }
+    }
+
+    /// The handle a conversation awaits an agent's `term` under: its id for
+    /// the first, and the id with the term for each later one.
+    pub fn handle(agent: &str, term: u64) -> String {
+        if term <= 1 {
+            agent.to_owned()
+        } else {
+            format!("{agent}#{term}")
+        }
+    }
 
     /// An invocation is named by the position its `model` entry holds.
     pub fn invocation(position: u64) -> String {
@@ -172,8 +193,8 @@ pub mod ids {
 }
 
 pub(crate) use ids::{
-    END, INTERRUPTED as RECOVERED, call as call_id, pending as pending_id, reply as reply_id,
-    result as result_id, returned as return_id,
+    INTERRUPTED as RECOVERED, call as call_id, end as end_id, handle as agent_handle,
+    pending as pending_id, reply as reply_id, result as result_id, returned as return_id,
 };
 
 pub(crate) fn hold_key(workspace: &str, conversation: &str) -> String {

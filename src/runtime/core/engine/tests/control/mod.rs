@@ -48,8 +48,12 @@ pub struct TestExtension {
     pub seed_crash: Mutex<bool>,
     /// Seeds made, by phase.
     pub seeded: Mutex<Vec<String>>,
+    /// The root agent each seed was made for.
+    pub seed_agents: Mutex<Vec<Option<String>>>,
     /// Give the draft phase a critic beside its writer.
     pub critic: Mutex<bool>,
+    /// Shape the draft phase's assignment and give it source context.
+    pub context: Mutex<bool>,
 }
 
 impl Extension for TestExtension {
@@ -72,6 +76,16 @@ impl Extension for TestExtension {
             panic!("the worker's process stopped while seeding");
         }
         lock(&self.seeded).push(phase.phase.clone());
+        lock(&self.seed_agents).push(phase.agent.clone());
+        if phase.phase == "draft" && *lock(&self.context) {
+            let mut seed = Seed::new("Draft the note from the source.");
+            seed.context = vec![incoming("source-1", "The original request.", "parent").quiet()];
+            seed.assignment = Some(
+                incoming("brief", "Draft the note from the source.", "parent")
+                    .data(json!({"kind": "brief", "attempt": phase.attempt})),
+            );
+            return Ok(Some(seed));
+        }
         if phase.phase != "revise" {
             return Ok(None);
         }
@@ -82,10 +96,9 @@ impl Extension for TestExtension {
             .and_then(Value::as_str)
             .unwrap_or("none")
             .to_owned();
-        Ok(Some(Seed {
-            text: format!("Revise the draft: {verdict}."),
-            data: json!({"verdict": verdict}),
-        }))
+        let mut seed = Seed::new(format!("Revise the draft: {verdict}."));
+        seed.data = json!({"verdict": verdict});
+        Ok(Some(seed))
     }
 
     fn execute(&self, phase: &PhaseInput) -> Result<Value, String> {

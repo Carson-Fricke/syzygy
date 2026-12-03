@@ -60,9 +60,9 @@ pub use tools::{
 pub use turn::{Ended, TurnOutcome, Turned};
 pub use worker::{Ran, Worker, WorkerOptions};
 pub use workflows::{
-    Accepted, ActivePhase, AgentPhase, Definition, Extension, Launch, LaunchTool, Launched,
-    Outcome, Phase, PhaseCompleteTool, PhaseCompletion, PhaseInput, PhaseKind, RunState, RunView,
-    Seed, Steering,
+    Accepted, ActivePhase, AgentPhase, Definition, Extension, Frontier, Launch, LaunchTool,
+    Launched, Outcome, Phase, PhaseCompleteTool, PhaseCompletion, PhaseInput, PhaseKind, RunState,
+    RunView, Seed, Steering,
 };
 
 /// Conversations in one workspace of a log, run with one host's model and
@@ -243,8 +243,11 @@ pub struct Conversation {
     pub parent: Option<String>,
     /// The first entry's metadata, `kind` included.
     pub metadata: Metadata,
-    /// An agent's `spec` or a workflow's `launch`: the second entry's body.
+    /// An agent's newest `spec` or a workflow's `launch`.
     pub spec: Option<serde_json::Value>,
+    /// How many times an agent was bound: one, plus one for each revisit of
+    /// a workflow phase that bound it again. One for other conversations.
+    pub term: u64,
 }
 
 #[derive(Debug)]

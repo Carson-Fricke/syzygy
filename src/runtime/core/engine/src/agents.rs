@@ -38,7 +38,7 @@ use uuid::Uuid;
 use crate::{
     Certainty, Conversation, Delivery, Denial, Effect, Engine, Error, Kind, Pending, Tool,
     ToolContext, ToolError, ToolFailure, ToolOutcome, canonical_json,
-    entries::{self, END, Meta, PendingBody, kinds::*, sources},
+    entries::{self, Meta, PendingBody, agent_handle, end_id, kinds::*, sources},
     state::{self, Holdoff, State},
     time,
     turn::{Ended, Turn, blank, continuation_text},
@@ -103,6 +103,9 @@ pub struct Binding {
     /// The run's steering epoch when the agent was spawned.
     #[serde(default)]
     pub epoch: u64,
+    /// The id the run's graph gives the attempt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub attempt_id: String,
 }
 
 /// An agent's `spec`: what is fixed about it when it is spawned.
@@ -268,12 +271,19 @@ pub struct AgentMessage {
     pub key: Option<String>,
 }
 
-/// The terminal status the entries record, if any.
+/// The status that opens an agent's later term, when a revisit binds it
+/// again.
+pub(crate) const REOPENED: &str = "reopened";
+
+/// The terminal status the entries record for the agent's current term, if
+/// any.
 pub(crate) fn ended(state: &State) -> Option<Lifecycle> {
     state
         .statuses
         .iter()
-        .find_map(|(_, status)| Lifecycle::ended(status.get("state").and_then(Value::as_str)?))
+        .rev()
+        .take_while(|(_, status)| status.get("state").and_then(Value::as_str) != Some(REOPENED))
+        .find_map(|(_, status)| Lifecycle::ended(status.get("state")?.as_str()?))
 }
 
 pub(crate) fn lifecycle_of(state: &State) -> Lifecycle {
@@ -308,13 +318,13 @@ pub(crate) fn lifecycle(engine: &Engine, conversation: &Conversation) -> Result<
     Ok(lifecycle)
 }
 
-/// The one terminal status of an agent or a run.
-pub(crate) fn end_status(end: Lifecycle, result: &Value) -> NewEntry {
+/// The one terminal status of a run, or of an agent's current term.
+pub(crate) fn end_status(of: &Conversation, end: Lifecycle, result: &Value) -> NewEntry {
     let mut body = json!({"state": end.as_str()});
     if !result.is_null() {
         body["result"] = result.clone();
     }
-    NewEntry::new(END, STATUS, body).with("state", end.as_str())
+    NewEntry::new(end_id(of.term), STATUS, body).with("state", end.as_str())
 }
 
 /// Where a child's result goes: its spec's `returns_to`, or its parent.
@@ -338,8 +348,9 @@ pub(crate) fn return_effect(
     let Some(to) = returns_to(child) else {
         return Ok(None);
     };
-    let id = entries::return_id(&child.id);
-    let pending = entries::pending_id(&child.id);
+    let handle = agent_handle(&child.id, child.term);
+    let id = entries::return_id(&handle);
+    let pending = entries::pending_id(&handle);
     let here = Query::conversation(engine.workspace(), &to);
     let found = engine
         .log()
@@ -586,15 +597,15 @@ pub(crate) struct Child {
     pub dropped: Vec<String>,
 }
 
-/// Check a spawn and build its child. The host's policy runs first when
-/// `authorize` is set, then the engine narrows the tools and checks the
-/// limits.
+/// Check a spawn and build its child, whose first messages are `first`, in
+/// order. The host's policy runs first when `authorize` is set, then the
+/// engine narrows the tools and checks the limits.
 pub(crate) fn prepare_spawn(
     engine: &Engine,
     caller: &Conversation,
     id: String,
     mut spec: AgentSpec,
-    assignment: &Delivery,
+    first: &[&Delivery],
     authorize: bool,
 ) -> Result<Result<Child, Denial>, Error> {
     if lifecycle(engine, caller)?.terminal() {
@@ -618,13 +629,16 @@ pub(crate) fn prepare_spawn(
         .clone();
     let body = serde_json::to_value(&spec)
         .map_err(|error| Error::Invalid(format!("unserializable spec: {error}")))?;
-    let first = Effect::delivery(&id, assignment)?.entries;
+    let mut messages = Vec::with_capacity(first.len());
+    for delivery in first {
+        messages.extend(Effect::delivery(&id, delivery)?.entries);
+    }
     let creation = creation(
         &id,
         caller,
         Kind::Agent,
         NewEntry::new(SPEC, SPEC, body),
-        first,
+        messages,
     );
     Ok(Ok(Child {
         id,
@@ -832,7 +846,7 @@ impl Engine {
         let caller = self.conversation(caller)?;
         let id = spawn.id.unwrap_or_else(|| fresh("agent"));
         valid_id(&id)?;
-        let child = prepare_spawn(self, &caller, id, spawn.spec, &spawn.assignment, true)?
+        let child = prepare_spawn(self, &caller, id, spawn.spec, &[&spawn.assignment], true)?
             .map_err(|denial| Error::Invalid(denial.message))?;
         let pending = entries::pending(&PendingBody {
             handle: child.id.clone(),
@@ -873,6 +887,55 @@ impl Engine {
         send_message(self, from, to, message, None)
     }
 
+    /// End an agent that has not ended, completed or failed with `result`:
+    /// the conversation it returns to hears how it ended, and its open
+    /// descendants are cancelled. Returns false when it had already ended.
+    pub fn end_agent(&self, agent: &str, completed: bool, result: Value) -> Result<bool, Error> {
+        let conversation = self.conversation(agent)?;
+        if conversation.kind != Kind::Agent {
+            return Err(Error::Invalid(format!("{agent} is not an agent")));
+        }
+        let end = if completed {
+            Lifecycle::Completed
+        } else {
+            Lifecycle::Failed
+        };
+        let here = Query::conversation(self.workspace(), agent);
+        if !self
+            .log()
+            .read(&here.ids(&[&end_id(conversation.term)]))?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        let own = [end_status(&conversation, end, &result)];
+        let back = return_effect(self, &conversation, end, &result)?;
+        let mut writes = vec![Write {
+            conversation: agent,
+            after: None,
+            entries: &own,
+        }];
+        if let Some(back) = &back {
+            writes.push(Write {
+                conversation: &back.conversation,
+                after: None,
+                entries: &back.entries,
+            });
+        }
+        match self.log().append(self.workspace(), &writes) {
+            Ok(_) => {}
+            // It ended another way meanwhile.
+            Err(LogError::Reused) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        for child in children(self, agent)? {
+            if !lifecycle(self, &child)?.terminal() {
+                self.cancel_tree(&child.id)?;
+            }
+        }
+        Ok(true)
+    }
+
     /// Cancel a conversation and every descendant, parents first: each gets
     /// a cancel control, an agent or run also its cancelled end, and the
     /// conversation awaiting it its cancelled result. Returns the ids it
@@ -894,9 +957,10 @@ impl Engine {
             "cancel",
             json!({"action": "cancel", "detail": null}),
         );
+        let end = end_id(conversation.term);
         let here = Query::conversation(self.workspace(), id);
-        let found = self.log().read(&here.ids(&[&control.id, END]))?;
-        if found.iter().any(|entry| entry.id == END) {
+        let found = self.log().read(&here.ids(&[&control.id, &end]))?;
+        if found.iter().any(|entry| entry.id == end) {
             return Ok(false);
         }
         let mut own = Vec::new();
@@ -906,7 +970,11 @@ impl Engine {
         let back = if conversation.kind == Kind::Chat {
             None
         } else {
-            own.push(end_status(Lifecycle::Cancelled, &Value::Null));
+            own.push(end_status(
+                &conversation,
+                Lifecycle::Cancelled,
+                &Value::Null,
+            ));
             return_effect(self, &conversation, Lifecycle::Cancelled, &Value::Null)?
         };
         if own.is_empty() {
@@ -1114,7 +1182,7 @@ impl Turn<'_> {
     /// Write the agent's end and its result for the conversation it returns
     /// to, unless it ended another way first.
     fn end_agent(&mut self, state: &State, end: Lifecycle, result: &Value) -> Result<Ended, Error> {
-        let own = [end_status(end, result)];
+        let own = [end_status(&self.conversation, end, result)];
         let mut back = return_effect(self.engine, &self.conversation, end, result)?;
         self.newest = self.newest.max(state.newest);
         loop {
@@ -1327,7 +1395,7 @@ impl Tool for SpawnTool {
             sources::PARENT,
         );
         let id = derived("agent", &caller.id, &context.call_id);
-        let child = match prepare_spawn(engine, &caller, id, spec, &assignment, true)
+        let child = match prepare_spawn(engine, &caller, id, spec, &[&assignment], true)
             .map_err(tool_error)?
         {
             Ok(child) => child,
@@ -1424,7 +1492,7 @@ impl Tool for CompleteTool {
         fields.insert("result".into(), result.clone());
         let end = Effect {
             conversation: agent.id.clone(),
-            entries: vec![end_status(Lifecycle::Completed, &result)],
+            entries: vec![end_status(&agent, Lifecycle::Completed, &result)],
         };
         let mut outcome = ToolOutcome::ok(COMPLETED)
             .terminal()

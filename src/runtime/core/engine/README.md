@@ -115,6 +115,8 @@ under names and descriptions it chooses: `SpawnTool`, `CompleteTool`,
   participants, a current attempt and steering epoch.
 - `Engine::agent` and `Engine::agents` are the tree view: role, kind,
   status, parent, return target, run, phase, attempt, profile, tools, budget.
+- `Engine::end_agent` ends an agent completed or failed for a host, telling
+  the conversation it returns to and cancelling its open descendants.
 
 ## Workflows
 
@@ -134,13 +136,19 @@ FCA's framework plugs in: `validate_launch`, `state`, `seed`, `participants`,
   it again. It enters each frontier phase once per attempt (`phase` entries
   `entered`, `invoked`, `completed`): an agent phase spawns its root agent
   (`<run>:<phase>:<attempt>`) and any participants as children of the run;
-  a deterministic phase records `invoked` before `Extension::execute` and
+  the seed may shape the assignment and add messages the agent reads before
+  it. An agent phase that reuses its agent binds the root agent of its
+  earlier attempt again on a revisit, continuing that conversation: a new
+  `spec:<term>` and a `reopened` status open the agent's next term, whose end
+  (`status:end:<term>`) and pending handle (`<agent>#<term>`) are its own.
+  A deterministic phase records `invoked` before `Extension::execute` and
   `completed` after. An invocation without a completion is an unknown outcome
   that blocks the run and never runs again, unless the phase is replay-safe.
 - `PhaseCompleteTool` completes a phase from its root agent only: the attempt
   must be current and the completion derived under the run's newest steering
   epoch; the extension, the required fields and the routes check it. It lands
-  with the agent's end in one append conditioned on the ledger. A terminal
+  with the agent's end in one append conditioned on the ledger;
+  `Engine::complete_phase` does the same for a host. A terminal
   phase writes `finished`, ends the run and delivers its outcome to the
   caller; a phase agent that ends unfinished fails the run.
 - Controls: `start_workflow`, `stop_workflow` (no new phase is entered until
@@ -148,8 +156,9 @@ FCA's framework plugs in: `validate_launch`, `state`, `seed`, `participants`,
   `steer_workflow`, which records the next epoch and delivers the steering
   message to the active phase agents as operator input, cancelling nothing
   already submitted. `Engine::run` is the run's view (state, active phases,
-  epoch, steering ids, job handles) and `Engine::run_events` its ledger,
-  each entry's position its cursor.
+  epoch, steering ids, job handles, and the graph frontier with each
+  position's attempt id, history, source and inputs) and `Engine::run_events`
+  its ledger, each entry's position its cursor.
 
 ## Files
 

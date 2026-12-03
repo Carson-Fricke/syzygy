@@ -652,3 +652,36 @@ fn the_tree_view_shows_every_agent_and_run_with_its_spec_and_status() {
         "a subtree's view starts at its root"
     );
 }
+
+#[test]
+fn a_host_ends_an_agent_once_and_its_caller_hears_how() {
+    let f = fixture(memory());
+    let child = researcher(&f);
+    let helper = spawn(&f, &child, "helper", one_shot("helper", 0)).unwrap();
+    assert!(
+        f.engine
+            .end_agent(&child, false, json!({"failure": "lost the thread"}))
+            .unwrap()
+    );
+    assert_eq!(f.entry(&child, "status:end")["state"], "failed");
+    assert_eq!(
+        f.entry(&child, "status:end")["result"]["failure"],
+        "lost the thread"
+    );
+    let back = format!("return:{child}");
+    assert_eq!(f.answers("chat", &back), Some(format!("pending:{child}")));
+    assert_eq!(f.result("chat", &back)["status"], "failed");
+    assert_eq!(
+        f.engine.agent(&helper).unwrap().status,
+        Lifecycle::Cancelled,
+        "its open descendants are cancelled"
+    );
+    assert!(
+        !f.engine.end_agent(&child, true, Value::Null).unwrap(),
+        "an agent ends once"
+    );
+    assert!(matches!(
+        f.engine.end_agent("chat", true, Value::Null),
+        Err(Error::Invalid(_))
+    ));
+}
