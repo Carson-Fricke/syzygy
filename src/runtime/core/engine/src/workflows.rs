@@ -49,12 +49,12 @@ use crate::{
     AgentSpec, Binding, CompletionMode, Conversation, Delivery, Denial, Effect, Engine, Error,
     InputKind, Kind, Pending, Spawn, Tool, ToolContext, ToolError, ToolOutcome,
     agents::{
-        COMPLETED, Lifecycle, ancestors, check_limits, children, completion_argument,
+        COMPLETED, Lifecycle, REOPENED, ancestors, check_limits, children, completion_argument,
         completion_parameters, covered_by, creation, denied, derived, end_status, ending,
         epoch_seen, fresh, incoming, lifecycle, prepare_spawn, rejected, return_effect, tool_error,
         valid_id,
     },
-    entries::{self, Meta, PendingBody, kinds::*, sources},
+    entries::{self, Meta, PendingBody, agent_handle, kinds::*, sources},
     state::Schedule,
     turn::{Ended, TurnOutcome, blank},
 };
@@ -98,6 +98,10 @@ pub struct AgentPhase {
     /// tool advertises.
     pub contract: Value,
     pub budget: u64,
+    /// Whether a revisit of the phase binds the root agent of its earlier
+    /// attempt again, continuing that conversation, instead of spawning a
+    /// new one.
+    pub reuse: bool,
 }
 
 impl Phase {
@@ -454,6 +458,9 @@ pub struct PhaseInput {
     pub history: Vec<Accepted>,
     /// What the extension's `state` folded.
     pub state: Value,
+    /// The root agent the attempt binds, for an agent phase being entered
+    /// or completed.
+    pub agent: Option<String>,
 }
 
 /// A request to launch a workflow run.
@@ -621,6 +628,8 @@ pub(crate) struct Entered {
     pub attempt: u64,
     pub attempt_id: String,
     pub agent: Option<String>,
+    /// The handle the run awaits its root agent under.
+    pub handle: Option<String>,
 }
 
 pub(crate) struct Done {
@@ -694,6 +703,7 @@ impl Ledger {
                         phase,
                         attempt,
                         attempt_id,
+                        handle: text("handle").or_else(|| text("agent")),
                         agent: text("agent"),
                     }),
                     Some("invoked") => {
@@ -896,6 +906,7 @@ fn phase_input(
         source: position.source.clone(),
         history,
         state: Value::Null,
+        agent: None,
     };
     input.state = definition.extension.state(&input)?;
     Ok(input)
@@ -1078,10 +1089,10 @@ fn plan(engine: &Engine, ledger: &Ledger) -> Result<Step, Error> {
     }
     let fail = |reason: String| Ok(Step::Fail(reason));
     for entered in &ledger.entered {
-        let Some(agent) = &entered.agent else {
+        let (Some(agent), Some(handle)) = (&entered.agent, &entered.handle) else {
             continue;
         };
-        let Some(status) = ledger.returns.get(agent) else {
+        let Some(status) = ledger.returns.get(handle) else {
             continue;
         };
         if status != Lifecycle::Completed.as_str()
@@ -1344,7 +1355,7 @@ fn enter(
         return Ok(Err(format!("phase {name:?} is not declared")));
     };
     let attempt = ledger.next_attempt(name);
-    let input = match phase_input(ledger, definition, name, attempt, position) {
+    let mut input = match phase_input(ledger, definition, name, attempt, position) {
         Ok(input) => input,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -1360,6 +1371,12 @@ fn enter(
     );
     match &phase.kind {
         PhaseKind::Agent(agent) => {
+            let reused = reusable(engine, ledger, name, agent)?;
+            let root = reused.as_ref().map_or_else(
+                || format!("{}:{name}:{attempt}", run.id),
+                |agent| agent.id.clone(),
+            );
+            input.agent = Some(root.clone());
             let seed = match definition.extension.seed(&input) {
                 Ok(seed) => seed.unwrap_or_else(|| Seed::new(agent.prompt.clone())),
                 Err(reason) => return Ok(Err(reason)),
@@ -1367,7 +1384,6 @@ fn enter(
             if blank(&seed.text) {
                 return Ok(Err(format!("phase {name:?} has no assignment")));
             }
-            let root = format!("{}:{name}:{attempt}", run.id);
             let binding = |executor| Binding {
                 run: run.id.clone(),
                 phase: name.to_owned(),
@@ -1388,19 +1404,34 @@ fn enter(
                 workflow: Some(binding(true)),
                 ..AgentSpec::default()
             };
+            let term = reused.as_ref().map_or(1, |agent| agent.term + 1);
             let assignment = match seed.assignment {
                 Some(assignment) => assignment,
                 None => {
-                    let message = incoming("assignment", &seed.text, sources::PARENT)?;
+                    let id = if term > 1 {
+                        format!("assignment:{term}")
+                    } else {
+                        "assignment".to_owned()
+                    };
+                    let message = incoming(&id, &seed.text, sources::PARENT)?;
                     Delivery::new(message, sources::PARENT).data(seed.data)
                 }
             };
             let context = seed.context;
-            let mut spawns = vec![Spawn {
-                id: Some(root.clone()),
-                spec,
-                assignment,
-            }];
+            let mut rebound = None;
+            let mut spawns = Vec::new();
+            match &reused {
+                Some(agent) => {
+                    let mut first: Vec<&Delivery> = context.iter().collect();
+                    first.push(&assignment);
+                    rebound = Some(rebind(engine, agent, &spec, &first)?);
+                }
+                None => spawns.push(Spawn {
+                    id: Some(root.clone()),
+                    spec,
+                    assignment,
+                }),
+            }
             let participants = match definition.extension.participants(&input) {
                 Ok(participants) => participants,
                 Err(reason) => return Ok(Err(reason)),
@@ -1416,11 +1447,20 @@ fn enter(
             }
             let mut own = Vec::new();
             let mut children = Vec::new();
+            if let Some(agent) = &reused {
+                own.push(entries::pending(&PendingBody {
+                    handle: agent_handle(&agent.id, term),
+                    kind: Kind::Agent.as_str().into(),
+                    call_id: String::new(),
+                    tool: String::new(),
+                    detail: json!({"phase": name, "attempt": attempt}),
+                }));
+            }
             for (index, spawn) in spawns.into_iter().enumerate() {
                 let id = spawn.id.unwrap_or_default();
                 // The root agent reads its context before its assignment.
                 let mut first: Vec<&Delivery> = Vec::new();
-                if index == 0 {
+                if index == 0 && reused.is_none() {
                     first.extend(context.iter());
                 }
                 first.push(&spawn.assignment);
@@ -1437,11 +1477,14 @@ fn enter(
                 }));
                 children.push(child);
             }
-            let participants: Vec<&str> = children[1..]
-                .iter()
-                .map(|child| child.id.as_str())
-                .collect();
+            let helpers = if reused.is_some() {
+                &children[..]
+            } else {
+                &children[1..]
+            };
+            let participants: Vec<&str> = helpers.iter().map(|child| child.id.as_str()).collect();
             entered.insert("kind".into(), "agent".into());
+            entered.insert("handle".into(), agent_handle(&root, term).into());
             entered.insert("agent".into(), root.into());
             entered.insert("participants".into(), participants.into());
             own.insert(0, phase_entry(name, attempt, "entered", entered));
@@ -1450,6 +1493,13 @@ fn enter(
                 after: Some(ledger.newest),
                 entries: &own,
             }];
+            if let Some(rebound) = &rebound {
+                writes.push(Write {
+                    conversation: &rebound.conversation,
+                    after: None,
+                    entries: &rebound.entries,
+                });
+            }
             writes.extend(children.iter().map(|child| Write {
                 conversation: &child.id,
                 after: None,
@@ -1483,6 +1533,61 @@ fn enter(
         }
         PhaseKind::Terminal(_) => Ok(Err(format!("terminal phase {name:?} is not entered"))),
     }
+}
+
+/// The earlier root agent a revisit of an agent phase binds again: that of
+/// the phase's newest attempt, when the phase reuses its agent and that
+/// agent completed.
+fn reusable(
+    engine: &Engine,
+    ledger: &Ledger,
+    phase: &str,
+    agent: &AgentPhase,
+) -> Result<Option<Conversation>, Error> {
+    if !agent.reuse {
+        return Ok(None);
+    }
+    let Some(previous) = ledger
+        .entered
+        .iter()
+        .rev()
+        .filter(|entered| entered.phase == phase)
+        .find_map(|entered| entered.agent.clone())
+    else {
+        return Ok(None);
+    };
+    let conversation = match engine.conversation(&previous) {
+        Ok(conversation) => conversation,
+        Err(Error::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let completed = lifecycle(engine, &conversation)? == Lifecycle::Completed;
+    Ok(completed.then_some(conversation))
+}
+
+/// The entries that bind a completed agent again for a new term: its new
+/// spec, a status that reopens it, and its first messages.
+fn rebind(
+    engine: &Engine,
+    agent: &Conversation,
+    spec: &AgentSpec,
+    first: &[&Delivery],
+) -> Result<Effect, Error> {
+    let term = agent.term + 1;
+    let statuses = crate::state::load(engine, &agent.id)?.statuses.len();
+    let body = serde_json::to_value(spec)
+        .map_err(|error| Error::Invalid(format!("unserializable spec: {error}")))?;
+    let mut entries = vec![
+        NewEntry::new(format!("{SPEC}:{term}"), SPEC, body),
+        entries::status(statuses + 1, json!({"state": REOPENED, "term": term})),
+    ];
+    for delivery in first {
+        entries.extend(Effect::delivery(&agent.id, delivery)?.entries);
+    }
+    Ok(Effect {
+        conversation: agent.id.clone(),
+        entries,
+    })
 }
 
 /// Run a deterministic phase through the extension and record its checked
@@ -1574,7 +1679,7 @@ fn finish(
         }
         let own = [
             NewEntry::new(FINISHED, FINISHED, finished.clone()).with("outcome", end.as_str()),
-            end_status(end, &finished),
+            end_status(&conversation, end, &finished),
         ];
         let back = return_effect(engine, &conversation, end, &finished)?;
         let mut writes = vec![Write {
@@ -1678,7 +1783,8 @@ fn accept(
         binding.attempt,
         position,
     )
-    .and_then(|input| {
+    .and_then(|mut input| {
+        input.agent = Some(agent.id.clone());
         let checked = check(&definition, phase, &input, completion)?;
         let report = definition.extension.report(&input, &checked)?;
         Ok((input, checked, report))
@@ -1703,7 +1809,7 @@ fn accept(
             elsewhere = Some(back);
         }
     }
-    let end = [end_status(Lifecycle::Completed, &checked.output)];
+    let end = [end_status(agent, Lifecycle::Completed, &checked.output)];
     let mut writes = vec![
         Write {
             conversation: &ledger.id,

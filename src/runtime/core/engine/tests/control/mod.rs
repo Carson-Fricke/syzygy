@@ -48,6 +48,8 @@ pub struct TestExtension {
     pub seed_crash: Mutex<bool>,
     /// Seeds made, by phase.
     pub seeded: Mutex<Vec<String>>,
+    /// The root agent each seed was made for.
+    pub seed_agents: Mutex<Vec<Option<String>>>,
     /// Give the draft phase a critic beside its writer.
     pub critic: Mutex<bool>,
     /// Shape the draft phase's assignment and give it source context.
@@ -74,6 +76,7 @@ impl Extension for TestExtension {
             panic!("the worker's process stopped while seeding");
         }
         lock(&self.seeded).push(phase.phase.clone());
+        lock(&self.seed_agents).push(phase.agent.clone());
         if phase.phase == "draft" && *lock(&self.context) {
             let mut seed = Seed::new("Draft the note from the source.");
             seed.context = vec![incoming("source-1", "The original request.", "parent").quiet()];

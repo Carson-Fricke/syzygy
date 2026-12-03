@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use support::{Step, lock, reply};
 use syzygy_runtime_engine::{
     ActivePhase, Activity, AgentMessage, AgentSpec, Binding, CompletionMode, Definition, Ended,
-    Error, InputKind, Kind, Launch, Lifecycle, Phase, RunState, Steering, TurnOutcome, Turned,
-    Window, Worker, WorkerOptions,
+    Error, InputKind, Kind, Launch, Lifecycle, Phase, PhaseKind, RunState, Steering, TurnOutcome,
+    Turned, Window, Worker, WorkerOptions,
 };
 use syzygy_runtime_storage::{Log, MemoryLog, NewEntry, Write};
 
@@ -983,4 +983,81 @@ fn a_run_shows_its_frontier_and_a_host_completes_a_phase_as_the_tool_would() {
     let view = f.engine.run(&run).unwrap();
     assert_eq!(view.frontier[0].phase, "revise");
     assert_eq!(view.frontier[0].history, [1, 2]);
+}
+
+#[test]
+fn a_revisit_binds_the_phase_agent_again_and_continues_its_conversation() {
+    let f = fixture(memory());
+    let mut definition = review(Arc::clone(&f.extension), "1");
+    for phase in &mut definition.phases {
+        if let PhaseKind::Agent(agent) = &mut phase.kind {
+            agent.reuse = true;
+        }
+    }
+    f.register(definition);
+    let (run, writer) = drafting(&f);
+    complete(
+        &f,
+        &writer,
+        "c1",
+        json!({"target": "check", "text": "first draft"}),
+    );
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    let editor = agent(&run, "revise", 1);
+    let outcome = complete(
+        &f,
+        &editor,
+        "c2",
+        json!({"target": "check", "text": "second try"}),
+    );
+    assert_eq!(outcome.ended, Ended::Completed);
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+
+    // The check sent the draft back: the editor is bound again for the
+    // second attempt instead of a new agent being spawned.
+    let view = f.engine.run(&run).unwrap();
+    assert_eq!(
+        (view.active[0].agent.as_deref(), view.active[0].attempt),
+        (Some(editor.as_str()), 2)
+    );
+    assert!(f.engine.conversation(&agent(&run, "revise", 2)).is_err());
+    assert_eq!(
+        lock(&f.extension.seed_agents).last().cloned().flatten(),
+        Some(editor.clone()),
+        "the seed is written for the agent the revisit binds"
+    );
+    let conversation = f.engine.conversation(&editor).unwrap();
+    assert_eq!(conversation.term, 2);
+    let binding = AgentSpec::of(&conversation).unwrap().workflow.unwrap();
+    assert_eq!((binding.attempt, binding.executor), (2, true));
+    assert_eq!(binding.attempt_id, view.frontier[0].attempt_id);
+    assert_eq!(f.engine.agent(&editor).unwrap().status, Lifecycle::Running);
+    let texts = f.texts(&editor);
+    assert_eq!(texts[0].0, "assignment");
+    assert_eq!(
+        texts.last().unwrap(),
+        &(
+            "assignment:2".to_owned(),
+            "Revise the draft: needs work.".to_owned()
+        ),
+        "it continues its conversation with the new assignment"
+    );
+    assert_eq!(f.engine.activity(&editor).unwrap(), Activity::Runnable);
+    assert!(f.ids(&run).contains(&format!("pending:{editor}#2")));
+
+    // Its second term ends once more, and the run goes on to the end.
+    let outcome = complete(
+        &f,
+        &editor,
+        "c3",
+        json!({"target": "check", "text": "revised draft"}),
+    );
+    assert_eq!(outcome.ended, Ended::Completed);
+    assert_eq!(f.entry(&editor, "status:end:2")["state"], "completed");
+    assert_eq!(
+        f.answers(&run, &format!("return:{editor}#2")),
+        Some(format!("pending:{editor}#2"))
+    );
+    assert_eq!(f.turn(&run).ended, Ended::Completed);
+    assert_eq!(f.engine.run(&run).unwrap().state, RunState::Completed);
 }

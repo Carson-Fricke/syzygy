@@ -340,10 +340,21 @@ impl Engine {
             .ok_or_else(|| {
                 Error::Invalid(format!("conversation {id:?} was not created by the engine"))
             })?;
-        let spec = entries
+        let mut spec = entries
             .get(1)
             .filter(|entry| entry.kind == SPEC || entry.kind == LAUNCH)
             .map(|entry| entry.body.clone());
+        let mut term = 1;
+        if kind == Kind::Agent && spec.is_some() {
+            // A revisit binds an agent again with a newer spec.
+            let specs = self
+                .log()
+                .read(&Query::conversation(self.workspace(), id).kinds(&[SPEC]))?;
+            if let Some(newest) = specs.last() {
+                spec = Some(newest.body.clone());
+                term = u64::try_from(specs.len()).unwrap_or(1);
+            }
+        }
         Ok(Conversation {
             workspace: self.workspace().to_owned(),
             id: id.to_owned(),
@@ -351,6 +362,7 @@ impl Engine {
             parent: first.parent().map(str::to_owned),
             metadata: first.metadata.clone(),
             spec,
+            term,
         })
     }
 

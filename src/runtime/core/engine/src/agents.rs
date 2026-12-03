@@ -38,7 +38,7 @@ use uuid::Uuid;
 use crate::{
     Certainty, Conversation, Delivery, Denial, Effect, Engine, Error, Kind, Pending, Tool,
     ToolContext, ToolError, ToolFailure, ToolOutcome, canonical_json,
-    entries::{self, END, Meta, PendingBody, kinds::*, sources},
+    entries::{self, Meta, PendingBody, agent_handle, end_id, kinds::*, sources},
     state::{self, Holdoff, State},
     time,
     turn::{Ended, Turn, blank, continuation_text},
@@ -271,12 +271,19 @@ pub struct AgentMessage {
     pub key: Option<String>,
 }
 
-/// The terminal status the entries record, if any.
+/// The status that opens an agent's later term, when a revisit binds it
+/// again.
+pub(crate) const REOPENED: &str = "reopened";
+
+/// The terminal status the entries record for the agent's current term, if
+/// any.
 pub(crate) fn ended(state: &State) -> Option<Lifecycle> {
     state
         .statuses
         .iter()
-        .find_map(|(_, status)| Lifecycle::ended(status.get("state").and_then(Value::as_str)?))
+        .rev()
+        .take_while(|(_, status)| status.get("state").and_then(Value::as_str) != Some(REOPENED))
+        .find_map(|(_, status)| Lifecycle::ended(status.get("state")?.as_str()?))
 }
 
 pub(crate) fn lifecycle_of(state: &State) -> Lifecycle {
@@ -311,13 +318,13 @@ pub(crate) fn lifecycle(engine: &Engine, conversation: &Conversation) -> Result<
     Ok(lifecycle)
 }
 
-/// The one terminal status of an agent or a run.
-pub(crate) fn end_status(end: Lifecycle, result: &Value) -> NewEntry {
+/// The one terminal status of a run, or of an agent's current term.
+pub(crate) fn end_status(of: &Conversation, end: Lifecycle, result: &Value) -> NewEntry {
     let mut body = json!({"state": end.as_str()});
     if !result.is_null() {
         body["result"] = result.clone();
     }
-    NewEntry::new(END, STATUS, body).with("state", end.as_str())
+    NewEntry::new(end_id(of.term), STATUS, body).with("state", end.as_str())
 }
 
 /// Where a child's result goes: its spec's `returns_to`, or its parent.
@@ -341,8 +348,9 @@ pub(crate) fn return_effect(
     let Some(to) = returns_to(child) else {
         return Ok(None);
     };
-    let id = entries::return_id(&child.id);
-    let pending = entries::pending_id(&child.id);
+    let handle = agent_handle(&child.id, child.term);
+    let id = entries::return_id(&handle);
+    let pending = entries::pending_id(&handle);
     let here = Query::conversation(engine.workspace(), &to);
     let found = engine
         .log()
@@ -893,10 +901,14 @@ impl Engine {
             Lifecycle::Failed
         };
         let here = Query::conversation(self.workspace(), agent);
-        if !self.log().read(&here.ids(&[END]))?.is_empty() {
+        if !self
+            .log()
+            .read(&here.ids(&[&end_id(conversation.term)]))?
+            .is_empty()
+        {
             return Ok(false);
         }
-        let own = [end_status(end, &result)];
+        let own = [end_status(&conversation, end, &result)];
         let back = return_effect(self, &conversation, end, &result)?;
         let mut writes = vec![Write {
             conversation: agent,
@@ -945,9 +957,10 @@ impl Engine {
             "cancel",
             json!({"action": "cancel", "detail": null}),
         );
+        let end = end_id(conversation.term);
         let here = Query::conversation(self.workspace(), id);
-        let found = self.log().read(&here.ids(&[&control.id, END]))?;
-        if found.iter().any(|entry| entry.id == END) {
+        let found = self.log().read(&here.ids(&[&control.id, &end]))?;
+        if found.iter().any(|entry| entry.id == end) {
             return Ok(false);
         }
         let mut own = Vec::new();
@@ -957,7 +970,11 @@ impl Engine {
         let back = if conversation.kind == Kind::Chat {
             None
         } else {
-            own.push(end_status(Lifecycle::Cancelled, &Value::Null));
+            own.push(end_status(
+                &conversation,
+                Lifecycle::Cancelled,
+                &Value::Null,
+            ));
             return_effect(self, &conversation, Lifecycle::Cancelled, &Value::Null)?
         };
         if own.is_empty() {
@@ -1165,7 +1182,7 @@ impl Turn<'_> {
     /// Write the agent's end and its result for the conversation it returns
     /// to, unless it ended another way first.
     fn end_agent(&mut self, state: &State, end: Lifecycle, result: &Value) -> Result<Ended, Error> {
-        let own = [end_status(end, result)];
+        let own = [end_status(&self.conversation, end, result)];
         let mut back = return_effect(self.engine, &self.conversation, end, result)?;
         self.newest = self.newest.max(state.newest);
         loop {
@@ -1475,7 +1492,7 @@ impl Tool for CompleteTool {
         fields.insert("result".into(), result.clone());
         let end = Effect {
             conversation: agent.id.clone(),
-            entries: vec![end_status(Lifecycle::Completed, &result)],
+            entries: vec![end_status(&agent, Lifecycle::Completed, &result)],
         };
         let mut outcome = ToolOutcome::ok(COMPLETED)
             .terminal()
