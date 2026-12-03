@@ -928,8 +928,11 @@ fn a_run_shows_its_frontier_and_a_host_completes_a_phase_as_the_tool_would() {
     );
     assert!(!draft.attempt_id.is_empty());
 
-    let complete =
-        |agent: &str, completion: Value| f.engine.complete_phase(agent, &completion, None).unwrap();
+    let complete = |agent: &str, completion: Value| {
+        f.engine
+            .complete_phase(agent, &completion, None, None)
+            .unwrap()
+    };
     assert_eq!(
         complete("chat", json!({"text": "x"})),
         Err("phase completion requires the phase's root agent".into())
@@ -942,7 +945,33 @@ fn a_run_shows_its_frontier_and_a_host_completes_a_phase_as_the_tool_would() {
         complete(&writer, json!({"target": "check"})),
         Err("completion is missing required field(s): text".into())
     );
-    let accepted = complete(&writer, json!({"target": "check", "text": "draft"})).unwrap();
+    // A host that knows the epoch a completion was derived under names it.
+    f.engine
+        .steer_workflow(&run, steering("steer-1", "Shorter."))
+        .unwrap();
+    let stale = f
+        .engine
+        .complete_phase(
+            &writer,
+            &json!({"target": "check", "text": "draft"}),
+            None,
+            Some(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stale,
+        Err("completion is stamped with intent epoch 0 but the execution is at epoch 1; re-derive the contract".into())
+    );
+    let accepted = f
+        .engine
+        .complete_phase(
+            &writer,
+            &json!({"target": "check", "text": "draft"}),
+            None,
+            Some(1),
+        )
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (accepted["route"].clone(), accepted["phase"].clone()),
         (json!("check"), json!("draft"))

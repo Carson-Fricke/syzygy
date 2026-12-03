@@ -1706,6 +1706,14 @@ fn finish(
     Ok(())
 }
 
+/// The steering a completion was derived under: a known epoch, or what its
+/// agent had received by a position (everything when unset).
+#[derive(Clone, Copy)]
+enum Derived {
+    Epoch(u64),
+    Through(Option<u64>),
+}
+
 /// How a phase completion request came out.
 enum Acceptance {
     Accepted(Map<String, Value>),
@@ -1723,7 +1731,7 @@ fn accept(
     agent: &Conversation,
     binding: &Binding,
     completion: &Value,
-    through: Option<u64>,
+    derived: Derived,
 ) -> Result<Acceptance, Error> {
     let ledger = Ledger::load(engine, &binding.run)?;
     let rejected = |reason: &str| Ok(Acceptance::Rejected(reason.to_owned()));
@@ -1766,7 +1774,10 @@ fn accept(
     else {
         return rejected(current);
     };
-    let seen = epoch_seen(engine, &agent.id, binding, ledger.epoch, through)?;
+    let seen = match derived {
+        Derived::Epoch(epoch) => epoch,
+        Derived::Through(through) => epoch_seen(engine, &agent.id, binding, ledger.epoch, through)?,
+    };
     if seen != ledger.epoch {
         return Ok(Acceptance::Rejected(format!(
             "completion is stamped with intent epoch {seen} but the execution is at epoch {}; re-derive the contract",
@@ -2252,17 +2263,20 @@ impl Engine {
 
     /// Complete an agent's workflow phase as its completion tool does: only
     /// the phase's root agent may, for its current attempt, with a
-    /// completion derived under the run's current steering epoch (as of the
-    /// model request `invocation`, or of everything the agent received when
-    /// unset) that the extension, the phase's required fields and its routes
-    /// accept. The completion lands with the agent's end and its result in
-    /// one append. Returns the accepted fields (status, phase, attempt,
-    /// route and result) or why the completion was rejected.
+    /// completion derived under the run's current steering epoch that the
+    /// extension, the phase's required fields and its routes accept. The
+    /// epoch the completion was derived under is `epoch` when the host knows
+    /// it, else that the agent had seen as of the model request
+    /// `invocation`, else every steering it received. The completion lands
+    /// with the agent's end and its result in one append. Returns the
+    /// accepted fields (status, phase, attempt, route and result) or why the
+    /// completion was rejected.
     pub fn complete_phase(
         &self,
         agent: &str,
         completion: &Value,
         invocation: Option<&str>,
+        epoch: Option<u64>,
     ) -> Result<Result<Map<String, Value>, String>, Error> {
         let agent = self.conversation(agent)?;
         let Some(binding) = AgentSpec::of(&agent)
@@ -2279,12 +2293,13 @@ impl Engine {
         {
             return Ok(Err("completion must be a non-empty JSON object".into()));
         }
-        let through = match invocation {
-            Some(invocation) => covered_by(self, &agent.id, invocation)?,
-            None => None,
+        let derived = match (epoch, invocation) {
+            (Some(epoch), _) => Derived::Epoch(epoch),
+            (None, Some(invocation)) => Derived::Through(covered_by(self, &agent.id, invocation)?),
+            (None, None) => Derived::Through(None),
         };
         loop {
-            match accept(self, &agent, &binding, completion, through)? {
+            match accept(self, &agent, &binding, completion, derived)? {
                 Acceptance::Accepted(fields) => return Ok(Ok(fields)),
                 Acceptance::Rejected(reason) => return Ok(Err(reason)),
                 Acceptance::Retry => {}
@@ -2420,7 +2435,7 @@ impl Tool for PhaseCompleteTool {
             return Ok(rejected("completion must be a non-empty JSON object"));
         };
         match engine
-            .complete_phase(&agent.id, completion, Some(&context.invocation))
+            .complete_phase(&agent.id, completion, Some(&context.invocation), None)
             .map_err(tool_error)?
         {
             Ok(fields) => Ok(ToolOutcome::ok(COMPLETED).terminal().with_result(fields)),
