@@ -18,8 +18,8 @@ use syzygy_runtime_engine::{
     AgentPhase, AgentSpec, AskTool, Clock, CompleteTool, Conversation, Definition, Delivery,
     Denial, Engine, Extension, Host, HostError, InputKind, LaunchTool, MessageTool, Model,
     Operation, Outcome, Pending, Phase, PhaseCompleteTool, PhaseCompletion, PhaseInput, Seed,
-    Settings, Spawn, SpawnTool, Steering, ToolContext, ToolOutcome, ToolSet, ToolSpec, TurnOutcome,
-    Turned, Window,
+    Settings, Spawn, SpawnTool, Steering, ToolContext, ToolError, ToolOutcome, ToolSet, ToolSpec,
+    TurnOutcome, Turned, Window,
 };
 use syzygy_runtime_storage::{Log, Metadata};
 
@@ -233,6 +233,26 @@ impl ControlHost {
                 };
                 let epoch = context.engine.steer_workflow(&run, steering).unwrap();
                 Ok(ToolOutcome::ok(format!("Steered to epoch {epoch}.")))
+            },
+        )
+        .unwrap();
+        set.add(
+            tool("delegate", Operation::Execute, json!({"type": "object"})),
+            |context: &ToolContext, _: &Map<String, Value>| {
+                // A host's handler spawning under its own conversation, as
+                // FCA's workflow launches do, rather than through a tool.
+                let spawned = context
+                    .engine
+                    .spawn(
+                        &context.conversation,
+                        Spawn {
+                            id: Some(format!("helper-{}", context.call_id)),
+                            spec: AgentSpec::new("helper", InputKind::OneShot),
+                            assignment: assignment("Help with the task."),
+                        },
+                    )
+                    .map_err(|error| ToolError(error.to_string()))?;
+                Ok(ToolOutcome::ok(format!("Delegated to {}.", spawned.id)))
             },
         )
         .unwrap();

@@ -218,6 +218,33 @@ fn a_text_reply_completes_a_one_shot_child_and_wakes_its_caller() {
 }
 
 #[test]
+fn a_host_spawn_from_a_tool_of_the_running_turn_keeps_the_turn_going() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script
+        .reply("r1", "Delegating by hand.", &[("c1", "delegate", "{}")]);
+    f.script.reply("r2", "Waiting for the helper.", &[]);
+    f.engine
+        .send("chat", "input-1", "Delegate it", Value::Null)
+        .unwrap();
+    let outcome = f.turn("chat");
+    assert_eq!(
+        (outcome.ended, outcome.requests),
+        (Ended::Waiting, 2),
+        "the host's pending entry is not another worker's turn"
+    );
+    let texts = f.texts("chat");
+    let (_, text) = texts.iter().find(|(id, _)| id == "result:c1").unwrap();
+    assert!(text.contains("Delegated to helper-c1."), "{text}");
+    assert_eq!(f.entry("chat", "pending:helper-c1")["call_id"], "");
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Waiting);
+
+    f.script.reply("r3", "Helped.", &[]);
+    assert_eq!(f.turn("helper-c1").ended, Ended::Completed);
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+}
+
+#[test]
 fn explicit_completion_is_validated_and_a_prose_ending_is_repaired() {
     let f = fixture(memory());
     f.chat("chat");

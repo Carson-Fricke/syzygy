@@ -238,7 +238,11 @@ impl Turn<'_> {
                 .iter()
                 .any(|prefix| entry.id.starts_with(prefix));
             match entry.kind.as_str() {
-                MODEL | MODEL_END | CALL | OUTPUT | PENDING => return Err(Error::Lost),
+                // A turn's pending entries land with its call's result
+                // message, so a pending entry alone is a host awaiting what
+                // it launched or spawned under this conversation, such as
+                // from a tool's handler.
+                MODEL | MODEL_END | CALL | OUTPUT => return Err(Error::Lost),
                 MESSAGE if turn_message => return Err(Error::Lost),
                 MESSAGE => {
                     if metadata("direction") == Some("incoming")
