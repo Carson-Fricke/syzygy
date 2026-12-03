@@ -302,6 +302,9 @@ pub(crate) struct ModelStart {
     /// What such a request was for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
+    /// What the provider sends, when it keeps an audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Value>,
 }
 
 /// How a model request ended: `completed`, `failed` or `interrupted`.

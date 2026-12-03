@@ -728,6 +728,7 @@ impl Turn<'_> {
                 "requests": summary.requested.ids,
                 "focus": focus,
             })),
+            request: model.provider.audit(&history, &options),
         };
         self.outcome.requests += 1;
         if !self.start(state.newest, &start)? {
@@ -980,6 +981,7 @@ impl Turn<'_> {
             profile: String::new(),
             purpose: Some(EVIDENCE.into()),
             detail: Some(json!({"request": request, "groups": ids})),
+            request: None,
         };
         self.write(&[entries::model_start(&start)], &[])?;
         let ranked = ranker.rank(&request);

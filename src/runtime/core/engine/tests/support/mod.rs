@@ -193,6 +193,10 @@ impl Provider for Script {
         }
         Ok(Box::new(Frames(steps.into(), Arc::clone(&self.closed))))
     }
+
+    fn audit(&self, history: &[ModelItem], options: &RequestOptions) -> Option<Value> {
+        Some(json!({"items": history.len(), "tools": options.tools.len()}))
+    }
 }
 
 struct Frames(VecDeque<Step>, Arc<AtomicUsize>);
@@ -311,6 +315,10 @@ impl Provider for Tracked {
         Ok(Box::new(frames.inspect(move |_| {
             let _ = &inside;
         })))
+    }
+
+    fn audit(&self, history: &[ModelItem], options: &RequestOptions) -> Option<Value> {
+        self.script.audit(history, options)
     }
 }
 
@@ -690,6 +698,11 @@ pub fn plain_reply(log: Arc<dyn Log>) {
     assert_eq!(start["through"], 2);
     assert_eq!(start["profile"], "test-profile");
     assert!(start["snapshot"].as_str().unwrap().starts_with("sha256:"));
+    assert_eq!(
+        start["request"],
+        json!({"items": 1, "tools": 1}),
+        "the provider's audit is kept with its request"
+    );
     let result = f.result("chat", "reply:3");
     assert_eq!(result["reasoning"], "Thinking.");
     assert_eq!(result["replay"]["native"], "r1");

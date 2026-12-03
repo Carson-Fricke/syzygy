@@ -43,6 +43,14 @@ pub trait Provider: Send + Sync {
         history: &[ModelItem],
         options: &RequestOptions,
     ) -> Result<FrameStream, ProviderError>;
+
+    /// What a request for the settled history sends, as this provider sends
+    /// it, kept with the request for audit. `None`, the default, keeps
+    /// nothing.
+    fn audit(&self, history: &[ModelItem], options: &RequestOptions) -> Option<Value> {
+        let _ = (history, options);
+        None
+    }
 }
 
 /// What one request asks of the model besides the history: the agent's

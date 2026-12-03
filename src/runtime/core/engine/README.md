@@ -26,9 +26,12 @@ invocation is the position of its `model` entry, and its reply is
   calls, each claimed with a `call` entry and answered by one result; and
   makes model requests while input is pending or a failed request is due.
   Each request's `model` entry lands exactly after the snapshot it covers,
-  streamed output becomes durable `output` entries, and the reply commits
-  only if no operator input, stop or cancel landed meanwhile. Operator input
-  steers: the partial reply is sealed and the turn goes again. A stop ends
+  with what the provider sends when it keeps an audit (`Provider::audit`).
+  Streamed output becomes durable `output` entries, read on a thread of its
+  own so output that waits is stored while the provider is idle, and the
+  reply commits only if no operator input, stop or cancel landed meanwhile;
+  those are looked for as frames arrive. Operator input steers: the stream
+  is dropped, the partial reply is sealed and the turn goes again. A stop ends
   the running request or batch, and results of a batch that a stop, a
   recovery or a terminal result ended wake nothing. A turn that sees another
   worker write as a turn stops writing at once.

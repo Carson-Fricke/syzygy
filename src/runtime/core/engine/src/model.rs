@@ -116,6 +116,7 @@ impl Turn<'_> {
             profile: model.profile.clone(),
             purpose: None,
             detail: None,
+            request: model.provider.audit(&history, &options),
         };
         let operator = state.pending_input().filter(|message| message.steers());
         self.policy
