@@ -7,7 +7,9 @@
 //! automatically later, or blocks on a client-error rejection.
 
 use std::{
-    sync::Arc,
+    panic::{self, AssertUnwindSafe},
+    sync::{Arc, mpsc},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -15,8 +17,8 @@ use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel, OutputDelta,
     model::{
-        Frame, ModelItem, ModelReply, Provider, ProviderError, RequestOptions, ToolCall, ToolInput,
-        checked_stream,
+        Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError, RequestOptions,
+        ToolCall, ToolInput, checked_stream,
     },
     session::{MessageContent, SessionMessage, ToolRequest},
 };
@@ -154,18 +156,24 @@ impl Turn<'_> {
             Err(error) => return Ok(Streamed::Failed(error)),
         };
         let (poll, flush) = (self.engine.settings().poll, self.engine.settings().flush);
+        // Frames are read on a thread of their own, so output that waits
+        // becomes durable and steering is seen while the provider is idle.
+        // An interrupted request leaves that thread to drop the stream when
+        // its next frame arrives.
+        let frames = Producer::start(frames);
+        let tick = poll.min(flush).max(Duration::from_millis(5));
         let mut polled = Instant::now();
         let host = self.engine.host();
-        for frame in frames {
-            match frame {
-                Ok(Frame::Delta(delta)) => {
+        loop {
+            match frames.next(tick) {
+                Some(Ok(Frame::Delta(delta))) => {
                     if invocation.own {
                         invocation.streamed |= delta.channel == OutputChannel::Text;
                         host.output(&self.conversation, &invocation.id, &delta);
                     }
                     invocation.record(delta);
                 }
-                Ok(Frame::Completed(reply)) => {
+                Some(Ok(Frame::Completed(reply))) => {
                     if invocation.own && !invocation.streamed && !reply.text.is_empty() {
                         let whole = OutputDelta {
                             channel: OutputChannel::Text,
@@ -175,7 +183,13 @@ impl Turn<'_> {
                     }
                     return Ok(Streamed::Completed(reply));
                 }
-                Err(error) => return Ok(Streamed::Failed(error)),
+                Some(Err(error)) => return Ok(Streamed::Failed(error)),
+                None if frames.ended() => {
+                    return Ok(Streamed::Failed(ProviderError::transient(
+                        "the provider stream ended before its reply completed",
+                    )));
+                }
+                None => {}
             }
             if invocation.due(flush) {
                 self.flush(invocation)?;
@@ -189,9 +203,6 @@ impl Turn<'_> {
                 }
             }
         }
-        Ok(Streamed::Failed(ProviderError::transient(
-            "the provider stream ended before its reply completed",
-        )))
     }
 
     /// Make the output that waits durable, one `output` entry per batch.
@@ -497,4 +508,60 @@ fn recovery_notice(
         json!({"invocationId": invocation, "attempt": attempt, "delaySeconds": seconds, "failure": failure}),
     );
     notice(format!("notice:recovery:{invocation}"), text, Some(result))
+}
+
+/// What the frame-reading thread hands the turn.
+enum Produced {
+    Frame(Result<Frame, ProviderError>),
+    /// The provider's stream panicked; the turn panics with it.
+    Panic(Box<dyn std::any::Any + Send>),
+    End,
+}
+
+/// A provider stream read on a thread of its own.
+struct Producer {
+    frames: mpsc::Receiver<Produced>,
+    ended: std::cell::Cell<bool>,
+}
+
+impl Producer {
+    fn start(mut frames: FrameStream) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(64);
+        thread::spawn(move || {
+            loop {
+                let next = panic::catch_unwind(AssertUnwindSafe(|| frames.next()));
+                let produced = match next {
+                    Ok(Some(frame)) => Produced::Frame(frame),
+                    Ok(None) => Produced::End,
+                    Err(payload) => Produced::Panic(payload),
+                };
+                let last = !matches!(produced, Produced::Frame(_));
+                if sender.send(produced).is_err() || last {
+                    return;
+                }
+            }
+        });
+        Self {
+            frames: receiver,
+            ended: std::cell::Cell::new(false),
+        }
+    }
+
+    /// The next frame, or None when none arrived within `wait` or the
+    /// stream ended.
+    fn next(&self, wait: Duration) -> Option<Result<Frame, ProviderError>> {
+        match self.frames.recv_timeout(wait) {
+            Ok(Produced::Frame(frame)) => Some(frame),
+            Ok(Produced::Panic(payload)) => panic::resume_unwind(payload),
+            Ok(Produced::End) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.ended.set(true);
+                None
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+        }
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.get()
+    }
 }

@@ -1077,3 +1077,62 @@ fn a_tool_spec_chooses_whether_the_schema_is_strict() {
         [("exact".to_owned(), true), ("loose".to_owned(), false)]
     );
 }
+
+#[test]
+fn output_becomes_durable_and_steering_is_seen_while_the_provider_is_idle() {
+    let f = fixture_with(memory(), |settings| {
+        settings.flush = Duration::from_millis(20);
+        settings.poll = Duration::from_millis(20);
+    });
+    f.chat("chat");
+    let gate = Gate::new();
+    f.script.then(vec![
+        Step::Text("First"),
+        Step::Text(" and second"),
+        Step::Gate(Arc::clone(&gate)),
+        Step::Text(" never seen"),
+        Step::Complete(reply("r1", "unused", &[])),
+    ]);
+    f.script.reply("r2", "Answering the steering.", &[]);
+    f.engine.send("chat", "input-1", "Go", Value::Null).unwrap();
+    let engine = f.engine.clone();
+    let running = thread::spawn(move || engine.turn("chat"));
+    gate.reached();
+    // The provider holds the stream open; what arrived becomes durable.
+    let durable = || -> String {
+        f.engine
+            .entries(
+                "chat",
+                Window {
+                    kinds: &[kinds::OUTPUT],
+                    ..Window::default()
+                },
+            )
+            .unwrap()
+            .iter()
+            .map(|entry| entry.body["text"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while durable() != "First and second" {
+        assert!(std::time::Instant::now() < deadline, "{:?}", durable());
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Steering ends the idle request at once; the stream is dropped when
+    // its next frame arrives.
+    f.engine
+        .send("chat", "input-2", "Change of plan", Value::Null)
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !f.ids("chat").contains(&"reply:3".to_owned()) {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(f.result("chat", "reply:3")["interrupted"], true);
+    gate.open();
+    let outcome = running.join().unwrap().unwrap();
+    assert!(
+        matches!(outcome, syzygy_runtime_engine::Turned::Ran(ref ran) if ran.requests == 2),
+        "{outcome:?}"
+    );
+}
