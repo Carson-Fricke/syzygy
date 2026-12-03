@@ -17,8 +17,8 @@ use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel, OutputDelta,
     model::{
-        Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError, RequestOptions,
-        ToolCall, ToolInput, checked_stream,
+        ErrorKind, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
+        RequestOptions, ToolCall, ToolInput, checked_stream,
     },
     session::{MessageContent, SessionMessage, ToolRequest},
 };
@@ -330,6 +330,14 @@ impl Turn<'_> {
             end.reply = Some(message.message_id().to_owned());
             own.push(self.model_message(&message)?);
         }
+        if error.kind == ErrorKind::Fault {
+            // A defect in the provider's own code: nothing automatic can fix
+            // it, so the conversation blocks and the turn fails loudly.
+            end.blocked = true;
+            own.push(entries::model_end(&end));
+            self.halt(state, invocation.through, failure, own)?;
+            return Err(Error::Host(error.message));
+        }
         let retry_after = error.retry_after();
         let more = self.outcome.requests < self.engine.settings().max_iterations;
         let recovery = self.policy.provider_recovery(
@@ -466,6 +474,14 @@ pub(crate) fn partial(
 
 /// A provider failure in FCA's shape.
 pub(crate) fn provider_failure(error: &ProviderError) -> Value {
+    if error.kind == ErrorKind::Fault {
+        return json!({
+            "kind": "runtime_fault",
+            "message": error.message,
+            "certainty": "unknown_outcome",
+            "retry_safe": false,
+        });
+    }
     let unreachable = error.disconnected;
     let mut failure = Map::new();
     let kind = if unreachable {

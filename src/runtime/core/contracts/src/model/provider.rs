@@ -149,6 +149,9 @@ pub enum ErrorKind {
     Rejected,
     /// The request, the replayed history or the response broke the contract.
     Invalid,
+    /// The provider's own code failed unexpectedly: a defect, not an answer
+    /// from the provider. Retrying cannot help until the cause is fixed.
+    Fault,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -194,6 +197,10 @@ impl ProviderError {
 
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Invalid, message)
+    }
+
+    pub fn fault(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Fault, message)
     }
 
     pub fn with_status(mut self, status: u16) -> Self {

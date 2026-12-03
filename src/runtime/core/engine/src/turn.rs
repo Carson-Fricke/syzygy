@@ -810,7 +810,8 @@ impl Turn<'_> {
         let report = if matches!(attempt, 1 | 4 | 16 | 64) && reported {
             let child = &self.conversation.id;
             let text = format!(
-                "Child {child} encountered a technical interruption and is automatically continuing.                 Inspect retained outcomes and redirect if useful; do not duplicate pending submissions."
+                "Child {child} encountered a technical interruption and is automatically continuing. \
+                Inspect retained outcomes and redirect if useful; do not duplicate pending submissions."
             );
             let mut result = Map::new();
             result.insert(
@@ -832,10 +833,8 @@ impl Turn<'_> {
         state: &State,
         covered: u64,
         failure: Value,
-        mut own: Vec<NewEntry>,
+        own: Vec<NewEntry>,
     ) -> Result<Next, Error> {
-        let n = state.statuses.len() + 1;
-        let notice_id = format!("notice:status:{n}");
         let message = failure
             .get("message")
             .and_then(Value::as_str)
@@ -843,11 +842,57 @@ impl Turn<'_> {
             .to_owned();
         let rejection = rejection(&failure);
         let text = format!(
-            "Reply interrupted: {message}. The provider rejected the request as a client error ({rejection}),             which automatic retry cannot fix, so this conversation is blocked and will not continue automatically.             It resumes when a new message arrives."
+            "Reply interrupted: {message}. The provider rejected the request as a client error ({rejection}), \
+            which automatic retry cannot fix, so this conversation is blocked and will not continue automatically. \
+            It resumes when a new message arrives."
         );
+        let reported = format!(
+            "the provider rejected its model request as a client error ({rejection}): {message}"
+        );
+        self.stand(state, covered, failure, own, text, &reported, true)?;
+        Ok(Next::Continue)
+    }
+
+    /// Block after a fault in the provider's own code: the notice shows the
+    /// failure, the conversation waits for new input and the supervisor is
+    /// told, as for a client error.
+    pub(crate) fn halt(
+        &mut self,
+        state: &State,
+        covered: u64,
+        failure: Value,
+        own: Vec<NewEntry>,
+    ) -> Result<(), Error> {
+        let message = failure
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("the model request failed")
+            .to_owned();
+        let text = format!("Reply interrupted: {message}");
+        let reported = format!("its model request failed unexpectedly: {message}");
+        self.stand(state, covered, failure, own, text, &reported, false)
+    }
+
+    /// Write a block: the notice, the `blocked` status at the input position
+    /// the failed request covered, and one notice to the supervisor.
+    #[allow(clippy::too_many_arguments)]
+    fn stand(
+        &mut self,
+        state: &State,
+        covered: u64,
+        failure: Value,
+        mut own: Vec<NewEntry>,
+        text: String,
+        reported: &str,
+        marked: bool,
+    ) -> Result<(), Error> {
+        let n = state.statuses.len() + 1;
+        let notice_id = format!("notice:status:{n}");
         let mut result = Map::new();
         result.insert("failure".into(), failure.clone());
-        result.insert("blocked".into(), json!({"input_position": covered}));
+        if marked {
+            result.insert("blocked".into(), json!({"input_position": covered}));
+        }
         own.push(notice(notice_id.clone(), text, Some(result))?);
         own.push(entries::status(n, json!({"state": "blocked", "position": covered, "failure": failure, "notice": notice_id})));
         let child = &self.conversation.id;
@@ -859,7 +904,10 @@ impl Turn<'_> {
             .and_then(Value::as_str)
             .unwrap_or(self.conversation.kind.as_str());
         let text = format!(
-            "Child {role} ({child}) is blocked: the provider rejected its model request as a client error ({rejection}): {message}.             It will not continue automatically. It resumes when it receives a new message, for example             after the cause is fixed; it can also be redirected or cancelled. Its retained results and             pending job IDs remain available; do not duplicate its submissions."
+            "Child {role} ({child}) is blocked: {reported}. \
+            It will not continue automatically. It resumes when it receives a new message, for example \
+            after the cause is fixed; it can also be redirected or cancelled. Its retained results and \
+            pending job IDs remain available; do not duplicate its submissions."
         );
         let mut result = Map::new();
         result.insert(
@@ -867,8 +915,7 @@ impl Turn<'_> {
             json!({"sub_agent_id": child, "role": role, "failure": failure, "evidence_message_id": notice_id}),
         );
         let report = self.report(format!("report:blocked:{child}:status:{n}"), text, result)?;
-        self.write_reporting(&own, report)?;
-        Ok(Next::Continue)
+        self.write_reporting(&own, report)
     }
 
     /// Stop at the iteration limit with work still ready; a worker picks the

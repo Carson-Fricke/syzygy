@@ -375,15 +375,19 @@ fn a_client_error_blocks_until_new_input_and_tells_the_supervisor() {
     );
     assert_eq!(f.engine.activity("child").unwrap(), Activity::Blocked);
     let texts = f.texts("child");
-    assert!(texts.iter().any(|(_, text)| text.starts_with(
-        "Reply interrupted: context too long. The provider rejected the request as a client error (provider_rejected, HTTP 400)"
-    )));
+    assert!(texts.iter().any(|(_, text)| text
+        == "Reply interrupted: context too long. The provider rejected the request as a client error \
+        (provider_rejected, HTTP 400), which automatic retry cannot fix, so this conversation is blocked \
+        and will not continue automatically. It resumes when a new message arrives."));
     let told = f.texts("chat");
     assert_eq!(told.len(), 1);
-    assert!(
-        told[0]
-            .1
-            .starts_with("Child researcher (child) is blocked:")
+    assert_eq!(
+        told[0].1,
+        "Child researcher (child) is blocked: the provider rejected its model request as a client \
+        error (provider_rejected, HTTP 400): context too long. It will not continue automatically. \
+        It resumes when it receives a new message, for example after the cause is fixed; it can also \
+        be redirected or cancelled. Its retained results and pending job IDs remain available; do not \
+        duplicate its submissions."
     );
     assert_eq!(
         f.engine.activity("chat").unwrap(),
@@ -414,6 +418,56 @@ fn a_client_error_blocks_until_new_input_and_tells_the_supervisor() {
 }
 
 #[test]
+fn a_provider_fault_fails_the_turn_and_blocks_until_new_input() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.then(vec![
+        Step::Reasoning("Thinking"),
+        Step::Fail(ProviderError::fault("decoder broke")),
+    ]);
+    f.engine
+        .send("chat", "input-1", "Question", Value::Null)
+        .unwrap();
+    match f.engine.turn("chat") {
+        Err(Error::Host(message)) => assert_eq!(message, "decoder broke"),
+        other => panic!("a fault fails the turn, not {other:?}"),
+    }
+    assert_eq!(f.script.count(), 1, "a fault is never retried in the turn");
+    let failure = json!({
+        "kind": "runtime_fault",
+        "message": "decoder broke",
+        "certainty": "unknown_outcome",
+        "retry_safe": false,
+    });
+    let end = f.newest("chat", kinds::MODEL_END);
+    assert_eq!(
+        (end["outcome"].clone(), end["failure"].clone()),
+        (json!("failed"), failure.clone())
+    );
+    assert!(end.get("retry_at").is_none() && end.get("continuation").is_none());
+    let notice = f.result("chat", "notice:status:1");
+    assert_eq!(
+        notice,
+        json!({"failure": failure}).as_object().unwrap().clone()
+    );
+    assert!(f.texts("chat").contains(&(
+        "notice:status:1".into(),
+        "Reply interrupted: decoder broke".into()
+    )));
+    assert_eq!(f.result("chat", "reply:3")["reasoning"], "Thinking");
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Blocked);
+    f.clock.advance(Duration::from_secs(3_600));
+    assert_eq!(f.turn("chat").requests, 0, "time alone does not resume it");
+
+    f.script.reply("r1", "Fixed.", &[]);
+    f.engine
+        .send("chat", "input-2", "Try again", Value::Null)
+        .unwrap();
+    let outcome = f.turn("chat");
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Idle, 1));
+}
+
+#[test]
 fn continuations_tell_the_supervisor_at_the_first_attempt() {
     let f = fixture(memory());
     f.chat("chat");
@@ -430,9 +484,11 @@ fn continuations_tell_the_supervisor_at_the_first_attempt() {
     assert!(matches!(f.turn("child").ended, Ended::Scheduled(_)));
     let told = f.texts("chat");
     assert_eq!(told.len(), 1);
-    assert!(told[0].1.starts_with(
-        "Child child encountered a technical interruption and is automatically continuing."
-    ));
+    assert_eq!(
+        told[0].1,
+        "Child child encountered a technical interruption and is automatically continuing. \
+        Inspect retained outcomes and redirect if useful; do not duplicate pending submissions."
+    );
     let notice = f.result("chat", &told[0].0);
     assert_eq!(
         notice["childRecovery"]["failure"]["kind"],
