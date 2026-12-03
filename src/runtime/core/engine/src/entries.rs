@@ -315,7 +315,8 @@ pub(crate) struct ModelStart {
 pub(crate) struct ModelEnd {
     pub invocation: String,
     pub outcome: String,
-    /// Why it was interrupted: steered, stopped, cancelled or recovered.
+    /// Why it was interrupted: steered, stopped, cancelled, recovered, or
+    /// unrecorded when the log refused its reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The outgoing message it wrote.

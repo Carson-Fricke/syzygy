@@ -82,6 +82,43 @@ fn returns_announced_outside_a_call_keep_the_conversation_waiting() {
 }
 
 #[test]
+fn a_reply_the_log_refuses_ends_its_request_without_a_retry() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let landed = f
+        .engine
+        .send("chat", "input-1", "Question", Value::Null)
+        .unwrap();
+    // Something else holds the id the reply will take.
+    let taken = NewEntry::new(
+        format!("reply:{}", landed.position + 2),
+        "foreign",
+        json!({}),
+    );
+    f.engine
+        .log()
+        .append(
+            f.engine.workspace(),
+            &[Write {
+                conversation: "chat",
+                after: None,
+                entries: &[taken],
+            }],
+        )
+        .unwrap();
+    f.script.reply("r1", "Lost answer.", &[]);
+    assert!(matches!(f.engine.turn("chat"), Err(Error::Conflict(_))));
+    let end = f.newest("chat", kinds::MODEL_END);
+    assert_eq!(
+        (end["outcome"].clone(), end["reason"].clone()),
+        (json!("interrupted"), json!("unrecorded"))
+    );
+    assert_eq!(end["failure"]["kind"], "output_unrecorded");
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    assert_eq!(f.turn("chat").requests, 0, "the request is not retried");
+}
+
+#[test]
 fn acknowledged_input_is_consumed_without_a_model_request() {
     let f = fixture(memory());
     f.chat("chat");

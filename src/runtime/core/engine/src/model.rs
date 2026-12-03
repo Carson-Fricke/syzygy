@@ -262,12 +262,34 @@ impl Turn<'_> {
             if let Some(interrupt) = self.seen.interrupt() {
                 return self.interrupt(invocation, Some(&reply), interrupt);
             }
-            if self.try_write(&own, &[])? {
-                break;
+            match self.try_write(&own, &[]) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => return Err(self.unrecorded(&invocation, error)),
             }
         }
         self.policy.provider_succeeded();
         Ok(Next::Continue)
+    }
+
+    /// A reply the log refused ends its request interrupted, when the log
+    /// still takes entries, rather than leaving it open for recovery. It is
+    /// not retried: whether the reply could ever land is unknown.
+    fn unrecorded(&mut self, invocation: &Invocation, error: Error) -> Error {
+        if matches!(error, Error::Lost | Error::NotFound(_)) {
+            return error;
+        }
+        let mut end = ModelEnd::new(&invocation.id, "interrupted");
+        end.reason = Some("unrecorded".into());
+        end.failure = Some(json!({
+            "kind": "output_unrecorded",
+            "message": format!("The reply could not be recorded: {error}."),
+            "certainty": "unknown_outcome",
+            "retry_safe": false,
+        }));
+        // The request stays open for recovery if this write fails too.
+        let _ = self.write(&[entries::model_end(&end)], &[]);
+        error
     }
 
     /// Seal what arrived as an interrupted reply.
