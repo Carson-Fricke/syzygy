@@ -450,6 +450,17 @@ impl Engine {
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 }
+                // The call may have recorded its handle and finished between
+                // the two looks; whatever landed since the first is checked.
+                let moved = self
+                    .log()
+                    .read(&here.newest_first().limit(1))?
+                    .first()
+                    .map(|entry| entry.position)
+                    != Some(newest);
+                if moved && Instant::now() < deadline {
+                    continue;
+                }
                 return Err(Error::NotFound(format!(
                     "pending return {handle:?} in {conversation:?}"
                 )));

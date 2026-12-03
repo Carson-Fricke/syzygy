@@ -127,6 +127,10 @@ pub struct Script {
     responses: Mutex<VecDeque<Vec<Step>>>,
     requests: Mutex<Vec<Vec<ModelItem>>>,
     options: Mutex<Vec<RequestOptions>>,
+    /// How many streams were dropped.
+    closed: Arc<AtomicUsize>,
+    /// For each request, how many earlier streams were dropped by then.
+    closed_before: Mutex<Vec<usize>>,
 }
 
 impl Script {
@@ -154,6 +158,11 @@ impl Script {
         lock(&self.requests).len()
     }
 
+    /// For each request, how many earlier streams were dropped when it began.
+    pub fn closed_before(&self) -> Vec<usize> {
+        lock(&self.closed_before).clone()
+    }
+
     pub fn unplayed(&self) -> usize {
         lock(&self.responses).len()
     }
@@ -175,17 +184,24 @@ impl Provider for Script {
     ) -> Result<FrameStream, ProviderError> {
         lock(&self.requests).push(history.to_vec());
         lock(&self.options).push(options.clone());
+        lock(&self.closed_before).push(self.closed.load(Ordering::SeqCst));
         let steps = lock(&self.responses)
             .pop_front()
             .expect("the provider got a request no response was scripted for");
         if let Some(Step::Refuse(error)) = steps.first() {
             return Err(error.clone());
         }
-        Ok(Box::new(Frames(steps.into())))
+        Ok(Box::new(Frames(steps.into(), Arc::clone(&self.closed))))
     }
 }
 
-struct Frames(VecDeque<Step>);
+struct Frames(VecDeque<Step>, Arc<AtomicUsize>);
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        self.1.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 impl Iterator for Frames {
     type Item = Result<Frame, ProviderError>;

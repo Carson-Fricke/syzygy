@@ -157,15 +157,17 @@ impl Turn<'_> {
         };
         let (poll, flush) = (self.engine.settings().poll, self.engine.settings().flush);
         // Frames are read on a thread of their own, so output that waits
-        // becomes durable and steering is seen while the provider is idle.
-        // An interrupted request leaves that thread to drop the stream when
-        // its next frame arrives.
-        let frames = Producer::start(frames);
-        let tick = poll.min(flush).max(Duration::from_millis(5));
+        // becomes durable while the provider is idle. Steering, stops and a
+        // lost hold are looked for as frames arrive, as FCA does, so a
+        // partial reply keeps what arrived up to the frame that saw them.
+        let mut frames = Producer::start(frames);
+        let tick = flush.max(Duration::from_millis(5));
         let mut polled = Instant::now();
         let host = self.engine.host();
         loop {
-            match frames.next(tick) {
+            let frame = frames.next(tick);
+            let arrived = frame.is_some();
+            match frame {
                 Some(Ok(Frame::Delta(delta))) => {
                     if invocation.own {
                         invocation.streamed |= delta.channel == OutputChannel::Text;
@@ -194,7 +196,7 @@ impl Turn<'_> {
             if invocation.due(flush) {
                 self.flush(invocation)?;
             }
-            if polled.elapsed() >= poll {
+            if arrived && polled.elapsed() >= poll {
                 polled = Instant::now();
                 self.alive()?;
                 self.observe()?;
@@ -518,17 +520,25 @@ enum Produced {
     End,
 }
 
-/// A provider stream read on a thread of its own.
+/// A provider stream read on a thread of its own, one frame for each ask,
+/// so the engine thread can make waiting output durable while the provider
+/// is idle. When the engine stops asking, a reader that waits for an ask
+/// drops the stream at once, which closes the provider's connection before
+/// the turn goes on; one still reading drops it when its frame arrives.
 struct Producer {
+    asks: Option<mpsc::Sender<()>>,
     frames: mpsc::Receiver<Produced>,
-    ended: std::cell::Cell<bool>,
+    reader: Option<thread::JoinHandle<()>>,
+    asked: bool,
+    ended: bool,
 }
 
 impl Producer {
     fn start(mut frames: FrameStream) -> Self {
-        let (sender, receiver) = mpsc::sync_channel(64);
-        thread::spawn(move || {
-            loop {
+        let (asks, asked) = mpsc::channel::<()>();
+        let (sender, receiver) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            while asked.recv().is_ok() {
                 let next = panic::catch_unwind(AssertUnwindSafe(|| frames.next()));
                 let produced = match next {
                     Ok(Some(frame)) => Produced::Frame(frame),
@@ -537,24 +547,45 @@ impl Producer {
                 };
                 let last = !matches!(produced, Produced::Frame(_));
                 if sender.send(produced).is_err() || last {
-                    return;
+                    break;
                 }
             }
+            drop(frames);
         });
         Self {
+            asks: Some(asks),
             frames: receiver,
-            ended: std::cell::Cell::new(false),
+            reader: Some(reader),
+            asked: false,
+            ended: false,
         }
     }
 
     /// The next frame, or None when none arrived within `wait` or the
     /// stream ended.
-    fn next(&self, wait: Duration) -> Option<Result<Frame, ProviderError>> {
+    fn next(&mut self, wait: Duration) -> Option<Result<Frame, ProviderError>> {
+        if self.ended {
+            return None;
+        }
+        if !self.asked {
+            let asked = self.asks.as_ref().is_some_and(|asks| asks.send(()).is_ok());
+            if !asked {
+                self.ended = true;
+                return None;
+            }
+            self.asked = true;
+        }
         match self.frames.recv_timeout(wait) {
-            Ok(Produced::Frame(frame)) => Some(frame),
-            Ok(Produced::Panic(payload)) => panic::resume_unwind(payload),
+            Ok(Produced::Frame(frame)) => {
+                self.asked = false;
+                Some(frame)
+            }
+            Ok(Produced::Panic(payload)) => {
+                self.ended = true;
+                panic::resume_unwind(payload)
+            }
             Ok(Produced::End) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                self.ended.set(true);
+                self.ended = true;
                 None
             }
             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -562,6 +593,18 @@ impl Producer {
     }
 
     fn ended(&self) -> bool {
-        self.ended.get()
+        self.ended
+    }
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        self.asks.take();
+        if let Some(reader) = self.reader.take()
+            && (!self.asked || self.ended)
+        {
+            // The reader is between frames or done: it drops the stream now.
+            let _ = reader.join();
+        }
     }
 }

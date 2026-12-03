@@ -91,6 +91,11 @@ fn operator_input_steers_a_running_request() {
     let texts = f.texts("chat");
     assert!(texts.contains(&("reply:3".into(), "Partial answer".into())));
 
+    assert_eq!(
+        f.script.closed_before(),
+        [0, 1],
+        "the steered stream closes before the next request"
+    );
     let second = &f.script.requests()[1];
     let seen = texts_of(second);
     assert_eq!(seen.len(), 3, "{seen:?}");
@@ -1079,10 +1084,9 @@ fn a_tool_spec_chooses_whether_the_schema_is_strict() {
 }
 
 #[test]
-fn output_becomes_durable_and_steering_is_seen_while_the_provider_is_idle() {
+fn output_becomes_durable_while_the_provider_is_idle() {
     let f = fixture_with(memory(), |settings| {
         settings.flush = Duration::from_millis(20);
-        settings.poll = Duration::from_millis(20);
     });
     f.chat("chat");
     let gate = Gate::new();
@@ -1090,10 +1094,9 @@ fn output_becomes_durable_and_steering_is_seen_while_the_provider_is_idle() {
         Step::Text("First"),
         Step::Text(" and second"),
         Step::Gate(Arc::clone(&gate)),
-        Step::Text(" never seen"),
-        Step::Complete(reply("r1", "unused", &[])),
+        Step::Text(" and third"),
+        Step::Complete(reply("r1", "First and second and third", &[])),
     ]);
-    f.script.reply("r2", "Answering the steering.", &[]);
     f.engine.send("chat", "input-1", "Go", Value::Null).unwrap();
     let engine = f.engine.clone();
     let running = thread::spawn(move || engine.turn("chat"));
@@ -1118,21 +1121,12 @@ fn output_becomes_durable_and_steering_is_seen_while_the_provider_is_idle() {
         assert!(std::time::Instant::now() < deadline, "{:?}", durable());
         thread::sleep(Duration::from_millis(5));
     }
-    // Steering ends the idle request at once; the stream is dropped when
-    // its next frame arrives.
-    f.engine
-        .send("chat", "input-2", "Change of plan", Value::Null)
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !f.ids("chat").contains(&"reply:3".to_owned()) {
-        assert!(std::time::Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(f.result("chat", "reply:3")["interrupted"], true);
     gate.open();
     let outcome = running.join().unwrap().unwrap();
     assert!(
-        matches!(outcome, syzygy_runtime_engine::Turned::Ran(ref ran) if ran.requests == 2),
+        matches!(outcome, syzygy_runtime_engine::Turned::Ran(ref ran) if ran.requests == 1),
         "{outcome:?}"
     );
+    let texts = f.texts("chat");
+    assert!(texts.contains(&("reply:3".into(), "First and second and third".into())));
 }
