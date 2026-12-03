@@ -66,6 +66,8 @@ pub mod kinds {
     pub const PHASE: &str = "phase";
     /// A workflow run's outcome.
     pub const FINISHED: &str = "finished";
+    /// Input a host marked consumed without a model request.
+    pub const ACKNOWLEDGED: &str = "acknowledged";
 }
 
 /// Message sources, recorded in each message entry's `source` metadata.
@@ -89,7 +91,7 @@ use kinds::*;
 
 /// Id prefixes the engine writes under. Hosts may not deliver messages with
 /// them.
-const RESERVED: [&str; 16] = [
+const RESERVED: [&str; 17] = [
     "call:",
     "pending:",
     "model:",
@@ -106,6 +108,7 @@ const RESERVED: [&str; 16] = [
     "phase:",
     "steer:",
     "agent-message:",
+    "acknowledged:",
 ];
 
 pub(crate) fn reserved(id: &str) -> bool {

@@ -14,12 +14,13 @@ use std::{
 use serde_json::{Map, Value, json};
 use support::{Gate, Step, fixture, fixture_with, incoming, lock, reply, texts_of};
 use syzygy_runtime_contracts::{
-    OutputChannel,
+    MessageDirection, OutputChannel,
     model::{ModelItem, ProviderError, Tool},
+    session::{self, MessageContent, SessionMessage},
 };
 use syzygy_runtime_engine::{
-    Action, Activity, Control, Ended, Error, Kind, NewConversation, Operation, ToolContext,
-    ToolOutcome, ToolSet, ToolSpec, Window, ids, kinds,
+    Action, Activity, Control, Delivery, Ended, Error, Expected, Kind, NewConversation, Operation,
+    ToolContext, ToolOutcome, ToolSet, ToolSpec, Window, ids, kinds,
 };
 use syzygy_runtime_storage::{Log, MemoryLog, Metadata, NewEntry, Write};
 
@@ -40,6 +41,180 @@ fn tool_calls_are_checked_claimed_and_answered_once_each() {
 #[test]
 fn an_asynchronous_result_arriving_later_wakes_the_conversation() {
     support::async_result(memory());
+}
+
+#[test]
+fn returns_announced_outside_a_call_keep_the_conversation_waiting() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply("r1", "Submitted.", &[]);
+    f.engine
+        .send("chat", "input-1", "Submit the jobs", Value::Null)
+        .unwrap();
+    assert_eq!(f.turn("chat").ended, Ended::Idle);
+    let jobs = [Expected::new("job-1", "job"), Expected::new("job-2", "job")];
+    assert_eq!(f.engine.expect("chat", &jobs).unwrap(), ["job-1", "job-2"]);
+    assert!(
+        f.engine.expect("chat", &jobs).unwrap().is_empty(),
+        "each return is awaited once"
+    );
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Waiting);
+
+    f.engine
+        .answer(
+            "chat",
+            "job-1",
+            incoming("done-1", "Job 1 finished", "tool"),
+        )
+        .unwrap();
+    f.script.reply("r2", "One done.", &[]);
+    assert_eq!(f.turn("chat").ended, Ended::Waiting, "job-2 is still out");
+    f.engine
+        .answer(
+            "chat",
+            "job-2",
+            incoming("done-2", "Job 2 finished", "tool"),
+        )
+        .unwrap();
+    f.script.reply("r3", "Both done.", &[]);
+    assert_eq!(f.turn("chat").ended, Ended::Idle);
+    assert_eq!(f.script.count(), 3);
+}
+
+#[test]
+fn acknowledged_input_is_consumed_without_a_model_request() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let landed = f
+        .engine
+        .send("chat", "imported", "Seen long ago", Value::Null)
+        .unwrap();
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+    f.engine.acknowledge("chat", landed.position).unwrap();
+    f.engine.acknowledge("chat", landed.position).unwrap();
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    assert!(matches!(
+        f.engine.acknowledge("chat", landed.position + 10),
+        Err(Error::Invalid(_))
+    ));
+    f.engine
+        .send("chat", "fresh", "New question", Value::Null)
+        .unwrap();
+    f.script.reply("r1", "Answer.", &[]);
+    assert_eq!(f.turn("chat").requests, 1);
+    let seen = texts_of(&f.script.requests()[0]);
+    assert!(seen.iter().any(|text| text.contains("Seen long ago")));
+}
+
+#[test]
+fn a_call_the_host_runs_elsewhere_is_awaited_and_never_run() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let mut call = Expected::new("c1", "call");
+    call.call_id = "c1".into();
+    call.tool = "count".into();
+    f.engine.expect("chat", &[call]).unwrap();
+    f.script
+        .reply("r1", "Counting elsewhere.", &[("c1", "count", "{}")]);
+    f.engine
+        .send("chat", "input-1", "Count", Value::Null)
+        .unwrap();
+    let outcome = f.turn("chat");
+    assert_eq!((outcome.ended, outcome.calls), (Ended::Waiting, 0));
+    assert_eq!(f.runs.load(Ordering::SeqCst), 0, "the engine never ran it");
+
+    let reply = f
+        .ids("chat")
+        .into_iter()
+        .find(|id| id.starts_with("reply:"))
+        .unwrap();
+    let result = |id: &str, request: &str| {
+        let link = session::correlation(&reply, request, "count").unwrap();
+        let content =
+            MessageContent::new("Counted 3", "tool", Some(link), None, Vec::new()).unwrap();
+        let message =
+            SessionMessage::new(id, MessageDirection::Incoming, Arc::new(content), 0).unwrap();
+        Delivery::new(message, "tool")
+    };
+    assert!(
+        matches!(
+            f.engine.deliver("chat", result("elsewhere-0", "c1")),
+            Err(Error::Invalid(_))
+        ),
+        "a result is delivered only as an answer"
+    );
+    assert!(
+        matches!(
+            f.engine.answer("chat", "c1", result("elsewhere-1", "c2")),
+            Err(Error::Invalid(_))
+        ),
+        "an answer carries the awaited call's correlation"
+    );
+    f.engine
+        .answer("chat", "c1", result("elsewhere-2", "c1"))
+        .unwrap();
+    f.script.reply("r2", "Three.", &[]);
+    let outcome = f.turn("chat");
+    assert_eq!((outcome.ended, outcome.calls), (Ended::Idle, 0));
+    assert_eq!(f.runs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_reply_a_host_wrote_goes_to_the_model_as_a_tool_group() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let request = session::ToolRequest::new("x1", "count", "{}").unwrap();
+    let content =
+        MessageContent::new("Imported", "agent", None, None, vec![request.clone()]).unwrap();
+    let imported =
+        SessionMessage::new("imported", MessageDirection::Outgoing, Arc::new(content), 0).unwrap();
+    let mut body = serde_json::to_value(&imported).unwrap();
+    body.as_object_mut().unwrap().remove("position");
+    let entry = NewEntry::new(
+        "imported",
+        kinds::MESSAGE,
+        json!({"message": body, "data": null}),
+    )
+    .with("direction", "outgoing")
+    .with("source", "model");
+    let mut call = Expected::new("x1", "call");
+    call.call_id = "x1".into();
+    call.tool = "count".into();
+    f.engine.expect("chat", &[call]).unwrap();
+    f.engine
+        .log()
+        .append(
+            f.engine.workspace(),
+            &[Write {
+                conversation: "chat",
+                after: None,
+                entries: &[entry],
+            }],
+        )
+        .unwrap();
+    let link = session::correlation("imported", "x1", "count").unwrap();
+    let content = MessageContent::new("Counted", "tool", Some(link), None, Vec::new()).unwrap();
+    let result = SessionMessage::new(
+        "x1-result",
+        MessageDirection::Incoming,
+        Arc::new(content),
+        0,
+    )
+    .unwrap();
+    f.engine
+        .answer("chat", "x1", Delivery::new(result, "tool"))
+        .unwrap();
+    f.script.reply("r1", "Seen.", &[]);
+    f.turn("chat");
+    let seen = &f.script.requests()[0];
+    assert!(
+        seen.iter().any(|item| matches!(
+            item,
+            ModelItem::Assistant { reply, results }
+                if reply.calls.len() == 1 && results.len() == 1
+        )),
+        "the imported call and its result form one tool group: {seen:?}"
+    );
 }
 
 #[test]

@@ -151,9 +151,13 @@ fn planned(message: &StoredMessage, origin: Origin<'_>) -> Message {
 
 /// Whether a reply's native evidence can go back to the provider it came
 /// from: the same profile, and the same connection when the evidence names
-/// one.
+/// one. A reply a host wrote, which names no profile and carries no native
+/// evidence, goes to any provider.
 fn replayable(message: &StoredMessage, origin: Origin<'_>) -> bool {
-    if message.result("profile").and_then(Value::as_str) != Some(origin.profile) {
+    let Some(profile) = message.result("profile").and_then(Value::as_str) else {
+        return message.result("replay").is_none_or(Value::is_null);
+    };
+    if profile != origin.profile {
         return false;
     }
     match message.result("replay") {

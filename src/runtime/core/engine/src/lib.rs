@@ -47,7 +47,9 @@ pub use compaction::{
     select_evidence,
 };
 pub use context::{canonical_json, render};
-pub use conversations::{Action, Chat, Control, Delivered, Delivery, NewConversation, Window};
+pub use conversations::{
+    Action, Chat, Control, Delivered, Delivery, Expected, NewConversation, Window,
+};
 pub use entries::{StoredMessage, ids, kinds, sources};
 pub use host::{Denial, Host, HostError, Model};
 pub use state::Activity;

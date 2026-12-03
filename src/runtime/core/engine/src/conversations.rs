@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     Activity, Conversation, Effect, Engine, Error, Kind,
-    entries::{self, Meta, StoredMessage, kinds::*, sources},
+    entries::{self, Meta, PendingBody, StoredMessage, kinds::*, sources},
 };
 
 /// A message to deliver: incoming input, or an instruction.
@@ -245,7 +245,7 @@ impl Engine {
         let mut first = vec![NewEntry::conversation(new.parent.as_deref(), metadata)];
         first.extend(second);
         for delivery in &new.messages {
-            first.push(delivery_entry(delivery, None)?);
+            first.push(delivery_entry(delivery, None, None)?);
         }
         first.extend(extra);
         let mut writes = vec![Write {
@@ -416,8 +416,66 @@ impl Engine {
     /// different content under the same id is a conflict.
     pub fn deliver(&self, conversation: &str, delivery: Delivery) -> Result<Delivered, Error> {
         self.conversation(conversation)?;
-        let entry = delivery_entry(&delivery, None)?;
+        let entry = delivery_entry(&delivery, None, None)?;
         self.append_one(conversation, entry)
+    }
+
+    /// Mark the conversation's input through `position` consumed without a
+    /// model request, as when a host imports history a model already saw:
+    /// it no longer wakes the conversation and compaction may retire it.
+    /// Consumed input never moves back.
+    pub fn acknowledge(&self, conversation: &str, position: u64) -> Result<(), Error> {
+        self.conversation(conversation)?;
+        let here = Query::conversation(self.workspace(), conversation);
+        let newest = self
+            .log()
+            .read(&here.newest_first().limit(1))?
+            .first()
+            .map_or(0, |entry| entry.position);
+        if position == 0 || position > newest {
+            return Err(Error::Invalid(format!(
+                "position {position} is not in conversation {conversation:?}"
+            )));
+        }
+        let entry = NewEntry::new(
+            format!("acknowledged:{position}"),
+            ACKNOWLEDGED,
+            json!({"through": position}),
+        );
+        self.append_one(conversation, entry).map(|_| ())
+    }
+
+    /// Record asynchronous returns the conversation awaits from outside a
+    /// tool call: jobs a delivered message announced, or calls of a reply
+    /// that the host runs elsewhere (`call_id` names the request, which the
+    /// engine then never runs). Each lands once; a handle already awaited
+    /// is left as it is. Returns the handles that landed now.
+    pub fn expect(&self, conversation: &str, returns: &[Expected]) -> Result<Vec<String>, Error> {
+        self.conversation(conversation)?;
+        let here = Query::conversation(self.workspace(), conversation);
+        let mut entries = Vec::new();
+        let mut handles = Vec::new();
+        for expected in returns {
+            let id = entries::pending_id(&expected.handle);
+            if handles.contains(&expected.handle)
+                || !self.log().read(&here.ids(&[id.as_str()]))?.is_empty()
+            {
+                continue;
+            }
+            handles.push(expected.handle.clone());
+            entries.push(expected.entry());
+        }
+        if !entries.is_empty() {
+            self.log().append(
+                self.workspace(),
+                &[Write {
+                    conversation,
+                    after: None,
+                    entries: &entries,
+                }],
+            )?;
+        }
+        Ok(handles)
     }
 
     /// Deliver the result of an asynchronous return, answering its
@@ -429,7 +487,7 @@ impl Engine {
         delivery: Delivery,
     ) -> Result<Delivered, Error> {
         let pending = entries::pending_id(handle);
-        let entry = delivery_entry(&delivery, Some(pending.clone()))?;
+        delivery_entry(&delivery, Some(pending.clone()), Some(""))?;
         let here = Query::conversation(self.workspace(), conversation);
         // A fast job can answer before the call that started it records its
         // handle; wait for that while a call is running.
@@ -441,7 +499,8 @@ impl Engine {
                 .first()
                 .map(|entry| entry.position)
                 .ok_or_else(|| Error::NotFound(format!("conversation {conversation:?}")))?;
-            if self.log().read(&here.ids(&[&pending]))?.is_empty() {
+            let awaited = self.log().read(&here.ids(&[&pending]))?;
+            if awaited.is_empty() {
                 let running = !self
                     .log()
                     .read(&here.kinds(&[CALL]).unanswered(&[]))?
@@ -465,6 +524,9 @@ impl Engine {
                     "pending return {handle:?} in {conversation:?}"
                 )));
             }
+            // The result of an awaited call carries the call's correlation.
+            let call = awaited[0].body.get("call_id").and_then(Value::as_str);
+            let entry = delivery_entry(&delivery, Some(pending.clone()), call)?;
             let answered = self.log().read(&here.answering(&pending))?;
             if answered
                 .iter()
@@ -569,15 +631,28 @@ impl Engine {
 
 /// The entry for a delivered message, after checking it is one a host may
 /// deliver.
-fn delivery_entry(delivery: &Delivery, answers: Option<String>) -> Result<NewEntry, Error> {
+/// `call` is the request an answered return awaits, whose result may carry
+/// its correlation; `Some("")` checks an answer before that is known.
+fn delivery_entry(
+    delivery: &Delivery,
+    answers: Option<String>,
+    call: Option<&str>,
+) -> Result<NewEntry, Error> {
     let message = &delivery.message;
     if message.direction() == MessageDirection::Outgoing {
         return Err(Error::Invalid(
             "only the engine writes outgoing messages".into(),
         ));
     }
-    if message.content().correlation().is_some() {
-        return Err(Error::Invalid("only the engine writes tool results".into()));
+    if let Some(link) = message.content().correlation() {
+        let awaited = match call {
+            Some("") => true,
+            Some(call) => call == link.request_id,
+            None => false,
+        };
+        if !awaited {
+            return Err(Error::Invalid("only the engine writes tool results".into()));
+        }
     }
     if entries::reserved(message.message_id()) {
         return Err(Error::Invalid(format!(
@@ -603,7 +678,48 @@ impl Effect {
     pub fn delivery(conversation: impl Into<String>, delivery: &Delivery) -> Result<Self, Error> {
         Ok(Self {
             conversation: conversation.into(),
-            entries: vec![delivery_entry(delivery, None)?],
+            entries: vec![delivery_entry(delivery, None, None)?],
+        })
+    }
+
+    /// Returns `conversation` awaits, recorded with the call that announces
+    /// them, such as the jobs a tool submitted.
+    pub fn expect(conversation: impl Into<String>, returns: &[Expected]) -> Self {
+        Self {
+            conversation: conversation.into(),
+            entries: returns.iter().map(Expected::entry).collect(),
+        }
+    }
+}
+
+/// An asynchronous return a conversation awaits from outside a tool call:
+/// its `handle`, what it is, and the request it answers when the host runs
+/// a call elsewhere (empty otherwise).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Expected {
+    pub handle: String,
+    pub kind: String,
+    pub call_id: String,
+    pub tool: String,
+    pub detail: Value,
+}
+
+impl Expected {
+    pub fn new(handle: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self {
+            handle: handle.into(),
+            kind: kind.into(),
+            ..Self::default()
+        }
+    }
+
+    fn entry(&self) -> NewEntry {
+        entries::pending(&PendingBody {
+            handle: self.handle.clone(),
+            kind: self.kind.clone(),
+            call_id: self.call_id.clone(),
+            tool: self.tool.clone(),
+            detail: self.detail.clone(),
         })
     }
 }

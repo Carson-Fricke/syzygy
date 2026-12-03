@@ -84,6 +84,8 @@ pub(crate) struct State {
     pub controls: Vec<(u64, String)>,
     /// Context checkpoints, oldest first.
     pub checkpoints: Vec<Checkpoint>,
+    /// The newest input position a host marked consumed.
+    pub acknowledged: u64,
 }
 
 /// What a turn does next.
@@ -115,7 +117,15 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
         .map(|entry| entry.position)
         .ok_or_else(|| Error::NotFound(format!("conversation {conversation:?}")))?;
     let entries = log.read(&here.kinds(&[
-        MESSAGE, CALL, PENDING, MODEL, MODEL_END, STATUS, CONTROL, CHECKPOINT,
+        MESSAGE,
+        CALL,
+        PENDING,
+        MODEL,
+        MODEL_END,
+        STATUS,
+        CONTROL,
+        CHECKPOINT,
+        ACKNOWLEDGED,
     ]))?;
     let mut state = State {
         newest,
@@ -166,6 +176,10 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
                 ends.insert(end.invocation.clone(), (entry.position, end));
             }
             STATUS => state.statuses.push((entry.position, entry.body)),
+            ACKNOWLEDGED => {
+                let through = entry.body.get("through").and_then(Value::as_u64);
+                state.acknowledged = state.acknowledged.max(through.unwrap_or(0));
+            }
             CONTROL => {
                 let action = entry.metadata.get("action").cloned().unwrap_or_default();
                 state.controls.push((entry.position, action));
@@ -183,9 +197,13 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
 }
 
 impl State {
-    /// The newest input position a model request covered.
+    /// The newest input position a model request covered, or a host
+    /// marked consumed.
     pub fn consumed(&self) -> u64 {
-        self.runs.last().map_or(0, |run| run.start.through)
+        self.runs
+            .last()
+            .map_or(0, |run| run.start.through)
+            .max(self.acknowledged)
     }
 
     /// The newest stop. Work from before it is not resumed.
@@ -283,10 +301,16 @@ impl State {
         if reply.interrupted() {
             return None;
         }
-        let claimed: HashSet<&str> = self
+        // A call the host runs elsewhere is awaited, not started here.
+        let started: HashSet<&str> = self
             .claims
             .iter()
             .map(|claim| claim.body.call_id.as_str())
+            .chain(
+                self.awaited
+                    .iter()
+                    .map(|awaited| awaited.body.call_id.as_str()),
+            )
             .collect();
         let results = self.results();
         let requests: Vec<_> = reply
@@ -295,7 +319,7 @@ impl State {
             .requests()
             .iter()
             .filter(|request| {
-                !claimed.contains(request.id()) && !results.contains(&(reply.id(), request.id()))
+                !started.contains(request.id()) && !results.contains(&(reply.id(), request.id()))
             })
             .collect();
         (!requests.is_empty()).then_some((reply, requests))
