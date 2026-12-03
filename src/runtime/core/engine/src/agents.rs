@@ -103,6 +103,9 @@ pub struct Binding {
     /// The run's steering epoch when the agent was spawned.
     #[serde(default)]
     pub epoch: u64,
+    /// The id the run's graph gives the attempt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub attempt_id: String,
 }
 
 /// An agent's `spec`: what is fixed about it when it is spawned.
@@ -586,15 +589,15 @@ pub(crate) struct Child {
     pub dropped: Vec<String>,
 }
 
-/// Check a spawn and build its child. The host's policy runs first when
-/// `authorize` is set, then the engine narrows the tools and checks the
-/// limits.
+/// Check a spawn and build its child, whose first messages are `first`, in
+/// order. The host's policy runs first when `authorize` is set, then the
+/// engine narrows the tools and checks the limits.
 pub(crate) fn prepare_spawn(
     engine: &Engine,
     caller: &Conversation,
     id: String,
     mut spec: AgentSpec,
-    assignment: &Delivery,
+    first: &[&Delivery],
     authorize: bool,
 ) -> Result<Result<Child, Denial>, Error> {
     if lifecycle(engine, caller)?.terminal() {
@@ -618,13 +621,16 @@ pub(crate) fn prepare_spawn(
         .clone();
     let body = serde_json::to_value(&spec)
         .map_err(|error| Error::Invalid(format!("unserializable spec: {error}")))?;
-    let first = Effect::delivery(&id, assignment)?.entries;
+    let mut messages = Vec::with_capacity(first.len());
+    for delivery in first {
+        messages.extend(Effect::delivery(&id, delivery)?.entries);
+    }
     let creation = creation(
         &id,
         caller,
         Kind::Agent,
         NewEntry::new(SPEC, SPEC, body),
-        first,
+        messages,
     );
     Ok(Ok(Child {
         id,
@@ -832,7 +838,7 @@ impl Engine {
         let caller = self.conversation(caller)?;
         let id = spawn.id.unwrap_or_else(|| fresh("agent"));
         valid_id(&id)?;
-        let child = prepare_spawn(self, &caller, id, spawn.spec, &spawn.assignment, true)?
+        let child = prepare_spawn(self, &caller, id, spawn.spec, &[&spawn.assignment], true)?
             .map_err(|denial| Error::Invalid(denial.message))?;
         let pending = entries::pending(&PendingBody {
             handle: child.id.clone(),
@@ -871,6 +877,51 @@ impl Engine {
         message: AgentMessage,
     ) -> Result<String, Error> {
         send_message(self, from, to, message, None)
+    }
+
+    /// End an agent that has not ended, completed or failed with `result`:
+    /// the conversation it returns to hears how it ended, and its open
+    /// descendants are cancelled. Returns false when it had already ended.
+    pub fn end_agent(&self, agent: &str, completed: bool, result: Value) -> Result<bool, Error> {
+        let conversation = self.conversation(agent)?;
+        if conversation.kind != Kind::Agent {
+            return Err(Error::Invalid(format!("{agent} is not an agent")));
+        }
+        let end = if completed {
+            Lifecycle::Completed
+        } else {
+            Lifecycle::Failed
+        };
+        let here = Query::conversation(self.workspace(), agent);
+        if !self.log().read(&here.ids(&[END]))?.is_empty() {
+            return Ok(false);
+        }
+        let own = [end_status(end, &result)];
+        let back = return_effect(self, &conversation, end, &result)?;
+        let mut writes = vec![Write {
+            conversation: agent,
+            after: None,
+            entries: &own,
+        }];
+        if let Some(back) = &back {
+            writes.push(Write {
+                conversation: &back.conversation,
+                after: None,
+                entries: &back.entries,
+            });
+        }
+        match self.log().append(self.workspace(), &writes) {
+            Ok(_) => {}
+            // It ended another way meanwhile.
+            Err(LogError::Reused) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        for child in children(self, agent)? {
+            if !lifecycle(self, &child)?.terminal() {
+                self.cancel_tree(&child.id)?;
+            }
+        }
+        Ok(true)
     }
 
     /// Cancel a conversation and every descendant, parents first: each gets
@@ -1327,7 +1378,7 @@ impl Tool for SpawnTool {
             sources::PARENT,
         );
         let id = derived("agent", &caller.id, &context.call_id);
-        let child = match prepare_spawn(engine, &caller, id, spec, &assignment, true)
+        let child = match prepare_spawn(engine, &caller, id, spec, &[&assignment], true)
             .map_err(tool_error)?
         {
             Ok(child) => child,

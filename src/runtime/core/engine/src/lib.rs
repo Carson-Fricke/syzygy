@@ -58,9 +58,9 @@ pub use tools::{
 pub use turn::{Ended, TurnOutcome, Turned};
 pub use worker::{Ran, Worker, WorkerOptions};
 pub use workflows::{
-    Accepted, ActivePhase, AgentPhase, Definition, Extension, Launch, LaunchTool, Launched,
-    Outcome, Phase, PhaseCompleteTool, PhaseCompletion, PhaseInput, PhaseKind, RunState, RunView,
-    Seed, Steering,
+    Accepted, ActivePhase, AgentPhase, Definition, Extension, Frontier, Launch, LaunchTool,
+    Launched, Outcome, Phase, PhaseCompleteTool, PhaseCompletion, PhaseInput, PhaseKind, RunState,
+    RunView, Seed, Steering,
 };
 
 /// Conversations in one workspace of a log, run with one host's model and

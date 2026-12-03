@@ -19,7 +19,7 @@ use support::{Step, lock, reply};
 use syzygy_runtime_engine::{
     ActivePhase, Activity, AgentMessage, AgentSpec, Binding, CompletionMode, Definition, Ended,
     Error, InputKind, Kind, Launch, Lifecycle, Phase, RunState, Steering, TurnOutcome, Turned,
-    Worker, WorkerOptions,
+    Window, Worker, WorkerOptions,
 };
 use syzygy_runtime_storage::{Log, MemoryLog, NewEntry, Write};
 
@@ -145,7 +145,8 @@ fn a_run_moves_through_agent_deterministic_and_terminal_phases_along_its_routes(
             phase: "draft".into(),
             attempt: 1,
             executor: true,
-            epoch: 0
+            epoch: 0,
+            attempt_id: f.engine.run(&run).unwrap().frontier[0].attempt_id.clone(),
         })
     );
     assert_eq!(
@@ -626,7 +627,8 @@ fn phase_participants_work_beside_the_root_agent_until_its_attempt_completes() {
             phase: "draft".into(),
             attempt: 1,
             executor: false,
-            epoch: 0
+            epoch: 0,
+            attempt_id: f.engine.run(&run).unwrap().frontier[0].attempt_id.clone(),
         })
     );
     let node = f.engine.agent(&critic).unwrap();
@@ -875,4 +877,110 @@ fn a_host_can_finish_a_run_completed_and_steering_keeps_its_data() {
         RunState::Completed,
         "a run that ended is left as it is"
     );
+}
+
+#[test]
+fn a_seed_shapes_the_assignment_and_gives_context_before_it() {
+    let f = fixture(memory());
+    *lock(&f.extension.context) = true;
+    let (_, writer) = drafting(&f);
+    assert_eq!(
+        f.texts(&writer),
+        [
+            ("source-1".to_owned(), "The original request.".to_owned()),
+            (
+                "brief".to_owned(),
+                "Draft the note from the source.".to_owned()
+            ),
+        ]
+    );
+    let messages = f.engine.messages(&writer, Window::default()).unwrap();
+    assert_eq!(
+        (messages[0].wake, messages[1].wake),
+        (false, true),
+        "only the assignment wakes the agent"
+    );
+    assert_eq!(messages[1].data, json!({"kind": "brief", "attempt": 1}));
+    assert_eq!(f.engine.activity(&writer).unwrap(), Activity::Runnable);
+}
+
+#[test]
+fn a_run_shows_its_frontier_and_a_host_completes_a_phase_as_the_tool_would() {
+    let f = fixture(memory());
+    let (run, writer) = drafting(&f);
+    let view = f.engine.run(&run).unwrap();
+    let draft = &view.frontier[0];
+    assert_eq!(
+        (
+            draft.phase.as_str(),
+            draft.history.as_slice(),
+            draft.source.as_deref(),
+            draft.inputs.as_slice(),
+            draft.terminal
+        ),
+        (
+            "draft",
+            &[][..],
+            None,
+            &[("input".to_owned(), 0)][..],
+            false
+        )
+    );
+    assert!(!draft.attempt_id.is_empty());
+
+    let complete =
+        |agent: &str, completion: Value| f.engine.complete_phase(agent, &completion, None).unwrap();
+    assert_eq!(
+        complete("chat", json!({"text": "x"})),
+        Err("phase completion requires the phase's root agent".into())
+    );
+    assert_eq!(
+        complete(&writer, json!({})),
+        Err("completion must be a non-empty JSON object".into())
+    );
+    assert_eq!(
+        complete(&writer, json!({"target": "check"})),
+        Err("completion is missing required field(s): text".into())
+    );
+    let accepted = complete(&writer, json!({"target": "check", "text": "draft"})).unwrap();
+    assert_eq!(
+        (accepted["route"].clone(), accepted["phase"].clone()),
+        (json!("check"), json!("draft"))
+    );
+    assert_eq!(f.entry(&writer, "status:end")["state"], "completed");
+    assert_eq!(
+        f.answers(&run, &format!("return:{writer}")),
+        Some(format!("pending:{writer}"))
+    );
+    // The same completion again finds the accepted one; another conflicts.
+    assert_eq!(
+        complete(&writer, json!({"target": "check", "text": "draft"})),
+        Ok(accepted)
+    );
+    assert_eq!(
+        complete(&writer, json!({"target": "check", "text": "other"})),
+        Err("completion conflicts with the accepted attempt".into())
+    );
+
+    // The frontier moves on along the route, carrying the completion.
+    let view = f.engine.run(&run).unwrap();
+    let check = &view.frontier[0];
+    assert_eq!(
+        (
+            check.phase.as_str(),
+            check.history.as_slice(),
+            check.source.as_deref(),
+            check.inputs.as_slice()
+        ),
+        (
+            "check",
+            &[1][..],
+            Some("draft"),
+            &[("input".to_owned(), 1)][..]
+        )
+    );
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    let view = f.engine.run(&run).unwrap();
+    assert_eq!(view.frontier[0].phase, "revise");
+    assert_eq!(view.frontier[0].history, [1, 2]);
 }

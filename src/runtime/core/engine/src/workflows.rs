@@ -394,6 +394,22 @@ pub struct Seed {
     pub text: String,
     /// Host data kept with the assignment.
     pub data: Value,
+    /// Messages the root agent receives before its assignment, such as the
+    /// source material it works from. They land with its creation.
+    pub context: Vec<Delivery>,
+    /// The assignment message as the host shapes it, carrying `text`; the
+    /// engine writes a plain one with `data` when unset.
+    pub assignment: Option<Delivery>,
+}
+
+impl Seed {
+    /// A plain assignment with no host data or context.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
 }
 
 /// A checked completion: the route it takes, when it names one, and the
@@ -424,6 +440,8 @@ pub struct PhaseInput {
     pub version: String,
     pub phase: String,
     pub attempt: u64,
+    /// The id the graph gives this activation of the phase.
+    pub attempt_id: String,
     pub epoch: u64,
     /// The launch's input.
     pub launch: Value,
@@ -518,6 +536,24 @@ pub struct ActivePhase {
     pub agent: Option<String>,
 }
 
+/// Where a run's graph stands at one phase of its frontier.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Frontier {
+    pub phase: String,
+    /// The id the graph gives this activation of the phase.
+    pub attempt_id: String,
+    /// The accepted completions that led here, by sequence (from one),
+    /// oldest first.
+    pub history: Vec<u64>,
+    /// The phase whose completion led here; none at the entry.
+    pub source: Option<String>,
+    /// Each input port and the sequence that delivered it, in declaration
+    /// order; zero is the launch input.
+    pub inputs: Vec<(String, u64)>,
+    /// Whether reaching it ends the run.
+    pub terminal: bool,
+}
+
 /// A workflow run as its ledger shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunView {
@@ -542,6 +578,9 @@ pub struct RunView {
     /// The newest position in its ledger: the cursor its events continue
     /// from.
     pub cursor: u64,
+    /// The graph's frontier, terminal phases included, while the run is
+    /// open and its definition is registered.
+    pub frontier: Vec<Frontier>,
 }
 
 /// A steering message for a run: the operator's text, under the id the host
@@ -846,6 +885,7 @@ fn phase_input(
         version: definition.version.clone(),
         phase: phase.to_owned(),
         attempt,
+        attempt_id: position.attempt_id.clone(),
         epoch: ledger.epoch,
         launch: launch.input.clone(),
         inputs: position
@@ -1321,10 +1361,7 @@ fn enter(
     match &phase.kind {
         PhaseKind::Agent(agent) => {
             let seed = match definition.extension.seed(&input) {
-                Ok(seed) => seed.unwrap_or_else(|| Seed {
-                    text: agent.prompt.clone(),
-                    data: Value::Null,
-                }),
+                Ok(seed) => seed.unwrap_or_else(|| Seed::new(agent.prompt.clone())),
                 Err(reason) => return Ok(Err(reason)),
             };
             if blank(&seed.text) {
@@ -1337,6 +1374,7 @@ fn enter(
                 attempt,
                 executor,
                 epoch: ledger.epoch,
+                attempt_id: position.attempt_id.clone(),
             };
             let spec = AgentSpec {
                 role: agent.role.clone(),
@@ -1350,11 +1388,18 @@ fn enter(
                 workflow: Some(binding(true)),
                 ..AgentSpec::default()
             };
-            let message = incoming("assignment", &seed.text, sources::PARENT)?;
+            let assignment = match seed.assignment {
+                Some(assignment) => assignment,
+                None => {
+                    let message = incoming("assignment", &seed.text, sources::PARENT)?;
+                    Delivery::new(message, sources::PARENT).data(seed.data)
+                }
+            };
+            let context = seed.context;
             let mut spawns = vec![Spawn {
                 id: Some(root.clone()),
                 spec,
-                assignment: Delivery::new(message, sources::PARENT).data(seed.data),
+                assignment,
             }];
             let participants = match definition.extension.participants(&input) {
                 Ok(participants) => participants,
@@ -1371,13 +1416,18 @@ fn enter(
             }
             let mut own = Vec::new();
             let mut children = Vec::new();
-            for spawn in spawns {
+            for (index, spawn) in spawns.into_iter().enumerate() {
                 let id = spawn.id.unwrap_or_default();
-                let child =
-                    match prepare_spawn(engine, run, id, spawn.spec, &spawn.assignment, false)? {
-                        Ok(child) => child,
-                        Err(denial) => return Ok(Err(denial.message)),
-                    };
+                // The root agent reads its context before its assignment.
+                let mut first: Vec<&Delivery> = Vec::new();
+                if index == 0 {
+                    first.extend(context.iter());
+                }
+                first.push(&spawn.assignment);
+                let child = match prepare_spawn(engine, run, id, spawn.spec, &first, false)? {
+                    Ok(child) => child,
+                    Err(denial) => return Ok(Err(denial.message)),
+                };
                 own.push(entries::pending(&PendingBody {
                     handle: child.id.clone(),
                     kind: Kind::Agent.as_str().into(),
@@ -1820,6 +1870,7 @@ impl Engine {
         };
         let conversation = self.conversation(id)?;
         let active = self.active(&ledger)?;
+        let frontier = self.frontier(&ledger)?;
         let finished = ledger
             .finished
             .as_ref()
@@ -1851,7 +1902,36 @@ impl Engine {
             input: launch.input.clone(),
             outcome: ledger.finished.clone(),
             cursor: ledger.newest,
+            frontier,
         })
+    }
+
+    fn frontier(&self, ledger: &Ledger) -> Result<Vec<Frontier>, Error> {
+        if ledger.closed() {
+            return Ok(Vec::new());
+        }
+        let Ok((definition, topology)) = definition(self, ledger)? else {
+            return Ok(Vec::new());
+        };
+        let Ok(graph) = ledger.graph(&topology) else {
+            return Ok(Vec::new());
+        };
+        Ok(graph
+            .positions
+            .iter()
+            .map(|(name, position)| Frontier {
+                phase: name.clone(),
+                attempt_id: position.attempt_id.clone(),
+                history: position.history.clone(),
+                source: position.source.clone(),
+                inputs: position
+                    .inputs
+                    .iter()
+                    .map(|(port, &sequence)| (port.clone(), sequence))
+                    .collect(),
+                terminal: definition.phase(name).is_some_and(Phase::ends),
+            })
+            .collect())
     }
 
     fn active(&self, ledger: &Ledger) -> Result<Vec<ActivePhase>, Error> {
@@ -2064,6 +2144,48 @@ impl Engine {
         }
     }
 
+    /// Complete an agent's workflow phase as its completion tool does: only
+    /// the phase's root agent may, for its current attempt, with a
+    /// completion derived under the run's current steering epoch (as of the
+    /// model request `invocation`, or of everything the agent received when
+    /// unset) that the extension, the phase's required fields and its routes
+    /// accept. The completion lands with the agent's end and its result in
+    /// one append. Returns the accepted fields (status, phase, attempt,
+    /// route and result) or why the completion was rejected.
+    pub fn complete_phase(
+        &self,
+        agent: &str,
+        completion: &Value,
+        invocation: Option<&str>,
+    ) -> Result<Result<Map<String, Value>, String>, Error> {
+        let agent = self.conversation(agent)?;
+        let Some(binding) = AgentSpec::of(&agent)
+            .and_then(|spec| spec.workflow)
+            .filter(|binding| binding.executor)
+        else {
+            return Ok(Err(
+                "phase completion requires the phase's root agent".into()
+            ));
+        };
+        if !completion
+            .as_object()
+            .is_some_and(|fields| !fields.is_empty())
+        {
+            return Ok(Err("completion must be a non-empty JSON object".into()));
+        }
+        let through = match invocation {
+            Some(invocation) => covered_by(self, &agent.id, invocation)?,
+            None => None,
+        };
+        loop {
+            match accept(self, &agent, &binding, completion, through)? {
+                Acceptance::Accepted(fields) => return Ok(Ok(fields)),
+                Acceptance::Rejected(reason) => return Ok(Err(reason)),
+                Acceptance::Retry => {}
+            }
+        }
+    }
+
     /// The run's ledger, when it has not ended.
     fn open_run(&self, run: &str, verb: &str) -> Result<Ledger, Error> {
         let ledger = Ledger::load(self, run)?;
@@ -2182,24 +2304,21 @@ impl Tool for PhaseCompleteTool {
         let agent = engine
             .conversation(&context.conversation)
             .map_err(tool_error)?;
-        let Some(binding) = AgentSpec::of(&agent)
+        let executor = AgentSpec::of(&agent)
             .and_then(|spec| spec.workflow)
-            .filter(|binding| binding.executor)
-        else {
+            .is_some_and(|binding| binding.executor);
+        if !executor {
             return Ok(rejected("phase completion requires the phase's root agent"));
-        };
+        }
         let Some(completion) = completion_argument(arguments) else {
             return Ok(rejected("completion must be a non-empty JSON object"));
         };
-        let through = covered_by(engine, &agent.id, &context.invocation).map_err(tool_error)?;
-        loop {
-            match accept(engine, &agent, &binding, completion, through).map_err(tool_error)? {
-                Acceptance::Accepted(fields) => {
-                    return Ok(ToolOutcome::ok(COMPLETED).terminal().with_result(fields));
-                }
-                Acceptance::Rejected(reason) => return Ok(rejected(reason)),
-                Acceptance::Retry => {}
-            }
+        match engine
+            .complete_phase(&agent.id, completion, Some(&context.invocation))
+            .map_err(tool_error)?
+        {
+            Ok(fields) => Ok(ToolOutcome::ok(COMPLETED).terminal().with_result(fields)),
+            Err(reason) => Ok(rejected(reason)),
         }
     }
 }
