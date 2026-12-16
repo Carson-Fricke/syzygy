@@ -128,6 +128,8 @@ workspace tools, lives in [`src/agent/`](src/agent/). The
 agents or tools of its own. Its core groups the model contracts, agent
 configuration, turn engine, and workflow policies. Concrete model providers and
 PostgreSQL storage live in [`src/runtime/adapters/`](src/runtime/adapters/).
+Hosts with a PyO3 extension can register [Syzygy's Python bindings](src/bindings/python/)
+to use the same providers, message projection and accounting.
 
 The workflow callback contract supports Rust callables and local executable
 commands. See the [runtime documentation](src/runtime/core/README.md) for the JSON

@@ -23,7 +23,7 @@ use crate::{
         self, CallBody, Meta, ModelEnd, PendingBody, RECOVERED, hold_key, kinds::*, sources,
     },
     host::answer,
-    model::partial,
+    model::{TRUNCATED, partial},
     state::{self, Schedule, State},
     time,
     tools::{self, Execution},
@@ -897,10 +897,14 @@ impl Turn<'_> {
         mut own: Vec<NewEntry>,
     ) -> Result<Next, Error> {
         let n = state.statuses.len() + 1;
-        let detail = failure
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or(SLICE_FINISHED);
+        let detail = if failure["kind"] == "provider_truncated" {
+            TRUNCATED.trim_end_matches('.')
+        } else {
+            failure
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or(SLICE_FINISHED)
+        };
         let mut result = Map::new();
         result.insert(
             "continuation".into(),
@@ -950,6 +954,14 @@ impl Turn<'_> {
             .and_then(Value::as_str)
             .unwrap_or("the provider rejected the request")
             .to_owned();
+        if failure["kind"] == "provider_filtered" {
+            let text = format!(
+                "The provider filtered this response. {message} The conversation will resume when a new message arrives."
+            );
+            let reported = format!("the provider filtered its response: {message}");
+            self.stand(state, covered, failure, own, text, &reported, true)?;
+            return Ok(Next::Continue);
+        }
         let rejection = rejection(&failure);
         let text = format!(
             "Reply interrupted: {message}. The provider rejected the request as a client error ({rejection}), \

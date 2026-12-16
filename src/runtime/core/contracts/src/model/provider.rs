@@ -7,8 +7,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{
-    ModelItem, ModelReply, OutputDelta, Tool, ToolCall, ToolNamespace, ToolResult, validate_calls,
-    validate_tools,
+    ModelItem, ModelReply, OutputDelta, ProviderOutcome, TokenUsage, Tool, ToolCall, ToolNamespace,
+    ToolResult, validate_calls, validate_tools,
 };
 
 /// One step of a streamed response.
@@ -169,6 +169,10 @@ pub enum ErrorKind {
     Auth,
     /// The provider refused this request. Repeating it unchanged fails again.
     Rejected,
+    /// The provider withheld the generation. Partial text is display-only.
+    Filtered,
+    /// A generation limit cut off the reply. Its calls must never run.
+    Truncated,
     /// The request, the replayed history or the response broke the contract.
     Invalid,
     /// The provider's own code failed unexpectedly: a defect, not an answer
@@ -188,7 +192,8 @@ pub struct ProviderError {
     /// What the provider did answer before the answer was judged unusable,
     /// such as a reply cut short: its native evidence, usage included. Null
     /// when there was no answer.
-    pub evidence: Value,
+    pub evidence: Box<Value>,
+    pub usage: Option<Box<TokenUsage>>,
 }
 
 impl ProviderError {
@@ -198,14 +203,36 @@ impl ProviderError {
             status: None,
             disconnected: false,
             message: message.into(),
-            evidence: Value::Null,
+            evidence: Box::new(Value::Null),
+            usage: None,
         }
     }
 
     /// The same failure, keeping what the provider answered.
     pub fn with_evidence(mut self, evidence: Value) -> Self {
-        self.evidence = evidence;
+        self.evidence = Box::new(evidence);
         self
+    }
+
+    pub fn with_usage(mut self, usage: Option<TokenUsage>) -> Self {
+        self.usage = usage.map(Box::new);
+        self
+    }
+
+    pub fn outcome(&self) -> ProviderOutcome {
+        match self.kind {
+            ErrorKind::Filtered => ProviderOutcome::Filtered,
+            ErrorKind::Truncated => ProviderOutcome::Truncated,
+            _ => ProviderOutcome::Failed,
+        }
+    }
+
+    pub fn filtered(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Filtered, message)
+    }
+
+    pub fn truncated(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Truncated, message)
     }
 
     /// A failure of the connection itself, before a definite answer.
@@ -242,7 +269,10 @@ impl ProviderError {
     }
 
     pub fn is_transient(&self) -> bool {
-        matches!(self.kind, ErrorKind::Transient { .. })
+        matches!(
+            self.kind,
+            ErrorKind::Transient { .. } | ErrorKind::Truncated
+        )
     }
 
     /// The delay the provider asked for before a retry.
@@ -345,9 +375,12 @@ pub fn checked_stream(
             return None;
         }
         let frame = match frames.next()? {
-            Ok(Frame::Completed(reply)) => {
-                check_reply(&reply, &previous).map(|()| Frame::Completed(reply))
-            }
+            Ok(Frame::Completed(reply)) => match check_reply(&reply, &previous) {
+                Ok(()) => Ok(Frame::Completed(reply)),
+                Err(error) => Err(error
+                    .with_usage(reply.usage.as_deref().copied())
+                    .with_evidence(reply.replay)),
+            },
             frame => frame,
         };
         finished = !matches!(frame, Ok(Frame::Delta(_)));
@@ -362,6 +395,16 @@ fn check_reply(reply: &ModelReply, previous: &HashSet<String>) -> Result<(), Pro
     if reply.id.trim().is_empty() {
         return Err(ProviderError::invalid(
             "a completed reply needs an identity",
+        ));
+    }
+    if reply.calls.is_empty()
+        && reply
+            .text
+            .chars()
+            .all(|c| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+    {
+        return Err(ProviderError::transient(
+            "the provider returned no answer or tool calls",
         ));
     }
     validate_calls(&reply.calls, previous.iter().map(String::as_str))

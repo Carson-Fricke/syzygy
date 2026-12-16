@@ -2,6 +2,7 @@
 members = [
     "src/agent",
     "src/app",
+    "src/bindings/python",
     "src/runtime/adapters/claude-code",
     "src/runtime/adapters/openai-responses",
     "src/runtime/adapters/openrouter",

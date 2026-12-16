@@ -9,7 +9,7 @@ use reqwest::{Client, Url, header};
 use sha2::{Digest, Sha256};
 use syzygy_provider_http::{Response, SendError};
 use syzygy_provider_projection::{
-    CompletionStream, SseDecoder, http_failure, is_event_stream, retry_after,
+    CompletionStream, SseDecoder, http_failure, http_failure_usage, is_event_stream, retry_after,
 };
 use syzygy_runtime_contracts::model::{
     Capabilities, Frame, FrameStream, ModelItem, Provider, ProviderError, RequestOptions,
@@ -24,7 +24,8 @@ const STREAM_LIMIT: usize = 32 * 1024 * 1024;
 /// the second; each later pause doubles.
 const ATTEMPTS: u32 = 3;
 const BACKOFF: Duration = Duration::from_millis(250);
-const CAPABILITIES: Capabilities = Capabilities {
+/// Options the OpenRouter adapter can honor before a client is opened.
+pub const CAPABILITIES: Capabilities = Capabilities {
     custom_tools: false,
     tool_choice: true,
     max_output_tokens: true,
@@ -59,12 +60,6 @@ pub struct Settings {
     /// API key, so a conversation resumes only with the key it began with. A
     /// host that rotates keys within one conversation names a fixed identity.
     pub connection: Option<String>,
-    /// Return every reply OpenRouter finishes, including one cut short at the
-    /// length limit, withheld by a content filter, or empty, and let the host
-    /// judge it by the `finish_reason` in its replay evidence. Such a host must
-    /// never run the calls of a reply cut short. By default a cut-short or
-    /// empty reply fails as transient and a withheld one as rejected.
-    pub return_incomplete: bool,
     /// How long to wait for a connection.
     pub connect_timeout: Duration,
     /// How long to wait for the response to start, and then for each part of it.
@@ -80,7 +75,6 @@ impl Default for Settings {
             upstream: None,
             tool_names: ToolNames::Namespaced,
             connection: None,
-            return_incomplete: false,
             connect_timeout: Duration::from_secs(15),
             timeout: Duration::from_secs(600),
         }
@@ -278,11 +272,14 @@ impl Provider for OpenRouter {
                 .headers()
                 .get(header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok());
-            return Err(http_failure(
+            let error = http_failure(
                 status.as_u16(),
                 retry_after(header),
                 "OpenRouter refused the request",
-            ));
+            );
+            let body: serde_json::Value =
+                serde_json::from_reader(response.take(1024 * 1024)).unwrap_or_default();
+            return Err(http_failure_usage(error, &body["usage"]));
         }
         let media = response
             .headers()
@@ -332,7 +329,12 @@ impl Iterator for Frames {
             }
             if let Err(error) = self.advance() {
                 self.done = true;
-                return Some(Err(error));
+                let metadata = self.completion.take_metadata();
+                return Some(Err(if metadata.is_empty() {
+                    error
+                } else {
+                    self.catalog.failure(error, metadata.into())
+                }));
             }
         }
     }

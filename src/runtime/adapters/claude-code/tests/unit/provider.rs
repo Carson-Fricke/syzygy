@@ -75,6 +75,11 @@ fn projects_captured_claude_code_messages_and_deltas() {
     let wire = &fixture["requests"][1]["body"]["messages"];
     assert_eq!(reasoning.concat(), "Look up the trial.");
     assert_eq!(replies[0].replay["message"]["content"], wire[1]["content"]);
+    let usage = replies[0].usage.as_deref().unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (Some(20), Some(8))
+    );
     assert_eq!(
         replies[0].calls[0].call_id,
         wire[2]["content"][0]["tool_use_id"]
@@ -86,7 +91,7 @@ fn projects_captured_claude_code_messages_and_deltas() {
 #[test]
 fn incomplete_response_cannot_authorize_a_call() {
     let mut frames = vec![
-        json!({"type":"stream_event","event":{"type":"message_start","message":{"role":"assistant","id":"m"}}}),
+        json!({"type":"stream_event","event":{"type":"message_start","message":{"role":"assistant","id":"m","usage":{"input_tokens":8,"cache_read_input_tokens":3}}}}),
         json!({"type":"stream_event","event":{"type":"content_block_start","index":0}}),
         json!({"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"c","name":"tool","input":{}}]}}),
         json!({"type":"stream_event","event":{"type":"message_stop"}}),
@@ -97,11 +102,36 @@ fn incomplete_response_cannot_authorize_a_call() {
         json!({"type":"stream_event","event":{"type":"content_block_stop","index":0}}),
     );
     assert!(parse(&frames, |_| {}).is_err());
-    frames.insert(4, json!({"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}}));
-    assert_eq!(
-        parse(&frames, |_| {}).unwrap_err().kind,
-        ErrorKind::Rejected
-    );
+    for (reason, kind) in [
+        ("max_tokens", ErrorKind::Truncated),
+        ("refusal", ErrorKind::Filtered),
+        ("other", ErrorKind::Rejected),
+    ] {
+        frames.insert(
+            4,
+            json!({"type":"stream_event","event":{"type":"message_delta",
+            "delta":{"stop_reason":reason}, "usage":{"output_tokens":5}}}),
+        );
+        let error = parse(&frames, |_| {}).unwrap_err();
+        assert_eq!(error.kind, kind);
+        let usage = error.usage.unwrap();
+        assert_eq!(usage.total_tokens, Some(16));
+        assert_eq!(usage.cached_input_tokens, Some(3));
+        assert_eq!(error.evidence["message"]["stop_reason"], reason);
+        assert_eq!(error.evidence["message"]["usage"]["input_tokens"], 8);
+        frames.remove(4);
+    }
+}
+
+#[test]
+fn usage_survives_a_cli_failure_without_an_assistant_message() {
+    let error = parse(
+        &[json!({"type":"result","result":"unavailable","usage":{"output_tokens":3}})],
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Rejected);
+    assert_eq!(error.usage.unwrap().output_tokens, Some(3));
 }
 
 #[test]

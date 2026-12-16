@@ -11,6 +11,13 @@ reasoning fields for the selected model, and replays settled results in call
 order. Truncated streams and incomplete function calls cannot authorize tools.
 Free-form custom tools require a provider that supports them.
 
+Only a normal finish can produce a completed reply. The adapter reports a
+length limit as `ErrorKind::Truncated` and a content filter as
+`ErrorKind::Filtered`, even if the model streamed text or calls first. It
+keeps the finish reason and any reported usage in the failure evidence.
+Read `usage` on the reply or error for normalized token counts. Hosts no
+longer need to interpret `finish_reason` or enable `return_incomplete`.
+
 Native replay is bound to the model and a fingerprint of the API key. The raw key
 is used only for HTTP authorization. Use the original key to resume a chat or
 start a new chat under a replacement key.

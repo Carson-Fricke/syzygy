@@ -8,6 +8,7 @@ use std::{
 };
 
 use serde_json::{Map, Value, json};
+use syzygy_provider_projection::token_usage;
 use syzygy_runtime_contracts::model::{
     ModelItem, ModelReply, ProviderError, ReplayScope, ToolCall, ToolInput, ToolOutput,
     settled_calls,
@@ -64,10 +65,31 @@ impl Context {
         message: Value,
         tool: impl Fn(&str) -> Option<(String, String)>,
     ) -> Result<ModelReply, ProviderError> {
+        let usage = token_usage(&message["usage"]);
+        let projection = self.decode(&message, tool);
+        let native = Map::from_iter([("message".to_owned(), message)]);
+        let replay = self.scope().seal(native);
+        match projection {
+            Ok((id, text, calls)) => Ok(ModelReply {
+                id,
+                text,
+                calls,
+                usage: usage.map(Box::new),
+                replay,
+            }),
+            Err(error) => Err(error.with_usage(usage).with_evidence(replay)),
+        }
+    }
+
+    fn decode(
+        &self,
+        message: &Value,
+        tool: impl Fn(&str) -> Option<(String, String)>,
+    ) -> Result<(String, String, Vec<ToolCall>), ProviderError> {
         if message["role"] != "assistant" {
             return Err(invalid("expected a native Claude assistant message"));
         }
-        let id = field(&message, "id")?.to_owned();
+        let id = field(message, "id")?.to_owned();
         let mut text = String::new();
         let mut calls = Vec::new();
         for block in message["content"]
@@ -85,13 +107,7 @@ impl Context {
                 _ => return Err(invalid("unsupported Claude content block")),
             }
         }
-        let native = Map::from_iter([("message".to_owned(), message)]);
-        Ok(ModelReply {
-            id,
-            text,
-            calls,
-            replay: self.scope().seal(native),
-        })
+        Ok((id, text, calls))
     }
 
     /// The retained native message, which must still project to the settled

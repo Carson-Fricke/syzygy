@@ -2,9 +2,10 @@
 
 use std::time::{Duration, SystemTime};
 
+use serde_json::{Value, json};
 use syzygy_runtime_contracts::model::{ErrorKind, ProviderError};
 
-use crate::{FrameError, StreamError};
+use crate::{FrameError, StreamError, token_usage};
 
 /// Whether a `Content-Type` value names a server-sent event stream.
 pub fn is_event_stream(content_type: &str) -> bool {
@@ -40,6 +41,17 @@ pub fn http_failure(
         _ => ErrorKind::Rejected,
     };
     ProviderError::new(kind, message).with_status(status)
+}
+
+/// Error bodies can include accounting for work already performed. Only
+/// retain usage, never the full HTTP error body.
+pub fn http_failure_usage(error: ProviderError, usage: &Value) -> ProviderError {
+    match usage.as_object() {
+        Some(counts) => error
+            .with_usage(token_usage(usage))
+            .with_evidence(json!({"usage":counts})),
+        None => error,
+    }
 }
 
 impl From<StreamError> for ProviderError {

@@ -28,6 +28,10 @@ enable the `responses` feature and use `runtime::responses`.
 - The adapter accepts a missing HTTP `Content-Type` only when the first decoded
   SSE event is `response.created` with a response ID. It rejects explicitly
   incompatible media types and requires `response.completed` for a reply.
+- Incomplete responses caused by an output limit or content filter return
+  `ErrorKind::Truncated` or `ErrorKind::Filtered`. A refusal in a completed
+  assistant message remains ordinary text. Both replies and failures expose
+  reported token counts through `usage`, including cache and reasoning counts.
 
 ## Local example
 

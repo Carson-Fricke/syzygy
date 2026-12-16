@@ -7,7 +7,7 @@ mod worker;
 
 use super::{
     AccountStore, ChatOptions, DEFAULT_AGENT, Result,
-    chats::{Chats, Finish, PAUSED},
+    chats::{Chats, Finish, PAUSED, blocked_message},
     open_chats,
 };
 use gpui::{prelude::*, *};
@@ -448,9 +448,7 @@ impl Desktop {
                     (Err(error), _) | (_, Err(error)) => Some(error),
                     (Ok(Finish::Done), Ok(())) => None,
                     (Ok(Finish::Paused), Ok(())) => Some(PAUSED.into()),
-                    (Ok(Finish::Blocked(reason)), Ok(())) => Some(format!(
-                        "The provider rejected the request: {reason}. Send a new message to continue."
-                    )),
+                    (Ok(Finish::Blocked(reason)), Ok(())) => Some(blocked_message(&reason)),
                     (Ok(Finish::Failed(reason)), Ok(())) => Some(reason),
                 };
                 // A message sent as the run ended still needs a turn.

@@ -360,16 +360,14 @@ impl State {
             .collect()
     }
 
-    /// Whether the newest model request failed and started after the newest
-    /// stop, so a new request is due. A stop that landed while the request
-    /// ran ended it, even when its failure was recorded after the stop.
+    /// An unsuccessful request stays pending under its retry or block
+    /// status. A stop that landed during that request takes precedence.
     pub fn model_due(&self) -> bool {
         self.runs.last().is_some_and(|run| {
             run.position > self.barrier()
-                && run
-                    .end
-                    .as_ref()
-                    .is_some_and(|(_, end)| end.outcome == "failed")
+                && run.end.as_ref().is_some_and(|(_, end)| {
+                    matches!(end.outcome.as_str(), "failed" | "filtered" | "truncated")
+                })
         })
     }
 

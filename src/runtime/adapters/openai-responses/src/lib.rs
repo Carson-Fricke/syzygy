@@ -12,7 +12,7 @@ use std::{error::Error as StdError, fmt, io::Read, time::Duration};
 
 use reqwest::{Url, blocking::Client, header};
 use serde::de::DeserializeOwned;
-use syzygy_provider_projection::{http_failure, is_event_stream, retry_after};
+use syzygy_provider_projection::{http_failure, http_failure_usage, is_event_stream, retry_after};
 use syzygy_runtime_contracts::model::{
     Capabilities, FrameStream, ModelItem, Provider, ProviderError, checked_stream,
 };
@@ -28,7 +28,8 @@ use stream::ResponseStream;
 use wire::PreparedRequest;
 
 const PROVIDER: &str = "openai-responses";
-const CAPABILITIES: Capabilities = Capabilities {
+/// Options the Responses adapter can honor before a session is opened.
+pub const CAPABILITIES: Capabilities = Capabilities {
     custom_tools: true,
     tool_choice: true,
     max_output_tokens: false,
@@ -136,6 +137,7 @@ pub enum Error {
         status: u16,
         code: Option<String>,
         retry_after: Option<Duration>,
+        usage: Option<Box<serde_json::Value>>,
     },
     Provider {
         event: String,
@@ -176,18 +178,33 @@ impl From<Error> for ProviderError {
                 status,
                 code,
                 retry_after,
-            } => http_failure(
-                status,
-                retry_after,
-                format!(
+                usage,
+            } => {
+                let message = format!(
                     "OpenAI refused the request ({})",
                     code.as_deref().unwrap_or("unknown")
-                ),
-            ),
+                );
+                let error = match code.as_deref() {
+                    Some("content_filter" | "content_policy_violation") => {
+                        Self::filtered(message).with_status(status)
+                    }
+                    _ => http_failure(status, retry_after, message),
+                };
+                match usage {
+                    Some(usage) => http_failure_usage(error, &usage),
+                    None => error,
+                }
+            }
             Error::Transport(_) => Self::disconnected(error.to_string()),
             Error::Interrupted => Self::transient(error.to_string()),
             Error::SignIn(_) | Error::Reconnect => Self::auth(error.to_string()),
-            Error::Provider { .. } => Self::rejected(error.to_string()),
+            Error::Provider { ref code, .. } => match code.as_deref() {
+                Some("max_output_tokens" | "length") => Self::truncated(error.to_string()),
+                Some("content_filter" | "content_policy_violation") => {
+                    Self::filtered(error.to_string())
+                }
+                _ => Self::rejected(error.to_string()),
+            },
             Error::Invalid(message) => Self::invalid(message),
         }
     }
@@ -345,15 +362,18 @@ fn check_status<T: Read>(
             .get(header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok()),
     );
-    let code = read_json::<serde_json::Value>(response)
-        .ok()
-        .and_then(|value| {
-            error_code(&value["error"]["code"]).or_else(|| error_code(&value["error"]))
-        });
+    let value = read_json::<serde_json::Value>(response).unwrap_or_default();
+    let code = error_code(&value["error"]["code"]).or_else(|| error_code(&value["error"]));
+    let usage = value
+        .get("usage")
+        .filter(|v| v.is_object())
+        .cloned()
+        .map(Box::new);
     Err(Error::Http {
         status: status.as_u16(),
         code,
         retry_after,
+        usage,
     })
 }
 

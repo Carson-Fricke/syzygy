@@ -106,6 +106,7 @@ pub(crate) fn assemble_view(
                 text: checkpoint.summary.clone(),
                 calls: Vec::new(),
                 replay: Value::Null,
+                usage: None,
             },
             results: Vec::new(),
         });
@@ -188,6 +189,8 @@ fn reply(
         text,
         calls,
         replay,
+        // Accounting belongs to the original invocation, not its replay.
+        usage: None,
     }
 }
 

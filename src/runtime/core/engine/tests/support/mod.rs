@@ -303,6 +303,7 @@ pub fn reply(id: &str, text: &str, calls: &[(&str, &str, &str)]) -> ModelReply {
             })
             .collect(),
         replay: json!({"provider": "script", "model": "scripted", "connection": "test-connection", "native": id}),
+        usage: None,
     }
 }
 

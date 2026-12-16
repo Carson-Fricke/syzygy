@@ -157,6 +157,12 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
     let text: Vec<_> = deltas.into_iter().map(|delta| delta.text).collect();
     assert_eq!(json!(text), fixture["text_deltas"]);
     assert_eq!(final_response.text, "Trial seven passed.");
+    let usage = final_response.usage.unwrap();
+    assert_eq!(usage.input_tokens, Some(42));
+    assert_eq!(usage.output_tokens, Some(11));
+    assert_eq!(usage.total_tokens, Some(53));
+    assert_eq!(usage.cached_input_tokens, Some(12));
+    assert_eq!(usage.reasoning_tokens, Some(4));
     assert_eq!(
         final_response.replay["usage"]["input_tokens_details"]["cached_tokens"],
         12
@@ -257,6 +263,23 @@ fn sign_in_rejects_wrong_nonce_and_missing_plan_grant() {
 }
 
 #[test]
+fn refused_http_requests_keep_usage_and_omit_the_error_body() {
+    let body =
+        br#"{"error":{"code":"content_filter","message":"internal"},"usage":{"input_tokens":12}}"#;
+    let error = check_status(
+        reqwest::StatusCode::BAD_REQUEST,
+        reqwest::header::HeaderMap::new(),
+        &body[..],
+    )
+    .unwrap_err();
+    let error = ProviderError::from(error);
+    assert_eq!(error.kind, ErrorKind::Filtered);
+    assert_eq!(error.status, Some(400));
+    assert_eq!(error.usage.unwrap().input_tokens, Some(12));
+    assert_eq!(*error.evidence, json!({"usage":{"input_tokens":12}}));
+}
+
+#[test]
 fn failed_or_interrupted_stream_never_returns_a_completion() {
     let scope = fixture_session().replay_scope();
     let request = PreparedRequest::from_history(
@@ -268,19 +291,67 @@ fn failed_or_interrupted_stream_never_returns_a_completion() {
     )
     .unwrap();
     let delta = json!({"type": "response.output_text.delta", "delta": "partial"});
-    for failure in [
-        json!({"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}}),
-        json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}),
+    for (event, code, kind) in [
+        (
+            "response.failed",
+            "subscription_sharing_usage_limit_exceeded",
+            ErrorKind::Rejected,
+        ),
+        (
+            "response.incomplete",
+            "max_output_tokens",
+            ErrorKind::Truncated,
+        ),
+        ("response.incomplete", "content_filter", ErrorKind::Filtered),
+        ("response.completed", "content_filter", ErrorKind::Filtered),
     ] {
+        let mut response = json!({"id":"resp","usage":{"input_tokens":7,"output_tokens":5},
+            "output":[{"type":"function_call","name":"not-a-complete-call"}]});
+        if event == "response.failed" {
+            response["error"] = json!({"code":code});
+        } else {
+            response["status"] = "incomplete".into();
+            response["incomplete_details"] = json!({"reason":code});
+        }
+        let failure = json!({"type":event,"response":response});
         let bytes = sse(&[delta.clone(), failure]);
         let (deltas, result) = drain(crate::stream::decode(bytes.as_bytes(), &request));
-        assert_eq!(result.unwrap_err().kind, ErrorKind::Rejected);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert_eq!(error.evidence["code"], code);
+        assert_eq!(error.evidence["usage"]["input_tokens"], 7);
+        assert_eq!(error.usage.unwrap().total_tokens, Some(12));
         assert_eq!(deltas.len(), 1);
     }
-    let cutoff = sse(&[delta]);
+    let start =
+        json!({"type":"response.created","response":{"id":"resp","usage":{"input_tokens":7}}});
+    let cutoff = sse(&[start, delta]);
     let (deltas, result) = drain(crate::stream::decode(cutoff.as_bytes(), &request));
-    assert!(result.unwrap_err().is_transient());
+    let error = result.unwrap_err();
+    assert!(error.is_transient());
+    assert_eq!(error.usage.unwrap().input_tokens, Some(7));
     assert_eq!(deltas.len(), 1);
+}
+
+#[test]
+fn a_completed_assistant_refusal_is_an_answer() {
+    let scope = fixture_session().replay_scope();
+    let request = PreparedRequest::from_history(
+        "gpt-5.4",
+        &scope,
+        &[ModelItem::User("Hi".into())],
+        &RequestOptions::default(),
+        &Settings::default(),
+    )
+    .unwrap();
+    let completed = json!({"type":"response.completed","response":{"id":"resp",
+        "status":"completed","usage":{"output_tokens":2},
+        "output":[{"type":"message","content":[{"type":"refusal","refusal":"No."}]}]}});
+    let bytes = sse(&[completed]);
+    let (_, result) = drain(crate::stream::decode(bytes.as_bytes(), &request));
+    let reply = result.unwrap();
+    assert_eq!(reply.text, "No.");
+    assert_eq!(reply.usage.unwrap().output_tokens, Some(2));
 }
 
 #[test]

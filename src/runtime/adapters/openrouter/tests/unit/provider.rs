@@ -116,6 +116,7 @@ fn sealed(model: &str, id: &str, native: Value, calls: Vec<ToolCall>) -> ModelRe
     ModelReply {
         id: id.into(),
         text: String::new(),
+        usage: None,
         calls,
         replay: scope.seal(fields),
     }
@@ -207,6 +208,7 @@ fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
     assert_eq!(reply.text, "Read it.");
     assert_eq!(text, reply.text);
     assert_eq!(reply.replay["usage"]["completion_tokens"], 2);
+    assert_eq!(reply.usage.unwrap().output_tokens, Some(2));
     worker.join().unwrap();
 
     let options = options();
@@ -278,11 +280,10 @@ fn incomplete_replies_are_retryable_and_unknown_tools_reach_the_host() {
     let history = [ModelItem::User("Hi".into())];
     let mut outcomes = (0..6).map(|_| complete(&provider, &history));
     let mut failure = || outcomes.next().unwrap().unwrap_err().kind;
-    // Cut off before [DONE], truncated at the length limit, and blank.
-    for _ in 0..3 {
-        assert!(matches!(failure(), ErrorKind::Transient { .. }));
-    }
-    assert_eq!(failure(), ErrorKind::Rejected);
+    assert!(matches!(failure(), ErrorKind::Transient { .. })); // no [DONE]
+    assert_eq!(failure(), ErrorKind::Truncated);
+    assert!(matches!(failure(), ErrorKind::Transient { .. })); // blank
+    assert_eq!(failure(), ErrorKind::Filtered);
     let (unknown, _) = outcomes.next().unwrap().unwrap();
     assert_eq!(unknown.calls[0].namespace, None);
     assert_eq!(unknown.calls[0].name, "unsupported");
@@ -310,7 +311,10 @@ fn refused_requests_report_their_status_and_requested_delay() {
                 Some("https://fca.example")
             );
             assert_eq!(header(&request, "x-title"), Some("FCA"));
-            let mut response = Response::from_string("{}").with_status_code(status);
+            let mut response = Response::from_string(
+                r#"{"usage":{"prompt_tokens":2},"error":{"message":"private details"}}"#,
+            )
+            .with_status_code(status);
             if let Some(delay) = delay {
                 response.add_header(Header::from_bytes("Retry-After", delay).unwrap());
             }
@@ -328,6 +332,8 @@ fn refused_requests_report_their_status_and_requested_delay() {
         }
     );
     assert_eq!(errors[0].status, Some(429));
+    assert_eq!(errors[0].usage.as_ref().unwrap().input_tokens, Some(2));
+    assert_eq!(*errors[0].evidence, json!({"usage":{"prompt_tokens":2}}));
     assert_eq!(errors[1].kind, ErrorKind::Auth);
     assert_eq!(errors[2].kind, ErrorKind::Rejected);
     worker.join().unwrap();
@@ -625,38 +631,52 @@ fn base_urls_must_keep_the_key_off_the_network_in_clear_text() {
 }
 
 #[test]
-fn a_host_that_judges_replies_receives_every_finished_reply() {
+fn unusable_replies_keep_evidence_and_usage_without_offering_calls() {
     let server = Server::http("127.0.0.1:0").unwrap();
-    let judging = Settings {
-        return_incomplete: true,
-        ..settings(&server)
-    };
-    let provider = OpenRouter::new("fixture-key", "provider/model", judging).unwrap();
+    let provider = provider(&server);
     let worker = thread::spawn(move || {
         let replies = [
             json!({"id":"cut","usage":{"completion_tokens":9},"choices":[{"index":0,"delta":{
                 "reasoning":"Thinking","tool_calls":[{"index":0,"id":"c","type":"function",
                 "function":{"name":"workspace__read","arguments":"{\"pa"}}]},"finish_reason":"length"}]}),
-            json!({"id":"blank","choices":[{"index":0,"delta":{"content":" "},"finish_reason":"stop"}]}),
-            json!({"id":"held","choices":[{"index":0,"delta":{"content":"No."},"finish_reason":"content_filter"}]}),
+            json!({"id":"blank","usage":{"completion_tokens":0},"choices":[{"index":0,"delta":{"content":" "},"finish_reason":"stop"}]}),
+            json!({"id":"held","usage":{"prompt_tokens":3,"completion_tokens":2},
+                "choices":[{"index":0,"delta":{"content":"No.","tool_calls":[{"index":0,"id":"c",
+                    "function":{"name":"workspace__read","arguments":"{}"}}]},"finish_reason":"content_filter"}]}),
+            json!({"id":"partial","usage":{"prompt_tokens":12},"choices":[{"index":0,
+                "delta":{"tool_calls":[{"index":-1}]},"finish_reason":"length"}]}),
         ];
         for reply in replies {
             let (request, _) = request(&server);
             send(request, &[reply], true);
         }
+        let (request, _) = request(&server);
+        send(
+            request,
+            &[json!({"id":"lost","usage":{"completion_tokens":42}})],
+            false,
+        );
     });
     let history = [ModelItem::User("Hi".into())];
-    let (cut, _) = complete(&provider, &history).unwrap();
-    assert_eq!(cut.replay["finish_reason"], "length");
-    assert_eq!(cut.replay["usage"]["completion_tokens"], 9);
-    assert_eq!(cut.calls[0].name, "read");
-    let (blank, _) = complete(&provider, &history).unwrap();
-    assert_eq!(
-        (blank.text.as_str(), &blank.replay["finish_reason"]),
-        (" ", &json!("stop"))
-    );
-    let (held, _) = complete(&provider, &history).unwrap();
-    assert_eq!(held.replay["finish_reason"], "content_filter");
+    let failure = || complete(&provider, &history).unwrap_err();
+    let cut = failure();
+    assert_eq!(cut.kind, ErrorKind::Truncated);
+    assert_eq!(cut.evidence["finish_reason"], "length");
+    assert_eq!(cut.evidence["usage"]["completion_tokens"], 9);
+    assert_eq!(cut.usage.unwrap().output_tokens, Some(9));
+    let blank = failure();
+    assert!(blank.is_transient());
+    assert_eq!(blank.usage.unwrap().output_tokens, Some(0));
+    let held = failure();
+    assert_eq!(held.kind, ErrorKind::Filtered);
+    assert_eq!(held.evidence["finish_reason"], "content_filter");
+    assert_eq!(held.usage.unwrap().total_tokens, Some(5));
+    let partial = failure();
+    assert_eq!(partial.kind, ErrorKind::Truncated);
+    assert_eq!(partial.usage.unwrap().input_tokens, Some(12));
+    let lost = failure();
+    assert!(lost.is_transient());
+    assert_eq!(lost.usage.unwrap().output_tokens, Some(42));
     worker.join().unwrap();
 }
 

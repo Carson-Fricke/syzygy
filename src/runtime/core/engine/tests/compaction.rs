@@ -24,7 +24,8 @@ use support::{Gate, ManualClock, Script, Step, incoming, lock, reply, texts_of};
 use syzygy_runtime_contracts::{
     MessageDirection,
     model::{
-        Capabilities, FrameStream, ModelItem, Provider, ProviderError, RequestOptions, ToolChoice,
+        Capabilities, FrameStream, ModelItem, Provider, ProviderError, RequestOptions, TokenUsage,
+        ToolChoice,
     },
     session::{MessageContent, SessionMessage, ToolRequest, correlation},
 };
@@ -545,10 +546,13 @@ fn the_capacity_backstop_summarises_consumed_history_and_keeps_late_input() {
     let before = f.consumed("chat");
     f.send("chat", "continue", "Continue with the constraint.");
     let gate = Gate::new();
-    f.script.then(vec![
-        Step::Gate(Arc::clone(&gate)),
-        Step::Complete(reply("summary-1", SUMMARY, &[])),
-    ]);
+    let mut summary = reply("summary-1", SUMMARY, &[]);
+    summary.usage = Some(Box::new(TokenUsage {
+        output_tokens: Some(11),
+        ..TokenUsage::default()
+    }));
+    f.script
+        .then(vec![Step::Gate(Arc::clone(&gate)), Step::Complete(summary)]);
     f.script.reply("final", "Done", &[]);
     let engine = f.engine.clone();
     let running = thread::spawn(move || engine.turn("chat"));
@@ -626,6 +630,8 @@ fn the_capacity_backstop_summarises_consumed_history_and_keeps_late_input() {
     assert_eq!(start.body["detail"]["checkpoint"], 1);
     let end = end.as_ref().unwrap();
     assert_eq!(end.body["outcome"], "completed");
+    assert_eq!(end.body["usage"], json!({"output_tokens":11}));
+    assert_eq!(end.body["evidence"]["native"], "summary-1");
     assert_eq!(end.body["detail"]["checkpoint"], 1);
     assert!(before < start.position);
     let late = f
@@ -821,10 +827,56 @@ fn a_summary_that_requests_tools_is_rejected() {
 
 #[test]
 fn an_empty_summary_is_rejected() {
-    rejected(
-        vec![Step::Complete(reply("summary-1", " \n", &[]))],
-        "empty",
+    let f = fixture();
+    f.seed("chat", 0, 6, 1_000);
+    let before = f.consumed("chat");
+    f.send("chat", "pending", "Still pending");
+    f.say("summary-1", " \n");
+    assert_eq!(f.turn("chat").ended, Ended::Blocked);
+    let audits = f.audits("chat", "summary");
+    let end = &audits[0].1.as_ref().unwrap().body;
+    assert_eq!(end["outcome"], "failed");
+    assert_eq!(end["evidence"]["native"], "summary-1");
+    assert!(
+        end["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no answer")
     );
+    assert!(f.engine.checkpoints("chat").unwrap().is_empty());
+    assert_eq!(f.consumed("chat"), before);
+    assert_eq!(f.turn("chat").requests, 0);
+}
+
+#[test]
+fn a_cut_off_summary_is_only_audited() {
+    let f = fixture();
+    f.seed("chat", 0, 6, 1_000);
+    let before = f.consumed("chat");
+    f.send("chat", "pending", "Still pending");
+    let usage = TokenUsage {
+        output_tokens: Some(7),
+        ..TokenUsage::default()
+    };
+    let evidence = json!({"finish_reason": "length"});
+    f.script.then(vec![
+        Step::Text("Unfinished summary"),
+        Step::Fail(
+            ProviderError::truncated("Output limit")
+                .with_usage(Some(usage))
+                .with_evidence(evidence.clone()),
+        ),
+    ]);
+    assert_eq!(f.turn("chat").ended, Ended::Blocked);
+    let audits = f.audits("chat", "summary");
+    let end = &audits[0].1.as_ref().unwrap().body;
+    assert_eq!(end["outcome"], "truncated");
+    assert_eq!(end["usage"], json!({"output_tokens":7}));
+    assert_eq!(end["evidence"], evidence);
+    assert_eq!(end["detail"]["partial"]["text"], "Unfinished summary");
+    assert!(f.engine.checkpoints("chat").unwrap().is_empty());
+    assert_eq!(f.consumed("chat"), before);
+    assert_eq!(f.turn("chat").requests, 0);
 }
 
 #[test]

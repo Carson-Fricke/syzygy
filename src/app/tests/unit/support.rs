@@ -161,6 +161,7 @@ pub(crate) fn reply(id: &str, text: &str, calls: &[(&str, &str, &str)]) -> Model
             })
             .collect(),
         replay: Value::Null,
+        usage: None,
     }
 }
 

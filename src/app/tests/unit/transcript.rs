@@ -3,7 +3,10 @@ use crate::{
     chats::{Chats, Finish},
     support::{self, Gate, Script, Seen, Step},
 };
-use runtime::engine::{Action, Control};
+use runtime::{
+    contracts::model::ProviderError,
+    engine::{Action, Control},
+};
 use std::{
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -215,6 +218,52 @@ fn steering_ends_the_running_turn_and_the_reply_answers_the_new_one() {
         (None, Some("Answering both."))
     );
     assert_eq!(transcript.streaming().unwrap().id, "second");
+}
+
+#[test]
+fn filtered_turns_are_closed_with_or_without_partial_text() {
+    let f = fixture();
+    for (id, partial) in [("first", "A fragment"), ("second", "")] {
+        let mut steps = Vec::new();
+        if !partial.is_empty() {
+            steps.push(Step::Text(partial));
+        }
+        steps.push(Step::Refuse(ProviderError::filtered(
+            "Generation withheld.",
+        )));
+        f.script.then(steps);
+        assert!(matches!(f.drive(id, "Question"), Finish::Blocked(_)));
+    }
+    let mut transcript = Transcript::default();
+    for entry in f.entries() {
+        transcript.apply(&entry);
+    }
+    assert!(transcript.retry.is_none());
+    assert_eq!(transcript.turns.len(), 2);
+    for (turn, partial) in transcript.turns.iter().zip(["A fragment", ""]) {
+        assert_eq!(turn.ending, Some("Filtered"));
+        assert_eq!(turn.summary.as_deref(), Some(partial));
+    }
+}
+
+#[test]
+fn a_truncated_turn_keeps_the_fragment_separate_from_the_final_answer() {
+    let f = fixture();
+    f.script.then(vec![
+        Step::Text("Fragment"),
+        Step::Refuse(ProviderError::truncated("Output limit")),
+    ]);
+    f.script.reply("r2", "Done.", &[]);
+    assert_eq!(f.drive("first", "Question"), Finish::Done);
+    let mut transcript = Transcript::default();
+    for entry in f.entries() {
+        transcript.apply(&entry);
+    }
+    let turn = &transcript.turns[0];
+    assert!(transcript.retry.is_none());
+    assert_eq!(turn.summary.as_deref(), Some("Done."));
+    assert_eq!(turn.work[0].text, "Fragment");
+    assert!(turn.work[0].label.contains("output limit"));
 }
 
 #[test]

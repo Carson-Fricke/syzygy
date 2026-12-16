@@ -100,6 +100,7 @@ fn reply(id: &str, calls: &[&str]) -> ModelReply {
     ModelReply {
         id: id.to_owned(),
         text: format!("answer {id}"),
+        usage: None,
         calls: calls
             .iter()
             .map(|id| ToolCall {

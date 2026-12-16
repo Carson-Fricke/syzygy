@@ -5,7 +5,9 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use syzygy_provider_projection::{REASONING_DETAILS, SCALAR_REASONING_FIELDS, StreamCompletion};
+use syzygy_provider_projection::{
+    REASONING_DETAILS, SCALAR_REASONING_FIELDS, StreamCompletion, token_usage,
+};
 use syzygy_runtime_contracts::model::{
     ModelItem, ModelReply, OutputFormat, ProviderError, ReplayScope, RequestOptions, Tool,
     ToolCall, ToolChoice, ToolInput, ToolOutput, ToolResult, settled_calls,
@@ -21,8 +23,6 @@ pub(crate) struct Catalog {
     naming: ToolNames,
     family: Family,
     names: HashMap<String, (String, String)>,
-    /// Whether the host judges replies that are cut short or empty.
-    return_incomplete: bool,
 }
 
 impl ToolNames {
@@ -71,7 +71,6 @@ pub(crate) fn prepare(
         naming: settings.tool_names,
         family: Family::of(model),
         names: HashMap::new(),
-        return_incomplete: settings.return_incomplete,
     };
     let tools = catalog.advertise(options)?;
     let mut messages = Vec::new();
@@ -240,11 +239,74 @@ impl Catalog {
         Ok(())
     }
 
-    /// Read a completed response. A call to a tool the request did not offer
-    /// keeps the model's name and no namespace, so the host can tell the model.
+    fn evidence(&self, body: &Value) -> Value {
+        let mut fields = Map::new();
+        let choice = &body["choices"][0];
+        let metadata = [
+            ("id", &body["id"]),
+            ("served_model", &body["model"]),
+            ("upstream_provider", &body["provider"]),
+            (
+                "finish_reason",
+                body.get("finish_reason")
+                    .unwrap_or(&choice["finish_reason"]),
+            ),
+            ("usage", &body["usage"]),
+        ];
+        for (key, value) in metadata {
+            if !value.is_null() {
+                fields.insert(key.into(), value.clone());
+            }
+        }
+        for key in SCALAR_REASONING_FIELDS
+            .into_iter()
+            .chain([REASONING_DETAILS])
+        {
+            if let Some(value) = choice["message"].get(key) {
+                fields.insert(key.into(), value.clone());
+            }
+        }
+        self.scope().seal(fields)
+    }
+
+    /// Preserve the provider's final reason even if the transport failed
+    /// after that event but before [DONE].
+    pub(crate) fn failure(&self, error: ProviderError, body: Value) -> ProviderError {
+        let evidence = self.evidence(&body);
+        let error = match evidence["finish_reason"].as_str() {
+            Some("content_filter") => {
+                ProviderError::filtered("OpenRouter's upstream provider withheld the reply")
+            }
+            Some("length") => ProviderError::truncated("OpenRouter reached the output limit"),
+            _ => error,
+        };
+        error
+            .with_usage(token_usage(&body["usage"]))
+            .with_evidence(evidence)
+    }
+
+    /// Only a normally finished answer can offer calls. A length limit or
+    /// filter may leave text and calls that look complete.
     pub(crate) fn reply(&self, completion: StreamCompletion) -> Result<ModelReply, ProviderError> {
-        let invalid = ProviderError::invalid;
         let body = completion.body;
+        let choice = &body["choices"][0];
+        if !matches!(
+            choice["finish_reason"].as_str(),
+            Some("stop" | "tool_calls")
+        ) {
+            return Err(self.failure(
+                ProviderError::transient("OpenRouter ended without a complete answer or tool call"),
+                body,
+            ));
+        }
+        self.completed(&body)
+            .map_err(|error| self.failure(error, body))
+    }
+
+    /// A call to a tool the request did not offer keeps the model's name
+    /// and no namespace, so the host can tell the model.
+    fn completed(&self, body: &Value) -> Result<ModelReply, ProviderError> {
+        let invalid = ProviderError::invalid;
         let id = body["id"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -278,49 +340,12 @@ impl Catalog {
                 },
             });
         }
-        let blank = text.trim().is_empty() && calls.is_empty();
-        match choice["finish_reason"].as_str() {
-            // The host judges every finished reply itself.
-            _ if self.return_incomplete => {}
-            Some("stop" | "tool_calls") if !blank => {}
-            Some("content_filter") => {
-                return Err(ProviderError::rejected(
-                    "OpenRouter's upstream provider withheld the reply",
-                ));
-            }
-            // Cut short at the length limit, or empty: another attempt may
-            // complete. A truncated tool call is never dispatched.
-            _ => {
-                return Err(ProviderError::transient(
-                    "OpenRouter ended without a complete answer or tool call",
-                ));
-            }
-        }
-        let mut fields = Map::from_iter([("id".into(), json!(id))]);
-        let metadata = [
-            ("served_model", &body["model"]),
-            ("upstream_provider", &body["provider"]),
-            ("finish_reason", &choice["finish_reason"]),
-            ("usage", &body["usage"]),
-        ];
-        for (key, value) in metadata {
-            if !value.is_null() {
-                fields.insert(key.into(), value.clone());
-            }
-        }
-        for key in SCALAR_REASONING_FIELDS
-            .into_iter()
-            .chain([REASONING_DETAILS])
-        {
-            if let Some(value) = native.get(key) {
-                fields.insert(key.into(), value.clone());
-            }
-        }
         Ok(ModelReply {
             id: id.to_owned(),
             text: text.to_owned(),
             calls,
-            replay: self.scope().seal(fields),
+            usage: token_usage(&body["usage"]).map(Box::new),
+            replay: self.evidence(body),
         })
     }
 }

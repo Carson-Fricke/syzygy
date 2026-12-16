@@ -29,12 +29,14 @@ impl Provider for Once {
                 text: String::new(),
                 calls: vec![call],
                 replay: Value::Null,
+                usage: None,
             },
             None => ModelReply {
                 id: "answered".into(),
                 text: "Done.".into(),
                 calls: Vec::new(),
                 replay: Value::Null,
+                usage: None,
             },
         };
         Ok(Box::new(std::iter::once(Ok(Frame::Completed(reply)))))

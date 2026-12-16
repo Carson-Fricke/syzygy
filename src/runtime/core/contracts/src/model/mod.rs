@@ -2,6 +2,7 @@
 
 mod provider;
 mod tools;
+mod usage;
 
 use std::{error::Error as StdError, fmt};
 
@@ -14,6 +15,7 @@ pub use provider::{
     ProviderError, ReplayScope, RequestOptions, ToolChoice, checked_stream, settled_calls,
 };
 pub use tools::{FunctionTool, Tool, ToolNamespace, valid_tool_name, validate_tools};
+pub use usage::{ProviderOutcome, TokenUsage};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -48,6 +50,9 @@ pub struct ModelReply {
     pub id: String,
     pub text: String,
     pub calls: Vec<ToolCall>,
+    /// Accounting belongs to the attempt, even when its replay data is private.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Box<TokenUsage>>,
     /// Native replay evidence under the adapter's serialization contract.
     pub replay: Value,
 }

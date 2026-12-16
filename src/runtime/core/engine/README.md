@@ -61,8 +61,19 @@ invocation is the position of its `model` entry, and its reply is
   `pending` entry, and `Engine::answer` later delivers the real result, which
   wakes the conversation. An answer that arrives before its handle is
   recorded waits for it while the call runs.
-- Provider failures are retried in the turn after 1, 2 and 4 seconds, longer
-  when the provider asks, up to 60. Then a transient failure continues
+- Each `model.end` entry records the invocation's `outcome` in its body and
+  metadata. Provider outcomes are `completed`, `filtered`, `truncated` or
+  `failed`. Steering, stops and other engine interruptions remain
+  `interrupted`. When reported, `usage` contains token counts for that single
+  request. Omitted counts are unknown. Cached and reasoning counts are
+  included in input and output totals respectively. A completed reply keeps
+  its native replay data on the outgoing message. An unsuccessful request
+  keeps the provider's native `evidence` on its end entry. Partial output
+  from a filtered or truncated request never dispatches tools.
+- A filtered response blocks the conversation until fresh input arrives.
+  A truncated response requests a smaller step on the next attempt.
+  Transient failures and truncations retry in the turn after 1, 2 and 4
+  seconds, longer when the provider asks, up to 60. The turn then continues
   automatically after 30·2^(n−1) seconds, at most 300, and a client-error
   rejection blocks the conversation until new input arrives. Both are `status`
   entries, with a notice the model reads; input past the input the failed
@@ -71,9 +82,7 @@ invocation is the position of its `model` entry, and its reply is
   launched its run, since a run never runs a model) is told at attempts 1,
   4, 16 and 64 and on a client rejection, in the same append. Fatal provider
   faults of phase executors remain visible on the phase and propagate to the
-  workflow host. The caller hears the run's outcome once. A failed request's end
-  keeps what the provider did answer (its `evidence`, such as a reply cut
-  short, usage included).
+  workflow host. The caller hears the run's outcome once.
 - `Worker` watches the log, scans at start and now and then, wakes retries at
   their time and runs turns, reopening its watch after a failure. Any number
   of workers can share a log.
@@ -97,8 +106,10 @@ invocation is the position of its `model` entry, and its reply is
   from then on the model sees the instructions, the newest summary, the kept
   evidence and everything after it; a late result whose request retired is
   shown as evidence. Summaries that are empty, ask for tools, pass the budget
-  or do not shrink the request are rejected in the audit. A failed summary
-  changes nothing, and context that cannot be made to fit blocks the
+  or do not shrink the request are rejected in the audit. A summary's end
+  entry retains its reported usage, native evidence and any failed stream's
+  partial output. An incomplete summary never becomes a checkpoint. A failed
+  summary changes nothing, and context that cannot be made to fit blocks the
   conversation, with a notice, until new input arrives: nothing is truncated
   or retried by itself. Oversized history compacts in chunks, one summary
   request at a time, each counted against the turn's request limit.

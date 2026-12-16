@@ -12,11 +12,13 @@ mod completion;
 mod http;
 mod reasoning;
 mod sse;
+mod usage;
 
 pub use completion::{CompletionStream, StreamCompletion, StreamError};
-pub use http::{http_failure, is_event_stream, retry_after};
+pub use http::{http_failure, http_failure_usage, is_event_stream, retry_after};
 pub use reasoning::{REASONING_DETAILS, SCALAR_REASONING_FIELDS, readable_block_field};
 pub use sse::{FrameError, SseDecoder};
+pub use usage::token_usage;
 
 #[derive(Debug)]
 pub struct Message {

@@ -8,7 +8,8 @@ use std::{
     time::Duration,
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
+use syzygy_provider_projection::token_usage;
 use syzygy_runtime_contracts::{
     OutputChannel, OutputDelta,
     model::{Frame, ProviderError},
@@ -36,27 +37,66 @@ pub(crate) struct Parser {
     native: Value,
     content: Vec<Value>,
     open_block: Option<u64>,
-    stop: Option<String>,
 }
 
 impl Parser {
     pub(crate) fn feed(&mut self, frame: &Value) -> Result<Option<Step>, ProviderError> {
+        self.consume(frame).map_err(|error| self.failure(error))
+    }
+
+    /// The CLI can report cumulative counts with the final stop, with a
+    /// result, or on an assistant frame, including when it fails.
+    fn usage(&mut self, update: &Value) {
+        if let Some(fields) = update.as_object() {
+            if let Some(usage) = self.native["usage"].as_object_mut() {
+                usage.extend(fields.clone());
+            } else {
+                self.native["usage"] = update.clone();
+            }
+        }
+    }
+
+    fn failure(&self, error: ProviderError) -> ProviderError {
+        if self.native.is_null() {
+            return error;
+        }
+        // A stop reason can arrive before the CLI closes the stream. Keep
+        // it even if the last message_stop frame never arrives.
+        let error = match self.native["stop_reason"].as_str() {
+            Some(reason @ ("max_tokens" | "model_context_window_exceeded")) => {
+                ProviderError::truncated(format!("Claude response stopped with {reason}"))
+            }
+            Some(reason @ ("refusal" | "content_filter")) => {
+                ProviderError::filtered(format!("Claude response stopped with {reason}"))
+            }
+            _ => error,
+        };
+        error
+            .with_usage(token_usage(&self.native["usage"]))
+            .with_evidence(json!({"message":self.native}))
+    }
+
+    fn consume(&mut self, frame: &Value) -> Result<Option<Step>, ProviderError> {
         if frame["parent_tool_use_id"].is_string() {
             return Ok(None);
         }
         match frame["type"].as_str() {
             Some("assistant") => self.assistant(frame).map(|()| None),
             Some("stream_event") => self.event(&frame["event"]),
-            Some("result") => Err(ProviderError::rejected(format!(
-                "Claude Code finished without a complete model response: {}",
-                frame["result"].as_str().unwrap_or("no details")
-            ))),
+            Some("result") => {
+                self.usage(&frame["usage"]);
+                Err(ProviderError::rejected(format!(
+                    "Claude Code finished without a complete model response: {}",
+                    frame["result"].as_str().unwrap_or("no details")
+                )))
+            }
             _ => Ok(None),
         }
     }
 
     fn assistant(&mut self, frame: &Value) -> Result<(), ProviderError> {
         if let Some(error) = frame["error"].as_str() {
+            self.usage(&frame["message"]["usage"]);
             return Err(ProviderError::rejected(format!(
                 "Claude Code reported {error}"
             )));
@@ -67,6 +107,7 @@ impl Parser {
                 "Claude Code returned an unexpected assistant message",
             ));
         }
+        self.usage(&part["usage"]);
         let blocks = part["content"]
             .as_array()
             .ok_or_else(|| invalid("invalid Claude Code content"))?;
@@ -85,6 +126,8 @@ impl Parser {
                 {
                     return Err(invalid("missing Claude message identity"));
                 }
+                // Only a later message_delta can establish a final reason.
+                self.native["stop_reason"] = Value::Null;
             }
             Some("content_block_start") if started && self.open_block.is_none() => {
                 let index = event["index"].as_u64();
@@ -94,17 +137,13 @@ impl Parser {
             Some("content_block_stop") if in_open_block => self.open_block = None,
             Some("message_delta") if started && self.open_block.is_none() => {
                 if let Some(reason) = event["delta"]["stop_reason"].as_str() {
-                    self.stop = Some(reason.to_owned());
+                    self.native["stop_reason"] = reason.into();
                     self.native["stop_sequence"] = event["delta"]["stop_sequence"].clone();
                 }
-                if let (Some(usage), Some(update)) = (
-                    self.native["usage"].as_object_mut(),
-                    event["usage"].as_object(),
-                ) {
-                    usage.extend(update.clone());
-                }
+                self.usage(&event["usage"]);
             }
             Some("message_stop") if started && self.open_block.is_none() => {
+                self.usage(&event["usage"]);
                 return self.finish().map(Some);
             }
             Some("ping") => {}
@@ -114,23 +153,24 @@ impl Parser {
     }
 
     fn finish(&mut self) -> Result<Step, ProviderError> {
-        let reason = self
-            .stop
-            .take()
+        let reason = self.native["stop_reason"]
+            .as_str()
             .ok_or_else(|| ProviderError::transient("interrupted Claude response"))?;
-        if !matches!(reason.as_str(), "tool_use" | "end_turn" | "stop_sequence")
-            || self.content.is_empty()
-        {
+        if !matches!(reason, "tool_use" | "end_turn" | "stop_sequence") {
             return Err(ProviderError::rejected(format!(
                 "Claude response stopped with {reason}"
             )));
+        }
+        if self.content.is_empty() {
+            return Err(ProviderError::transient(
+                "Claude returned no answer or tool calls",
+            ));
         }
         let calls_tools = self.content.iter().any(|block| block["type"] == "tool_use");
         if (reason == "tool_use") != calls_tools {
             return Err(invalid("Claude stop reason differs from its tool calls"));
         }
         let mut native = std::mem::take(&mut self.native);
-        native["stop_reason"] = reason.into();
         native["content"] = std::mem::take(&mut self.content).into();
         Ok(Step::Message(native))
     }
@@ -194,7 +234,9 @@ impl Response {
 
     fn read_frame(&mut self) -> Result<Frame, ProviderError> {
         loop {
-            let line = self.read_line()?;
+            let line = self
+                .read_line()
+                .map_err(|error| self.parser.failure(error))?;
             match self.parser.feed(&line)? {
                 Some(Step::Delta(delta)) => return Ok(Frame::Delta(delta)),
                 Some(Step::Message(message)) => {

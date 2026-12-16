@@ -2,8 +2,8 @@
 
 use std::{collections::BTreeMap, io::Read};
 
-use serde_json::Value;
-use syzygy_provider_projection::SseDecoder;
+use serde_json::{Map, Value};
+use syzygy_provider_projection::{SseDecoder, token_usage};
 use syzygy_runtime_contracts::{
     OutputChannel, OutputDelta,
     model::{Frame, ModelReply, ProviderError},
@@ -29,6 +29,7 @@ pub(crate) struct ResponseStream {
     decoder: SseDecoder,
     items: BTreeMap<u64, Value>,
     response_id: Option<String>,
+    usage: Option<Value>,
     size: usize,
     eof: bool,
     require_created: bool,
@@ -45,7 +46,7 @@ impl Iterator for ResponseStream {
         }
         let frame = self.read_frame();
         self.done = !matches!(frame, Ok(Frame::Delta(_)));
-        Some(frame.map_err(ProviderError::from))
+        Some(frame.map_err(|error| self.failure(error)))
     }
 }
 
@@ -60,12 +61,35 @@ impl ResponseStream {
             decoder: SseDecoder::default(),
             items: BTreeMap::new(),
             response_id: None,
+            usage: None,
             size: 0,
             eof: false,
             require_created,
             request,
             done: false,
         }
+    }
+
+    fn failure(&mut self, error: Error) -> ProviderError {
+        let mut fields = Map::new();
+        if let Some(id) = self.response_id.take() {
+            fields.insert("id".into(), id.into());
+        }
+        if let Error::Provider { event, code } = &error {
+            fields.insert("event".into(), event.as_str().into());
+            if let Some(code) = code {
+                fields.insert("code".into(), code.as_str().into());
+            }
+        }
+        let mut error = ProviderError::from(error);
+        if let Some(usage) = self.usage.take() {
+            error = error.with_usage(token_usage(&usage));
+            fields.insert("usage".into(), usage);
+        }
+        if !fields.is_empty() {
+            error = error.with_evidence(fields.into());
+        }
+        error
     }
 
     fn read_frame(&mut self) -> Result<Frame, Error> {
@@ -91,7 +115,7 @@ impl ResponseStream {
             let count = self
                 .source
                 .read(&mut buffer)
-                .map_err(|_| Error::Interrupted)?;
+                .map_err(|_| Error::Transport("the Responses stream broke off".into()))?;
             self.eof = count == 0;
             self.size += count;
             if self.size > STREAM_LIMIT {
@@ -108,6 +132,20 @@ impl ResponseStream {
             .as_str()
             .ok_or(Error::Invalid("Responses event is missing its type"))?;
         self.track_identity(kind, event)?;
+        let response = &event["response"];
+        if let Some(usage) = response["usage"]
+            .as_object()
+            .or_else(|| event["usage"].as_object())
+        {
+            self.usage = Some(Value::Object(usage.clone()));
+        }
+        // Some streams include an incomplete status in the terminal response
+        // itself. Check it before decoding any returned calls.
+        let kind = match (kind, response["status"].as_str()) {
+            ("response.completed", Some("incomplete")) => "response.incomplete",
+            ("response.completed", Some("failed" | "cancelled")) => "response.failed",
+            _ => kind,
+        };
         Ok(match kind {
             "response.output_text.delta" | "response.refusal.delta" => {
                 Some(output_delta(event, OutputChannel::Text)?)
@@ -119,10 +157,10 @@ impl ResponseStream {
                 self.item_done(event)?;
                 None
             }
-            "response.completed" => Some(Frame::Completed(self.completed(&event["response"])?)),
+            "response.completed" => Some(Frame::Completed(self.completed(response)?)),
             "response.failed" | "response.incomplete" | "error" => {
-                let code = error_code(&event["response"]["error"]["code"])
-                    .or_else(|| error_code(&event["response"]["incomplete_details"]["reason"]))
+                let code = error_code(&response["incomplete_details"]["reason"])
+                    .or_else(|| error_code(&response["error"]["code"]))
                     .or_else(|| error_code(&event["error"]["code"]))
                     .or_else(|| error_code(&event["code"]));
                 return Err(Error::Provider {
@@ -137,11 +175,9 @@ impl ResponseStream {
     /// Every event belongs to one response. Without a Content-Type header, the
     /// stream must identify itself before any output can escape the adapter.
     fn track_identity(&mut self, kind: &str, event: &Value) -> Result<(), Error> {
-        let id = if kind == "response.created" || kind == "response.completed" {
-            event["response"]["id"].as_str()
-        } else {
-            event["response_id"].as_str()
-        };
+        let id = event["response"]["id"]
+            .as_str()
+            .or_else(|| event["response_id"].as_str());
         if self.require_created {
             if kind != "response.created" || id.is_none_or(str::is_empty) {
                 return Err(Error::Invalid(
@@ -203,17 +239,13 @@ impl ResponseStream {
                 std::mem::take(&mut self.items).into_values().collect()
             }
         };
-        if id.is_empty() || output.is_empty() || output.iter().any(|item| !item["type"].is_string())
-        {
+        if id.is_empty() || output.iter().any(|item| !item["type"].is_string()) {
             return Err(Error::Invalid(
-                "completed Responses stream is missing output or its identity",
+                "completed Responses stream has invalid output or identity",
             ));
         }
-        let usage = response
-            .get("usage")
-            .filter(|usage| !usage.is_null())
-            .cloned();
-        self.request.reply(id.to_owned(), output, usage)
+        self.request
+            .reply(id.to_owned(), output, self.usage.clone())
     }
 }
 

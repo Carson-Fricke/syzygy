@@ -89,6 +89,16 @@ pub struct CompletionStream {
 }
 
 impl CompletionStream {
+    /// Take the metadata reported so far when the stream failed before [DONE].
+    /// Partial tool calls never leave the assembler on this path.
+    pub fn take_metadata(&mut self) -> Map<String, Value> {
+        let mut metadata = mem::take(&mut self.metadata);
+        if let Some(reason) = self.finish_reason.take() {
+            metadata.insert("finish_reason".into(), reason);
+        }
+        metadata
+    }
+
     /// Preserve already-emitted deltas if validation fails later in this event.
     pub fn push(
         &mut self,
@@ -103,12 +113,6 @@ impl CompletionStream {
         let data = data.as_object().ok_or(StreamError::invalid(
             "provider emitted malformed stream data",
         ))?;
-        if let Some(error) = data.get("error").filter(|value| !value.is_null()) {
-            return Err(StreamError::upstream(
-                Some(error),
-                "provider reported a stream error",
-            ));
-        }
         for key in ["id", "model", "provider", "usage"] {
             if let Some(value) = data.get(key).filter(|value| !value.is_null()) {
                 if key == "id"
@@ -123,6 +127,12 @@ impl CompletionStream {
                 }
                 self.metadata.insert(key.to_owned(), value.clone());
             }
+        }
+        if let Some(error) = data.get("error").filter(|value| !value.is_null()) {
+            return Err(StreamError::upstream(
+                Some(error),
+                "provider reported a stream error",
+            ));
         }
         if let Some(choices) = data.get("choices") {
             let choices = choices.as_array().ok_or(StreamError::invalid(
@@ -225,7 +235,14 @@ impl CompletionStream {
                 });
             }
         }
-        if let Some(tools) = tools {
+        // A terminal limit or filter can leave a tool fragment with no
+        // valid shape. It is never a call for the host to execute.
+        if let Some(tools) = tools
+            && !matches!(
+                finish.and_then(Value::as_str),
+                Some("length" | "content_filter")
+            )
+        {
             let tools = tools.as_array().ok_or(StreamError::invalid(
                 "provider emitted malformed tool calls",
             ))?;

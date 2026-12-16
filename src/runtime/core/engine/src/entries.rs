@@ -43,7 +43,11 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use syzygy_runtime_contracts::{MessageDirection, OutputChannel, session::SessionMessage};
+use syzygy_runtime_contracts::{
+    MessageDirection, OutputChannel,
+    model::{ProviderError, TokenUsage},
+    session::SessionMessage,
+};
 use syzygy_runtime_storage::{CONVERSATION, Entry, NewEntry};
 
 use crate::Error;
@@ -331,11 +335,14 @@ pub(crate) struct ModelStart {
     pub request: Option<Value>,
 }
 
-/// How a model request ended: `completed`, `failed` or `interrupted`.
+/// A provider outcome, or `interrupted` when the engine cut off the request.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct ModelEnd {
     pub invocation: String,
     pub outcome: String,
+    /// Provider-reported counts. Older logs and providers may omit these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
     /// Why it was interrupted: steered, stopped, cancelled, recovered, or
     /// unrecorded when the log refused its reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,6 +380,16 @@ impl ModelEnd {
             invocation: invocation.to_owned(),
             outcome: outcome.to_owned(),
             ..Self::default()
+        }
+    }
+
+    pub fn failed(invocation: &str, error: &ProviderError, failure: Value) -> Self {
+        let evidence: &Value = &error.evidence;
+        Self {
+            usage: error.usage.as_deref().copied(),
+            evidence: (!evidence.is_null()).then(|| evidence.clone()),
+            failure: Some(failure),
+            ..Self::new(invocation, error.outcome().as_str())
         }
     }
 }

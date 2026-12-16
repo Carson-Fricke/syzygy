@@ -1,6 +1,7 @@
 //! Ordered Responses items, request encoding, and correlated tool replay.
 
 use serde_json::{Map, Value, json};
+use syzygy_provider_projection::token_usage;
 use syzygy_runtime_contracts::model::{
     ErrorKind, ModelItem, ModelReply, OutputFormat, ReplayScope, RequestOptions, ToolCall,
     ToolInput, settled_calls, valid_tool_name,
@@ -115,6 +116,7 @@ impl PreparedRequest {
     ) -> Result<ModelReply, Error> {
         let calls = decode_calls(&output)?;
         let text = output_text(&output);
+        let counts = usage.as_ref().and_then(token_usage);
         let native = Map::from_iter([
             ("id".into(), json!(id)),
             ("output".into(), Value::Array(output)),
@@ -124,6 +126,7 @@ impl PreparedRequest {
             id,
             calls,
             text,
+            usage: counts.map(Box::new),
             replay: self.scope().seal(native),
         })
     }

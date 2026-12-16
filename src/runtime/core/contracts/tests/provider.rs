@@ -5,8 +5,9 @@ use syzygy_runtime_contracts::{
     OutputChannel, OutputDelta,
     model::{
         Capabilities, ErrorKind, Frame, FunctionTool, ModelItem, ModelReply, OutputFormat,
-        ProviderError, ReplayScope, RequestOptions, Tool, ToolCall, ToolChoice, ToolInput,
-        ToolNamespace, ToolOutput, ToolResult, checked_stream, settled_calls,
+        ProviderError, ProviderOutcome, ReplayScope, RequestOptions, TokenUsage, Tool, ToolCall,
+        ToolChoice, ToolInput, ToolNamespace, ToolOutput, ToolResult, checked_stream,
+        settled_calls,
     },
 };
 
@@ -25,6 +26,7 @@ fn reply(id: &str, calls: Vec<ToolCall>) -> ModelReply {
     ModelReply {
         id: id.into(),
         text: String::new(),
+        usage: None,
         calls,
         replay: Value::Null,
     }
@@ -190,4 +192,60 @@ fn capabilities_reject_options_a_provider_cannot_honour() {
     for options in [&custom, &restricted, &limited, &json_only] {
         assert!(full.check(options).is_ok());
     }
+}
+
+#[test]
+fn invalid_and_empty_completions_keep_their_accounting() {
+    let usage = TokenUsage {
+        input_tokens: Some(4),
+        output_tokens: Some(0),
+        ..TokenUsage::default()
+    }
+    .normalized();
+    let replay = json!({"id":"bad"});
+    for id in ["", "valid"] {
+        let mut unusable = reply(id, Vec::new());
+        unusable.usage = usage.map(Box::new);
+        unusable.replay = replay.clone();
+        let checked = outcomes(&[], vec![Ok(Frame::Completed(unusable)), delta()]);
+        assert_eq!(checked.len(), 1);
+        let failure = checked[0].as_ref().unwrap_err();
+        assert_eq!(failure.outcome(), ProviderOutcome::Failed);
+        assert_eq!(failure.usage.as_deref(), usage.as_ref());
+        assert_eq!(*failure.evidence, replay);
+    }
+}
+
+#[test]
+fn terminal_outcomes_separate_filtering_from_output_limits() {
+    let filtered = ProviderError::filtered("held");
+    let truncated = ProviderError::truncated("limit");
+    assert_eq!(filtered.outcome(), ProviderOutcome::Filtered);
+    assert!(!filtered.is_transient());
+    assert_eq!(truncated.outcome(), ProviderOutcome::Truncated);
+    assert!(truncated.is_transient());
+    assert_eq!(
+        serde_json::to_value(filtered.outcome()).unwrap(),
+        "filtered"
+    );
+    assert_eq!(
+        serde_json::to_value(truncated.outcome()).unwrap(),
+        "truncated"
+    );
+}
+
+#[test]
+fn accounting_is_optional_for_old_replies_and_keeps_explicit_zero() {
+    let old = json!({"id":"r","text":"ok","calls":[],"replay":null});
+    let mut reply: ModelReply = serde_json::from_value(old.clone()).unwrap();
+    assert!(reply.usage.is_none());
+    assert_eq!(serde_json::to_value(&reply).unwrap(), old);
+    reply.usage = Some(Box::new(TokenUsage {
+        output_tokens: Some(0),
+        ..TokenUsage::default()
+    }));
+    assert_eq!(
+        serde_json::to_value(&reply).unwrap()["usage"],
+        json!({"output_tokens":0})
+    );
 }

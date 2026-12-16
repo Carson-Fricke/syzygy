@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::{
     AccountStore, Binding, Result, approval_preview,
-    chats::{Chats, Finish, PAUSED, Run, retrying},
+    chats::{Chats, Finish, PAUSED, Run, blocked_message, retrying},
     printable,
 };
 
@@ -97,7 +97,7 @@ pub(super) fn chat_loop(
     if prompt.is_none()
         && let Some(reason) = chats.blocked(chat)?
     {
-        let reason = blocked(&reason);
+        let reason = blocked_message(&reason);
         if !interactive {
             return Err(reason.into());
         }
@@ -119,7 +119,7 @@ pub(super) fn chat_loop(
             let reason = match finish? {
                 Finish::Done => None,
                 Finish::Paused => return Err(PAUSED.into()),
-                Finish::Blocked(reason) => Some(blocked(&reason)),
+                Finish::Blocked(reason) => Some(blocked_message(&reason)),
                 Finish::Failed(reason) => Some(reason),
             };
             match reason {
@@ -141,10 +141,6 @@ pub(super) fn chat_loop(
             prompt = Some(text.trim_end().to_owned());
         }
     }
-}
-
-fn blocked(reason: &str) -> String {
-    format!("the provider rejected the request: {reason}; send a new message to continue")
 }
 
 fn approve(action: Approval<'_>) -> io::Result<bool> {

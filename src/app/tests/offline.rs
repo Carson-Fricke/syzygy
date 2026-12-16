@@ -164,6 +164,7 @@ fn reply(text: &str, replay: Value, call: &str, arguments: &str) -> ModelReply {
             },
         }],
         replay,
+        usage: None,
     }
 }
 

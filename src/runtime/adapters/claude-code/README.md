@@ -24,6 +24,12 @@ directory with built-in tools disabled. A subsequent model step reconstructs
 the native assistant blocks and settled tool results from the log. It
 can resume after the host restarts.
 
+The adapter merges cumulative usage updates from the CLI. Normalized input
+tokens include cache reads and writes. When the provider stops at a token
+limit or refuses a response, the adapter returns `ErrorKind::Truncated` or
+`ErrorKind::Filtered` with the reported usage. Any tool calls in that response
+remain ineligible for dispatch.
+
 ## Wire verification
 
 The reference fixture comes from Claude Code **2.1.333** using a disposable

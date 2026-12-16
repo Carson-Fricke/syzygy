@@ -31,8 +31,7 @@ pub(super) struct Turn {
     input: u64,
     pub work: Vec<Work>,
     pub summary: Option<String>,
-    /// Why the turn ended before a reply completed it: it was stopped, or a
-    /// stopped process cut it off.
+    /// Why the turn ended without a completed reply.
     pub ending: Option<&'static str>,
     pub expanded: bool,
     pub partial: String,
@@ -165,9 +164,14 @@ impl Transcript {
         let Some(turn) = self.streaming() else {
             return;
         };
-        // The engine leaves this notice after it seals a turn that a stopped
-        // process cut off.
-        if message.id().starts_with(ids::INTERRUPTED) && turn.unfinished() {
+        // When no partial reply preceded it, the notice closes the turn.
+        if message
+            .result("failure")
+            .is_some_and(|failure| failure["kind"] == "provider_filtered")
+            && turn.unfinished()
+        {
+            turn.finish(String::new(), Some("Filtered"));
+        } else if message.id().starts_with(ids::INTERRUPTED) && turn.unfinished() {
             turn.finish(String::new(), Some("Interrupted"));
         }
         turn.work.push(Work {
@@ -195,8 +199,18 @@ impl Transcript {
                 .result("failure")
                 .filter(|failure| !failure.is_null())
             {
+                Some(failure) if failure["kind"] == "provider_filtered" => {
+                    turn.finish(text, Some("Filtered"));
+                }
                 // The request is retried, so what it streamed is superseded.
                 Some(failure) if failure["kind"] != "execution_interrupted" => {
+                    if failure["kind"] == "provider_truncated" {
+                        turn.work.push(Work {
+                            label: "Partial answer (output limit)".into(),
+                            text,
+                            technical: false,
+                        });
+                    }
                     turn.partial.clear();
                     turn.thinking.clear();
                 }

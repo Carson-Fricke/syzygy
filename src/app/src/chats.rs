@@ -49,12 +49,18 @@ pub(crate) enum Finish {
     Done,
     /// The run made its limit of model requests; resuming continues it.
     Paused,
-    /// The provider rejected a request as a client error; a new message
-    /// continues the chat.
+    /// A new message is needed after a rejection or a filtered response.
     Blocked(String),
     /// A model request failed in a way automatic retry cannot fix. The chat
     /// tries again later when it is resumed, or at once on a new message.
     Failed(String),
+}
+
+pub(crate) fn blocked_message(reason: &str) -> String {
+    format!(
+        "{}. Send a new message to continue.",
+        reason.trim_end_matches('.')
+    )
 }
 
 /// What a chat's turns run with while this process drives it.
@@ -426,7 +432,7 @@ impl Chats {
         })
     }
 
-    /// Why the chat is blocked, if the provider rejected its last request.
+    /// Why the chat needs a new message to continue.
     pub(crate) fn blocked(&self, chat: &str) -> Result<Option<String>, Error> {
         if self.engine.activity(chat)? != Activity::Blocked {
             return Ok(None);
@@ -490,9 +496,12 @@ impl Chats {
         let message = failure["message"]
             .as_str()
             .unwrap_or("the model request failed");
-        let reason = match failure["status"].as_u64() {
-            Some(status) => format!("{message} (HTTP {status})"),
-            None => message.to_owned(),
+        let reason = match (failure["kind"].as_str(), failure["status"].as_u64()) {
+            (Some("provider_filtered"), _) => {
+                format!("The provider filtered the response. {message}")
+            }
+            (_, Some(status)) => format!("{message} (HTTP {status})"),
+            (_, None) => message.to_owned(),
         };
         Ok((reason, failure["recoverable"] == true))
     }

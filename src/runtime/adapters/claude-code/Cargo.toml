@@ -7,6 +7,7 @@ rust-version.workspace = true
 [dependencies]
 serde_json.workspace = true
 sha2.workspace = true
+syzygy-provider-projection.workspace = true
 syzygy-runtime-contracts.workspace = true
 tempfile = "3"
 tiny_http = "0.12"

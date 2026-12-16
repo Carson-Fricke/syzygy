@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use support::{Gate, Step, fixture, fixture_with, incoming, lock, reply, texts_of};
 use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel,
-    model::{ModelItem, ProviderError, Tool},
+    model::{ModelItem, ProviderError, TokenUsage, Tool},
     session::{self, MessageContent, SessionMessage},
 };
 use syzygy_runtime_engine::{
@@ -605,6 +605,139 @@ fn provider_failures_retry_in_the_turn_then_continue_later() {
     assert_eq!((outcome.ended, outcome.requests), (Ended::Idle, 1));
     assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
     assert_eq!(f.script.unplayed(), 0);
+}
+
+#[test]
+fn a_filtered_response_keeps_its_audit_and_waits_for_new_input() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let evidence = json!({"finish_reason": "content_filter", "tool_calls": [{"name": "count"}]});
+    let usage = TokenUsage {
+        input_tokens: Some(8),
+        output_tokens: Some(0),
+        ..TokenUsage::default()
+    };
+    f.script.then(vec![
+        Step::Text("Partial"),
+        Step::Fail(
+            ProviderError::filtered("Generation withheld")
+                .with_evidence(evidence.clone())
+                .with_usage(Some(usage)),
+        ),
+    ]);
+    f.engine.send("chat", "first", "Go", Value::Null).unwrap();
+    let turn = f.turn("chat");
+    assert_eq!(
+        (turn.ended, turn.requests, turn.calls),
+        (Ended::Blocked, 1, 0)
+    );
+    let end = f.newest("chat", kinds::MODEL_END);
+    assert_eq!(end["outcome"], "filtered");
+    assert_eq!(end["blocked"], true);
+    assert_eq!(end["failure"]["kind"], "provider_filtered");
+    assert_eq!(end["failure"]["recoverable"], false);
+    assert_eq!(end["usage"], json!({"input_tokens": 8, "output_tokens": 0}));
+    assert_eq!(end["evidence"], evidence);
+    for key in ["recovery", "continuation", "retry_at"] {
+        assert!(end.get(key).is_none(), "unexpected {key}");
+    }
+    assert_eq!(f.result("chat", "reply:3")["interrupted"], true);
+    assert!(
+        f.texts("chat")
+            .contains(&("reply:3".into(), "Partial".into()))
+    );
+    f.clock.advance(Duration::from_secs(3600));
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Blocked);
+    assert_eq!(f.turn("chat").requests, 0);
+
+    f.script.reply("r2", "A fresh answer.", &[]);
+    f.engine
+        .send("chat", "second", "New question", Value::Null)
+        .unwrap();
+    assert_eq!(f.turn("chat").ended, Ended::Idle);
+    assert_eq!(f.script.count(), 2);
+    assert_eq!(f.runs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn truncation_retries_a_smaller_step_without_dispatching_partial_calls() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let evidence = json!({"finish_reason":"length", "tool_calls":[{"id":"c1","name":"count"}]});
+    let usage = TokenUsage {
+        output_tokens: Some(12),
+        ..TokenUsage::default()
+    };
+    f.script.then(vec![
+        Step::Reasoning("Plan"),
+        Step::Text("First part"),
+        Step::Fail(
+            ProviderError::truncated("Output limit")
+                .with_evidence(evidence.clone())
+                .with_usage(Some(usage)),
+        ),
+    ]);
+    let mut complete = reply("r2", "Done.", &[]);
+    complete.usage = Some(Box::new(TokenUsage {
+        total_tokens: Some(19),
+        ..TokenUsage::default()
+    }));
+    f.script.then(vec![Step::Complete(complete)]);
+    f.engine.send("chat", "first", "Go", Value::Null).unwrap();
+    let turn = f.turn("chat");
+    assert_eq!((turn.ended, turn.requests, turn.calls), (Ended::Idle, 2, 0));
+    let ends = f
+        .engine
+        .entries(
+            "chat",
+            Window {
+                kinds: &[kinds::MODEL_END],
+                ..Window::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(ends.len(), 2);
+    assert_eq!(ends[0].metadata["outcome"], "truncated");
+    assert_eq!(ends[0].body["outcome"], "truncated");
+    assert_eq!(ends[0].body["usage"], json!({"output_tokens":12}));
+    assert_eq!(ends[0].body["evidence"], evidence);
+    assert_eq!(ends[0].body["failure"]["kind"], "provider_truncated");
+    assert_eq!(ends[0].body["failure"]["recoverable"], true);
+    assert_eq!(ends[0].body["recovery"], 1);
+    assert_eq!(ends[1].body["outcome"], "completed");
+    assert_eq!(ends[1].body["usage"], json!({"total_tokens":19}));
+    let history = &f.script.requests()[1];
+    assert!(matches!(&history[1], ModelItem::Assistant { reply, .. }
+        if reply.text.contains("First part") && reply.text.contains("Plan")
+            && reply.calls.is_empty() && reply.replay.is_null()));
+    assert!(
+        texts_of(history)
+            .iter()
+            .any(|text| text.contains("smaller step"))
+    );
+    assert_eq!(f.runs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_truncated_last_request_schedules_a_smaller_continuation() {
+    let f = fixture_with(memory(), |settings| settings.max_iterations = 1);
+    f.chat("chat");
+    f.script
+        .then(vec![Step::Fail(ProviderError::truncated("Output limit"))]);
+    f.engine.send("chat", "first", "Go", Value::Null).unwrap();
+    assert!(matches!(f.turn("chat").ended, Ended::Scheduled(_)));
+    let end = f.newest("chat", kinds::MODEL_END);
+    assert_eq!(end["outcome"], "truncated");
+    assert_eq!(end["continuation"], 1);
+    assert_eq!(f.turn("chat").requests, 0);
+    f.clock.advance(Duration::from_secs(30));
+    f.script.reply("r2", "Done.", &[]);
+    assert_eq!(f.turn("chat").ended, Ended::Idle);
+    assert!(
+        texts_of(&f.script.requests()[1])
+            .iter()
+            .any(|text| text.contains("smaller step"))
+    );
 }
 
 #[test]
@@ -1738,9 +1871,18 @@ fn a_tool_that_stops_the_turn_leaves_its_call_open_for_the_next_turn() {
 fn a_failed_request_keeps_what_the_provider_answered() {
     let f = fixture(memory());
     f.chat("chat");
-    let usage = json!({"usage": {"input_tokens": 7, "output_tokens": 19}});
+    let evidence = json!({"usage": {"input_tokens": 7, "output_tokens": 19}});
     f.script.then(vec![Step::Fail(
-        ProviderError::transient("the reply was cut short").with_evidence(usage.clone()),
+        ProviderError::transient("connection interrupted")
+            .with_usage(
+                TokenUsage {
+                    input_tokens: Some(7),
+                    output_tokens: Some(19),
+                    ..TokenUsage::default()
+                }
+                .normalized(),
+            )
+            .with_evidence(evidence.clone()),
     )]);
     f.script.reply("r1", "Done.", &[]);
     f.engine.send("chat", "input-1", "Go", Value::Null).unwrap();
@@ -1759,6 +1901,11 @@ fn a_failed_request_keeps_what_the_provider_answered() {
         .map(|entry| entry.body)
         .collect();
     assert_eq!(ends[0]["outcome"], "failed");
-    assert_eq!(ends[0]["evidence"], usage, "its usage is kept");
+    assert_eq!(ends[0]["evidence"], evidence);
+    assert_eq!(ends[0]["usage"]["total_tokens"], 26);
     assert!(ends[1].get("evidence").is_none());
+    assert!(
+        ends[1].get("usage").is_none(),
+        "missing counts stay unknown"
+    );
 }

@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use syzygy_runtime_contracts::{
     MessageDirection,
-    model::{ModelItem, ModelReply, RequestOptions, ToolChoice},
+    model::{ModelItem, ModelReply, ProviderOutcome, RequestOptions, ToolChoice},
     session::SessionMessage,
 };
 use syzygy_runtime_storage::{LogError, NewEntry, Query, Write};
@@ -34,7 +34,7 @@ use crate::{
     entries::{self, ModelEnd, ModelStart, StoredMessage, kinds::CHECKPOINT, sources},
     model::{Invocation, Streamed, provider_failure},
     state::State,
-    turn::{Interrupt, Next, Turn, blank, notice},
+    turn::{Interrupt, Next, Turn, notice},
 };
 
 const REQUESTED: &str = "Context checkpoint requested for the next safe model boundary.";
@@ -739,7 +739,7 @@ impl Turn<'_> {
             return Ok(Next::Continue);
         }
         let mut invocation = Invocation::new(&start);
-        let reply = match self.stream(
+        let mut reply = match self.stream(
             &mut invocation,
             Arc::clone(&model.provider),
             history,
@@ -755,8 +755,8 @@ impl Turn<'_> {
                 {
                     return self.abandon(&start.invocation, interrupt);
                 }
-                let mut end = ModelEnd::new(&start.invocation, "failed");
-                end.failure = Some(provider_failure(&error));
+                let mut end = ModelEnd::failed(&start.invocation, &error, provider_failure(&error));
+                end.detail = invocation.partial_detail();
                 let failure = failure(
                     "compaction_failed",
                     format!("The checkpoint summary request failed: {error}."),
@@ -764,11 +764,14 @@ impl Turn<'_> {
                 return self.overflow(state, failure, vec![entries::model_end(&end)]);
             }
         };
+        let mut end = ModelEnd::new(&start.invocation, ProviderOutcome::Completed.as_str());
+        end.usage = reply.usage.as_deref().copied();
+        if !reply.replay.is_null() {
+            end.evidence = Some(std::mem::take(&mut reply.replay));
+        }
         let size = host.estimate_tokens(&Value::String(reply.text.clone()).to_string());
         let reason = if !reply.calls.is_empty() {
             Some("tool_requests")
-        } else if blank(&reply.text) {
-            Some("empty")
         } else if size > policy.summary_tokens {
             Some("oversized")
         } else {
@@ -776,7 +779,7 @@ impl Turn<'_> {
         };
         if let Some(reason) = reason {
             let rejected = rejection(reason, &reply, size, policy.summary_tokens);
-            return self.reject(state, &start.invocation, rejected, None);
+            return self.reject(state, end, rejected, None);
         }
         let focus = if focus.is_empty() {
             reply.text.as_str()
@@ -812,13 +815,12 @@ impl Turn<'_> {
             let fits = after < policy.input_limit();
             let declined = (!summary.at_capacity && fits).then(|| summary.requested.ids.clone());
             let rejected = rejection("not_smaller", &reply, size, policy.summary_tokens);
-            return self.reject(state, &start.invocation, rejected, declined);
+            return self.reject(state, end, rejected, declined);
         }
         if let Some(interrupt @ (Interrupt::Stopped | Interrupt::Cancelled)) = self.seen.interrupt()
         {
             return self.abandon(&start.invocation, interrupt);
         }
-        let mut end = ModelEnd::new(&start.invocation, "completed");
         end.detail = Some(json!({
             "checkpoint": n,
             "requests": checkpoint.requests,
@@ -874,7 +876,7 @@ impl Turn<'_> {
     fn reject(
         &mut self,
         state: &State,
-        invocation: &str,
+        mut end: ModelEnd,
         rejected: Value,
         declined: Option<Vec<String>>,
     ) -> Result<Next, Error> {
@@ -892,7 +894,7 @@ impl Turn<'_> {
             shown["validation_reason"] = reason.into();
             shown
         };
-        let mut end = ModelEnd::new(invocation, "failed");
+        end.outcome = ProviderOutcome::Failed.as_str().into();
         end.failure = Some(rejected);
         if let Some(requests) = declined {
             end.detail = Some(json!({"requests": requests}));

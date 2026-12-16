@@ -234,6 +234,36 @@ fn failures_automatic_retry_cannot_fix_end_the_run() {
 }
 
 #[test]
+fn a_filtered_answer_waits_for_fresh_input() {
+    let workspace = tempdir().unwrap();
+    let chats = support::chats();
+    let binding = support::binding(workspace.path());
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    let seen = Arc::new(Seen::default());
+    script.then(vec![Step::Refuse(ProviderError::filtered(
+        "Generation withheld.",
+    ))]);
+    let run = support::run(&binding, &script, &seen, false);
+    let Finish::Blocked(reason) = chats.drive("chat", run, input("first", "Hello")).unwrap() else {
+        panic!("the filtered answer should have blocked the chat");
+    };
+    assert!(reason.contains("filtered"));
+    assert_eq!(chats.blocked("chat").unwrap(), Some(reason));
+    assert!(!chats.resumable("chat").unwrap());
+    assert!(chats.continues_at("chat").unwrap().is_none());
+    script.reply("r2", "Done.", &[]);
+    let run = support::run(&binding, &script, &seen, false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("second", "New question"))
+            .unwrap(),
+        Finish::Done
+    );
+    assert_eq!(script.requests().len(), 2);
+}
+
+#[test]
 fn the_step_limit_pauses_the_run() {
     let workspace = tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();

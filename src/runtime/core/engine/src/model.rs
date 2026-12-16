@@ -4,7 +4,8 @@
 //! input steers: the partial reply is sealed and the turn goes again with
 //! the new input. A provider failure is retried in the turn after 1, 2 and 4
 //! seconds (longer when the provider asks, up to 60), then continues
-//! automatically later, or blocks on a client-error rejection.
+//! automatically later. A filtered answer or client rejection waits for
+//! fresh input. A truncated answer requests a smaller step on the retry.
 
 use std::{
     panic::{self, AssertUnwindSafe},
@@ -18,7 +19,7 @@ use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel, OutputDelta,
     model::{
         Cancellation, ErrorKind, Frame, FrameStream, ModelItem, ModelReply, Provider,
-        ProviderError, RequestOptions, ToolCall, ToolInput, checked_stream,
+        ProviderError, ProviderOutcome, RequestOptions, ToolCall, ToolInput, checked_stream,
     },
     session::{MessageContent, SessionMessage, ToolRequest},
 };
@@ -34,7 +35,7 @@ use crate::{
     turn::{Interrupt, Next, Turn, blank, notice},
 };
 
-const EMPTY: &str = "provider returned an empty completion without requests";
+pub(crate) const TRUNCATED: &str = "The provider cut off the previous response at its output limit. Continue with a smaller step and a shorter response. No tool call from that response ran.";
 
 /// The source a reply's content names: the agent's own words. Its entry's
 /// `source` is the model.
@@ -85,6 +86,12 @@ impl Invocation {
 
     fn reasoning(&self) -> &str {
         self.buffer.partial(OutputChannel::Reasoning)
+    }
+
+    /// Summary requests have no outgoing message to hold their partial output.
+    pub(crate) fn partial_detail(&self) -> Option<Value> {
+        (!self.text().is_empty() || !self.reasoning().is_empty())
+            .then(|| json!({"partial": {"text": self.text(), "reasoning": self.reasoning()}}))
     }
 }
 
@@ -263,9 +270,8 @@ impl Turn<'_> {
         invocation: Invocation,
         reply: ModelReply,
     ) -> Result<Next, Error> {
-        if blank(&reply.text) && reply.calls.is_empty() {
-            return self.fail(state, invocation, ProviderError::invalid(EMPTY));
-        }
+        // checked_stream verifies the supplied history. Also check calls
+        // from the conversation's retired history before dispatch.
         let used = state.requested();
         if reply
             .calls
@@ -275,11 +281,14 @@ impl Turn<'_> {
             return self.fail(
                 state,
                 invocation,
-                ProviderError::invalid("provider reused a tool call identity"),
+                ProviderError::invalid("provider reused a tool call identity")
+                    .with_usage(reply.usage.as_deref().copied())
+                    .with_evidence(reply.replay),
             );
         }
         let message = reply_message(&invocation, &reply)?;
-        let mut end = ModelEnd::new(&invocation.id, "completed");
+        let mut end = ModelEnd::new(&invocation.id, ProviderOutcome::Completed.as_str());
+        end.usage = reply.usage.as_deref().copied();
         end.reply = Some(message.message_id().to_owned());
         let own = [self.model_message(&message)?, entries::model_end(&end)];
         loop {
@@ -334,6 +343,7 @@ impl Turn<'_> {
             stopped,
         )?;
         let mut end = ModelEnd::new(&invocation.id, "interrupted");
+        end.usage = reply.and_then(|reply| reply.usage.as_deref()).copied();
         end.reason = Some(interrupt.reason().into());
         end.reply = Some(message.message_id().to_owned());
         let own = [self.model_message(&message)?, entries::model_end(&end)];
@@ -362,9 +372,7 @@ impl Turn<'_> {
         }
         let failure = provider_failure(&error);
         let mut own = Vec::new();
-        let mut end = ModelEnd::new(&invocation.id, "failed");
-        end.failure = Some(failure.clone());
-        end.evidence = (!error.evidence.is_null()).then(|| error.evidence.clone());
+        let mut end = ModelEnd::failed(&invocation.id, &error, failure.clone());
         if !blank(invocation.text()) || !blank(invocation.reasoning()) {
             let message = partial(
                 &invocation.id,
@@ -408,10 +416,11 @@ impl Turn<'_> {
             self.write(&own, &[])?;
             return Ok(Next::Sleep(delay));
         }
-        if !error.is_transient()
-            && error
-                .status
-                .is_some_and(|status| (400..500).contains(&status))
+        if error.kind == ErrorKind::Filtered
+            || (!error.is_transient()
+                && error
+                    .status
+                    .is_some_and(|status| (400..500).contains(&status)))
         {
             end.blocked = true;
             own.push(entries::model_end(&end));
@@ -531,10 +540,11 @@ pub(crate) fn provider_failure(error: &ProviderError) -> Value {
     }
     let unreachable = error.disconnected;
     let mut failure = Map::new();
-    let kind = if unreachable {
-        "provider_unreachable"
-    } else {
-        "provider_rejected"
+    let kind = match error.kind {
+        ErrorKind::Filtered => "provider_filtered",
+        ErrorKind::Truncated => "provider_truncated",
+        _ if unreachable => "provider_unreachable",
+        _ => "provider_rejected",
     };
     failure.insert("kind".into(), kind.into());
     failure.insert("message".into(), error.message.clone().into());
@@ -563,11 +573,15 @@ fn recovery_notice(
     limit: usize,
 ) -> Result<syzygy_runtime_storage::NewEntry, Error> {
     let seconds = delay.as_secs_f64();
-    let text = format!(
-        "Model provider interrupted generation. Automatically continuing this agent in {seconds}s (recovery {attempt}/{limit}). \
-        Continue the existing task from retained messages and tool results; reconcile retained job IDs rather than repeating submissions. \
-        If the response was unusable, take a smaller actionable step; author incrementally rather than reasoning through the entire program again."
-    );
+    let text = if failure["kind"] == "provider_truncated" {
+        format!("{TRUNCATED} Retrying in {seconds}s (recovery {attempt}/{limit}).")
+    } else {
+        format!(
+            "Model provider interrupted generation. Automatically continuing this agent in {seconds}s (recovery {attempt}/{limit}). \
+            Continue the existing task from retained messages and tool results; reconcile retained job IDs rather than repeating submissions. \
+            If the response was unusable, take a smaller actionable step; author incrementally rather than reasoning through the entire program again."
+        )
+    };
     let mut result = Map::new();
     result.insert(
         "providerRecovery".into(),
