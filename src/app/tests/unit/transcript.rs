@@ -92,6 +92,12 @@ fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
     for entry in &entries[last..] {
         transcript.apply(entry);
     }
+    let counts = transcript.usage.breakdown(0);
+    assert!(counts[2] > 0 && counts[3] > 0 && counts[4] > 0);
+    for entry in &entries {
+        transcript.apply(entry);
+    }
+    assert_eq!(transcript.usage.breakdown(0), counts);
     let turn = &mut transcript.turns[0];
     assert!(!turn.expanded);
     assert!(turn.partial.is_empty());
@@ -195,13 +201,16 @@ fn steering_ends_the_running_turn_and_the_reply_answers_the_new_one() {
         .engine()
         .send("chat", "second", "Actually, this", Value::Null)
         .unwrap();
+    // Snapshot the live turn, then release the provider before replaying it.
+    // Cold tokenizer initialization can outlast the engine's steering poll.
+    let streaming = f.entries();
+    gate.open();
     let mut transcript = Transcript::default();
-    for entry in f.entries() {
+    for entry in streaming {
         transcript.apply(&entry);
     }
     // Output still streaming belongs to the request the first turn started.
     assert_eq!(transcript.streaming().unwrap().id, "first");
-    gate.open();
     assert_eq!(driving.join().unwrap().unwrap(), Finish::Done);
     for entry in f.chats.entries("chat", transcript.position).unwrap() {
         transcript.apply(&entry);

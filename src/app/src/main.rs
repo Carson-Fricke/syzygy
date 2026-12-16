@@ -1,13 +1,19 @@
 //! A terminal coding harness backed by the portable conversation runtime.
+#![cfg_attr(syzygy_windows_app, windows_subsystem = "windows")]
 
 mod chats;
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(test)]
+#[path = "../tests/unit/profiles.rs"]
+mod profiles;
 mod providers;
 #[cfg(test)]
 #[path = "../tests/unit/support.rs"]
 mod support;
 mod terminal;
+#[cfg(all(windows, feature = "desktop"))]
+mod windows_startup;
 
 use chats::{Chats, tool_output};
 use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser};
@@ -17,11 +23,16 @@ use runtime::{
     contracts::model::{Provider, RequestOptions},
     engine::{StoredMessage, kinds, sources},
     postgres::PostgresLog,
-    responses::{AccountStore, ChatGpt},
+    responses::{AccountStore, ChatGpt, Model},
     storage::Entry,
 };
 use serde::{Deserialize, Serialize};
-use std::{error::Error, io, path::PathBuf, sync::Arc};
+use std::{
+    error::Error,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use syzygy_agent::workspace::Approval;
 use uuid::Uuid;
 
@@ -75,12 +86,12 @@ enum Action {
     Show { chat: String },
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Default)]
 struct ChatOptions {
-    /// Ad hoc model. Defaults to the ChatGPT provider.
+    /// Ad hoc model. Without a model or catalog, use the first model from `syzygy models`.
     #[arg(long, conflicts_with_all=["agent", "config"])]
     model: Option<String>,
-    /// Provider for an ad hoc model. Named agents use their configured provider.
+    /// Provider for an ad hoc model (defaults to ChatGPT).
     #[arg(
         long,
         requires = "model",
@@ -164,6 +175,11 @@ impl Binding {
 }
 
 fn main() {
+    #[cfg(all(windows, feature = "desktop"))]
+    if cfg!(syzygy_windows_app) && std::env::args_os().len() == 1 {
+        windows_startup::launch();
+        return;
+    }
     if let Err(error) = entry(Cli::parse()) {
         eprintln!("Syzygy: {}", printable(&error.to_string()));
         std::process::exit(1);
@@ -172,6 +188,12 @@ fn main() {
 
 fn auth_error(error: Box<dyn Error + Send + Sync>) -> Box<dyn Error> {
     error
+}
+
+fn chatgpt_models(accounts: &AccountStore) -> Result<Vec<Model>> {
+    let client = ChatGpt::new()?;
+    let session = accounts.session(&client).map_err(auth_error)?;
+    Ok(client.models(&session)?)
 }
 
 fn entry(cli: Cli) -> Result<()> {
@@ -193,8 +215,7 @@ fn entry(cli: Cli) -> Result<()> {
             Ok(())
         }
         Action::Models => {
-            let client = ChatGpt::new()?;
-            for model in client.models(&accounts.session(&client).map_err(auth_error)?)? {
+            for model in chatgpt_models(&accounts)? {
                 println!(
                     "{}\t{}",
                     printable(&model.slug),
@@ -204,7 +225,7 @@ fn entry(cli: Cli) -> Result<()> {
             Ok(())
         }
         #[cfg(feature = "desktop")]
-        Action::Ui { options, chat } => desktop::open(accounts, options, chat),
+        Action::Ui { options, chat } => desktop::open(accounts, options, chat, open_chats()?),
         Action::Chat { options, prompt } => {
             let chats = open_chats()?;
             let binding = options.binding(&accounts)?;
@@ -302,33 +323,55 @@ impl ChatOptions {
         Ok(path)
     }
 
+    /// Look up the account's models only when the default catalog is absent
+    /// and the caller didn't select an agent, catalog, or model.
+    fn profile(
+        &self,
+        home: &Path,
+        models: impl FnOnce() -> Result<Vec<Model>>,
+    ) -> Result<ModelProfile> {
+        if let Some(model) = &self.model {
+            return Ok(ModelProfile {
+                provider: self.provider.clone().unwrap_or_else(|| "chatgpt".into()),
+                model: model.clone(),
+                reasoning_effort: None,
+            });
+        }
+        if let Some(catalog) = self.catalog(home)? {
+            let chosen = self.agent.as_deref().unwrap_or(DEFAULT_AGENT);
+            return Ok(catalog.profile(chosen, None)?.clone());
+        }
+        let model = models()?
+            .into_iter()
+            .next()
+            .ok_or("ChatGPT listed no models for this account. Specify --provider and --model.")?;
+        Ok(ModelProfile {
+            provider: "chatgpt".into(),
+            model: model.slug,
+            reasoning_effort: None,
+        })
+    }
+
+    fn catalog(&self, home: &Path) -> Result<Option<AgentCatalog>> {
+        let required = self.config.is_some() || self.agent.is_some();
+        let path = self
+            .config
+            .clone()
+            .unwrap_or_else(|| home.join("agents.json"));
+        match std::fs::read_to_string(&path) {
+            Ok(encoded) => Ok(Some(AgentCatalog::from_json(&encoded, DEFAULT_AGENT)?)),
+            Err(e) if !required && e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!("could not read agent catalog {}: {e}", path.display()),
+            )
+            .into()),
+        }
+    }
+
     fn binding(self, accounts: &AccountStore) -> Result<Binding> {
         let path = self.workspace_path()?;
-        let Self {
-            model,
-            provider,
-            config,
-            agent,
-            ..
-        } = self;
-        let chosen = agent.as_deref().unwrap_or(DEFAULT_AGENT);
-        let profile = if let Some(model) = model {
-            ModelProfile {
-                provider: provider.unwrap_or_else(|| "chatgpt".into()),
-                model,
-                reasoning_effort: None,
-            }
-        } else {
-            let path = config.unwrap_or_else(|| accounts.directory().join("agents.json"));
-            let encoded = std::fs::read_to_string(&path).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("could not read agent catalog {}: {e}", path.display()),
-                )
-            })?;
-            let catalog = AgentCatalog::from_json(&encoded, DEFAULT_AGENT)?;
-            catalog.profile(chosen, None)?.clone()
-        };
+        let profile = self.profile(accounts.directory(), || chatgpt_models(accounts))?;
         let selected = Profile {
             provider: &profile.provider,
             model: &profile.model,
@@ -341,7 +384,7 @@ impl ChatOptions {
             workspace: path,
             model: profile.model,
             reasoning_effort: profile.reasoning_effort,
-            agent,
+            agent: self.agent,
             connection,
         })
     }
@@ -352,7 +395,11 @@ fn open_chats() -> Result<Chats> {
     let url = std::env::var("SYZYGY_DATABASE_URL").map_err(|_| {
         "set SYZYGY_DATABASE_URL to Syzygy's PostgreSQL database; ./scripts/postgres.ps1 starts one"
     })?;
-    Ok(Chats::new(Arc::new(PostgresLog::connect(&url)?))?)
+    connect_chats(&url)
+}
+
+fn connect_chats(url: &str) -> Result<Chats> {
+    Ok(Chats::new(Arc::new(PostgresLog::connect(url)?))?)
 }
 
 fn printable(input: &str) -> String {

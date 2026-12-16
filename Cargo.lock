@@ -6731,6 +6731,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel 2.5.0",
  "clap",
+ "embed-resource",
  "gpui",
  "gpui-component",
  "gpui-component-assets",
@@ -6741,7 +6742,9 @@ dependencies = [
  "serde_json",
  "syzygy-agent",
  "tempfile",
+ "tiktoken-rs",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

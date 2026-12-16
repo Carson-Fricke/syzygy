@@ -13,6 +13,7 @@ use super::super::chats::{retrying, tool_output};
 #[derive(Default)]
 pub(super) struct Transcript {
     pub turns: Vec<Turn>,
+    pub usage: super::context_usage::Usage,
     /// The newest log position applied.
     pub position: u64,
     /// What an automatic retry waits for, while one does.
@@ -71,13 +72,16 @@ impl Transcript {
         match entry.kind.as_str() {
             kinds::MESSAGE => {
                 if let Ok(message) = StoredMessage::read(entry) {
+                    self.usage.message(&message);
                     self.message(&message);
                 }
             }
             kinds::MODEL => {
+                self.usage.begin(&entry.body);
                 self.streaming = self.answering(entry.position);
                 self.retry = None;
             }
+            kinds::MODEL_END => self.usage.finish(&entry.body),
             kinds::CALL => {
                 let reply = entry.body["message"].as_str().unwrap_or_default();
                 let call = entry.body["call_id"].as_str().unwrap_or_default();
@@ -138,7 +142,7 @@ impl Transcript {
             }
             return;
         }
-        if message.source == sources::OPERATOR {
+        if matches!(message.source.as_str(), sources::OPERATOR | sources::PARENT) {
             self.turns.push(Turn {
                 id: message.id().to_owned(),
                 prompt: content.text().to_owned(),

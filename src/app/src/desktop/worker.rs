@@ -17,6 +17,7 @@ pub(super) enum Update {
     /// The new chat was saved with this model.
     Created {
         profile: String,
+        model: String,
     },
     /// Entries landed in the chat: read them from the log.
     Changed,
@@ -47,8 +48,14 @@ impl Request {
             Some(options) => {
                 let binding = options.binding(&self.accounts)?;
                 self.chats.create(&self.chat, &binding)?;
-                let profile = binding.model.clone();
-                let _ = updates.send_blocking(Update::Created { profile });
+                let profile = binding
+                    .agent
+                    .clone()
+                    .unwrap_or_else(|| binding.model.clone());
+                let _ = updates.send_blocking(Update::Created {
+                    profile,
+                    model: binding.model.clone(),
+                });
                 binding
             }
             None => self.chats.binding(&self.chat)?,

@@ -23,32 +23,70 @@ loopback or otherwise trusted server.
 
 ## Open the desktop app
 
-The GPUI desktop app opens the saved chats for a workspace and uses the same
-history, agent profiles, and provider sign-ins as the terminal.
+The GPUI desktop app groups saved chats by workspace and uses the same
+history, agent profiles, and provider sign-ins as the terminal. The workspace
+you open appears first.
 
 ```text
 cargo run --locked -p syzygy --features desktop -- ui --workspace .
 ```
 
+On Windows, run `./scripts/install-desktop.ps1` after database setup to
+install Syzygy in your user Programs folder. You can pin the Start menu entry
+to the taskbar. The installed app opens this checkout without a terminal.
+It uses `SYZYGY_DATABASE_URL` if set, otherwise it reads the checkout's
+`.env` and starts Docker Desktop and the existing local PostgreSQL container
+if needed. Close the installed app and rerun the installer to update it
+after a code change or moving the checkout.
+
+For a first chat without an agent catalog, sign in with `syzygy login`.
+Both `ui` and `chat` then use the first model listed by `syzygy models`.
 Use `--agent NAME` to select a configured agent, or pass an ad hoc model such
 as `--provider claude-code --model sonnet`. To open a specific conversation,
 pass `--chat ID`. To install the desktop command, run
 `cargo install --locked --path src/app --features desktop`.
 
+Click **Open workspace** to choose another folder. Hover over a workspace
+and click the compose icon to start a chat or return to its unsent draft.
+The **…** menu opens the folder or copies its path. Click the folder name
+or its chevron to collapse or expand its chats. Use the title bar's **Back** and **Forward** arrows to
+revisit chats, drafts, and subagents across workspaces.
+
+Drag the sidebar's right edge to resize it. Pull it toward the left edge of
+the window to collapse it, then drag the slim grip to the right to reopen it.
+
+A chat's chevron reveals its subagents, initially collapsed.
+Select a subagent to read its assignment and replies, then use **Parent chat**
+to go back.
+
+Hover over the ring to the right of the agent selector to see the estimated
+next request, including the current draft. A dashed ring means the model's
+context limit is unknown. The meter uses the last reported input count when available
+and estimates the breakdown locally from the system prompt, tool schemas,
+messages, calls and results. Other input accounts for any excess the provider
+reported. Window percentages use the local tokenizer's model estimates and
+are omitted for unknown models.
+
+Choose a configured agent below the input on the right before sending the
+first message. Saved chats keep their original provider and model.
+
 While a turn runs, its prompt, assistant text, and tool activity stay visible.
-On completion the turn folds to its final reply. **Show work** reopens the
+On completion the turn folds to its final reply. Use the copy icon beside
+**Show work** to copy the entire reply as Markdown. **Show work** reopens the
 prompt, tool arguments, and results in order. Each tick beside the left sidebar
 represents one turn. Hover to preview its prompt and reply, then click to jump.
 You can also tab to the ticks, browse with the arrow keys, and press Enter to jump.
-Enter adds a line in the composer and Ctrl+Enter sends
-(Cmd+Enter on macOS). Workspace edits and commands show an approval preview
+Enter sends the message and Shift+Enter adds a line. Ctrl+Enter (Cmd+Enter
+on macOS) also sends. Workspace edits and commands show an approval preview
 in the conversation. Reasoning streams beside the answer while the model works.
 
-**Stop** ends a running turn and keeps the text streamed so far. Sending a
-message while a turn runs steers it: the model's reply in progress ends at its
+The input starts at one line and grows up to six lines. During a reply the
+send arrow becomes a stop square. Press it to end the turn and keep the text
+streamed so far. Sending a message with Enter during a turn steers it.
+The model's reply in progress ends at its
 next boundary, and the turn goes on with the new message. A temporary provider
 failure is retried automatically, first within seconds and then after longer
-waits, and the composer shows the wait. **Resume** continues a turn the app
+waits, and the composer shows the wait. A curved arrow resumes a turn the app
 paused or a provider failure interrupted.
 
 ## Run the coding app
@@ -80,7 +118,7 @@ account with `claude auth status`. The [adapter documentation](src/runtime/adapt
 includes the reproducible HTTP wire comparison.
 
 The default data directory is `~/.syzygy`. Set `SYZYGY_HOME` to use another
-private directory. It contains the agent catalog and a separately locked
+private directory. It contains the optional agent catalog and a separately locked
 ChatGPT account grant; chats live in the database. Windows protects the grant with current-user DPAPI. Unix uses
 an owner-only directory and file. `syzygy logout` forgets the ChatGPT grant.
 Use `claude auth logout` to sign out of Claude Code.
@@ -107,10 +145,10 @@ and the research agent uses OpenRouter. The coding agent uses Claude Code.
 ```
 
 Use model slugs available to your account. Start the selected agent with
-`syzygy chat --agent research --workspace .`. Without `--agent`, the chat runs
-the primary agent, and an agent the catalog does not list uses the primary
-agent's profile. OpenRouter profiles read
-`OPENROUTER_API_KEY` from the environment. A new chat records its provider,
+`syzygy chat --agent research --workspace .`. Both `--agent` and `--config`
+require a readable catalog. With a catalog, the primary agent's profile is
+the default for chats without `--agent` and for unlisted agents. OpenRouter
+profiles read `OPENROUTER_API_KEY` from the environment. A new chat records its provider,
 model, and workspace. A resumed chat checks its original subscription account or
 OpenRouter key before executing pending work. After rotating an OpenRouter key,
 start a new chat.

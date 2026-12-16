@@ -1,24 +1,51 @@
 use super::{
     Desktop, SendPrompt,
-    view::{COLUMN, LINE, MUTED, PANEL, TEXT, icon, label, row, stack},
+    view::{LINE, MUTED, PANEL, TEXT, icon, label, row, stack},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
     input::Input,
+    menu::{DropdownMenu, PopupMenuItem},
 };
 
 impl Desktop {
-    pub(super) fn composer(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn composer(&self, column: Pixels, cx: &mut Context<Self>) -> Div {
         let chat = &self.chats[self.active];
         let has_text = !self.input.read(cx).value().trim().is_empty();
-        let resumable = chat.resumable && !chat.busy;
-        let can_send = has_text || resumable;
         let retry = chat.transcript.retry.as_ref().filter(|_| chat.busy);
-        let mut panel = stack().w_full().max_w(px(COLUMN)).gap_2();
+        let container = stack().w_full().flex_none().items_center();
+        let mut panel = stack().w(column).min_w_0().gap_2();
         if let Some(error) = &chat.error {
             panel = panel.child(notice("chat-error", error, 0xf0aaa2));
+        }
+        if let Some(parent) = chat.parent {
+            return container.py_3().child(
+                panel.child(
+                    row()
+                        .gap_2()
+                        .child(label(format!("Subagent · {}", chat.profile), MUTED).flex_1())
+                        .child(
+                            Button::new("refresh-agent")
+                                .small()
+                                .ghost()
+                                .label("Refresh")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.select(this.active, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("parent")
+                                .small()
+                                .label("Parent chat")
+                                .icon(IconName::ArrowLeft)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select(parent, window, cx)
+                                })),
+                        ),
+                ),
+            );
         }
         if let Some(status) = retry {
             panel = panel.child(notice("chat-retry", status, MUTED));
@@ -26,76 +53,144 @@ impl Desktop {
         if let Some((preview, _)) = &chat.approval {
             panel = panel.child(self.approval(preview, cx));
         }
-        let state_label = if chat.approval.is_some() {
-            "Waiting for approval"
-        } else if chat.stopping {
-            "Stopping…"
-        } else if retry.is_some() {
-            "Retrying…"
-        } else if chat.busy && has_text {
-            "Steers this turn"
-        } else if chat.busy {
-            "Working…"
-        } else if resumable {
-            "Unfinished turn"
-        } else if cfg!(target_os = "macos") {
-            "⌘ Enter to send"
+        let action = if chat.busy {
+            Button::new("stop")
+                .child(div().size(px(10.)).rounded(px(2.)).bg(rgb(PANEL)))
+                .tooltip(if chat.stopping { "Stopping…" } else { "Stop" })
+                .disabled(chat.stopping)
+                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
         } else {
-            "Ctrl + Enter to send"
-        };
-        let submit = Button::new("send")
-            .small()
-            .primary()
-            .label(if resumable && !has_text {
-                "Resume"
-            } else {
-                "Send"
-            })
-            .icon(IconName::ArrowUp)
-            .disabled(!can_send)
-            .on_click(cx.listener(|this, _, window, cx| this.send(&SendPrompt, window, cx)));
-        let controls = row()
-            .gap_2()
-            .child(icon(IconName::Bot, 15.).text_color(rgb(MUTED)))
-            .child(
-                div()
-                    .flex_1()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
-                    .child(chat.profile.clone()),
-            )
-            .child(label(state_label, MUTED))
-            .when(chat.busy, |el| {
-                el.child(
-                    Button::new("stop")
-                        .small()
-                        .label("Stop")
-                        .icon(IconName::CircleX)
-                        .disabled(chat.stopping)
-                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
-                )
-            })
-            .child(submit);
-        let box_ = stack()
+            let resume = chat.resumable && !has_text;
+            Button::new("send")
+                .icon(if resume {
+                    IconName::Redo
+                } else {
+                    IconName::ArrowUp
+                })
+                .tooltip(if resume { "Resume" } else { "Send" })
+                .disabled(!has_text && !resume)
+                .on_click(cx.listener(|this, _, window, cx| this.send(&SendPrompt, window, cx)))
+        }
+        .primary()
+        .rounded(px(14.))
+        .size(px(28.))
+        .p_0();
+        let box_ = row()
             .w_full()
+            .items_end()
             .gap_2()
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(LINE))
             .rounded_lg()
-            .p_3()
-            .child(Input::new(&self.input).appearance(false))
-            .child(controls);
-        stack()
+            .p(px(6.))
+            .child(
+                Input::new(&self.input)
+                    .appearance(false)
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(6.))
+                    .py(px(3.)),
+            )
+            .child(action);
+        let footer = row()
             .w_full()
-            .flex_none()
-            .items_center()
-            .px_5()
-            .pt_2()
-            .pb_5()
-            .when(!chat.transcript.turns.is_empty(), |el| el.pl(px(72.)))
-            .child(panel.child(box_))
+            .justify_end()
+            .gap_2()
+            .font_family(".SystemUIFont")
+            .child(self.agent_picker(cx))
+            .child(self.context_meter());
+        container.py_2().child(panel.child(box_).child(footer))
+    }
+
+    fn agent_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let index = self.active;
+        let chat = &self.chats[index];
+        let current = chat.agent_label().to_owned();
+        let name = label(current.clone(), TEXT)
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .h(px(18.))
+            .max_w(px(135.))
+            .truncate();
+        if chat.busy || chat.options.is_none() {
+            return row()
+                .gap_1()
+                .child(icon(IconName::Bot, 15.).text_color(rgb(MUTED)))
+                .child(name)
+                .into_any_element();
+        }
+        let desktop = cx.weak_entity();
+        let initial = self.options.clone();
+        let home = self.accounts.directory().to_owned();
+        Button::new(("agent", index))
+            .small()
+            .ghost()
+            .tooltip("Choose agent")
+            .child(name)
+            .child(icon(IconName::ChevronDown, 14.))
+            .dropdown_menu_with_anchor(Corner::BottomRight, move |menu, _, _| {
+                let mut menu = menu.scrollable(true).min_w(px(200.)).label("Choose agent");
+                let mut choices = vec![];
+                if let Some(model) = &initial.model {
+                    choices.push((model.clone(), model.clone(), None));
+                }
+                match initial.catalog(&home) {
+                    Ok(Some(catalog)) => {
+                        for name in catalog.agents() {
+                            let Ok(profile) = catalog.profile(name, None) else {
+                                continue;
+                            };
+                            choices.push((
+                                name.to_owned(),
+                                format!("{} · {}", name, profile.model),
+                                Some(name.to_owned()),
+                            ));
+                        }
+                    }
+                    Ok(None) if initial.model.is_none() => {
+                        choices.push((
+                            super::DEFAULT_AGENT.into(),
+                            "primary · ChatGPT".into(),
+                            None,
+                        ));
+                    }
+                    Err(error) => return menu.label(error.to_string()),
+                    _ => {}
+                }
+                for (name, label, agent) in choices {
+                    let desktop = desktop.clone();
+                    let mut selection = initial.clone();
+                    if agent.is_some() {
+                        selection.model = None;
+                        selection.provider = None;
+                        selection.agent = agent;
+                    }
+                    menu = menu.item(PopupMenuItem::new(label).checked(current == name).on_click(
+                        move |_, window, cx| {
+                            let _ = desktop.update(cx, |this, cx| {
+                                let chat = &mut this.chats[index];
+                                if chat.busy || this.active != index {
+                                    return;
+                                }
+                                let Some(options) = &mut chat.options else {
+                                    return;
+                                };
+                                *options = super::ChatOptions {
+                                    workspace: options.workspace.clone(),
+                                    ..selection.clone()
+                                };
+                                chat.resolve_draft_model(&this.accounts);
+                                chat.error = None;
+                                this.input.update(cx, |state, cx| state.focus(window, cx));
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element()
     }
 
     fn approval(&self, preview: &str, cx: &mut Context<Self>) -> Div {

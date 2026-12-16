@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-desktop = ["dep:async-channel", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:markdown"]
+desktop = ["dep:async-channel", "dep:embed-resource", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:markdown", "dep:tiktoken-rs", "dep:windows-sys"]
+
+[build-dependencies]
+embed-resource = { version = "3", optional = true }
 
 [dependencies]
 async-channel = { version = "2", optional = true }
@@ -18,7 +21,11 @@ runtime = { workspace = true, features = ["claude-code", "responses", "postgres"
 serde.workspace = true
 serde_json.workspace = true
 syzygy-agent.workspace = true
+tiktoken-rs = { version = "0.12.1", optional = true }
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"], optional = true }
 
 [dev-dependencies]
 postgres = "0.19"

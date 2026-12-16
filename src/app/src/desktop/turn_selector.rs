@@ -210,10 +210,10 @@ impl Render for TurnSelector {
         .track_scroll(self.scroll.clone());
         div()
             .absolute()
-            .left(px(20.))
+            .left(px(8.))
             .top(px(10.))
             .bottom(px(10.))
-            .w(px(40.))
+            .w(view::GUTTER - px(8.))
             .flex()
             .flex_col()
             .justify_center()

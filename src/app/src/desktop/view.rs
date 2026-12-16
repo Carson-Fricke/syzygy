@@ -1,11 +1,19 @@
-use super::{Desktop, NewChat};
+use super::Desktop;
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Sizable, TitleBar,
     button::{Button, ButtonVariants},
     scroll::Scrollbar,
     text::TextView,
 };
+use std::sync::{Arc, LazyLock};
+
+static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../../assets/syzygy.png").to_vec(),
+    ))
+});
 
 pub(super) const SURFACE: u32 = 0x181818;
 pub(super) const TEXT: u32 = 0xf1f1f1;
@@ -13,8 +21,58 @@ pub(super) const MUTED: u32 = 0xa5a5a5;
 pub(super) const LINE: u32 = 0x363636;
 pub(super) const PANEL: u32 = 0x242424;
 pub(super) const HOVER: u32 = 0x2d2d2d;
-const SIDEBAR: u32 = 0x1a1c1d;
-pub(super) const COLUMN: f32 = 780.;
+pub(super) const SIDEBAR: u32 = 0x1c1d1e;
+const MAX_COLUMN: Pixels = px(780.);
+pub(super) const GUTTER: Pixels = px(44.);
+
+fn column_width(pane: Pixels) -> Pixels {
+    (pane - GUTTER * 2.).clamp(px(0.), MAX_COLUMN)
+}
+
+struct MarkdownBlock {
+    text: SharedString,
+    gap: Pixels,
+}
+
+// Non-scrolling TextView treats every root block as the last one, skipping
+// paragraph spacing. Use GFM boundaries so lists, tables and fences stay intact.
+fn markdown_blocks(text: &str) -> Vec<MarkdownBlock> {
+    use markdown::{ParseOptions, mdast::Node};
+
+    let whole = || {
+        vec![MarkdownBlock {
+            text: text.to_owned().into(),
+            gap: px(0.),
+        }]
+    };
+    let Ok(Node::Root(root)) = markdown::to_mdast(text, &ParseOptions::gfm()) else {
+        return whole();
+    };
+    let mut blocks = Vec::new();
+    let mut previous: Option<&Node> = None;
+    for node in &root.children {
+        // Reference links need their definitions in the same Markdown document.
+        if matches!(node, Node::Definition(_) | Node::FootnoteDefinition(_)) {
+            return whole();
+        }
+        let Some(pos) = node.position() else {
+            return whole();
+        };
+        let gap = match previous {
+            None | Some(Node::Table(_)) => 0.,
+            Some(Node::Heading(_)) => 4.,
+            _ if matches!(node, Node::Heading(_)) => 18.,
+            _ => 11.,
+        };
+        let start = text[..pos.start.offset].rfind('\n').map_or(0, |i| i + 1);
+        blocks.push(MarkdownBlock {
+            text: text[start..pos.end.offset].to_owned().into(),
+            gap: px(gap),
+        });
+        previous = Some(node);
+    }
+    blocks
+}
 
 pub(super) fn icon(name: IconName, size: f32) -> Icon {
     Icon::new(name).size(px(size))
@@ -36,28 +94,6 @@ pub(super) fn label(text: impl Into<SharedString>, color: u32) -> Div {
         .child(text.into())
 }
 
-fn mark() -> Div {
-    let diameter = 9.;
-    let mut mark = div()
-        .relative()
-        .flex_none()
-        .h(px(diameter))
-        .w(px(diameter * 2.26));
-    for (i, solid) in [false, false, true].into_iter().enumerate() {
-        mark = mark.child(
-            div()
-                .absolute()
-                .left(px(diameter * 0.63 * i as f32))
-                .size(px(diameter))
-                .rounded_full()
-                .border_1()
-                .border_color(rgb(TEXT))
-                .bg(rgb(if solid { TEXT } else { SIDEBAR })),
-        );
-    }
-    mark
-}
-
 impl Desktop {
     pub(super) fn jump_to(&mut self, index: usize, cx: &mut Context<Self>) {
         self.jumped_to = Some(index);
@@ -65,155 +101,71 @@ impl Desktop {
         cx.notify();
     }
 
-    fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        let mut list = stack()
-            .id("chat-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .gap_1();
-        for (i, chat) in self.chats.iter().enumerate().filter(|(_, c)| c.saved) {
-            let active = self.active == i;
-            list = list.child(
-                row()
-                    .id(("chat", i))
-                    .w_full()
-                    .flex_none()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .text_color(rgb(if active { TEXT } else { MUTED }))
-                    .when(active, |el| el.bg(rgb(HOVER)))
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(HOVER)))
-                    .on_click(cx.listener(move |this, _, window, cx| this.select(i, window, cx)))
-                    .child(icon(
-                        if chat.approval.is_some() {
-                            IconName::Bell
-                        } else if chat.busy {
-                            IconName::LoaderCircle
-                        } else {
-                            IconName::BookOpen
-                        },
-                        15.,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.))
-                            .child(chat.title.clone()),
-                    ),
-            );
-        }
-        if self.chats.iter().all(|c| !c.saved) {
-            list = list.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .line_height(px(20.))
-                    .text_size(px(13.))
-                    .text_color(rgb(MUTED))
-                    .child("Your chats will appear here."),
-            );
-        }
-        stack()
-            .w(px(if compact { 168. } else { 225. }))
-            .h_full()
-            .flex_none()
-            .bg(rgb(SIDEBAR))
-            .border_r_1()
-            .border_color(rgb(0x262626))
-            .text_color(rgb(TEXT))
-            .px_3()
-            .pt_4()
-            .pb_4()
-            .child(
-                row().gap_3().px_3().mb_4().child(mark()).child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(15.))
-                        .child("Syzygy"),
-                ),
-            )
-            .child(
-                row()
-                    .id("new-chat")
-                    .gap_2()
-                    .mx_1()
-                    .py_2()
-                    .px_3()
-                    .bg(rgb(PANEL))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(HOVER)))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.new_chat(&NewChat, window, cx)),
-                    )
-                    .child(icon(IconName::Plus, 16.))
-                    .child(div().flex_1().text_size(px(14.)).child("New chat"))
-                    .when(!compact, |el| {
-                        el.child(label(
-                            if cfg!(target_os = "macos") {
-                                "⌘ N"
-                            } else {
-                                "Ctrl N"
-                            },
-                            MUTED,
-                        ))
-                    }),
-            )
-            .child(
-                div()
-                    .mt_8()
-                    .mb_2()
-                    .px_3()
-                    .child(label("Conversations", MUTED)),
-            )
-            .child(list)
-            .child(
-                row()
-                    .gap_3()
-                    .border_t_1()
-                    .border_color(rgb(HOVER))
-                    .pt_4()
-                    .px_2()
-                    .child(icon(IconName::FolderClosed, 19.))
-                    .child(
-                        stack().min_w_0().child(label("Workspace", MUTED)).child(
-                            div()
-                                .text_size(px(14.))
-                                .truncate()
-                                .child(self.workspace.clone()),
-                        ),
-                    ),
-            )
-    }
-
-    fn header(&self) -> Div {
+    fn header(&self, cx: &mut Context<Self>) -> TitleBar {
         let chat = &self.chats[self.active];
-        row()
-            .h(px(46.))
-            .flex_none()
-            .px_5()
-            .gap_3()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(icon(IconName::BookOpen, 16.).text_color(rgb(MUTED)))
+        let nav = row()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                div()
+                Button::new("back")
+                    .small()
+                    .ghost()
+                    .icon(IconName::ArrowLeft)
+                    .tooltip("Back")
+                    .disabled(self.history.back.is_empty())
+                    .on_click(cx.listener(|this, _, window, cx| this.navigate(false, window, cx))),
+            )
+            .child(
+                Button::new("forward")
+                    .small()
+                    .ghost()
+                    .icon(IconName::ArrowRight)
+                    .tooltip("Forward")
+                    .disabled(self.history.forward.is_empty())
+                    .on_click(cx.listener(|this, _, window, cx| this.navigate(true, window, cx))),
+            );
+        TitleBar::new()
+            .bg(rgb(SIDEBAR))
+            .border_color(rgb(0x2b2b2b))
+            .h(px(40.))
+            .child(
+                row()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(chat.title.clone()),
+                    .gap_3()
+                    .font_family(".SystemUIFont")
+                    .child(img(Arc::clone(&LOGO)).size(px(23.)).flex_none())
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Syzygy"),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(rgb(LINE)))
+                    .child(nav)
+                    .child(
+                        label(self.workspaces[chat.workspace].name(), MUTED)
+                            .text_size(px(13.))
+                            .max_w(px(120.))
+                            .truncate(),
+                    )
+                    .child(label("/", MUTED))
+                    .when(chat.parent.is_some(), |el| {
+                        el.child(icon(IconName::Bot, 15.).text_color(rgb(MUTED)))
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(chat.title.clone()),
+                    ),
             )
     }
 
-    fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn welcome(&self, column: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let mut suggestions = row().gap_2().flex_wrap();
         for (i, (name, symbol, prompt)) in [
             (
@@ -258,11 +210,10 @@ impl Desktop {
             .min_h_0()
             .items_center()
             .justify_center()
-            .p_5()
+            .py_5()
             .child(
                 stack()
-                    .w_full()
-                    .max_w(px(COLUMN))
+                    .w(column)
                     .gap_3()
                     .child(
                         div()
@@ -276,13 +227,16 @@ impl Desktop {
                         div()
                             .text_color(rgb(MUTED))
                             .text_size(px(15.))
-                            .child(format!("Start a conversation in {}.", self.workspace)),
+                            .child(format!(
+                                "Start a conversation in {}.",
+                                self.workspaces[self.chats[self.active].workspace].name()
+                            )),
                     )
                     .child(div().mt_3().child(suggestions)),
             )
     }
 
-    fn turn(&self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn turn(&self, i: usize, column: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let turn = &self.chats[self.active].transcript.turns[i];
         let complete = turn.summary.is_some();
         let heading = row()
@@ -301,6 +255,21 @@ impl Desktop {
                 },
             ))
             .child(div().flex_1().h(px(1.)).bg(rgb(LINE)))
+            .when(turn.summary.as_ref().is_some_and(|s| !s.is_empty()), |el| {
+                el.child(
+                    Button::new(("copy-reply", i))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Copy)
+                        .tooltip("Copy reply as Markdown")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(text) = &this.chats[this.active].transcript.turns[i].summary
+                            {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            }
+                        })),
+                )
+            })
             .when(complete, |el| {
                 el.child(
                     Button::new(("disclose", i))
@@ -323,7 +292,7 @@ impl Desktop {
                         })),
                 )
             });
-        let mut body = stack().w_full().max_w(px(COLUMN)).gap_3().child(heading);
+        let mut body = stack().w(column).min_w_0().gap_3().child(heading);
         if turn.expanded {
             let mut work = stack()
                 .gap_3()
@@ -334,7 +303,14 @@ impl Desktop {
                 .child(
                     stack()
                         .gap_1()
-                        .child(label("You", MUTED))
+                        .child(label(
+                            if self.chats[self.active].parent.is_some() {
+                                "Assignment"
+                            } else {
+                                "You"
+                            },
+                            MUTED,
+                        ))
                         .child(turn.prompt.clone()),
                 );
             for entry in &turn.work {
@@ -368,12 +344,23 @@ impl Desktop {
                     body = body.child(label("Completed without a text response.", MUTED));
                 }
             } else {
-                let id = SharedString::from(format!(
-                    "summary-{}-{}",
-                    self.chats[self.active].id, turn.id
-                ));
-                body =
-                    body.child(TextView::markdown(id, text.clone(), window, cx).selectable(true));
+                let id = format!("summary-{}-{}", self.chats[self.active].id, turn.id);
+                let blocks = window.use_keyed_state(SharedString::from(id.clone()), cx, |_, _| {
+                    Arc::new(markdown_blocks(text))
+                });
+                let blocks = blocks.read(cx).clone();
+                let mut reply = stack().w_full().min_w_0().line_height(relative(1.65));
+                for (index, block) in blocks.iter().enumerate() {
+                    let key = SharedString::from(format!("{id}-{index}"));
+                    reply = reply.child(
+                        TextView::markdown(key, block.text.clone(), window, cx)
+                            .w_full()
+                            .min_w_0()
+                            .mt(block.gap)
+                            .selectable(true),
+                    );
+                }
+                body = body.child(reply);
             }
         } else {
             if !turn.thinking.is_empty() {
@@ -385,35 +372,38 @@ impl Desktop {
                 );
             }
             if !turn.partial.is_empty() {
-                body = body.child(turn.partial.clone());
+                body = body.child(
+                    div()
+                        .line_height(relative(1.65))
+                        .child(turn.partial.clone()),
+                );
             }
         }
         stack()
             .w_full()
             .flex_none()
             .items_center()
-            .px_5()
             .py_4()
             .child(body)
     }
 
-    fn transcript(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn transcript(&self, column: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let turns = &self.chats[self.active].transcript.turns;
         let mut list = stack()
             .id("transcript")
             .size_full()
             .overflow_y_scroll()
-            .pl(px(52.))
             .on_scroll_wheel(cx.listener(|this, _, _, cx| {
                 this.jumped_to = None;
                 cx.notify();
             }))
             .track_scroll(&self.scroll);
         for i in 0..turns.len() {
-            list = list.child(self.turn(i, window, cx));
+            list = list.child(self.turn(i, column, window, cx));
         }
         div()
             .relative()
+            .overflow_hidden()
             .min_h_0()
             .flex_1()
             .child(list)
@@ -424,13 +414,24 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = window.viewport_size().width < px(840.);
-        let pane = if self.chats[self.active].transcript.turns.is_empty() {
-            self.welcome(cx).into_any_element()
+        let viewport = window.viewport_size().width;
+        let sidebar_width = super::sidebar::width(self.sidebar_width, viewport);
+        // Give Markdown and the composer the same definite width on every drag frame.
+        let column = column_width(viewport - sidebar_width);
+        let chat = &self.chats[self.active];
+        let pane = if chat.transcript.turns.is_empty() && chat.parent.is_some() {
+            stack()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(label("No subagent messages yet.", MUTED))
+                .into_any_element()
+        } else if chat.transcript.turns.is_empty() {
+            self.welcome(column, cx).into_any_element()
         } else {
-            self.transcript(window, cx).into_any_element()
+            self.transcript(column, window, cx).into_any_element()
         };
-        row()
+        stack()
             .key_context("Syzygy")
             .on_action(cx.listener(Self::send))
             .on_action(cx.listener(Self::new_chat))
@@ -440,15 +441,27 @@ impl Render for Desktop {
             .font_family(cx.theme().font_family.clone())
             .text_size(px(14.))
             .line_height(px(21.))
-            .child(self.sidebar(compact, cx))
+            .child(self.header(cx))
             .child(
-                stack()
+                row()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(self.header())
-                    .child(pane)
-                    .child(self.composer(cx)),
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .child(self.sidebar(sidebar_width, cx))
+                    .child(
+                        stack()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(pane)
+                            .child(self.composer(column, cx)),
+                    )
+                    .child(self.divider(sidebar_width, cx)),
             )
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/view.rs"]
+mod tests;

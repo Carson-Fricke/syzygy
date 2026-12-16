@@ -1,0 +1,36 @@
+use super::{GUTTER, MAX_COLUMN, column_width, markdown_blocks};
+use gpui::px;
+
+#[test]
+fn chat_column_reflows_continuously_below_the_width_cap() {
+    let threshold = MAX_COLUMN + GUTTER * 2.;
+    assert_eq!(column_width(threshold + px(100.)), MAX_COLUMN);
+    assert_eq!(column_width(threshold), MAX_COLUMN);
+    assert_eq!(column_width(threshold - px(1.)), MAX_COLUMN - px(1.));
+    assert_eq!(column_width(px(420.)), px(420.) - GUTTER * 2.);
+    assert_eq!(column_width(px(0.)), px(0.));
+}
+
+#[test]
+fn markdown_spaces_blocks_without_separating_lists_tables_or_fences() {
+    let source = "Intro ✓\n\n## Next\n\nDetails\n\n1. One\n2. Two\n\n\
+                  ```rust\nfn f() {\n\n}\n```\n\nA | B\n--- | ---\n1 | 2";
+    let blocks = markdown_blocks(source);
+    assert_eq!(blocks.len(), 6);
+    assert_eq!(blocks[0].gap, px(0.));
+    assert!(blocks[1].gap > blocks[2].gap);
+    assert!(blocks[2].gap > px(0.));
+    assert_eq!(blocks[3].text.trim_end_matches('\n'), "1. One\n2. Two");
+    assert_eq!(blocks[4].text.as_ref(), "```rust\nfn f() {\n\n}\n```");
+    assert_eq!(blocks[5].text.as_ref(), "A | B\n--- | ---\n1 | 2");
+}
+
+#[test]
+fn markdown_preserves_code_indentation_and_reference_links() {
+    assert_eq!(
+        markdown_blocks("Start\n\n    code")[1].text.as_ref(),
+        "    code"
+    );
+    let linked = "See [guide][g].\n\n[g]: https://example.org";
+    assert_eq!(markdown_blocks(linked)[0].text.as_ref(), linked);
+}

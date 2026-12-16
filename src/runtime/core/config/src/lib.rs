@@ -82,6 +82,11 @@ impl AgentCatalog {
         &self.config.profiles
     }
 
+    /// Configured agent names in alphabetical order.
+    pub fn agents(&self) -> impl Iterator<Item = &str> {
+        self.config.agents.keys().map(String::as_str)
+    }
+
     /// An explicit profile must resolve precisely. Otherwise prefer the role's
     /// configured profile, falling back to the default agent's for unmapped roles.
     pub fn profile_id_for(&self, agent: &str, explicit: Option<&str>) -> Result<&str, ConfigError> {
