@@ -381,6 +381,19 @@ pub trait Extension: Send + Sync {
         })
     }
 
+    /// Shape the single incoming result of a finished run. This is a pure
+    /// projection and may be called again if the conditional append races.
+    /// The engine assigns the return id, recipient and pending correlation.
+    fn outcome(
+        &self,
+        run: &str,
+        launch: &Value,
+        finished: &Value,
+    ) -> Result<Option<Delivery>, String> {
+        let _ = (run, launch, finished);
+        Ok(None)
+    }
+
     /// A report kept with an accepted completion, for views.
     fn report(&self, phase: &PhaseInput, completion: &PhaseCompletion) -> Result<Value, String> {
         let _ = (phase, completion);
@@ -658,6 +671,8 @@ pub(crate) struct Ledger {
     pub stopped: bool,
     pub epoch: u64,
     pub steering: Vec<(u64, String)>,
+    /// Steering that arrived between agents or during deterministic work.
+    deferred: Vec<(u64, Steering)>,
     /// How each phase agent that returned ended.
     pub returns: BTreeMap<String, String>,
     pub statuses: usize,
@@ -699,13 +714,18 @@ impl Ledger {
                 let attempt = body.get("attempt").and_then(Value::as_u64).unwrap_or(0);
                 let attempt_id = text("attempt_id").unwrap_or_default();
                 match body.get("event").and_then(Value::as_str) {
-                    Some("entered") => self.entered.push(Entered {
+                    Some("entered") => {
+                        if body.get("agent").is_some() {
+                            self.deferred.clear();
+                        }
+                        self.entered.push(Entered {
                         phase,
                         attempt,
                         attempt_id,
                         handle: text("handle").or_else(|| text("agent")),
                         agent: text("agent"),
-                    }),
+                    });
+                    }
                     Some("invoked") => {
                         self.invoked.insert((phase, attempt));
                     }
@@ -741,6 +761,14 @@ impl Ledger {
                     self.epoch = self.epoch.max(epoch);
                     if let Some(message) = body.pointer("/detail/message").and_then(Value::as_str) {
                         self.steering.push((epoch, message.to_owned()));
+                        if let Some(text) = body.pointer("/detail/text").and_then(Value::as_str) {
+                            self.deferred.push((epoch, Steering {
+                                id: message.to_owned(),
+                                text: text.to_owned(),
+                                actor: body.pointer("/detail/actor").and_then(Value::as_str).map(str::to_owned),
+                                data: body.pointer("/detail/data").cloned().unwrap_or(Value::Null),
+                            }));
+                        }
                     }
                 }
                 _ => {}
@@ -1008,6 +1036,73 @@ fn landed(engine: &Engine, writes: &[Write<'_>]) -> Result<bool, Error> {
     }
 }
 
+struct SteeringEffect {
+    run: String,
+    after: u64,
+    agents: Vec<String>,
+    control: NewEntry,
+    copy: NewEntry,
+}
+
+impl SteeringEffect {
+    fn add_to<'a>(&'a self, writes: &mut Vec<Write<'a>>) {
+        writes.push(Write {
+            conversation: &self.run,
+            after: Some(self.after),
+            entries: std::slice::from_ref(&self.control),
+        });
+        writes.extend(self.agents.iter().map(|agent| Write {
+            conversation: agent,
+            after: None,
+            entries: std::slice::from_ref(&self.copy),
+        }));
+    }
+}
+
+/// Preserve the same message identity and attribution for immediate and
+/// deferred steering. Only the receiving conversation owns the input.
+fn steering_entry(run: &str, epoch: u64, steering: &Steering) -> Result<NewEntry, Error> {
+    let mut result = Map::new();
+    result.insert(
+        "steering".into(),
+        json!({"run": run, "epoch": epoch, "message": steering.id}),
+    );
+    let content = MessageContent::new(
+        steering.text.as_str(),
+        sources::OPERATOR,
+        None,
+        Some(result),
+        Vec::new(),
+    )?;
+    let message = SessionMessage::new(
+        format!("steer:{run}:{epoch}"),
+        MessageDirection::Incoming,
+        Arc::new(content),
+        0,
+    )?;
+    let meta = Meta {
+        source: sources::OPERATOR,
+        actor: steering.actor.as_deref(),
+        wake: true,
+        answers: None,
+    };
+    Ok(entries::message(&message, &steering.data, meta)?)
+}
+
+/// A joined invocation is evidence the work may already have started.
+fn claim(engine: &Engine, write: Write<'_>) -> Result<bool, Error> {
+    match engine.log().append(engine.workspace(), &[write]) {
+        Ok(rows) if rows.last().is_some_and(|row| row.new) => Ok(true),
+        Ok(_) => Err(Error::Lost),
+        Err(LogError::Stale) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn ensure_held(hold: &mut Hold) -> Result<(), Error> {
+    hold.alive().then_some(()).ok_or(Error::Lost)
+}
+
 /// What the driver does next.
 enum Step {
     Ended(Ended),
@@ -1183,6 +1278,16 @@ fn next(engine: &Engine, ledger: &Ledger) -> Result<Step, Error> {
     Ok(step)
 }
 
+/// An existing phase or participant must never run with a different
+/// definition, including when a caller drives it directly after restart.
+pub(crate) fn blocked_agent(engine: &Engine, agent: &Conversation) -> Result<bool, Error> {
+    let Some(binding) = AgentSpec::of(agent).and_then(|spec| spec.workflow) else {
+        return Ok(false);
+    };
+    let ledger = Ledger::load(engine, &binding.run)?;
+    Ok(definition(engine, &ledger)?.is_err())
+}
+
 /// What a turn of a workflow run would do now.
 fn schedule(engine: &Engine, run: &str) -> Result<Schedule, Error> {
     let ledger = Ledger::load(engine, run)?;
@@ -1211,6 +1316,12 @@ impl Engine {
         }
         let state = crate::state::load(self, conversation)?;
         let next = state.next(now);
+        if kind == Some(Kind::Agent)
+            && matches!(next, Schedule::Model | Schedule::Calls | Schedule::Recover)
+            && blocked_agent(self, &self.conversation(conversation)?)?
+        {
+            return Ok(Schedule::Blocked);
+        }
         if next == Schedule::Idle && kind == Some(Kind::Agent) {
             let spec = first
                 .get(1)
@@ -1240,12 +1351,14 @@ pub(crate) fn drive(
             return Err(Error::Lost);
         }
         let ledger = Ledger::load(engine, &run.id)?;
-        let fail = |reason: String| {
+        let fail = |reason: String, hold: &mut Hold| {
             let mut body = Map::new();
             body.insert("reason".into(), reason.into());
-            finish(engine, &run.id, Lifecycle::Failed, body)
+            finish(engine, &run.id, Lifecycle::Failed, body, Some(hold))
         };
-        match next(engine, &ledger)? {
+        let step = next(engine, &ledger)?;
+        ensure_held(&mut hold)?;
+        match step {
             Step::Ended(ended) => {
                 outcome.ended = ended;
                 return Ok(outcome);
@@ -1263,7 +1376,7 @@ pub(crate) fn drive(
             Step::Unblock => {
                 status(engine, &ledger, json!({"state": "running"}))?;
             }
-            Step::Fail(reason) => fail(reason)?,
+            Step::Fail(reason) => fail(reason, &mut hold)?,
             Step::Finish {
                 phase,
                 outcome: end,
@@ -1278,15 +1391,15 @@ pub(crate) fn drive(
                     Outcome::Completed => Lifecycle::Completed,
                     Outcome::Failed => Lifecycle::Failed,
                 };
-                finish(engine, &run.id, end, body)?;
+                finish(engine, &run.id, end, body, Some(&mut hold))?;
             }
             Step::Enter {
                 definition,
                 phase,
                 position,
             } => {
-                if let Err(reason) = enter(engine, run, &ledger, &definition, &phase, &position)? {
-                    fail(reason)?;
+                if let Err(reason) = enter(engine, run, &ledger, &definition, &phase, &position, &mut hold)? {
+                    fail(reason, &mut hold)?;
                 }
             }
             Step::Rerun {
@@ -1302,7 +1415,7 @@ pub(crate) fn drive(
                         after: Some(ledger.newest),
                         entries: &[invoked],
                     };
-                    if !landed(engine, &[write])? {
+                    if !claim(engine, write)? {
                         continue;
                     }
                 }
@@ -1317,11 +1430,11 @@ pub(crate) fn drive(
                             &run.id,
                             &definition,
                             &spec,
-                            &position.attempt_id,
                             &input,
+                            &mut hold,
                         )?;
                     }
-                    Err(reason) => fail(reason)?,
+                    Err(reason) => fail(reason, &mut hold)?,
                 }
             }
         }
@@ -1350,6 +1463,7 @@ fn enter(
     definition: &Definition,
     name: &str,
     position: &Position,
+    hold: &mut Hold,
 ) -> Result<Result<(), String>, Error> {
     let Some(phase) = definition.phase(name) else {
         return Ok(Err(format!("phase {name:?} is not declared")));
@@ -1400,6 +1514,7 @@ fn enter(
             let seed = match definition.extension.seed(&input) {
                 Ok(seed) => seed.unwrap_or_else(|| Seed::new(agent.prompt.clone())),
                 Err(reason) => {
+                    ensure_held(hold)?;
                     if reused.is_none() {
                         refused(engine, run, &root, spec, &agent.prompt, &reason)?;
                     }
@@ -1441,6 +1556,14 @@ fn enter(
                 Ok(participants) => participants,
                 Err(reason) => return Ok(Err(reason)),
             };
+            let Some(total) = participants.iter().try_fold(agent.budget, |sum, child| {
+                sum.checked_add(child.spec.budget)
+            }) else {
+                return Ok(Err("phase children exceed the delegated budget".into()));
+            };
+            if let Some(denial) = agents::check_batch_limits(engine, run, 1 + participants.len(), total)? {
+                return Ok(Err(denial.message));
+            }
             for mut participant in participants {
                 if participant.id.is_none() {
                     return Ok(Err(format!("a participant of phase {name:?} needs an id")));
@@ -1482,6 +1605,17 @@ fn enter(
                 }));
                 children.push(child);
             }
+            // These copies and the phase entry that consumes them land
+            // together. The run position protects a concurrent steering.
+            for (epoch, steering) in &ledger.deferred {
+                let copy = steering_entry(&run.id, *epoch, steering)?;
+                if let Some(rebound) = &mut rebound {
+                    rebound.entries.push(copy.clone());
+                }
+                for child in &mut children {
+                    child.creation.entries.push(copy.clone());
+                }
+            }
             let helpers = if reused.is_some() {
                 &children[..]
             } else {
@@ -1510,6 +1644,7 @@ fn enter(
                 after: None,
                 entries: &child.creation.entries,
             }));
+            ensure_held(hold)?;
             landed(engine, &writes)?;
             Ok(Ok(()))
         }
@@ -1524,15 +1659,9 @@ fn enter(
                 after: Some(ledger.newest),
                 entries: &own,
             };
-            if landed(engine, &[write])? {
-                execute(
-                    engine,
-                    &run.id,
-                    definition,
-                    phase,
-                    &position.attempt_id,
-                    &input,
-                )?;
+            ensure_held(hold)?;
+            if claim(engine, write)? {
+                execute(engine, &run.id, definition, phase, &input, hold)?;
             }
             Ok(Ok(()))
         }
@@ -1633,45 +1762,67 @@ fn execute(
     run: &str,
     definition: &Definition,
     phase: &Phase,
-    attempt_id: &str,
     input: &PhaseInput,
+    hold: &mut Hold,
 ) -> Result<(), Error> {
+    ensure_held(hold)?;
     let executed = definition.extension.execute(input);
+    ensure_held(hold)?;
     let ledger = Ledger::load(engine, run)?;
     if ledger.closed() {
         return Ok(());
     }
-    let fail = |reason: String| {
+    let fail = |hold: &mut Hold, reason: String| {
         let mut body = Map::new();
         body.insert("phase".into(), phase.name.clone().into());
         body.insert("reason".into(), reason.into());
-        finish(engine, run, Lifecycle::Failed, body)
+        finish(engine, run, Lifecycle::Failed, body, Some(hold))
     };
     let completion = match executed {
         Ok(completion) => completion,
-        Err(reason) => return fail(format!("phase {:?} failed: {reason}", phase.name)),
+        Err(reason) => return fail(hold, format!("phase {:?} failed: {reason}", phase.name)),
     };
-    let checked = match check(definition, phase, input, &completion) {
-        Ok(checked) => checked,
-        Err(reason) => {
-            return fail(format!(
-                "deterministic phase {:?} produced an invalid contract: {reason}",
-                phase.name
-            ));
+    // The effect is never repeated. Revalidate its retained result against
+    // the current epoch if steering raced it. A new phase receives any
+    // steering that had no live recipient during the computation.
+    loop {
+        let ledger = Ledger::load(engine, run)?;
+        if ledger.closed() || ledger.completed_attempt(&input.phase, input.attempt).is_some() {
+            return Ok(());
         }
-    };
-    let report = match definition.extension.report(input, &checked) {
-        Ok(report) => report,
-        Err(reason) => return fail(reason),
-    };
-    let done = completed(input, attempt_id, &checked, &completion, report, None);
-    let write = Write {
-        conversation: run,
-        after: None,
-        entries: &[done],
-    };
-    engine.log().append(engine.workspace(), &[write])?;
-    Ok(())
+        let mut current = input.clone();
+        if current.epoch != ledger.epoch {
+            current.epoch = ledger.epoch;
+            current.state = Value::Null;
+            current.state = match definition.extension.state(&current) {
+                Ok(state) => state,
+                Err(reason) => return fail(hold, reason),
+            };
+        }
+        let checked = match check(definition, phase, &current, &completion) {
+            Ok(checked) => checked,
+            Err(reason) => {
+                return fail(hold, format!(
+                    "deterministic phase {:?} produced an invalid contract: {reason}",
+                    phase.name
+                ));
+            }
+        };
+        let report = match definition.extension.report(&current, &checked) {
+            Ok(report) => report,
+            Err(reason) => return fail(hold, reason),
+        };
+        let done = completed(&current, &current.attempt_id, &checked, &completion, report, None);
+        let write = Write {
+            conversation: run,
+            after: Some(ledger.newest),
+            entries: &[done],
+        };
+        ensure_held(hold)?;
+        if landed(engine, &[write])? {
+            return Ok(());
+        }
+    }
 }
 
 /// The `completed` entry for an accepted completion.
@@ -1704,6 +1855,7 @@ fn finish(
     run: &str,
     end: Lifecycle,
     mut body: Map<String, Value>,
+    mut hold: Option<&mut Hold>,
 ) -> Result<(), Error> {
     body.insert("outcome".into(), end.as_str().into());
     let finished = Value::Object(body);
@@ -1717,7 +1869,14 @@ fn finish(
             NewEntry::new(FINISHED, FINISHED, finished.clone()).with("outcome", end.as_str()),
             end_status(&conversation, end, &finished),
         ];
-        let back = return_effect(engine, &conversation, end, &finished)?;
+        let delivery = match (definition(engine, &ledger)?, &ledger.launch) {
+            (Ok((definition, _)), Some(launch)) => definition
+                .extension
+                .outcome(run, &launch.input, &finished)
+                .map_err(Error::Host)?,
+            _ => None,
+        };
+        let back = agents::return_with_delivery(engine, &conversation, end, &finished, delivery)?;
         let mut writes = vec![Write {
             conversation: run,
             after: Some(ledger.newest),
@@ -1729,6 +1888,9 @@ fn finish(
                 after: None,
                 entries: &back.entries,
             });
+        }
+        if let Some(hold) = hold.as_deref_mut() {
+            ensure_held(hold)?;
         }
         if landed(engine, &writes)? {
             break;
@@ -2209,7 +2371,72 @@ impl Engine {
         } else {
             Lifecycle::Failed
         };
-        finish(self, run, end, detail)
+        finish(self, run, end, detail, None)
+    }
+
+    /// Deliver operator input and all the steering it requests in one
+    /// append. An epoch the caller did not see rejects the entire delivery.
+    pub fn deliver_and_steer(
+        &self,
+        conversation: &str,
+        delivery: Delivery,
+        runs: &[(String, u64)],
+        data: Value,
+    ) -> Result<crate::Delivered, Error> {
+        if runs.is_empty() {
+            return self.deliver(conversation, delivery);
+        }
+        if self.conversation(conversation)?.kind != Kind::Chat
+            || delivery.source != sources::OPERATOR
+            || delivery.message.direction() != MessageDirection::Incoming
+            || blank(delivery.message.content().text())
+        {
+            return Err(Error::Invalid("steering requires operator input at a chat".into()));
+        }
+        let steering = Steering {
+            id: delivery.message.message_id().to_owned(),
+            text: delivery.message.content().text().to_owned(),
+            actor: delivery.actor.clone(),
+            data,
+        };
+        let root = Effect::delivery(conversation, &delivery)?;
+        loop {
+            let mut targets = BTreeSet::new();
+            let mut effects = Vec::new();
+            for (run, epoch) in runs {
+                let ledger = Ledger::load(self, run)?;
+                if !targets.insert(run)
+                    || ledger.launch.as_ref().is_none_or(|launch| launch.chat != conversation)
+                {
+                    return Err(Error::Invalid("invalid steering targets for this chat".into()));
+                }
+                if ledger.steering.iter().any(|(_, id)| id == &steering.id) {
+                    continue;
+                }
+                if ledger.closed() || ledger.epoch != *epoch {
+                    return Err(Error::Invalid(format!(
+                        "workflow {run} is closed or its steering epoch changed"
+                    )));
+                }
+                effects.push(self.steering_effect(&ledger, &steering)?);
+            }
+            let mut writes = vec![Write {
+                conversation,
+                after: None,
+                entries: &root.entries,
+            }];
+            for effect in &effects {
+                effect.add_to(&mut writes);
+            }
+            match self.log().append(self.workspace(), &writes) {
+                Ok(rows) => return Ok(crate::Delivered {
+                    position: rows[0].position,
+                    new: rows[0].new,
+                }),
+                Err(LogError::Stale) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     /// Steer a run: record the next epoch and deliver the steering message
@@ -2231,70 +2458,52 @@ impl Engine {
             {
                 return Ok(*epoch);
             }
-            let epoch = ledger.epoch + 1;
-            let mut agents = Vec::new();
-            for child in children(self, run)? {
-                let Some(binding) = AgentSpec::of(&child).and_then(|spec| spec.workflow) else {
-                    continue;
-                };
-                let open = binding.run == run
-                    && ledger
-                        .completed_attempt(&binding.phase, binding.attempt)
-                        .is_none()
-                    && !lifecycle(self, &child)?.terminal();
-                if open {
-                    agents.push(child.id);
-                }
-            }
-            let mut detail = json!({"message": steering.id, "agents": agents});
-            if !steering.data.is_null() {
-                detail["data"] = steering.data.clone();
-            }
-            let control = entries::control(
-                &format!("steer:{epoch}"),
-                "steer",
-                json!({"action": "steer", "epoch": epoch, "detail": detail}),
-            );
-            let mut result = Map::new();
-            result.insert(
-                "steering".into(),
-                json!({"run": run, "epoch": epoch, "message": steering.id}),
-            );
-            let content = MessageContent::new(
-                steering.text.as_str(),
-                sources::OPERATOR,
-                None,
-                Some(result),
-                Vec::new(),
-            )?;
-            let message = SessionMessage::new(
-                format!("steer:{run}:{epoch}"),
-                MessageDirection::Incoming,
-                Arc::new(content),
-                0,
-            )?;
-            let meta = Meta {
-                source: sources::OPERATOR,
-                actor: steering.actor.as_deref(),
-                wake: true,
-                answers: None,
-            };
-            let copy = [entries::message(&message, &steering.data, meta)?];
-            let own = [control];
-            let mut writes = vec![Write {
-                conversation: run,
-                after: Some(ledger.newest),
-                entries: &own,
-            }];
-            writes.extend(agents.iter().map(|agent| Write {
-                conversation: agent,
-                after: None,
-                entries: &copy,
-            }));
+            let effect = self.steering_effect(&ledger, &steering)?;
+            let mut writes = Vec::new();
+            effect.add_to(&mut writes);
             if landed(self, &writes)? {
-                return Ok(epoch);
+                return Ok(ledger.epoch + 1);
             }
         }
+    }
+
+    fn steering_effect(&self, ledger: &Ledger, steering: &Steering) -> Result<SteeringEffect, Error> {
+        let run = ledger.id.as_str();
+        let epoch = ledger.epoch + 1;
+        let mut agents = Vec::new();
+        for child in children(self, run)? {
+            let Some(binding) = AgentSpec::of(&child).and_then(|spec| spec.workflow) else {
+                continue;
+            };
+            let open = binding.run == run
+                && ledger
+                    .completed_attempt(&binding.phase, binding.attempt)
+                    .is_none()
+                && !lifecycle(self, &child)?.terminal();
+            if open {
+                agents.push(child.id);
+            }
+        }
+        let mut detail = json!({"message": steering.id, "agents": agents});
+        if agents.is_empty() {
+            detail["text"] = steering.text.clone().into();
+            detail["actor"] = steering.actor.clone().into();
+        }
+        if !steering.data.is_null() {
+            detail["data"] = steering.data.clone();
+        }
+        let control = entries::control(
+            &format!("steer:{epoch}"),
+            "steer",
+            json!({"action": "steer", "epoch": epoch, "detail": detail}),
+        );
+        Ok(SteeringEffect {
+            run: ledger.id.clone(),
+            after: ledger.newest,
+            agents,
+            control,
+            copy: steering_entry(run, epoch, steering)?,
+        })
     }
 
     /// Complete an agent's workflow phase as its completion tool does: only

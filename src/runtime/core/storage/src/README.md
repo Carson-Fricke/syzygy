@@ -5,5 +5,4 @@
 - `log/memory.rs` keeps a log in memory for tests and short-lived hosts.
 - `conformance.rs` checks those guarantees against any log, so each adapter's tests can prove it keeps them.
 - `timeline.rs` retries appends after confirmed conflicts, checks unknown outcomes by reading back, and joins a retried event only when its immutable facts match.
-- `leases.rs` bounds the wait for a busy mutation guard.
 - `notifications.rs` owns local commit versions and waits for a change without advancing durable cursors.

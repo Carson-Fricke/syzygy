@@ -379,7 +379,8 @@ impl ModelEnd {
 
 pub(crate) fn model_start(start: &ModelStart) -> NewEntry {
     let entry = NewEntry::new(ids::model(&start.invocation), MODEL, body(start))
-        .with("profile", start.profile.as_str());
+        .with("profile", start.profile.as_str())
+        .with("invocation", start.invocation.as_str());
     match &start.purpose {
         Some(purpose) => entry.with("purpose", purpose.as_str()),
         None => entry,

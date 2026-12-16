@@ -390,6 +390,16 @@ pub(crate) fn return_effect(
     end: Lifecycle,
     result: &Value,
 ) -> Result<Option<Effect>, Error> {
+    return_with_delivery(engine, child, end, result, None)
+}
+
+pub(crate) fn return_with_delivery(
+    engine: &Engine,
+    child: &Conversation,
+    end: Lifecycle,
+    result: &Value,
+    delivery: Option<Delivery>,
+) -> Result<Option<Effect>, Error> {
     let Some(to) = returns_to(child) else {
         return Ok(None);
     };
@@ -407,6 +417,23 @@ pub(crate) fn return_effect(
     }
     let awaited = found.iter().any(|entry| entry.id == pending)
         && engine.log().read(&here.answering(&pending))?.is_empty();
+    let meta = Meta {
+        source: sources::CHILD,
+        actor: None,
+        wake: true,
+        answers: awaited.then_some(pending),
+    };
+    if let Some(delivery) = delivery {
+        let content = Arc::clone(delivery.message.content());
+        if content.correlation().is_some() {
+            return Err(Error::Invalid("a workflow outcome cannot answer a tool call".into()));
+        }
+        let message = SessionMessage::new(id, MessageDirection::Incoming, content, 0)?;
+        return Ok(Some(Effect {
+            conversation: to,
+            entries: vec![entries::message(&message, &delivery.data, meta)?],
+        }));
+    }
     let field = |name: &str| {
         child
             .spec
@@ -441,12 +468,6 @@ pub(crate) fn return_effect(
     };
     let content = MessageContent::new(text, sources::CHILD, None, Some(fields), Vec::new())?;
     let message = SessionMessage::new(id, MessageDirection::Incoming, Arc::new(content), 0)?;
-    let meta = Meta {
-        source: sources::CHILD,
-        actor: None,
-        wake: true,
-        answers: awaited.then_some(pending),
-    };
     Ok(Some(Effect {
         conversation: to,
         entries: vec![entries::message(&message, &Value::Null, meta)?],
@@ -514,6 +535,16 @@ pub(crate) fn check_limits(
     caller: &Conversation,
     wanted: u64,
 ) -> Result<Option<Denial>, Error> {
+    check_batch_limits(engine, caller, 1, wanted)
+}
+
+/// All siblings created by a single append share one reservation.
+pub(crate) fn check_batch_limits(
+    engine: &Engine,
+    caller: &Conversation,
+    count: usize,
+    wanted: u64,
+) -> Result<Option<Denial>, Error> {
     let settings = engine.settings();
     if ancestors(engine, caller)?.len() > settings.max_depth {
         let message = format!(
@@ -533,7 +564,7 @@ pub(crate) fn check_limits(
             delegated = delegated.saturating_add(budget(&child).unwrap_or(0));
         }
     }
-    if active >= settings.max_children {
+    if count > settings.max_children.saturating_sub(active) {
         let message = format!(
             "maximum of {} active children reached",
             settings.max_children

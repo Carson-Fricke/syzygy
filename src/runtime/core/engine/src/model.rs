@@ -136,20 +136,24 @@ impl Turn<'_> {
             .observe_operator_inputs(operator.map(|message| message.id().to_owned()).collect());
         // The request covers exactly what was read: anything newer stays
         // pending for the next request.
+        self.alive()?;
         let write = Write {
             conversation: &self.conversation.id,
             after: Some(through),
             entries: &[entries::model_start(&start)],
         };
         match engine.log().append(engine.workspace(), &[write]) {
-            Ok(_) => self.newest = through + 1,
+            Ok(appended) => {
+                self.admit_dispatch(&appended)?;
+                self.newest = through + 1;
+            }
             Err(LogError::Stale) => return Ok(Next::Continue),
             Err(error) => return Err(error.into()),
         }
         self.offered = Some((start.invocation.clone(), Arc::clone(&tools)));
         self.seen.operator = false;
         let mut invocation = Invocation::new(&start);
-        match self.stream(&mut invocation, model.provider.as_ref(), &history, &options)? {
+        match self.stream(&mut invocation, model.provider, history, options)? {
             Streamed::Completed(reply) => self.complete(state, invocation, reply),
             Streamed::Failed(error) => self.fail(state, invocation, error),
             Streamed::Interrupted(interrupt) => self.interrupt(invocation, None, interrupt),
@@ -159,29 +163,32 @@ impl Turn<'_> {
     pub(crate) fn stream(
         &mut self,
         invocation: &mut Invocation,
-        provider: &dyn Provider,
-        history: &[ModelItem],
-        options: &RequestOptions,
+        provider: Arc<dyn Provider>,
+        history: Vec<ModelItem>,
+        options: RequestOptions,
     ) -> Result<Streamed, Error> {
-        if let Err(error) = provider.capabilities().check(options) {
+        if let Err(error) = provider.capabilities().check(&options) {
             return Ok(Streamed::Failed(error));
         }
-        let frames = match provider.stream(history, options) {
-            Ok(frames) => checked_stream(history, frames),
-            Err(error) => return Ok(Streamed::Failed(error)),
-        };
         let (poll, flush) = (self.engine.settings().poll, self.engine.settings().flush);
-        // Frames are read on a thread of their own, so output that waits
-        // becomes durable while the provider is idle. Steering, stops and a
-        // lost hold are looked for as frames arrive, as FCA does, so a
-        // partial reply keeps what arrived up to the frame that saw them.
-        let mut frames = Producer::start(frames);
-        let tick = flush.max(Duration::from_millis(5));
+        // Open the stream on the reader thread too. Waiting for the HTTP
+        // headers can take just as long as waiting for the next frame.
+        let open = std::iter::once_with(move || -> FrameStream {
+            match provider.stream(&history, &options) {
+                Ok(frames) => checked_stream(&history, frames),
+                Err(error) => Box::new(std::iter::once(Err(error))),
+            }
+        });
+        let mut frames = Producer::start(Box::new(open.flatten()));
+        let tick = flush.min(poll).max(Duration::from_millis(5));
         let mut polled = Instant::now();
         let host = self.engine.host();
         loop {
             let frame = frames.next(tick);
-            let arrived = frame.is_some();
+            let check = polled.elapsed() >= poll;
+            if check {
+                self.alive()?;
+            }
             match frame {
                 Some(Ok(Frame::Delta(delta))) => {
                     if invocation.own {
@@ -211,9 +218,8 @@ impl Turn<'_> {
             if invocation.due(flush) {
                 self.flush(invocation)?;
             }
-            if arrived && polled.elapsed() >= poll {
+            if check {
                 polled = Instant::now();
-                self.alive()?;
                 self.observe()?;
                 if let Some(interrupt) = self.seen.interrupt() {
                     return Ok(Streamed::Interrupted(interrupt));

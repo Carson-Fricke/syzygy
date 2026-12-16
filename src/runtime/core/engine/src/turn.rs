@@ -14,7 +14,7 @@ use syzygy_runtime_contracts::{
     MessageDirection,
     session::{self, MessageContent, SessionMessage, ToolRequest},
 };
-use syzygy_runtime_storage::{Hold, LogError, NewEntry, Query, Write};
+use syzygy_runtime_storage::{Appended, Hold, LogError, NewEntry, Query, Write};
 use syzygy_session_policy::{SessionPolicy, wait_for_recovery};
 
 use crate::{
@@ -168,6 +168,12 @@ impl Engine {
         if conversation.kind == Kind::Workflow {
             return crate::workflows::drive(self, &conversation, hold).map(Turned::Ran);
         }
+        if crate::workflows::blocked_agent(self, &conversation)? {
+            return Ok(Turned::Ran(TurnOutcome {
+                ended: Ended::Blocked,
+                ..TurnOutcome::default()
+            }));
+        }
         let turn = Turn {
             engine: self,
             conversation,
@@ -268,6 +274,16 @@ impl Turn<'_> {
         }
     }
 
+    /// A joined claim may belong to another worker, even if our append
+    /// succeeded after reconciliation. Only a new claim under a still-live
+    /// hold authorizes a provider request, tool call or evidence selection.
+    pub(crate) fn admit_dispatch(&mut self, appended: &[Appended]) -> Result<(), Error> {
+        if !matches!(appended, [Appended { new: true, .. }]) {
+            return Err(Error::Lost);
+        }
+        self.alive()
+    }
+
     /// Read what other writers landed since this turn last looked, and
     /// return how many entries that was. Entries only a turn of this
     /// conversation writes mean another worker runs it now, so this turn has
@@ -329,6 +345,9 @@ impl Turn<'_> {
         own: &[NewEntry],
         effects: &[Effect],
     ) -> Result<bool, Error> {
+        // A provider, tool or host hook may have outlived the hold. Recheck
+        // before every publication, including retries after a stale read.
+        self.alive()?;
         let mut writes = vec![Write {
             conversation: &self.conversation.id,
             after: Some(self.newest),
@@ -343,6 +362,9 @@ impl Turn<'_> {
         drop(writes);
         match result {
             Ok(appended) => {
+                if own.first().is_some_and(|entry| matches!(entry.kind.as_str(), CALL | MODEL)) {
+                    self.admit_dispatch(&appended)?;
+                }
                 let landed = appended
                     .iter()
                     .take(own.len())
@@ -532,7 +554,6 @@ impl Turn<'_> {
             let mut context = None;
             if skip.is_none() {
                 context = Some(self.context(&claim)?);
-                self.alive()?;
                 skip = self.claim(&claim)?;
             }
             let (None, Some(tools), Some(context)) = (skip, tools.as_deref(), context) else {

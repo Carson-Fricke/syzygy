@@ -13,9 +13,7 @@ use syzygy_runtime_contracts::{
     MessageDirection,
     session::{MessageContent, SessionMessage},
 };
-use syzygy_runtime_storage::{
-    CONVERSATION, Entry, LogError, Metadata, NewEntry, Query, Watch, Write, acquire_mutation,
-};
+use syzygy_runtime_storage::{CONVERSATION, Entry, LogError, Metadata, NewEntry, Query, Watch, Write};
 use syzygy_subagent_tree::subtree_order;
 use uuid::Uuid;
 
@@ -383,19 +381,31 @@ impl Engine {
         Ok(order.into_iter().map(str::to_owned).collect())
     }
 
-    /// Cancel the conversation and its descendants, wait for their running
-    /// turns to stop, then remove every entry they hold.
+    /// Cancel the tree, then remove it under all its turn holds. A busy
+    /// tree stays intact for the caller to retry once the turns have stopped.
     pub fn delete(&self, conversation: &str) -> Result<(), Error> {
         let tree = self.tree(conversation)?;
         for id in &tree {
             self.control(id, Control::new(Action::Cancel).with_id("delete"))?;
         }
-        let mut holds = Vec::new();
+        let mut holds = Vec::with_capacity(tree.len());
         for id in &tree {
             let key = entries::hold_key(self.workspace(), id);
-            holds.extend(acquire_mutation(|| self.log().hold(&key), thread::sleep)?);
+            let hold = self.log().hold(&key)?.ok_or_else(|| {
+                Error::Conflict(format!("conversation {id:?} still has an active turn"))
+            })?;
+            holds.push(hold);
         }
-        let ids: Vec<&str> = tree.iter().map(String::as_str).collect();
+        // A running turn could have created a child before it stopped.
+        if self.tree(conversation)? != tree {
+            return Err(Error::Conflict("the tree changed during deletion".into()));
+        }
+        if holds.iter_mut().any(|hold| !hold.alive()) {
+            return Err(Error::Lost);
+        }
+        // Non-transactional removals must leave a discoverable tree after
+        // interruption. Keep each parent until all its children are gone.
+        let ids: Vec<&str> = tree.iter().rev().map(String::as_str).collect();
         self.log().remove(self.workspace(), &ids)?;
         Ok(())
     }

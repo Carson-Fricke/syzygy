@@ -12,7 +12,10 @@
 //! cannot be made to fit blocks the conversation, visibly, until new input
 //! arrives: nothing is truncated and nothing retries by itself.
 
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -736,7 +739,7 @@ impl Turn<'_> {
         }
         let mut invocation = Invocation::new(&start);
         let reply =
-            match self.stream(&mut invocation, model.provider.as_ref(), &history, &options)? {
+            match self.stream(&mut invocation, Arc::clone(&model.provider), history, options)? {
                 Streamed::Completed(reply) => reply,
                 Streamed::Interrupted(interrupt) => {
                     return self.abandon(&start.invocation, interrupt);
@@ -826,13 +829,15 @@ impl Turn<'_> {
     /// Write a request's `model` entry exactly after `through`, as a
     /// conversation request's is. False when something landed first.
     fn start(&mut self, through: u64, start: &ModelStart) -> Result<bool, Error> {
+        self.alive()?;
         let write = Write {
             conversation: &self.conversation.id,
             after: Some(through),
             entries: &[entries::model_start(start)],
         };
         match self.engine.log().append(self.engine.workspace(), &[write]) {
-            Ok(_) => {
+            Ok(appended) => {
+                self.admit_dispatch(&appended)?;
                 self.newest = through + 1;
                 self.seen.operator = false;
                 Ok(true)
