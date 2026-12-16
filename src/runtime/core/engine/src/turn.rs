@@ -964,8 +964,8 @@ impl Turn<'_> {
     }
 
     /// Block after a fault in the provider's own code: the notice shows the
-    /// failure, the conversation waits for new input and the supervisor is
-    /// told, as for a client error.
+    /// failure and the conversation waits for new input. For a workflow
+    /// executor the host receives the fault and settles the run.
     pub(crate) fn halt(
         &mut self,
         state: &State,
@@ -994,17 +994,27 @@ impl Turn<'_> {
         mut own: Vec<NewEntry>,
         text: String,
         reported: &str,
-        marked: bool,
+        client_rejection: bool,
     ) -> Result<(), Error> {
         let n = state.statuses.len() + 1;
         let notice_id = format!("notice:status:{n}");
         let mut result = Map::new();
         result.insert("failure".into(), failure.clone());
-        if marked {
+        if client_rejection {
             result.insert("blocked".into(), json!({"input_position": covered}));
         }
         own.push(notice(notice_id.clone(), text, Some(result))?);
         own.push(entries::status(n, json!({"state": "blocked", "position": covered, "failure": failure, "notice": notice_id})));
+        // A fatal executor fault propagates to the workflow host. Waking the
+        // caller here races its terminal return and wrongly advises it to
+        // resume the failed phase. Rejections still need a supervisor.
+        if !client_rejection
+            && crate::AgentSpec::of(&self.conversation)
+                .and_then(|spec| spec.workflow)
+                .is_some_and(|binding| binding.executor)
+        {
+            return self.write(&own, &[]);
+        }
         let child = &self.conversation.id;
         let role = self
             .conversation

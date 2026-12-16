@@ -1206,3 +1206,25 @@ fn a_phase_agents_interruptions_reach_the_conversation_that_launched_its_run() {
     );
     assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
 }
+
+#[test]
+fn fatal_executor_fault_reaches_the_caller_once_through_the_run() {
+    let f = fixture(memory());
+    let (run, writer) = drafting(&f);
+    let before = f.ids("chat");
+    f.script.then(vec![Step::Fail(
+        syzygy_runtime_contracts::model::ProviderError::fault("decoder broke"),
+    )]);
+    assert!(matches!(f.engine.turn(&writer), Err(Error::Host(_))));
+    assert_eq!(f.ids("chat"), before);
+    assert_eq!(
+        f.entry(&writer, "status:1")["failure"]["kind"],
+        "runtime_fault"
+    );
+    f.engine
+        .finish_workflow(&run, false, serde_json::Map::new())
+        .unwrap();
+    let replies = f.engine.messages("chat", Window::default()).unwrap();
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].wake);
+}

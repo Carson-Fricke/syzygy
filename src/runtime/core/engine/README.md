@@ -69,7 +69,9 @@ invocation is the position of its `model` entry, and its reply is
   request covered lifts them. A supervising conversation (the one an agent
   returns to, or its parent; for a phase agent, the conversation that
   launched its run, since a run never runs a model) is told at attempts 1,
-  4, 16 and 64 and on a block, in the same append. A failed request's end
+  4, 16 and 64 and on a client rejection, in the same append. Fatal provider
+  faults of phase executors remain visible on the phase and propagate to the
+  workflow host. The caller hears the run's outcome once. A failed request's end
   keeps what the provider did answer (its `evidence`, such as a reply cut
   short, usage included).
 - `Worker` watches the log, scans at start and now and then, wakes retries at
