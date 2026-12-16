@@ -23,7 +23,6 @@ use syzygy_runtime_contracts::{
     },
     session::{MessageContent, SessionMessage, ToolRequest},
 };
-use syzygy_runtime_storage::{LogError, Write};
 use syzygy_session_policy::OutputBuffer;
 
 use crate::{
@@ -128,7 +127,6 @@ impl Turn<'_> {
         if let Some(next) = self.prepare(state, &model, &tools, &history, &options)? {
             return Ok(next);
         }
-        self.outcome.requests += 1;
         let start = ModelStart {
             invocation: entries::ids::invocation(through + 1),
             through,
@@ -138,29 +136,13 @@ impl Turn<'_> {
             detail: None,
             request: model.provider.audit(&history, &options),
         };
+        if !self.start_model(&start)? {
+            return Ok(Next::Continue);
+        }
         let operator = state.pending_input().filter(|message| message.steers());
         self.policy
             .observe_operator_inputs(operator.map(|message| message.id().to_owned()).collect());
-        // The request covers exactly what was read: anything newer stays
-        // pending for the next request.
-        let write = Write {
-            conversation: &self.conversation.id,
-            after: Some(through),
-            entries: &[entries::model_start(&start)],
-        };
-        match engine
-            .log()
-            .append_held(engine.workspace(), &[write], &mut self.hold)
-        {
-            Ok(appended) => {
-                self.admit_dispatch(&appended)?;
-                self.newest = through + 1;
-            }
-            Err(LogError::Stale) => return Ok(Next::Continue),
-            Err(error) => return Err(error.into()),
-        }
         self.offered = Some((start.invocation.clone(), Arc::clone(&tools)));
-        self.seen.operator = false;
         let mut invocation = Invocation::new(&start);
         match self.stream(&mut invocation, model.provider, history, options)? {
             Streamed::Completed(reply) => self.complete(state, invocation, reply),

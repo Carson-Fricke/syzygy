@@ -142,14 +142,24 @@ under names and descriptions it chooses: `SpawnTool`, `CompleteTool`,
   ends in prose gets a repair continuation; other explicit agents stay open.
 - Asking the operator records the question as the call's terminal result and
   a `needs_input` status, unless asynchronous returns are pending. Operator
-  input (`Engine::send`) reaches a conversation agent any time and a one-shot
-  agent only while it waits for its answer; `Host::accepts_input` refines it.
-  A workflow run takes steering instead.
+  input through `Engine::send`, `deliver` or `answer` reaches a live
+  conversation agent or a one-shot agent waiting for an answer.
+  `Host::accepts_input` can restrict this further. A workflow takes steering.
+- A host can supply the agent term it authorized and a `PhaseTarget` with
+  the chat, run, attempt ID and steering epoch used to produce the input.
+  Syzygy checks the receiver, active attempt and executor against the log.
+  The input and any announced returns land together at the checked positions.
+  A concurrent change causes a fresh decision for the same target.
+- Model, summary, evidence and tool claims use the same phase checks.
+  A completed attempt cannot issue new work while its agents await cleanup.
+  Already claimed work can finish.
 - `Engine::cancel_tree` cancels a conversation and its descendants and
   answers each pending entry awaiting them. `Engine::message_agent` delivers
   an agent message (`agent-message:<digest>`) within FCA's rules: declared
   targets, the same parent and phase attempt, the same phase owner for
   participants, a current attempt and steering epoch.
+- `subtree_order` supplies the parent-first order for listing a tree. Deletion
+  reverses this order so a partial deletion leaves descendants discoverable.
 - `Engine::agent` and `Engine::agents` are the tree view: role, kind,
   status, parent, return target, run, phase, attempt, profile, tools, budget.
   An agent is pending until a turn works on it, even one that could make no
@@ -224,6 +234,8 @@ resume from the same root.
   ranker port, and FCA's pure retiring and evidence rules.
 - `src/tools.rs`, `src/model.rs` and `src/turn.rs` run calls, model requests
   and turns; `src/turn.rs` ends each turn through the agent completion hook.
+- `src/admission.rs` checks input and active phase membership, and captures
+  the log positions to check again when delivery or work is committed.
 - `src/conversations.rs` creates, reads, controls and deletes conversations.
 - `src/agents.rs` spawns, completes, asks, cancels, messages and views
   sub-agents, and holds the control tools.

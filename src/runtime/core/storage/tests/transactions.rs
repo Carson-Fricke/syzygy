@@ -1,7 +1,10 @@
 //! Retried appends never replay an unknown outcome, and a retried event joins
 //! its original only when its immutable facts match.
 
-use syzygy_runtime_storage::{AppendFailure, EventConflict, append_transaction, reconcile_event};
+use syzygy_runtime_storage::{
+    AppendFailure, EventConflict, Metadata, NewEntry, Write, append_log_transaction,
+    append_transaction, reconcile_event,
+};
 
 #[test]
 fn transactional_backends_retry_only_confirmed_conflicts() {
@@ -29,6 +32,52 @@ fn transactional_backends_retry_only_confirmed_conflicts() {
             || panic!("rejected operation reconciled")
         ),
         Err("invalid")
+    );
+}
+
+#[test]
+fn a_position_check_cannot_be_joined_by_reading_back_entries_after_a_conflict() {
+    let check = Write {
+        conversation: "source",
+        after: Some(2),
+        entries: &[],
+    };
+    let create = Write {
+        conversation: "target",
+        after: Some(0),
+        entries: &[NewEntry::conversation(None, Metadata::new())],
+    };
+    let writes = [check, create];
+    let mut attempts = 0;
+    let result = append_log_transaction(
+        &writes,
+        || {
+            attempts += 1;
+            match attempts {
+                1 => Err(AppendFailure::Conflict("transaction rolled back")),
+                2 => Err(AppendFailure::Rejected("source advanced")),
+                _ => panic!("retried a rejection"),
+            }
+        },
+        || Ok(Some(1)),
+    );
+    assert_eq!(result, Err("source advanced"));
+    assert_eq!(attempts, 2);
+    assert_eq!(
+        append_log_transaction(
+            &writes,
+            || Err(AppendFailure::Unknown("ack lost")),
+            || Ok(Some(1)),
+        ),
+        Ok(1)
+    );
+    assert_eq!(
+        append_log_transaction(
+            &[check],
+            || Err::<u64, _>(AppendFailure::Unknown("ack lost")),
+            || panic!("a check alone left no entries to reconcile"),
+        ),
+        Err("ack lost")
     );
 }
 

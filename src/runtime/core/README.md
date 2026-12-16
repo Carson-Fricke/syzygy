@@ -1,7 +1,7 @@
 # Runtime
 
 The `runtime` Rust crate exposes the portable workflow graph, callback execution,
-inbox, contracts, provider projection, scheduling, tool policy, and storage
+contracts, provider projection, scheduling, tool policy, and storage
 policies. The `config` module resolves agent profiles. The
 `contracts::model` module defines the provider contract, model messages, and
 tool types, with the checks every completed reply passes. The `engine` module

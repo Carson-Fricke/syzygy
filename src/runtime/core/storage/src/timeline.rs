@@ -1,6 +1,8 @@
 //! Retried appends that never replay an unknown outcome, and exact-identity
 //! reconciliation of a retried event.
 
+use crate::Write;
+
 const MAX_APPEND_ATTEMPTS: usize = 32;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -35,42 +37,53 @@ pub enum AppendFailure<E> {
     Rejected(E),
 }
 
-/// A reconciliation read may return an accepted document or, after a confirmed
-/// conflict, allow another transaction. Unknown outcomes never replay a write.
-fn after_failure<D, E>(
-    failure: AppendFailure<E>,
-    can_retry: bool,
-    reconcile: impl FnOnce() -> Result<Option<D>, E>,
-) -> Result<Option<D>, E> {
-    let (conflict, error) = match failure {
-        AppendFailure::Rejected(error) => return Err(error),
-        AppendFailure::Conflict(error) => (true, error),
-        AppendFailure::Unknown(error) => (false, error),
-    };
-    match reconcile()? {
-        Some(document) => Ok(Some(document)),
-        None if conflict && can_retry => Ok(None),
-        None => Err(error),
-    }
-}
-
-fn retry_append<D, E>(mut attempt: impl FnMut(bool) -> Result<Option<D>, E>) -> Result<D, E> {
+fn transaction<D, E>(
+    mut commit: impl FnMut() -> Result<D, AppendFailure<E>>,
+    mut reconcile: impl FnMut(bool) -> Result<Option<D>, E>,
+) -> Result<D, E> {
     for remaining in (0..MAX_APPEND_ATTEMPTS).rev() {
-        if let Some(document) = attempt(remaining > 0)? {
+        let (conflict, error) = match commit() {
+            Ok(document) => return Ok(document),
+            Err(AppendFailure::Rejected(error)) => return Err(error),
+            Err(AppendFailure::Conflict(error)) => (true, error),
+            Err(AppendFailure::Unknown(error)) => (false, error),
+        };
+        if let Some(document) = reconcile(conflict)? {
             return Ok(document);
         }
+        if !conflict || remaining == 0 {
+            return Err(error);
+        }
     }
-    unreachable!("an exhausted conflict is returned by after_failure")
+    unreachable!("the final attempt returns its result")
 }
 
 /// Append on a backend that allocates the sequence and publishes dependent
-/// records inside one transaction. Reconciliation runs outside that transaction.
+/// records inside one transaction. Reconciliation runs outside that transaction
+/// and an unknown outcome never replays a write.
 pub fn append_transaction<D, E>(
-    mut commit: impl FnMut() -> Result<D, AppendFailure<E>>,
+    commit: impl FnMut() -> Result<D, AppendFailure<E>>,
     mut reconcile: impl FnMut() -> Result<Option<D>, E>,
 ) -> Result<D, E> {
-    retry_append(|can_retry| match commit() {
-        Ok(document) => Ok(Some(document)),
-        Err(failure) => after_failure(failure, can_retry, &mut reconcile),
+    transaction(commit, |_| reconcile())
+}
+
+/// Retry a log append with all its position checks. After a confirmed conflict,
+/// existing entries alone cannot prove a read-only check passed. Recheck the
+/// positions in the next transaction. After an unknown commit, only reconcile
+/// actual entries, since a check leaves no record and must never be replayed.
+pub fn append_log_transaction<D, E>(
+    writes: &[Write<'_>],
+    commit: impl FnMut() -> Result<D, AppendFailure<E>>,
+    mut reconcile: impl FnMut() -> Result<Option<D>, E>,
+) -> Result<D, E> {
+    let checks = writes.iter().any(|write| write.entries.is_empty());
+    let has_entries = writes.iter().any(|write| !write.entries.is_empty());
+    transaction(commit, |conflict| {
+        if !has_entries || (conflict && checks) {
+            Ok(None)
+        } else {
+            reconcile()
+        }
     })
 }

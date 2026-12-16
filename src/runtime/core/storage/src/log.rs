@@ -9,9 +9,9 @@
 //! the entries nothing has answered yet.
 //!
 //! A writer that decided from what it read names the newest position it saw,
-//! so its append fails with `Stale` if anything landed since. Appending
-//! entries that already landed joins them instead of adding them again, so a
-//! write whose outcome is unknown is checked by repeating it.
+//! so its append fails with `Stale` if anything landed since. A writer may
+//! check a position without appending to that conversation. Entries that
+//! already landed join their originals. A read-only check still has to match.
 
 mod memory;
 
@@ -115,13 +115,16 @@ impl Entry {
     }
 }
 
-/// Entries for one conversation, appended in order.
+/// Entries for one conversation, appended in order, or a read-only position
+/// check for a conversation the append depends on.
 #[derive(Clone, Copy, Debug)]
 pub struct Write<'a> {
     pub conversation: &'a str,
     /// Land only while the conversation's newest position is still this one,
     /// zero for a conversation that has no entries yet.
     pub after: Option<u64>,
+    /// An empty slice requires `after` and checks it without writing an
+    /// entry, returning a position or notifying watchers.
     pub entries: &'a [NewEntry],
 }
 
@@ -139,7 +142,7 @@ pub struct Appended {
 pub enum LogError {
     /// An entry id already landed with different content.
     Reused,
-    /// Another entry landed after the position the writer expected.
+    /// A conversation's newest position differs from the expected one.
     Stale,
     /// The hold required by an append is no longer in force.
     Lost,
@@ -349,12 +352,15 @@ impl Hold {
 }
 
 pub trait Log: Send + Sync {
-    /// Append every write as one unit: all of them land or none does. Each
-    /// write's entries land in order at its conversation's next positions,
-    /// and a write to a new conversation starts with its `CONVERSATION`
-    /// entry. Entries that already landed with the same content join instead
-    /// of landing again, even after the conversation moved on; the same ids
-    /// with different content fail with `Reused`.
+    /// Append every write as one unit. Each write's entries land in order at
+    /// its conversation's next positions. Creating a conversation requires a
+    /// `CONVERSATION` entry first. Entries that already landed with the same
+    /// content join even after their conversation moved on. Reusing ids with
+    /// different content fails with `Reused`.
+    ///
+    /// A write with no entries checks its required `after` position in the
+    /// same transaction, including when all other entries join. A mismatch
+    /// fails the whole append with `Stale`. Only entries contribute results.
     fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError>;
 
     /// As append, conditional on the same workspace hold at commit time.
@@ -456,20 +462,21 @@ impl<L: Log + ?Sized> Log for Arc<L> {
     }
 }
 
-/// Check an append before reading the store: every name is nonblank, ids
+/// Check an append before reading the store. Every name is nonblank, ids
 /// are distinct within a write, a `CONVERSATION` entry comes first and is
-/// well formed, no conversation is written twice, and metadata has no NUL
-/// characters, which PostgreSQL cannot store in JSON.
+/// well formed, each conversation occurs once, empty writes have a position
+/// to check, and metadata has no NUL characters, which PostgreSQL cannot
+/// store in JSON.
 pub fn validate(workspace: &str, writes: &[Write<'_>]) -> Result<(), LogError> {
     require(workspace, "workspace")?;
     let mut conversations = HashSet::new();
     for write in writes {
         require(write.conversation, "conversation")?;
         if !conversations.insert(write.conversation) {
-            return Err(invalid("an append writes each conversation once"));
+            return Err(invalid("an append names each conversation once"));
         }
         if write.entries.is_empty() {
-            return Err(invalid("a write has at least one entry"));
+            required_position(write)?;
         }
         let mut ids = HashSet::new();
         for (index, entry) in write.entries.iter().enumerate() {
@@ -494,6 +501,12 @@ pub fn validate(workspace: &str, writes: &[Write<'_>]) -> Result<(), LogError> {
         }
     }
     Ok(())
+}
+
+fn required_position(write: &Write<'_>) -> Result<u64, LogError> {
+    write
+        .after
+        .ok_or_else(|| invalid("a write without entries requires an expected position"))
 }
 
 fn creation(conversation: &str, entry: &NewEntry, index: usize) -> Result<(), LogError> {
@@ -529,6 +542,8 @@ pub struct Found {
 /// How a store carries out one write.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Plan {
+    /// The expected position matched. Keep it stable through the append.
+    Check,
     /// Every entry already landed with the same content.
     Join(Vec<Appended>),
     /// Store the entries from this position on.
@@ -537,6 +552,13 @@ pub enum Plan {
 
 /// Decide one write from what the store found.
 pub fn plan(write: &Write<'_>, found: &Found) -> Result<Plan, LogError> {
+    if write.entries.is_empty() {
+        return if required_position(write)? == found.newest {
+            Ok(Plan::Check)
+        } else {
+            Err(LogError::Stale)
+        };
+    }
     let stored: HashMap<&str, &Entry> = found
         .entries
         .iter()
@@ -588,28 +610,21 @@ pub fn plan(write: &Write<'_>, found: &Found) -> Result<Plan, LogError> {
     Ok(Plan::Append(found.newest + 1))
 }
 
-/// The joined positions when every write of an append already landed, or
-/// `None` when every write is new. A mix reuses ids from another append.
+/// The joined positions when every entry already landed, or `None` when
+/// entries need to land. A mix reuses ids from another append. Position
+/// checks contribute no entries and can accompany either outcome.
 pub fn combine(plans: &[Plan]) -> Result<Option<Vec<Appended>>, LogError> {
-    let joined = plans
-        .iter()
-        .filter(|plan| matches!(plan, Plan::Join(_)))
-        .count();
-    if joined == 0 {
-        return Ok(None);
+    let append = plans.iter().any(|plan| matches!(plan, Plan::Append(_)));
+    let mut joined = Vec::new();
+    for plan in plans {
+        if let Plan::Join(positions) = plan {
+            if append {
+                return Err(LogError::Reused);
+            }
+            joined.extend_from_slice(positions);
+        }
     }
-    if joined < plans.len() {
-        return Err(LogError::Reused);
-    }
-    Ok(Some(
-        plans
-            .iter()
-            .flat_map(|plan| match plan {
-                Plan::Join(appended) => appended.clone(),
-                Plan::Append(_) => Vec::new(),
-            })
-            .collect(),
-    ))
+    Ok((!append).then_some(joined))
 }
 
 /// Whether `entry` satisfies every condition of `query` other than

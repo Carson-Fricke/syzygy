@@ -6,7 +6,11 @@
 
 mod support;
 
-use std::{sync::Arc, thread, time::Duration};
+use std::{
+    sync::{Arc, Barrier},
+    thread,
+    time::Duration,
+};
 
 use postgres::{Client, NoTls};
 use serde_json::json;
@@ -113,6 +117,67 @@ fn exactly_one_writer_expecting_the_same_position_lands() {
             .len(),
         2
     );
+}
+
+#[test]
+fn competing_creations_cannot_both_observe_the_other_as_absent() {
+    let schema = Schema::new();
+    let log = schema.log();
+    let mut watch = log.watch().unwrap();
+    let start = Barrier::new(2);
+    let winner = thread::scope(|scope| {
+        let attempt = |target, other| {
+            start.wait();
+            let result = log.append(
+                &schema.name,
+                &[
+                    Write {
+                        conversation: other,
+                        after: Some(0),
+                        entries: &[],
+                    },
+                    Write {
+                        conversation: target,
+                        after: Some(0),
+                        entries: &[NewEntry::conversation(None, Metadata::new())],
+                    },
+                ],
+            );
+            match result {
+                Ok(appended) => {
+                    assert_eq!(appended.len(), 1);
+                    assert!(appended[0].new);
+                    true
+                }
+                Err(LogError::Stale) => false,
+                Err(error) => panic!("unexpected append failure: {error}"),
+            }
+        };
+        let left = scope.spawn(move || attempt("left", "right"));
+        let right = attempt("right", "left");
+        let left = left.join().unwrap();
+        assert_ne!(left, right);
+        if left { "left" } else { "right" }
+    });
+    let rows = log.read(&Query::workspace(&schema.name)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].conversation, winner);
+
+    // Other tests can publish on the same channel. Only the changed
+    // conversation in this workspace should be announced.
+    for _ in 0..50 {
+        let changes = watch.wait(Duration::from_millis(100)).unwrap();
+        let here: Vec<_> = changes
+            .iter()
+            .filter(|change| change.workspace == schema.name)
+            .map(|change| change.conversation.as_str())
+            .collect();
+        if !here.is_empty() {
+            assert_eq!(here, [winner]);
+            return;
+        }
+    }
+    panic!("no notice for the winning append");
 }
 
 #[test]

@@ -1,21 +1,23 @@
 # PostgreSQL storage
 
 `PostgresLog` keeps the runtime's log in one PostgreSQL table, one row per
-entry, and creates the table and its indexes when it opens. An append locks
-each conversation it writes with a transaction-scoped advisory lock, joins
-entries that already landed with the same content, checks the position the
-writer expected, and numbers the new entries, all in one transaction. So
-concurrent writers get gapless positions, and of several writers that expect
-the same newest position, exactly one lands. A failed commit is checked by
-reading its entries back, never by writing them again. Bodies are stored as
-JSON text because JSONB rejects the `\u0000` escape that tool output can
-contain; metadata is JSONB so queries can match it. Each commit sends one
-notice per conversation to the log's channel, which `watch` listens on. A hold
-is a session advisory lock on a connection of its own, so PostgreSQL releases
-it when the holder's connection closes. Advisory lock names include the schema
-and table, so logs in different schemas never contend. Connections come from a
-small pool and do not use TLS, so point it only at a loopback or otherwise
-trusted server.
+entry, and creates the table and its indexes when it opens. An append takes
+transaction-scoped advisory locks in key order for every conversation it
+writes or checks, including ones that do not yet exist. It joins matching
+entries, checks expected positions, and numbers new entries in the same
+transaction. A read-only position check creates no row or notice. Concurrent
+writers get gapless positions. When several writers expect the same newest
+position, exactly one lands. A confirmed conflict retries all read-only
+checks. An unknown commit outcome is resolved by reading back the entries.
+
+Bodies are stored as JSON text because JSONB rejects the `\u0000` escape that
+tool output can contain. Metadata is JSONB so queries can match it. Each
+commit sends one notice per changed conversation to the channel that `watch`
+listens on. A hold is a session advisory lock on a dedicated connection, so
+PostgreSQL releases it when that connection closes. Advisory lock names
+include the schema and table, so logs in different schemas never contend.
+Connections come from a small pool and do not use TLS, so point it only at
+a loopback or otherwise trusted server.
 
 `PostgresLog::connect_with` takes a URL and `Settings` naming the table, the
 notice channel, the pool size and the timeouts. A hold's `alive` checks its

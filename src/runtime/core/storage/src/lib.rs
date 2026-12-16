@@ -16,7 +16,9 @@ pub use log::{
     Metadata, NewEntry, Plan, Query, Watch, Write, combine, plan, selects, validate,
 };
 pub use notifications::{CommitVersions, ConversationKey};
-pub use timeline::{AppendFailure, EventConflict, append_transaction, reconcile_event};
+pub use timeline::{
+    AppendFailure, EventConflict, append_log_transaction, append_transaction, reconcile_event,
+};
 
 pub fn document_identity(prefix: &str, value: &str) -> String {
     format!("{prefix}{}", digest(value.as_bytes()))

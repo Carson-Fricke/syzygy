@@ -134,7 +134,7 @@ pub trait Host: Send + Sync {
         Ok(())
     }
 
-    /// Whether `agent` accepts operator input now. `admitted` is the
+    /// A host can further restrict operator input. `admitted` is the
     /// engine's rule: a conversation-kind agent accepts input until it ends,
     /// a one-shot agent only while it waits for an answer to its question.
     fn accepts_input(&self, agent: &Conversation, admitted: bool) -> bool {

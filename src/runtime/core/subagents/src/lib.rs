@@ -5,10 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-mod authority;
-
-pub use authority::{AgentScope, PhaseDelivery, accepts_unsolicited_input, phase_delivery};
-
+/// Visit each known root and its descendants once, in depth-first order.
+/// Siblings follow the order of the supplied records.
 pub fn subtree_order<'a>(
     records: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
     roots: impl DoubleEndedIterator<Item = &'a str>,

@@ -1,8 +1,5 @@
 # Native subagent hierarchy
 
-Traverses durable parent links and checks whether an admitted phase attempt
-still owns an anchored delivery. The host obtains trusted records and holds
-the execution guard across validation and storage.
-
-- `Cargo.toml` declares the library.
-- `src/` contains hierarchy traversal.
+`subtree_order` walks the parent links from the conversation log. The
+engine uses the same parent-first order to enumerate agents and workflow
+runs and to identify the conversations in a tree before deleting it.

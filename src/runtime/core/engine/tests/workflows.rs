@@ -15,11 +15,11 @@ use std::{
 
 use control::{Fixture, fixture, review};
 use serde_json::{Value, json};
-use support::{Step, lock, reply};
+use support::{InterruptedLog, Step, lock, reply};
 use syzygy_runtime_engine::{
-    ActivePhase, Activity, AgentMessage, AgentSpec, Binding, CompletionMode, Definition, Ended,
-    Error, InputKind, Kind, Launch, Lifecycle, Phase, PhaseKind, RunState, Steering, TurnOutcome,
-    Turned, Window, Worker, WorkerOptions,
+    Action, ActivePhase, Activity, AgentMessage, AgentSpec, Binding, CompletionMode, Control,
+    Definition, Ended, Error, InputKind, Kind, Launch, Lifecycle, Phase, PhaseKind, RunState,
+    Steering, TurnOutcome, Turned, Window, Worker, WorkerOptions, kinds,
 };
 use syzygy_runtime_storage::{Log, MemoryLog, NewEntry, Write};
 
@@ -742,6 +742,126 @@ fn phase_participants_work_beside_the_root_agent_until_its_attempt_completes() {
     );
 }
 
+fn complete_before_claim(log: &InterruptedLog, f: &Fixture, writer: String, kind: &'static str) {
+    let engine = f.restarted();
+    log.before_append(kind, None, move || {
+        engine
+            .complete_phase(
+                &writer,
+                &json!({"target": "check", "text": "draft"}),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_phase_completion_preempts_a_participants_model_claim_before_cleanup() {
+    let log = Arc::new(InterruptedLog::default());
+    let f = fixture(log.clone());
+    *lock(&f.extension.critic) = true;
+    let (run, writer) = drafting(&f);
+    let critic = format!("{writer}:critic");
+    let before = f.ids(&critic);
+    assert_eq!(f.engine.activity(&critic).unwrap(), Activity::Runnable);
+    complete_before_claim(&log, &f, writer, kinds::MODEL);
+    f.script.reply("extra", "This must not run.", &[]);
+    let outcome = f.turn(&critic);
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Cancelled, 0));
+    assert!(f.ids(&run).contains(&"phase:draft:1:completed".to_owned()));
+    // The driver's cleanup has not touched the participant yet. Neither a
+    // worker nor a host forcing another turn may dispatch the old assignment.
+    assert_eq!(f.engine.activity(&critic).unwrap(), Activity::Cancelled);
+    assert_eq!(f.turn(&critic).ended, Ended::Cancelled);
+    assert!(matches!(
+        f.engine.turn_now(&critic).unwrap(),
+        Turned::Ran(result) if result.ended == Ended::Cancelled
+    ));
+    assert_eq!(f.ids(&critic), before);
+    assert_eq!(f.script.count(), 0);
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    assert_eq!(
+        f.engine.agent(&critic).unwrap().status,
+        Lifecycle::Cancelled
+    );
+}
+
+#[test]
+fn a_phase_completion_skips_a_participants_unclaimed_tool_batch() {
+    let log = Arc::new(InterruptedLog::default());
+    let f = fixture(log.clone());
+    *lock(&f.extension.critic) = true;
+    let (run, writer) = drafting(&f);
+    let critic = format!("{writer}:critic");
+    complete_before_claim(&log, &f, writer, kinds::CALL);
+    f.script.reply(
+        "work",
+        "",
+        &[("c1", "submit", "{}"), ("c2", "submit", "{}")],
+    );
+    let outcome = f.turn(&critic);
+    assert_eq!((outcome.ended, outcome.calls), (Ended::Cancelled, 0));
+    assert!(f.engine.run(&run).unwrap().jobs.is_empty());
+    for id in ["result:c1", "result:c2"] {
+        assert_eq!(f.result(&critic, id)["failure"]["kind"], "cancelled");
+    }
+    assert_eq!(f.engine.activity(&critic).unwrap(), Activity::Cancelled);
+}
+
+#[test]
+fn a_helper_cannot_start_after_the_executor_ends_even_when_the_run_has_not_moved() {
+    let log = Arc::new(InterruptedLog::default());
+    let f = fixture(log.clone());
+    *lock(&f.extension.critic) = true;
+    let (run, writer) = drafting(&f);
+    let critic = format!("{writer}:critic");
+    f.script.reply(
+        "delegate",
+        "",
+        &[(
+            "c1",
+            "spawn",
+            r#"{"role":"reader","task":"Read the note."}"#,
+        )],
+    );
+    f.script.reply("waiting", "Waiting for the reader.", &[]);
+    assert_eq!(f.turn(&critic).ended, Ended::Waiting);
+    let helper = f.handle(&critic, "c1");
+    assert_eq!(f.engine.activity(&helper).unwrap(), Activity::Runnable);
+    let engine = f.restarted();
+    let before = f.ids(&run);
+    log.before_append(kinds::MODEL, None, move || {
+        engine
+            .control(&writer, Control::new(Action::Cancel))
+            .unwrap()
+    });
+    f.script.reply("extra", "This must not run.", &[]);
+    let outcome = f.turn(&helper);
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Cancelled, 0));
+    assert_eq!(f.ids(&run), before);
+    assert_eq!(f.script.unplayed(), 1);
+    assert_eq!(f.engine.activity(&helper).unwrap(), Activity::Cancelled);
+}
+
+#[test]
+fn a_changed_but_still_open_attempt_refreshes_its_claim_once() {
+    let log = Arc::new(InterruptedLog::default());
+    let f = fixture(log.clone());
+    *lock(&f.extension.critic) = true;
+    let (run, writer) = drafting(&f);
+    let engine = f.restarted();
+    // Stop only prevents entering the next phase.
+    log.before_append(kinds::MODEL, None, move || {
+        engine.stop_workflow(&run).unwrap()
+    });
+    f.script.reply("critique", "Looks good.", &[]);
+    let outcome = f.turn(&format!("{writer}:critic"));
+    assert_eq!(outcome.requests, 1);
+    assert_eq!(f.script.count(), 1);
+}
+
 #[test]
 fn a_restarted_driver_picks_up_from_the_ledger_alone() {
     let f = fixture(memory());
@@ -1227,4 +1347,85 @@ fn fatal_executor_fault_reaches_the_caller_once_through_the_run() {
     let replies = f.engine.messages("chat", Window::default()).unwrap();
     assert_eq!(replies.len(), 1);
     assert!(replies[0].wake);
+}
+
+fn phase_input(f: &Fixture, run: &str, id: &str) -> syzygy_runtime_engine::Delivery {
+    let mut input = support::incoming(id, "Progress", "delivery");
+    input.phase = Some(syzygy_runtime_engine::PhaseTarget {
+        chat: "chat".into(),
+        run: run.into(),
+        attempt_id: f.engine.run(run).unwrap().frontier[0].attempt_id.clone(),
+        epoch: 0,
+    });
+    input
+}
+
+#[test]
+fn a_phase_completion_fences_external_delivery_and_its_pending_returns() {
+    let log = Arc::new(InterruptedLog::default());
+    let f = fixture(log.clone());
+    *lock(&f.extension.critic) = true;
+    let (run, writer) = drafting(&f);
+    let critic = format!("{writer}:critic");
+    let mut input = phase_input(&f, &run, "late");
+    input
+        .expected
+        .push(syzygy_runtime_engine::Expected::new("pilot", "job"));
+    complete_before_claim(&log, &f, writer, kinds::MESSAGE);
+    assert!(matches!(
+        f.engine.deliver(&critic, input),
+        Err(Error::PhaseExpired(_))
+    ));
+    let ids = f.ids(&critic);
+    assert!(!ids.iter().any(|id| id == "late" || id == "pending:pilot"));
+    assert!(!f.engine.agent(&critic).unwrap().accepts_input);
+}
+
+#[test]
+fn steering_between_scope_check_and_append_invalidates_the_whole_answer() {
+    let log = Arc::new(InterruptedLog::default());
+    let f = fixture(log.clone());
+    let (run, writer) = drafting(&f);
+    let mut start = phase_input(&f, &run, "start");
+    start
+        .expected
+        .push(syzygy_runtime_engine::Expected::new("pilot", "job"));
+    assert!(f.engine.deliver(&writer, start.clone()).unwrap().new);
+    assert!(!f.engine.deliver(&writer, start).unwrap().new);
+    let mut answer = phase_input(&f, &run, "outcome");
+    let other = f.restarted();
+    let key = run.clone();
+    log.before_append(kinds::MESSAGE, Some("outcome"), move || {
+        other
+            .steer_workflow(&key, steering("fresh", "New goal."))
+            .unwrap();
+    });
+    assert!(matches!(
+        f.engine.answer(&writer, "pilot", answer.clone()),
+        Err(Error::PhaseExpired(reason)) if reason.contains("intent has changed")
+    ));
+    assert!(f.ids(&writer).iter().all(|id| id != "outcome"));
+    answer.phase.as_mut().unwrap().epoch = 1;
+    assert!(f.engine.answer(&writer, "pilot", answer).unwrap().new);
+}
+
+#[test]
+fn a_message_between_participants_cannot_land_after_completion() {
+    let log = Arc::new(InterruptedLog::default());
+    let f = fixture(log.clone());
+    *lock(&f.extension.critic) = true;
+    let (_, writer) = drafting(&f);
+    let critic = format!("{writer}:critic");
+    complete_before_claim(&log, &f, writer.clone(), kinds::MESSAGE);
+    let note = AgentMessage {
+        text: "Late advice".into(),
+        payload: Value::Null,
+        key: None,
+    };
+    assert!(f.engine.message_agent(&critic, None, note).is_err());
+    assert!(
+        !f.texts(&writer)
+            .iter()
+            .any(|(_, text)| text == "Late advice")
+    );
 }

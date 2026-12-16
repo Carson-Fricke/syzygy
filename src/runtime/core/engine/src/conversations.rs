@@ -20,7 +20,8 @@ use syzygy_subagent_tree::subtree_order;
 use uuid::Uuid;
 
 use crate::{
-    Activity, Conversation, Effect, Engine, Error, Kind,
+    Activity, Conversation, Effect, Engine, Error, Kind, PhaseTarget,
+    admission::Admission,
     entries::{self, Meta, PendingBody, StoredMessage, kinds::*, sources},
 };
 
@@ -37,6 +38,12 @@ pub struct Delivery {
     pub actor: Option<String>,
     /// Whether it makes the conversation runnable.
     pub wake: bool,
+    /// Phase scope supplied by the producer of this input.
+    pub phase: Option<PhaseTarget>,
+    /// The term the host authorized, if it checked an agent policy.
+    pub term: Option<u64>,
+    /// Returns announced by this message, committed together with it.
+    pub expected: Vec<Expected>,
 }
 
 impl Delivery {
@@ -48,6 +55,9 @@ impl Delivery {
             source: source.into(),
             actor: None,
             wake: true,
+            phase: None,
+            term: None,
+            expected: Vec::new(),
         }
     }
 
@@ -425,7 +435,6 @@ impl Engine {
         if text.trim().is_empty() {
             return Err(Error::Invalid("operator input is empty".into()));
         }
-        crate::agents::admit(self, conversation, message_id)?;
         let content = MessageContent::new(text, sources::OPERATOR, None, None, Vec::new())?;
         let message =
             SessionMessage::new(message_id, MessageDirection::Incoming, Arc::new(content), 0)?;
@@ -439,9 +448,16 @@ impl Engine {
     /// idempotent: the same message again joins the first delivery, and
     /// different content under the same id is a conflict.
     pub fn deliver(&self, conversation: &str, delivery: Delivery) -> Result<Delivered, Error> {
-        self.conversation(conversation)?;
         let entry = delivery_entry(&delivery, None, None)?;
-        self.append_one(conversation, entry)
+        let mut term = delivery.term;
+        loop {
+            let mut admission = Admission::default();
+            admission.check(self, conversation, &delivery, &mut term)?;
+            match self.commit_delivery(conversation, &delivery, &entry, admission) {
+                Err(LogError::Stale) => continue,
+                result => return result.map_err(Into::into),
+            }
+        }
     }
 
     /// Mark the conversation's input through `position` consumed without a
@@ -476,6 +492,25 @@ impl Engine {
     /// is left as it is. Returns the handles that landed now.
     pub fn expect(&self, conversation: &str, returns: &[Expected]) -> Result<Vec<String>, Error> {
         self.conversation(conversation)?;
+        let (entries, handles) = self.new_expectations(conversation, returns)?;
+        if !entries.is_empty() {
+            self.log().append(
+                self.workspace(),
+                &[Write {
+                    conversation,
+                    after: None,
+                    entries: &entries,
+                }],
+            )?;
+        }
+        Ok(handles)
+    }
+
+    fn new_expectations(
+        &self,
+        conversation: &str,
+        returns: &[Expected],
+    ) -> Result<(Vec<NewEntry>, Vec<String>), LogError> {
         let here = Query::conversation(self.workspace(), conversation);
         let mut entries = Vec::new();
         let mut handles = Vec::new();
@@ -489,17 +524,7 @@ impl Engine {
             handles.push(expected.handle.clone());
             entries.push(expected.entry());
         }
-        if !entries.is_empty() {
-            self.log().append(
-                self.workspace(),
-                &[Write {
-                    conversation,
-                    after: None,
-                    entries: &entries,
-                }],
-            )?;
-        }
-        Ok(handles)
+        Ok((entries, handles))
     }
 
     /// Deliver the result of an asynchronous return, answering its
@@ -516,13 +541,11 @@ impl Engine {
         // A fast job can answer before the call that started it records its
         // handle; wait for that while a call is running.
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut term = delivery.term;
         loop {
-            let newest = self
-                .log()
-                .read(&here.newest_first().limit(1))?
-                .first()
-                .map(|entry| entry.position)
-                .ok_or_else(|| Error::NotFound(format!("conversation {conversation:?}")))?;
+            let mut admission = Admission::default();
+            let newest = admission.observe(self, conversation)?;
+            admission.check(self, conversation, &delivery, &mut term)?;
             let awaited = self.log().read(&here.ids(&[&pending]))?;
             if awaited.is_empty() {
                 let running = !self
@@ -560,24 +583,26 @@ impl Engine {
                     "pending return {handle:?} already has a result"
                 )));
             }
-            // Land only after what was checked, so two different answers
-            // cannot both land.
-            let write = Write {
-                conversation,
-                after: Some(newest),
-                entries: std::slice::from_ref(&entry),
-            };
-            match self.log().append(self.workspace(), &[write]) {
-                Ok(appended) => {
-                    return Ok(Delivered {
-                        position: appended[0].position,
-                        new: appended[0].new,
-                    });
-                }
-                Err(LogError::Stale) => {}
-                Err(error) => return Err(error.into()),
+            match self.commit_delivery(conversation, &delivery, &entry, admission) {
+                Err(LogError::Stale) => continue,
+                result => return result.map_err(Into::into),
             }
         }
+    }
+
+    fn commit_delivery(
+        &self,
+        conversation: &str,
+        delivery: &Delivery,
+        message: &NewEntry,
+        admission: Admission,
+    ) -> Result<Delivered, LogError> {
+        if delivery.expected.is_empty() {
+            return admission.append(self, conversation, std::slice::from_ref(message));
+        }
+        let (mut entries, _) = self.new_expectations(conversation, &delivery.expected)?;
+        entries.push(message.clone());
+        admission.append(self, conversation, &entries)
     }
 
     /// Messages in a window of positions.
@@ -700,6 +725,11 @@ impl Effect {
     /// A message delivered to `conversation` in the same append as the
     /// call that makes it, such as a message to another agent.
     pub fn delivery(conversation: impl Into<String>, delivery: &Delivery) -> Result<Self, Error> {
+        if delivery.phase.is_some() || delivery.term.is_some() || !delivery.expected.is_empty() {
+            return Err(Error::Invalid(
+                "conditional input requires Engine::deliver or Engine::answer".into(),
+            ));
+        }
         Ok(Self {
             conversation: conversation.into(),
             entries: vec![delivery_entry(delivery, None, None)?],

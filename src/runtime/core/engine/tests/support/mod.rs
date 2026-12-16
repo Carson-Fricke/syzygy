@@ -42,6 +42,29 @@ pub struct InterruptedLog {
     log: MemoryLog,
     pub join: Mutex<Option<&'static str>>,
     pub disconnected: Arc<AtomicBool>,
+    before: Mutex<Option<BeforeAppend>>,
+}
+
+struct BeforeAppend {
+    kind: &'static str,
+    id: Option<String>,
+    action: Box<dyn FnOnce() + Send>,
+}
+
+impl InterruptedLog {
+    /// Land a competing write precisely between the caller's read and append.
+    pub fn before_append(
+        &self,
+        kind: &'static str,
+        id: Option<&str>,
+        action: impl FnOnce() + Send + 'static,
+    ) {
+        *lock(&self.before) = Some(BeforeAppend {
+            kind,
+            id: id.map(str::to_owned),
+            action: Box::new(action),
+        });
+    }
 }
 
 struct Connection(Hold, Arc<AtomicBool>);
@@ -54,6 +77,14 @@ impl Holding for Connection {
 
 impl Log for InterruptedLog {
     fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {
+        let before = lock(&self.before).take_if(|hook| {
+            writes.iter().flat_map(|write| write.entries).any(|entry| {
+                entry.kind == hook.kind && hook.id.as_ref().is_none_or(|id| entry.id == *id)
+            })
+        });
+        if let Some(hook) = before {
+            (hook.action)();
+        }
         if lock(&self.join)
             .take_if(|kind| {
                 writes

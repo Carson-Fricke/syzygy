@@ -5625,7 +5625,6 @@ dependencies = [
  "syzygy-runtime-contracts",
  "syzygy-runtime-engine",
  "syzygy-runtime-storage",
- "syzygy-session-inbox",
  "syzygy-session-policy",
  "syzygy-subagent-tree",
  "syzygy-tool-dispatch",
@@ -6892,10 +6891,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
 ]
-
-[[package]]
-name = "syzygy-session-inbox"
-version = "0.1.0"
 
 [[package]]
 name = "syzygy-session-policy"

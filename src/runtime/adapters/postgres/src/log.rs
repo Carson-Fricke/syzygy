@@ -1,9 +1,9 @@
 //! The log in one PostgreSQL table, one row per entry.
 //!
 //! An append takes a transaction-scoped advisory lock on each conversation it
-//! writes, so positions stay gapless and the expected-position check sees the
-//! true newest entry. Bodies are stored as JSON text, since JSONB cannot hold
-//! the `\u0000` escape that tool output may contain; metadata is JSONB so
+//! writes or checks, so positions stay gapless and read-only checks remain
+//! valid through commit. Bodies are stored as JSON text, since JSONB cannot
+//! hold the `\u0000` escape that tool output may contain. Metadata is JSONB so
 //! queries can match it. A commit notifies the log's channel once for each
 //! conversation it wrote. A hold is a session advisory lock on a connection
 //! of its own, so PostgreSQL releases it when the holder's connection closes.
@@ -24,7 +24,7 @@ use postgres::{
 use serde_json::{Value, json};
 use syzygy_runtime_storage::{
     AppendFailure, Appended, CONVERSATION, Changed, Entry, Found, Hold, Holding, Log, LogError,
-    Metadata, Plan, Query, Watch, Write, append_transaction, combine, plan, validate,
+    Metadata, Plan, Query, Watch, Write, append_log_transaction, combine, plan, validate,
 };
 
 use crate::{lock_key, pool::Pool};
@@ -188,7 +188,7 @@ impl PostgresLog {
         let mut appended = Vec::new();
         for (write, plan) in writes.iter().zip(&plans) {
             let &Plan::Append(first) = plan else {
-                unreachable!("combine returns joins only when every plan joins");
+                continue;
             };
             for (position, entry) in (first..).zip(write.entries) {
                 let parent = if entry.kind == CONVERSATION {
@@ -239,8 +239,8 @@ impl PostgresLog {
         Ok(appended)
     }
 
-    /// Lock these conversations in key order, so two appends that write the
-    /// same conversations cannot deadlock.
+    /// Lock all conversations in key order, including those only checked.
+    /// This also keeps an absent conversation absent through the commit.
     fn lock<'a>(
         &self,
         client: &mut Client,
@@ -301,6 +301,9 @@ impl PostgresLog {
         conversation: &str,
         ids: &[&str],
     ) -> Result<Vec<Entry>, LogError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         client
             .query(
                 &format!(
@@ -361,7 +364,8 @@ impl Log for PostgresLog {
         if writes.is_empty() {
             return Ok(Vec::new());
         }
-        append_transaction(
+        append_log_transaction(
+            writes,
             || self.commit(workspace, writes),
             || self.landed(workspace, writes),
         )
@@ -609,7 +613,8 @@ impl Holding for SessionLock {
         validate(workspace, writes)?;
         let log = &self.log;
         let client = &mut self.client;
-        append_transaction(
+        append_log_transaction(
+            writes,
             || {
                 if client.is_closed() {
                     return Err(AppendFailure::Rejected(LogError::Lost));

@@ -25,6 +25,7 @@ use std::{
 use syzygy_runtime_contracts::session::MessageError;
 use syzygy_runtime_storage::{Log, LogError, Metadata};
 
+mod admission;
 mod agents;
 mod compaction;
 mod context;
@@ -38,6 +39,7 @@ mod turn;
 mod worker;
 mod workflows;
 
+pub use admission::PhaseTarget;
 pub use agents::{
     AgentMessage, AgentNode, AgentSpec, AskTool, Binding, CompleteTool, CompletionMode, InputKind,
     Lifecycle, MessageTool, Spawn, SpawnTool, Spawned,
@@ -256,6 +258,10 @@ pub enum Error {
     NotFound(String),
     /// The request breaks a rule.
     Invalid(String),
+    /// The operator cannot deliver to this agent in its current term.
+    InputRejected(String),
+    /// An attempt-scoped message no longer targets the live phase or intent.
+    PhaseExpired(String),
     /// An id was reused for different content, or the log moved on.
     Conflict(String),
     /// A host port failed.
@@ -276,7 +282,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound(what) => write!(f, "not found: {what}"),
-            Self::Invalid(message) | Self::Conflict(message) => f.write_str(message),
+            Self::InputRejected(message)
+            | Self::PhaseExpired(message)
+            | Self::Invalid(message)
+            | Self::Conflict(message) => f.write_str(message),
             Self::Host(message) => write!(f, "host failed: {message}"),
             Self::Lost => f.write_str("the turn lost its hold on the conversation"),
             Self::Store(error) => error.fmt(f),

@@ -15,6 +15,7 @@ pub fn check_log(log: &dyn Log) {
     numbering_and_joins(log);
     conversations_start_with_their_first_entry(log);
     expected_positions(log);
+    read_only_positions(log);
     appends_are_atomic(log);
     answers_name_earlier_entries(log);
     queries_select_entries(log);
@@ -166,6 +167,66 @@ fn expected_positions(log: &dyn Log) {
         log.append(WORKSPACE, &[write("fresh", Some(1), &[created(None)])]),
         Err(LogError::Stale)
     ));
+}
+
+fn read_only_positions(log: &dyn Log) {
+    let source = "checked-source";
+    let target = "checked-target";
+    let absent = write(source, Some(0), &[]);
+    assert!(matches!(
+        log.append(WORKSPACE, &[write(source, None, &[])]),
+        Err(LogError::Invalid(_))
+    ));
+    assert!(log.append(WORKSPACE, &[absent]).unwrap().is_empty());
+    assert!(conversation(log, WORKSPACE, source).is_empty());
+    log.append(WORKSPACE, &[write(source, Some(0), &[created(None)])])
+        .unwrap();
+    assert!(matches!(
+        log.append(WORKSPACE, &[absent]),
+        Err(LogError::Stale)
+    ));
+
+    let check = write(source, Some(1), &[]);
+    let entries = [created(None), message("first", "first")];
+    let create = write(target, Some(0), &entries);
+    assert_eq!(
+        log.append(WORKSPACE, &[check, create]).unwrap(),
+        landed(&[(1, true), (2, true)])
+    );
+    assert_eq!(
+        log.append(WORKSPACE, &[check, create]).unwrap(),
+        landed(&[(1, false), (2, false)])
+    );
+    assert_eq!(conversation(log, WORKSPACE, source).len(), 1);
+    assert!(matches!(
+        log.append(
+            WORKSPACE,
+            &[check, create, write("mixed", Some(0), &[created(None)])]
+        ),
+        Err(LogError::Reused)
+    ));
+    assert!(conversation(log, WORKSPACE, "mixed").is_empty());
+
+    log.append(
+        WORKSPACE,
+        &[write(source, Some(1), &[message("next", "next")])],
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            log.append(WORKSPACE, &[create, check]),
+            Err(LogError::Stale)
+        ),
+        "joining a delivered entry still checks the read-only position"
+    );
+    assert!(matches!(
+        log.append(
+            WORKSPACE,
+            &[write(target, Some(2), &[message("late", "late")]), check]
+        ),
+        Err(LogError::Stale)
+    ));
+    assert_eq!(conversation(log, WORKSPACE, target).len(), 2);
 }
 
 fn appends_are_atomic(log: &dyn Log) {

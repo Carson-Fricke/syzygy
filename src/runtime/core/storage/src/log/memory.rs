@@ -70,10 +70,12 @@ impl Log for MemoryLog {
             return Ok(joined);
         }
         let mut appended = Vec::new();
+        let mut changed = Vec::new();
         for (write, plan) in writes.iter().zip(plans) {
             let Plan::Append(first) = plan else {
-                unreachable!("combine returns joins only when every plan joins");
+                continue;
             };
+            changed.push(write.conversation);
             for (position, entry) in (first..).zip(write.entries) {
                 entries.push(Entry {
                     workspace: workspace.to_owned(),
@@ -92,7 +94,7 @@ impl Log for MemoryLog {
             }
         }
         drop(entries);
-        self.announce(workspace, writes.iter().map(|write| write.conversation));
+        self.announce(workspace, changed);
         Ok(appended)
     }
 

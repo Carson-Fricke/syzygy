@@ -48,6 +48,7 @@ pub use syzygy_workflow_graph::Outcome;
 use crate::{
     AgentSpec, Binding, CompletionMode, Conversation, Delivery, Denial, Effect, Engine, Error,
     InputKind, Kind, Pending, Spawn, Tool, ToolContext, ToolError, ToolOutcome,
+    admission::Admission,
     agents::{
         self, COMPLETED, Lifecycle, ancestors, check_limits, children, completion_argument,
         completion_parameters, covered_by, creation, denied, derived, end_status, ending,
@@ -806,6 +807,25 @@ impl Ledger {
             .find(|done| done.phase == phase && done.attempt == attempt)
     }
 
+    /// A participant or helper can outlive its phase until the driver next
+    /// runs cleanup. The ledger closes the attempt as soon as it completes.
+    pub(crate) fn active_attempt(&self, binding: &Binding) -> Option<&Entered> {
+        if self.id != binding.run
+            || self.closed()
+            || self
+                .completed_attempt(&binding.phase, binding.attempt)
+                .is_some()
+        {
+            return None;
+        }
+        self.entered.iter().find(|entered| {
+            entered.phase == binding.phase
+                && entered.attempt == binding.attempt
+                && entered.agent.is_some()
+                && (binding.attempt_id.is_empty() || binding.attempt_id == entered.attempt_id)
+        })
+    }
+
     fn entered_at(&self, phase: &str, attempt_id: &str) -> Option<&Entered> {
         self.entered
             .iter()
@@ -1291,14 +1311,32 @@ fn next(engine: &Engine, ledger: &Ledger) -> Result<Step, Error> {
     Ok(step)
 }
 
-/// An existing phase or participant must never run with a different
-/// definition, including when a caller drives it directly after restart.
-pub(crate) fn blocked_agent(engine: &Engine, agent: &Conversation) -> Result<bool, Error> {
-    let Some(binding) = AgentSpec::of(agent).and_then(|spec| spec.workflow) else {
-        return Ok(false);
+/// Only an open attempt permits a new dispatch. Keep the run position so
+/// the log can check that decision atomically with the agent's claim.
+#[derive(PartialEq)]
+pub(crate) enum Dispatch {
+    Ready(Admission),
+    Closed,
+    Blocked,
+}
+
+pub(crate) fn dispatch(engine: &Engine, agent: &Conversation) -> Result<Dispatch, Error> {
+    let mut admission = Admission::default();
+    let Some(spec) = AgentSpec::of(agent) else {
+        return Ok(Dispatch::Ready(admission));
     };
-    let ledger = Ledger::load(engine, &binding.run)?;
-    Ok(definition(engine, &ledger)?.is_err())
+    let Some(binding) = &spec.workflow else {
+        return Ok(Dispatch::Ready(admission));
+    };
+    let ledger = match admission.phase(engine, agent, &spec, binding) {
+        Ok(ledger) => ledger,
+        Err(Error::PhaseExpired(_)) => return Ok(Dispatch::Closed),
+        Err(error) => return Err(error),
+    };
+    if definition(engine, &ledger)?.is_err() {
+        return Ok(Dispatch::Blocked);
+    }
+    Ok(Dispatch::Ready(admission))
 }
 
 /// What a turn of a workflow run would do now.
@@ -1319,7 +1357,7 @@ impl Engine {
     /// turn left undone is work too.
     pub(crate) fn schedule(&self, conversation: &str, now: u64) -> Result<Schedule, Error> {
         let here = Query::conversation(self.workspace(), conversation);
-        let first = self.log().read(&here.before(3))?;
+        let first = self.log().read(&here.limit(1))?;
         let kind = first
             .first()
             .filter(|entry| entry.kind == CONVERSATION)
@@ -1328,20 +1366,22 @@ impl Engine {
             return schedule(self, conversation);
         }
         let state = crate::state::load(self, conversation)?;
-        let next = state.next(now);
-        if kind == Some(Kind::Agent)
-            && matches!(next, Schedule::Model | Schedule::Calls | Schedule::Recover)
-            && blocked_agent(self, &self.conversation(conversation)?)?
-        {
-            return Ok(Schedule::Blocked);
-        }
-        if next == Schedule::Idle && kind == Some(Kind::Agent) {
-            let spec = first
-                .get(1)
-                .filter(|entry| entry.kind == SPEC)
-                .and_then(|entry| serde_json::from_value::<AgentSpec>(entry.body.clone()).ok());
-            if spec.is_some_and(|spec| ending(&spec, &state).is_some()) {
-                return Ok(Schedule::Model);
+        let mut next = state.next(now);
+        if kind == Some(Kind::Agent) && next != Schedule::Cancelled {
+            // A revisit replaces the original spec and its attempt binding.
+            let agent = self.conversation(conversation)?;
+            if next == Schedule::Idle
+                && AgentSpec::of(&agent).is_some_and(|spec| ending(&spec, &state).is_some())
+            {
+                next = Schedule::Model;
+            }
+            match dispatch(self, &agent)? {
+                Dispatch::Blocked => return Ok(Schedule::Blocked),
+                // Recovery and skipped-call receipts still have to settle.
+                Dispatch::Closed if !matches!(next, Schedule::Recover | Schedule::Calls) => {
+                    return Ok(Schedule::Cancelled);
+                }
+                _ => {}
             }
         }
         Ok(next)

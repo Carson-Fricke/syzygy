@@ -25,7 +25,7 @@ use syzygy_runtime_contracts::{
     model::{ModelItem, ModelReply, ProviderOutcome, RequestOptions, ToolChoice},
     session::SessionMessage,
 };
-use syzygy_runtime_storage::{LogError, NewEntry, Query, Write};
+use syzygy_runtime_storage::{NewEntry, Query};
 use syzygy_session_policy::{ContextEntry, group_ranges, retiring_boundary, select_ranked_groups};
 
 use crate::{
@@ -734,8 +734,7 @@ impl Turn<'_> {
             })),
             request: model.provider.audit(&history, &options),
         };
-        self.outcome.requests += 1;
-        if !self.start(state.newest, &start)? {
+        if !self.start_model(&start)? {
             return Ok(Next::Continue);
         }
         let mut invocation = Invocation::new(&start);
@@ -831,30 +830,6 @@ impl Turn<'_> {
             &[],
         )?;
         Ok(Next::Continue)
-    }
-
-    /// Write a request's `model` entry exactly after `through`, as a
-    /// conversation request's is. False when something landed first.
-    fn start(&mut self, through: u64, start: &ModelStart) -> Result<bool, Error> {
-        let write = Write {
-            conversation: &self.conversation.id,
-            after: Some(through),
-            entries: &[entries::model_start(start)],
-        };
-        match self
-            .engine
-            .log()
-            .append_held(self.engine.workspace(), &[write], &mut self.hold)
-        {
-            Ok(appended) => {
-                self.admit_dispatch(&appended)?;
-                self.newest = through + 1;
-                self.seen.operator = false;
-                Ok(true)
-            }
-            Err(LogError::Stale) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
     }
 
     /// End a summary request that steering, a stop or a cancel cut off. It
@@ -998,7 +973,9 @@ impl Turn<'_> {
             detail: Some(json!({"request": request, "groups": ids})),
             request: None,
         };
-        self.write(&[entries::model_start(&start)], &[])?;
+        if !self.claim(entries::model_start(&start))? {
+            return Ok(Vec::new());
+        }
         let ranked = ranker.rank(&request);
         let selected = ranked
             .as_ref()

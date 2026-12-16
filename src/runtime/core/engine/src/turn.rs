@@ -14,19 +14,21 @@ use syzygy_runtime_contracts::{
     MessageDirection,
     session::{self, MessageContent, SessionMessage, ToolRequest},
 };
-use syzygy_runtime_storage::{Appended, Hold, LogError, NewEntry, Query, Write};
+use syzygy_runtime_storage::{Hold, LogError, NewEntry, Query, Write};
 use syzygy_session_policy::{SessionPolicy, wait_for_recovery};
 
 use crate::{
     Conversation, Effect, Engine, Error, Kind, ToolContext, ToolSet,
     entries::{
-        self, CallBody, Meta, ModelEnd, PendingBody, RECOVERED, hold_key, kinds::*, sources,
+        self, CallBody, Meta, ModelEnd, ModelStart, PendingBody, RECOVERED, hold_key, kinds::*,
+        sources,
     },
     host::answer,
     model::{TRUNCATED, partial},
     state::{self, Schedule, State},
     time,
     tools::{self, Execution},
+    workflows::{self, Dispatch},
 };
 
 const SCHEMA_LOOP: &str = "Repeated tool argument schema failures. The rejected calls did not execute; inspect the tool schema and model provider before retrying.";
@@ -130,6 +132,7 @@ pub(crate) struct Turn<'e> {
     pub engine: &'e Engine,
     pub conversation: Conversation,
     pub(crate) hold: Hold,
+    dispatch: Dispatch,
     /// The newest position this turn knows the conversation holds.
     pub newest: u64,
     pub policy: SessionPolicy,
@@ -169,7 +172,8 @@ impl Engine {
         if conversation.kind == Kind::Workflow {
             return crate::workflows::drive(self, &conversation, hold).map(Turned::Ran);
         }
-        if crate::workflows::blocked_agent(self, &conversation)? {
+        let dispatch = workflows::dispatch(self, &conversation)?;
+        if dispatch == Dispatch::Blocked {
             return Ok(Turned::Ran(TurnOutcome {
                 ended: Ended::Blocked,
                 ..TurnOutcome::default()
@@ -179,6 +183,7 @@ impl Engine {
             engine: self,
             conversation,
             hold,
+            dispatch,
             newest: 0,
             policy: SessionPolicy::default(),
             seen: Seen::default(),
@@ -221,6 +226,12 @@ impl Turn<'_> {
         loop {
             self.alive()?;
             let schedule = self.schedule(&state);
+            match self.dispatch {
+                Dispatch::Blocked => return self.finish(Ended::Blocked),
+                Dispatch::Closed if schedule == Schedule::Calls => self.seen.cancel = true,
+                Dispatch::Closed => return self.finish(Ended::Cancelled),
+                _ => {}
+            }
             if matches!(schedule, Schedule::Calls | Schedule::Model) {
                 self.now = false;
             }
@@ -262,6 +273,20 @@ impl Turn<'_> {
 
     fn load(&mut self) -> Result<State, Error> {
         let state = state::load(self.engine, &self.conversation.id)?;
+        // A turn can straddle termination and reuse of its conversation ID.
+        // Do not run the replacement assignment under the previous spec.
+        if self.conversation.kind == Kind::Agent {
+            let term = state
+                .statuses
+                .iter()
+                .rev()
+                .find(|(_, status)| status["state"] == crate::agents::REOPENED)
+                .and_then(|(_, status)| status["term"].as_u64())
+                .unwrap_or(1);
+            if term != self.conversation.term {
+                return Err(Error::Lost);
+            }
+        }
         self.newest = state.newest;
         self.seen = Seen::default();
         Ok(state)
@@ -275,14 +300,60 @@ impl Turn<'_> {
         }
     }
 
-    /// A joined claim may belong to another worker, even if our append
-    /// succeeded after reconciliation. Only a new claim under a still-live
-    /// hold authorizes a provider request, tool call or evidence selection.
-    pub(crate) fn admit_dispatch(&mut self, appended: &[Appended]) -> Result<(), Error> {
-        if !matches!(appended, [Appended { new: true, .. }]) {
-            return Err(Error::Lost);
+    /// Claim a provider request, tool call or evidence selection. A phase
+    /// completion can race the claim without writing to this participant.
+    /// Recheck the phase if the run or its executor moved first.
+    fn try_claim(&mut self, entry: &NewEntry) -> Result<bool, Error> {
+        while let Dispatch::Ready(admission) = &self.dispatch {
+            let mut writes = vec![Write {
+                conversation: &self.conversation.id,
+                after: Some(self.newest),
+                entries: std::slice::from_ref(entry),
+            }];
+            writes.extend(admission.checks());
+            match self
+                .engine
+                .log()
+                .append_held(self.engine.workspace(), &writes, &mut self.hold)
+            {
+                Ok(appended) => {
+                    // A joined claim may belong to another worker, even if
+                    // the append succeeded after reconciliation.
+                    let [claim] = appended.as_slice() else {
+                        return Err(Error::Lost);
+                    };
+                    if !claim.new {
+                        return Err(Error::Lost);
+                    }
+                    self.alive()?;
+                    self.newest = claim.position;
+                    return Ok(true);
+                }
+                Err(LogError::Stale) => {
+                    let changed = self.observe()? > 0;
+                    let current = workflows::dispatch(self.engine, &self.conversation)?;
+                    if !changed && current == self.dispatch {
+                        return Err(Error::Lost);
+                    }
+                    self.dispatch = current;
+                    if changed {
+                        return Ok(false);
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-        self.alive()
+        Ok(false)
+    }
+
+    /// A conversation or summary request covers exactly the state read.
+    pub(crate) fn start_model(&mut self, start: &ModelStart) -> Result<bool, Error> {
+        if !self.try_claim(&entries::model_start(start))? {
+            return Ok(false);
+        }
+        self.outcome.requests += 1;
+        self.seen.operator = false;
+        Ok(true)
     }
 
     /// Read what other writers landed since this turn last looked, and
@@ -303,7 +374,7 @@ impl Turn<'_> {
                 // message, so a pending entry alone is a host awaiting what
                 // it launched or spawned under this conversation, such as
                 // from a tool's handler.
-                MODEL | MODEL_END | CALL | OUTPUT => return Err(Error::Lost),
+                SPEC | MODEL | MODEL_END | CALL | OUTPUT => return Err(Error::Lost),
                 MESSAGE if turn_message => return Err(Error::Lost),
                 MESSAGE => {
                     if metadata("direction") == Some("incoming")
@@ -363,12 +434,6 @@ impl Turn<'_> {
         drop(writes);
         match result {
             Ok(appended) => {
-                if own
-                    .first()
-                    .is_some_and(|entry| matches!(entry.kind.as_str(), CALL | MODEL))
-                {
-                    self.admit_dispatch(&appended)?;
-                }
                 let landed = appended
                     .iter()
                     .take(own.len())
@@ -520,7 +585,7 @@ impl Turn<'_> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let mut skip = if state.cancelled() {
+        let mut skip = if state.cancelled() || self.seen.cancel {
             Some(Skip::Cancelled)
         } else if state.barrier() > reply.position() {
             Some(Skip::Stopped)
@@ -558,7 +623,12 @@ impl Turn<'_> {
             let mut context = None;
             if skip.is_none() {
                 context = Some(self.context(&claim)?);
-                skip = self.claim(&claim)?;
+                if !self.claim(entries::call(&claim))? {
+                    if self.dispatch == Dispatch::Blocked {
+                        return Ok(Next::End(Ended::Blocked));
+                    }
+                    skip = Some(self.stopping().unwrap_or(Skip::Cancelled));
+                }
             }
             let (None, Some(tools), Some(context)) = (skip, tools.as_deref(), context) else {
                 structural = false;
@@ -627,16 +697,17 @@ impl Turn<'_> {
         }
     }
 
-    /// Claim a call just before it runs, unless a stop or cancel landed
-    /// first: then return why it is skipped.
-    fn claim(&mut self, claim: &CallBody) -> Result<Option<Skip>, Error> {
-        let entry = entries::call(claim);
+    /// A call or evidence selection can proceed across unrelated input,
+    /// unlike a provider request prepared from a specific conversation view.
+    pub(crate) fn claim(&mut self, entry: NewEntry) -> Result<bool, Error> {
         loop {
-            if let Some(skip) = self.stopping() {
-                return Ok(Some(skip));
+            if self.stopping().is_some()
+                || matches!(self.dispatch, Dispatch::Closed | Dispatch::Blocked)
+            {
+                return Ok(false);
             }
-            if self.try_write(std::slice::from_ref(&entry), &[])? {
-                return Ok(None);
+            if self.try_claim(&entry)? {
+                return Ok(true);
             }
         }
     }

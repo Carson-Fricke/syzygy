@@ -37,12 +37,13 @@ use uuid::Uuid;
 
 use crate::{
     Certainty, Conversation, Delivery, Denial, Effect, Engine, Error, Kind, Pending, Tool,
-    ToolContext, ToolError, ToolFailure, ToolOutcome, canonical_json,
+    ToolContext, ToolError, ToolFailure, ToolOutcome,
+    admission::Admission,
+    canonical_json,
     entries::{self, Meta, PendingBody, agent_handle, end_id, kinds::*, sources},
     state::{self, Holdoff, State},
     time,
     turn::{Ended, Turn, blank, continuation_text},
-    workflows::Ledger,
 };
 
 const SPAWNED: &str = "Sub-agent spawned; it runs asynchronously.";
@@ -727,42 +728,6 @@ pub(crate) fn prepare_spawn(
     }))
 }
 
-/// Whether an agent's input policy admits operator input now.
-fn admitted(spec: &AgentSpec, status: Lifecycle) -> bool {
-    !status.terminal() && (spec.input == InputKind::Conversation || status == Lifecycle::NeedsInput)
-}
-
-/// Check operator input for `conversation`: an agent takes it as its input
-/// policy and the host allow; a workflow run takes steering instead.
-pub(crate) fn admit(engine: &Engine, conversation: &str, message: &str) -> Result<(), Error> {
-    let target = engine.conversation(conversation)?;
-    match target.kind {
-        Kind::Chat => Ok(()),
-        Kind::Workflow => Err(Error::Invalid(format!(
-            "workflow run {conversation} takes steering, not operator input"
-        ))),
-        Kind::Agent => {
-            // A repeat joins the first delivery or conflicts with it.
-            let here = Query::conversation(engine.workspace(), conversation);
-            if !engine.log().read(&here.ids(&[message]))?.is_empty() {
-                return Ok(());
-            }
-            let spec = AgentSpec::of(&target).unwrap_or_default();
-            let status = lifecycle_of(&state::load(engine, conversation)?);
-            if engine
-                .host()
-                .accepts_input(&target, admitted(&spec, status))
-            {
-                Ok(())
-            } else {
-                Err(Error::Invalid(format!(
-                    "sub-agent {conversation} is not accepting input"
-                )))
-            }
-        }
-    }
-}
-
 /// The input position the model request `invocation` covered.
 pub(crate) fn covered_by(
     engine: &Engine,
@@ -824,6 +789,70 @@ pub(crate) fn send_message(
     if !(message.payload.is_null() || message.payload.is_object()) {
         return Err(invalid("an agent message payload is a JSON object"));
     }
+    let mut route = message_route(engine, from, to, through)?;
+    let key = message
+        .key
+        .map_or_else(|| json!([message.text, message.payload]), Value::from);
+    let identity = json!([from, route.to, route.attempt, route.epoch, key]);
+    let id = format!(
+        "agent-message:{:x}",
+        Sha256::digest(canonical_json(&identity))
+    );
+    let mut result = Map::new();
+    result.insert("ok".into(), true.into());
+    result.insert("messageId".into(), id.clone().into());
+    result.insert("payload".into(), message.payload);
+    let content =
+        MessageContent::new(message.text, sources::AGENT, None, Some(result), Vec::new())?;
+    let message =
+        SessionMessage::new(id.clone(), MessageDirection::Incoming, Arc::new(content), 0)?;
+    let meta = Meta {
+        source: sources::AGENT,
+        actor: Some(from),
+        wake: true,
+        answers: None,
+    };
+    let entry = entries::message(&message, &Value::Null, meta)?;
+    loop {
+        match route
+            .admission
+            .append(engine, &route.to, std::slice::from_ref(&entry))
+        {
+            Ok(_) => return Ok(id),
+            Err(LogError::Stale) => {
+                // Ordinary concurrent output can move a participant's log.
+                // Retry the same route only, never retarget an old message.
+                let next = message_route(engine, from, Some(&route.to), through)?;
+                if next.terms != route.terms
+                    || next.attempt != route.attempt
+                    || next.epoch != route.epoch
+                {
+                    return Err(invalid("agent message scope changed during delivery"));
+                }
+                route = next;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+struct MessageRoute {
+    to: String,
+    terms: (u64, u64),
+    attempt: Option<String>,
+    epoch: u64,
+    admission: Admission,
+}
+
+fn message_route(
+    engine: &Engine,
+    from: &str,
+    to: Option<&str>,
+    through: Option<u64>,
+) -> Result<MessageRoute, Error> {
+    let invalid = |message: &str| Error::Invalid(message.to_owned());
+    let mut admission = Admission::default();
+    admission.observe(engine, from)?;
     let sender = engine.conversation(from)?;
     let Some(spec) = AgentSpec::of(&sender) else {
         return Err(invalid("only an agent sends agent messages"));
@@ -841,6 +870,10 @@ pub(crate) fn send_message(
         ));
     }
     let outside = || invalid("the recipient is outside the sender's phase attempt");
+    admission.observe(engine, to).map_err(|error| match error {
+        Error::NotFound(_) => outside(),
+        error => error,
+    })?;
     let recipient = match engine.conversation(to) {
         Ok(recipient) => recipient,
         Err(Error::NotFound(_)) => return Err(outside()),
@@ -868,13 +901,16 @@ pub(crate) fn send_message(
     }
     let mut epoch = 0;
     if let Some(binding) = &spec.workflow {
-        let ledger = Ledger::load(engine, &binding.run)?;
-        if ledger.closed()
-            || ledger
-                .completed_attempt(&binding.phase, binding.attempt)
-                .is_some()
-        {
-            return Err(invalid("the target phase attempt has ended"));
+        let ledger =
+            admission
+                .phase(engine, &sender, &spec, binding)
+                .map_err(|error| match error {
+                    Error::PhaseExpired(message) => Error::Invalid(message),
+                    error => error,
+                })?;
+        let target = theirs.workflow.as_ref().ok_or_else(outside)?;
+        if ledger.active_attempt(target).is_none() {
+            return Err(outside());
         }
         epoch = epoch_seen(engine, from, binding, ledger.epoch, through)?;
         if epoch != ledger.epoch {
@@ -884,36 +920,13 @@ pub(crate) fn send_message(
     if lifecycle(engine, &recipient)?.terminal() {
         return Err(invalid("the recipient has ended"));
     }
-    let key = message
-        .key
-        .map_or_else(|| json!([message.text, message.payload]), Value::from);
-    let identity = json!([from, to, attempt(&spec), epoch, key]);
-    let id = format!(
-        "agent-message:{:x}",
-        Sha256::digest(canonical_json(&identity))
-    );
-    let mut result = Map::new();
-    result.insert("ok".into(), true.into());
-    result.insert("messageId".into(), id.clone().into());
-    result.insert("payload".into(), message.payload);
-    let content =
-        MessageContent::new(message.text, sources::AGENT, None, Some(result), Vec::new())?;
-    let message =
-        SessionMessage::new(id.clone(), MessageDirection::Incoming, Arc::new(content), 0)?;
-    let meta = Meta {
-        source: sources::AGENT,
-        actor: Some(from),
-        wake: true,
-        answers: None,
-    };
-    let entry = entries::message(&message, &Value::Null, meta)?;
-    let write = Write {
-        conversation: to,
-        after: None,
-        entries: &[entry],
-    };
-    engine.log().append(engine.workspace(), &[write])?;
-    Ok(id)
+    Ok(MessageRoute {
+        to: to.to_owned(),
+        terms: (sender.term, recipient.term),
+        attempt: attempt(&spec),
+        epoch,
+        admission,
+    })
 }
 
 impl Engine {
@@ -1188,9 +1201,12 @@ fn node(
         profile: spec.profile.clone(),
         tools: spec.tools.clone(),
         budget: spec.budget,
-        accepts_input: engine
-            .host()
-            .accepts_input(conversation, admitted(&spec, status)),
+        accepts_input: crate::admission::Admission::default().accepts(
+            engine,
+            conversation,
+            &spec,
+            status,
+        )?,
         children,
     })
 }

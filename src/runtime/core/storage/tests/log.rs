@@ -69,11 +69,18 @@ fn a_watch_wakes_when_another_thread_appends() {
             thread::sleep(Duration::from_millis(50));
             log.append(
                 "workspace",
-                &[Write {
-                    conversation: "chat",
-                    after: None,
-                    entries: &[NewEntry::conversation(None, Metadata::new())],
-                }],
+                &[
+                    Write {
+                        conversation: "checked",
+                        after: Some(0),
+                        entries: &[],
+                    },
+                    Write {
+                        conversation: "chat",
+                        after: Some(0),
+                        entries: &[NewEntry::conversation(None, Metadata::new())],
+                    },
+                ],
             )
             .unwrap();
         })

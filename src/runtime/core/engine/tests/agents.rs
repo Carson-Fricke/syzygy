@@ -400,7 +400,7 @@ fn operator_questions_pause_an_agent_whose_input_policy_admits_the_answer() {
     let analyst = spawn(&f, "chat", "analyst", one_shot("analyst", 0)).unwrap();
     let unsolicited = f.engine.send(&analyst, "op-1", "Hurry up.", Value::Null);
     assert!(
-        matches!(&unsolicited, Err(Error::Invalid(message)) if message == "sub-agent analyst is not accepting input"),
+        matches!(&unsolicited, Err(Error::InputRejected(message)) if message == "sub-agent analyst is not accepting input"),
         "{unsolicited:?}"
     );
 
@@ -762,4 +762,109 @@ fn a_spawn_under_an_ended_agents_id_binds_it_again_for_a_new_term() {
         spawn(&f, "chat", "quitter", one_shot("quitter", 0)),
         Err(Error::Invalid(_))
     ));
+}
+
+#[test]
+fn concurrent_operator_answers_cannot_both_consume_a_single_question() {
+    let log = Arc::new(support::InterruptedLog::default());
+    let f = fixture(log.clone());
+    f.chat("chat");
+    let id = spawn(&f, "chat", "analyst", one_shot("analyst", 0)).unwrap();
+    f.script.reply(
+        "r1",
+        "Question",
+        &[(
+            "c1",
+            "ask",
+            r#"{"message":"Which dataset?", "reason":"two match"}"#,
+        )],
+    );
+    assert_eq!(f.turn(&id).ended, Ended::NeedsInput);
+    let other = f.restarted();
+    log.before_append("message", Some("second"), move || {
+        other.send("analyst", "first", "June", Value::Null).unwrap();
+    });
+    let second = support::incoming("second", "July", "operator");
+    assert!(matches!(
+        f.engine.deliver(&id, second),
+        Err(Error::InputRejected(_))
+    ));
+    assert!(f.ids(&id).iter().any(|id| id == "first"));
+    assert!(f.ids(&id).iter().all(|id| id != "second"));
+    assert!(!f.engine.agent(&id).unwrap().accepts_input);
+    assert!(
+        !f.engine
+            .send(&id, "first", "June", Value::Null)
+            .unwrap()
+            .new
+    );
+    assert!(matches!(
+        f.engine.send(&id, "first", "July", Value::Null),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn an_agent_cannot_take_an_answer_authorized_for_its_previous_term() {
+    let log = Arc::new(support::InterruptedLog::default());
+    let f = fixture(log.clone());
+    f.chat("chat");
+    let spec = AgentSpec::new("helper", InputKind::Conversation);
+    let id = spawn(&f, "chat", "helper", spec.clone()).unwrap();
+    let other = f.restarted();
+    log.before_append("message", Some("stale"), move || {
+        other
+            .end_agent("helper", true, json!({"summary":"first"}))
+            .unwrap();
+        other
+            .spawn(
+                "chat",
+                Spawn {
+                    id: Some("helper".into()),
+                    spec,
+                    assignment: support::incoming("assignment-2", "Start another task.", "parent"),
+                },
+            )
+            .unwrap();
+    });
+    assert!(matches!(
+        f.engine.send(&id, "stale", "Old", Value::Null),
+        Err(Error::InputRejected(_))
+    ));
+    let mut input = support::incoming("also-stale", "Old", "operator");
+    input.term = Some(1);
+    assert!(matches!(
+        f.engine.deliver(&id, input),
+        Err(Error::InputRejected(_))
+    ));
+    assert!(!f.ids(&id).iter().any(|id| id.ends_with("stale")));
+    assert!(f.engine.send(&id, "fresh", "New", Value::Null).unwrap().new);
+}
+
+#[test]
+fn an_old_turn_cannot_claim_work_under_a_replacement_spec() {
+    let log = Arc::new(support::InterruptedLog::default());
+    let f = fixture(log.clone());
+    f.chat("chat");
+    let agent = spawn(&f, "chat", "helper", one_shot("helper", 0)).unwrap();
+    let other = f.restarted();
+    log.before_append("model", None, move || {
+        other
+            .end_agent("helper", true, json!({"summary":"first"}))
+            .unwrap();
+        other
+            .spawn(
+                "chat",
+                Spawn {
+                    id: Some("helper".into()),
+                    spec: one_shot("replacement", 0),
+                    assignment: support::incoming("assignment-2", "Start afresh", "parent"),
+                },
+            )
+            .unwrap();
+    });
+    f.script.reply("only", "Fresh result", &[]);
+    assert!(matches!(f.engine.turn(&agent), Err(Error::Lost)));
+    assert_eq!(f.script.count(), 0);
+    assert_eq!(f.turn(&agent).requests, 1);
 }
