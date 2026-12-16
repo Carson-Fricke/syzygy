@@ -7,10 +7,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     process::{Command, Output},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
 };
 
 use postgres::{Client, NoTls};
@@ -71,14 +68,13 @@ impl Schema {
         Self { name, url, admin }
     }
 
-    /// The app's chats, with a model that answers `reply` and `tools` that
-    /// the host offers `offers` times before it stops.
-    fn engine(&self, reply: ModelReply, tools: ToolSet, offers: usize) -> Engine {
+    /// The app's chats, with a model that answers `reply` and the host's
+    /// `tools`.
+    fn engine(&self, reply: ModelReply, tools: ToolSet) -> Engine {
         let log = Arc::new(PostgresLog::connect(&self.url).unwrap());
         let host = Seeder {
             reply,
             tools: Arc::new(tools),
-            offers: AtomicUsize::new(offers),
         };
         Engine::new(log, WORKSPACE, Arc::new(host), Settings::default()).unwrap()
     }
@@ -122,9 +118,6 @@ impl Provider for Scripted {
 struct Seeder {
     reply: ModelReply,
     tools: Arc<ToolSet>,
-    /// How many more times the host offers its tools. The engine asks for
-    /// them before each model request and each batch of calls.
-    offers: AtomicUsize,
 }
 
 impl Host for Seeder {
@@ -137,15 +130,7 @@ impl Host for Seeder {
     }
 
     fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        let offered = self
-            .offers
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            });
-        match offered {
-            Ok(_) => Ok(Arc::clone(&self.tools)),
-            Err(_) => Err("the host stopped before running its calls".into()),
-        }
+        Ok(Arc::clone(&self.tools))
     }
 }
 
@@ -212,7 +197,7 @@ fn cli_lists_and_shows_a_cut_off_turn_without_credentials() {
     assert!(text(run(&["list"])).is_empty());
     let replay = json!({"raw": "private-replay-only"});
     let reading = reply("Reading", replay, "read", "{}");
-    let engine = schema.engine(reading, stopping("read"), usize::MAX);
+    let engine = schema.engine(reading, stopping("read"));
     let binding = json!({"provider": "chatgpt", "workspace": tmp.path(),
         "connection": "test-connection", "model": "test-model"});
     create(&engine, "local", binding);
@@ -266,7 +251,7 @@ fn claude_profile_checks_the_subscription_before_starting_or_resuming_work() {
     assert!(String::from_utf8_lossy(&start.stderr).contains("install the Claude Code executable"));
 
     let listing = reply("", Value::Null, "list", r#"{"path":"."}"#);
-    let engine = schema.engine(listing, stopping("list"), 1);
+    let engine = schema.engine(listing, stopping("list"));
     assert!(engine.chats().unwrap().is_empty());
     let binding = json!({"provider": "claude-code", "model": "sonnet",
         "workspace": tmp.path(), "connection": "other"});
@@ -274,8 +259,8 @@ fn claude_profile_checks_the_subscription_before_starting_or_resuming_work() {
     engine
         .send("claude-chat", "turn", "List files", Value::Null)
         .unwrap();
-    // The reply lands, and its call waits to run.
-    assert!(engine.turn("claude-chat").is_err());
+    // The reply lands and its call starts, then the process stops mid-call.
+    assert!(catch_unwind(AssertUnwindSafe(|| engine.turn("claude-chat"))).is_err());
     let recorded = entries(&engine, "claude-chat");
     let resumed = without_claude(&["resume", "claude-chat"]);
     assert!(!resumed.status.success());
