@@ -49,7 +49,7 @@ use crate::{
     AgentSpec, Binding, CompletionMode, Conversation, Delivery, Denial, Effect, Engine, Error,
     InputKind, Kind, Pending, Spawn, Tool, ToolContext, ToolError, ToolOutcome,
     agents::{
-        COMPLETED, Lifecycle, REOPENED, ancestors, check_limits, children, completion_argument,
+        self, COMPLETED, Lifecycle, ancestors, check_limits, children, completion_argument,
         completion_parameters, covered_by, creation, denied, derived, end_status, ending,
         epoch_seen, fresh, incoming, lifecycle, prepare_spawn, rejected, return_effect, tool_error,
         valid_id,
@@ -1377,13 +1377,6 @@ fn enter(
                 |agent| agent.id.clone(),
             );
             input.agent = Some(root.clone());
-            let seed = match definition.extension.seed(&input) {
-                Ok(seed) => seed.unwrap_or_else(|| Seed::new(agent.prompt.clone())),
-                Err(reason) => return Ok(Err(reason)),
-            };
-            if blank(&seed.text) {
-                return Ok(Err(format!("phase {name:?} has no assignment")));
-            }
             let binding = |executor| Binding {
                 run: run.id.clone(),
                 phase: name.to_owned(),
@@ -1404,6 +1397,18 @@ fn enter(
                 workflow: Some(binding(true)),
                 ..AgentSpec::default()
             };
+            let seed = match definition.extension.seed(&input) {
+                Ok(seed) => seed.unwrap_or_else(|| Seed::new(agent.prompt.clone())),
+                Err(reason) => {
+                    if reused.is_none() {
+                        refused(engine, run, &root, spec, &agent.prompt, &reason)?;
+                    }
+                    return Ok(Err(reason));
+                }
+            };
+            if blank(&seed.text) {
+                return Ok(Err(format!("phase {name:?} has no assignment")));
+            }
             let term = reused.as_ref().map_or(1, |agent| agent.term + 1);
             let assignment = match seed.assignment {
                 Some(assignment) => assignment,
@@ -1535,6 +1540,45 @@ fn enter(
     }
 }
 
+/// Record a phase attempt's root agent whose assignment the extension
+/// refused to seed: it starts from the phase's own prompt and has failed
+/// with the reason, so the attempt shows who could not start it.
+fn refused(
+    engine: &Engine,
+    run: &Conversation,
+    root: &str,
+    spec: AgentSpec,
+    prompt: &str,
+    reason: &str,
+) -> Result<(), Error> {
+    if blank(prompt) {
+        return Ok(());
+    }
+    let assignment = Delivery::new(
+        incoming("assignment", prompt, sources::PARENT)?,
+        sources::PARENT,
+    );
+    let child = match prepare_spawn(engine, run, root.to_owned(), spec, &[&assignment], false)? {
+        Ok(child) => child,
+        Err(_) => return Ok(()),
+    };
+    let mut entries = child.creation.entries;
+    entries.push(agents::end_entry(
+        1,
+        Lifecycle::Failed,
+        &json!({"failure": reason}),
+    ));
+    let write = Write {
+        conversation: &child.id,
+        after: None,
+        entries: &entries,
+    };
+    match engine.log().append(engine.workspace(), &[write]) {
+        Ok(_) | Err(LogError::Reused) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// The earlier root agent a revisit of an agent phase binds again: that of
 /// the phase's newest attempt, when the phase reuses its agent and that
 /// agent completed.
@@ -1565,29 +1609,21 @@ fn reusable(
     Ok(completed.then_some(conversation))
 }
 
-/// The entries that bind a completed agent again for a new term: its new
-/// spec, a status that reopens it, and its first messages.
+/// The entries that bind a completed agent again for a new term with
+/// `spec`, starting from the `first` messages.
 fn rebind(
     engine: &Engine,
     agent: &Conversation,
     spec: &AgentSpec,
     first: &[&Delivery],
 ) -> Result<Effect, Error> {
-    let term = agent.term + 1;
-    let statuses = crate::state::load(engine, &agent.id)?.statuses.len();
     let body = serde_json::to_value(spec)
         .map_err(|error| Error::Invalid(format!("unserializable spec: {error}")))?;
-    let mut entries = vec![
-        NewEntry::new(format!("{SPEC}:{term}"), SPEC, body),
-        entries::status(statuses + 1, json!({"state": REOPENED, "term": term})),
-    ];
+    let mut messages = Vec::new();
     for delivery in first {
-        entries.extend(Effect::delivery(&agent.id, delivery)?.entries);
+        messages.extend(Effect::delivery(&agent.id, delivery)?.entries);
     }
-    Ok(Effect {
-        conversation: agent.id.clone(),
-        entries,
-    })
+    agents::rebind(engine, agent, body, messages)
 }
 
 /// Run a deterministic phase through the extension and record its checked

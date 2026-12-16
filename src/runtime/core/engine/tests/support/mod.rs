@@ -23,8 +23,8 @@ use syzygy_runtime_contracts::{
 };
 use syzygy_runtime_engine::{
     Activity, Clock, Conversation, Delivered, Delivery, Ended, Engine, Error, Host, HostError,
-    Model, Operation, Pending, Settings, ToolContext, ToolOutcome, ToolSet, ToolSpec, TurnOutcome,
-    Turned, Window, Worker, WorkerOptions, kinds,
+    Interruption, Model, Operation, Pending, Settings, ToolContext, ToolError, ToolOutcome,
+    ToolSet, ToolSpec, TurnOutcome, Turned, Window, Worker, WorkerOptions, kinds,
 };
 use syzygy_runtime_storage::{Log, Metadata, NewEntry, Write};
 
@@ -326,11 +326,16 @@ impl Provider for Tracked {
 /// delta).
 pub type Outputs = Arc<Mutex<Vec<(String, String, OutputDelta)>>>;
 
+/// How the host answers its next asks for tools, in order: a failure is a
+/// catalog that cannot be read now; none left, or none, is the tools.
+pub type Catalog = Arc<Mutex<VecDeque<Option<Value>>>>;
+
 pub struct TestHost {
     pub script: Arc<Script>,
     pub tools: Arc<ToolSet>,
     pub overlap: Arc<Overlap>,
     pub outputs: Outputs,
+    pub catalog: Catalog,
 }
 
 impl Host for TestHost {
@@ -350,6 +355,9 @@ impl Host for TestHost {
     }
 
     fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+        if let Some(Some(failure)) = lock(&self.catalog).pop_front() {
+            return Err(Box::new(Interruption::new(failure)));
+        }
         Ok(Arc::clone(&self.tools))
     }
 
@@ -379,7 +387,8 @@ pub type Answers = Arc<Mutex<Vec<std::thread::JoinHandle<Result<Delivered, Error
 /// answers before its own result is recorded, `finish` ends the turn,
 /// `cancel` and `stop` act on their own conversation, `vanish` removes it,
 /// `usurp` writes as another worker would, `count` counts its runs, `crash`
-/// kills the process and `slow` takes its time.
+/// kills the process, `halt` stops the turn as a stopping host would and
+/// `slow` takes its time.
 fn tools(runs: Arc<AtomicUsize>, overlap: Arc<Overlap>, answers: Answers) -> ToolSet {
     let mut set = ToolSet::new("test", "Tools for tests.");
     let text = json!({
@@ -439,6 +448,11 @@ fn tools(runs: Arc<AtomicUsize>, overlap: Arc<Overlap>, answers: Answers) -> Too
     set.add(
         spec("crash", Operation::Execute, none.clone()),
         |_: &ToolContext, _: &Map<String, Value>| panic!("the worker's process stopped mid-call"),
+    )
+    .unwrap();
+    set.add(
+        spec("halt", Operation::Execute, none.clone()),
+        |_: &ToolContext, _: &Map<String, Value>| Err(ToolError::stop("the host is stopping")),
     )
     .unwrap();
     set.add(
@@ -522,6 +536,7 @@ pub struct Fixture {
     pub overlap: Arc<Overlap>,
     pub answers: Answers,
     pub outputs: Outputs,
+    pub catalog: Catalog,
 }
 
 pub fn fixture(log: Arc<dyn Log>) -> Fixture {
@@ -535,6 +550,7 @@ pub fn fixture_with(log: Arc<dyn Log>, adjust: impl FnOnce(&mut Settings)) -> Fi
     let overlap = Arc::new(Overlap::default());
     let answers = Answers::default();
     let outputs = Outputs::default();
+    let catalog = Catalog::default();
     let host = TestHost {
         script: Arc::clone(&script),
         tools: Arc::new(tools(
@@ -544,6 +560,7 @@ pub fn fixture_with(log: Arc<dyn Log>, adjust: impl FnOnce(&mut Settings)) -> Fi
         )),
         overlap: Arc::clone(&overlap),
         outputs: Arc::clone(&outputs),
+        catalog: Arc::clone(&catalog),
     };
     let mut settings = Settings {
         poll: Duration::ZERO,
@@ -561,6 +578,7 @@ pub fn fixture_with(log: Arc<dyn Log>, adjust: impl FnOnce(&mut Settings)) -> Fi
         overlap,
         answers,
         outputs,
+        catalog,
     }
 }
 

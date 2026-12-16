@@ -28,12 +28,17 @@ use syzygy_session_policy::OutputBuffer;
 use crate::{
     Error,
     context::{self, Origin},
-    entries::{self, ModelEnd, ModelStart, sources},
+    entries::{self, ModelEnd, ModelStart},
+    host::answer,
     state::State,
     turn::{Interrupt, Next, Turn, blank, notice},
 };
 
 const EMPTY: &str = "provider returned an empty completion without requests";
+
+/// The source a reply's content names: the agent's own words. Its entry's
+/// `source` is the model.
+pub(crate) const REPLY_SOURCE: &str = "agent";
 
 /// One request in flight and the output it has streamed.
 pub(crate) struct Invocation {
@@ -93,8 +98,16 @@ impl Turn<'_> {
     pub(crate) fn generate(&mut self, state: &State) -> Result<Next, Error> {
         let engine = self.engine;
         let host = engine.host();
-        let model = host.model(&self.conversation).map_err(Error::host)?;
-        let tools = host.tools(&self.conversation).map_err(Error::host)?;
+        // The tools come first: a catalog that cannot be read now holds the
+        // request off before anything else about it is asked for.
+        let tools = match answer(host.tools(&self.conversation))? {
+            Ok(tools) => tools,
+            Err(failure) => return self.interrupted(state, failure),
+        };
+        let model = match answer(host.model(&self.conversation))? {
+            Ok(model) => model,
+            Err(failure) => return self.interrupted(state, failure),
+        };
         let origin = Origin {
             profile: &model.profile,
             connection: model.provider.connection(),
@@ -133,6 +146,7 @@ impl Turn<'_> {
             Err(LogError::Stale) => return Ok(Next::Continue),
             Err(error) => return Err(error.into()),
         }
+        self.offered = Some((start.invocation.clone(), Arc::clone(&tools)));
         self.seen.operator = false;
         let mut invocation = Invocation::new(&start);
         match self.stream(&mut invocation, model.provider.as_ref(), &history, &options)? {
@@ -443,7 +457,7 @@ fn reply_message(invocation: &Invocation, reply: &ModelReply) -> Result<SessionM
     }
     let content = MessageContent::new(
         reply.text.as_str(),
-        sources::MODEL,
+        REPLY_SOURCE,
         None,
         Some(result),
         requests,
@@ -485,7 +499,7 @@ pub(crate) fn partial(
         result.insert("stopped".into(), true.into());
     }
     let body = if blank(text) { fallback } else { text };
-    let content = MessageContent::new(body, sources::MODEL, None, Some(result), Vec::new())?;
+    let content = MessageContent::new(body, REPLY_SOURCE, None, Some(result), Vec::new())?;
     Ok(SessionMessage::new(
         entries::reply_id(invocation),
         MessageDirection::Outgoing,

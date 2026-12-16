@@ -46,6 +46,8 @@ pub struct TestExtension {
     pub crash: Mutex<bool>,
     /// Make the next `seed` panic.
     pub seed_crash: Mutex<bool>,
+    /// Refuse the next seed with this reason.
+    pub seed_refusal: Mutex<Option<String>>,
     /// Seeds made, by phase.
     pub seeded: Mutex<Vec<String>>,
     /// The root agent each seed was made for.
@@ -74,6 +76,9 @@ impl Extension for TestExtension {
     fn seed(&self, phase: &PhaseInput) -> Result<Option<Seed>, String> {
         if std::mem::take(&mut *lock(&self.seed_crash)) {
             panic!("the worker's process stopped while seeding");
+        }
+        if let Some(reason) = lock(&self.seed_refusal).take() {
+            return Err(reason);
         }
         lock(&self.seeded).push(phase.phase.clone());
         lock(&self.seed_agents).push(phase.agent.clone());
@@ -251,7 +256,7 @@ impl ControlHost {
                             assignment: assignment("Help with the task."),
                         },
                     )
-                    .map_err(|error| ToolError(error.to_string()))?;
+                    .map_err(|error| ToolError::new(error.to_string()))?;
                 Ok(ToolOutcome::ok(format!("Delegated to {}.", spawned.id)))
             },
         )

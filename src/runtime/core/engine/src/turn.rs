@@ -18,10 +18,11 @@ use syzygy_runtime_storage::{Hold, LogError, NewEntry, Query, Write};
 use syzygy_session_policy::{SessionPolicy, wait_for_recovery};
 
 use crate::{
-    Conversation, Effect, Engine, Error, Kind, ToolContext,
+    Conversation, Effect, Engine, Error, Kind, ToolContext, ToolSet,
     entries::{
         self, CallBody, Meta, ModelEnd, PendingBody, RECOVERED, hold_key, kinds::*, sources,
     },
+    host::answer,
     model::partial,
     state::{self, Schedule, State},
     time,
@@ -136,12 +137,30 @@ pub(crate) struct Turn<'e> {
     pub outcome: TurnOutcome,
     /// The root conversation and the nearest workflow, once looked up.
     scope: Option<(String, Option<String>)>,
+    /// The turn goes now, until it first runs calls or a model request.
+    now: bool,
+    /// The tools this turn's newest model request offered, by invocation:
+    /// that request's calls run with them.
+    pub offered: Option<(String, Arc<ToolSet>)>,
 }
 
 impl Engine {
     /// Run one turn of the conversation unless another worker holds it. A
     /// workflow run's turn is its driver.
     pub fn turn(&self, conversation: &str) -> Result<Turned, Error> {
+        self.run_turn(conversation, false)
+    }
+
+    /// Run one turn that goes now, as when a host asks a conversation to
+    /// continue: a model request even when no input waits, and work an
+    /// automatic continuation holds for later runs at once. A block, a
+    /// question for the operator, outstanding returns with nothing new and a
+    /// cancel still hold the conversation, as they do for any turn.
+    pub fn turn_now(&self, conversation: &str) -> Result<Turned, Error> {
+        self.run_turn(conversation, true)
+    }
+
+    fn run_turn(&self, conversation: &str, now: bool) -> Result<Turned, Error> {
         let Some(hold) = self.log().hold(&hold_key(self.workspace(), conversation))? else {
             return Ok(Turned::Busy);
         };
@@ -158,12 +177,33 @@ impl Engine {
             seen: Seen::default(),
             outcome: TurnOutcome::default(),
             scope: None,
+            now,
+            offered: None,
         };
         turn.run().map(Turned::Ran)
     }
 }
 
 impl Turn<'_> {
+    /// What to do next: the state's answer, except that a turn asked to go
+    /// now runs held calls and makes a model request instead of waiting or
+    /// ending idle, once.
+    fn schedule(&mut self, state: &State) -> Schedule {
+        let schedule = state.next(self.engine.now());
+        if !self.now {
+            return schedule;
+        }
+        match schedule {
+            Schedule::Wait(_) if state.unstarted().is_some() => Schedule::Calls,
+            Schedule::Wait(_) | Schedule::Idle => Schedule::Model,
+            Schedule::Calls | Schedule::Model => schedule,
+            _ => {
+                self.now = false;
+                schedule
+            }
+        }
+    }
+
     fn run(mut self) -> Result<TurnOutcome, Error> {
         let mut state = self.load()?;
         if state.next(self.engine.now()) == Schedule::Recover {
@@ -173,7 +213,11 @@ impl Turn<'_> {
         }
         loop {
             self.alive()?;
-            let next = match state.next(self.engine.now()) {
+            let schedule = self.schedule(&state);
+            if matches!(schedule, Schedule::Calls | Schedule::Model) {
+                self.now = false;
+            }
+            let next = match schedule {
                 // This turn closes what it opens before going on, so an open
                 // request or call now is another worker's.
                 Schedule::Recover => return Err(Error::Lost),
@@ -457,14 +501,21 @@ impl Turn<'_> {
         } else {
             None
         };
-        let tools = match skip {
-            None => Some(
-                self.engine
-                    .host()
-                    .tools(&self.conversation)
-                    .map_err(Error::host)?,
-            ),
-            Some(_) => None,
+        // A reply's calls run with the tools its request offered when this
+        // turn made the request; otherwise the host is asked again.
+        let offered = self
+            .offered
+            .take()
+            .filter(|(offered, _)| *offered == invocation)
+            .map(|(_, tools)| tools);
+        let tools = match (skip, offered) {
+            (None, Some(tools)) => Some(tools),
+            (None, None) => match answer(self.engine.host().tools(&self.conversation))? {
+                Ok(tools) => Some(tools),
+                // The batch waits, unclaimed, for its continuation.
+                Err(failure) => return self.interrupted(state, failure),
+            },
+            (Some(_), _) => None,
         };
         let operator = state
             .pending_input()
@@ -490,8 +541,13 @@ impl Turn<'_> {
                 self.write(&[entry], &[])?;
                 continue;
             };
-            let execution = tools::execute(tools, request, &context);
+            let mut execution = tools::execute(tools, request, &context);
             self.outcome.calls += 1;
+            if let Some(message) = execution.stop.take() {
+                // The call stays claimed and open, as if this worker had
+                // stopped; the next turn seals it.
+                return Err(Error::Host(message));
+            }
             match &execution.invalid {
                 Some(violations) => signature.push((request.name().to_owned(), violations.clone())),
                 None => structural = false,
@@ -708,17 +764,34 @@ impl Turn<'_> {
     }
 
     /// The conversation told about this one's interruptions: the spec's
-    /// `returns_to`, or the parent.
-    fn supervisor(&self) -> Option<String> {
+    /// `returns_to`, or the parent. A workflow run never runs a model, so a
+    /// phase agent's notices go on to the conversation that launched the
+    /// run. None when there is no such conversation any more.
+    fn supervisor(&self) -> Result<Option<String>, Error> {
         let returns = self
             .conversation
             .spec
             .as_ref()
             .and_then(|spec| spec.get("returns_to"));
-        returns
+        let mut supervisor = returns
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .or_else(|| self.conversation.parent.clone())
+            .or_else(|| self.conversation.parent.clone());
+        for _ in 0..256 {
+            let Some(id) = &supervisor else {
+                return Ok(None);
+            };
+            let found = match self.engine.conversation(id) {
+                Ok(found) => found,
+                Err(Error::NotFound(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if found.kind != Kind::Workflow {
+                return Ok(supervisor);
+            }
+            supervisor = found.parent;
+        }
+        Err(Error::Invalid("conversations nest too deeply".into()))
     }
 
     /// A notice for the supervising conversation, which wakes it. Its id
@@ -729,7 +802,7 @@ impl Turn<'_> {
         text: String,
         result: Map<String, Value>,
     ) -> Result<Option<Effect>, Error> {
-        let Some(supervisor) = self.supervisor() else {
+        let Some(supervisor) = self.supervisor()? else {
             return Ok(None);
         };
         let content = MessageContent::new(text, sources::RUNTIME, None, Some(result), Vec::new())?;
@@ -776,6 +849,14 @@ impl Turn<'_> {
             .min(settings.continuation_cap)
             .max(requested);
         (attempt, self.engine.later(delay))
+    }
+
+    /// A host port could not answer now: continue later with its failure.
+    /// What the turn has read is covered, so only newer input resumes the
+    /// conversation sooner.
+    pub(crate) fn interrupted(&mut self, state: &State, failure: Value) -> Result<Next, Error> {
+        let schedule = self.continuation(state, None);
+        self.continue_later(state, failure, schedule, state.newest, Vec::new())
     }
 
     /// Continue automatically later: a notice the model will read, a

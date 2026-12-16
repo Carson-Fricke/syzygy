@@ -6,7 +6,8 @@
 //!   that is over (stopped, recovered, or ended by a terminal result) wake
 //!   nothing.
 //! - Unstarted calls: requests in the newest outgoing reply with neither a
-//!   claim nor a result.
+//!   claim nor a result. They run at once, unless a `retry` status written
+//!   after the reply holds them off.
 //! - Outstanding: claims and pending returns that nothing answers.
 //! - A model request is due after a failed one, or when input is pending.
 //! - The newest status can hold that work off: `retry` until its time,
@@ -427,7 +428,19 @@ impl State {
         if !self.open_runs().is_empty() || !self.open_calls().is_empty() {
             return Schedule::Recover;
         }
-        if self.unstarted().is_some() {
+        if let Some((reply, _)) = self.unstarted() {
+            // A batch whose tools the host could not supply waits for the
+            // continuation written after it, unless new input lifts it.
+            let deferred = self
+                .statuses
+                .last()
+                .is_some_and(|(position, _)| *position > reply.position());
+            if let Some(Holdoff::Until(at)) = self.holdoff()
+                && deferred
+                && now < at
+            {
+                return Schedule::Wait(at);
+            }
             return Schedule::Calls;
         }
         if self.cancelled() {

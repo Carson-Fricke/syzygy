@@ -1,7 +1,7 @@
 //! What the host supplies for each conversation: its model and its tools,
 //! and the policies and workflow definitions that agents and runs use.
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use serde_json::Value;
 use syzygy_runtime_contracts::{
@@ -13,6 +13,43 @@ use syzygy_runtime_contracts::{
 use crate::{AgentSpec, Compaction, Conversation, Definition, EvidenceRanker, ToolSet};
 
 pub type HostError = Box<dyn std::error::Error + Send + Sync>;
+
+/// What a host port answers when it cannot answer now but may later, such
+/// as a tool catalog whose service is unreachable. A turn that asks for the
+/// conversation's model or tools and meets it continues automatically
+/// later, as after a transient provider failure: `failure` is the reason
+/// the model and the supervisor read, and new input resumes it sooner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Interruption {
+    pub failure: Value,
+}
+
+impl Interruption {
+    pub fn new(failure: Value) -> Self {
+        Self { failure }
+    }
+}
+
+impl fmt::Display for Interruption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = self.failure.get("message").and_then(Value::as_str);
+        f.write_str(message.unwrap_or("the host cannot answer now"))
+    }
+}
+
+impl std::error::Error for Interruption {}
+
+/// A host port's answer, or the failure it continues later with when it
+/// returned an [`Interruption`].
+pub(crate) fn answer<T>(asked: Result<T, HostError>) -> Result<Result<T, Value>, crate::Error> {
+    match asked {
+        Ok(answer) => Ok(Ok(answer)),
+        Err(error) => match error.downcast::<Interruption>() {
+            Ok(interruption) => Ok(Err(interruption.failure)),
+            Err(error) => Err(crate::Error::host(error)),
+        },
+    }
+}
 
 /// The model that answers a conversation.
 pub struct Model {
@@ -44,7 +81,9 @@ impl Denial {
 }
 
 /// The host's ports. The engine asks for them on every model request and
-/// tool batch, so a host can change them while a conversation runs.
+/// tool batch, so a host can change them while a conversation runs. A
+/// `model` or `tools` port that cannot answer now returns an
+/// [`Interruption`]; any other error fails the turn.
 pub trait Host: Send + Sync {
     fn model(&self, conversation: &Conversation) -> Result<Model, HostError>;
 

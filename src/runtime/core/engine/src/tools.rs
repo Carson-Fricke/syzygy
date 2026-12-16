@@ -33,7 +33,8 @@ const NOT_AN_OBJECT: &str = "tool arguments were not a JSON object, even after t
 
 /// A tool's handler. It runs only for arguments that fit the tool's schema.
 /// An error means the handler failed instead of reporting a failure, so its
-/// effects are unknown unless the tool only reads.
+/// effects are unknown unless the tool only reads. An error that stops the
+/// turn ([`ToolError::stop`]) records nothing at all.
 pub trait Tool: Send + Sync {
     fn call(
         &self,
@@ -55,12 +56,37 @@ where
     }
 }
 
+/// A handler that failed instead of reporting a failure.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ToolError(pub String);
+pub struct ToolError {
+    pub message: String,
+    /// The turn cannot go on, as when the host itself is stopping: the
+    /// call stays claimed with no result, as if its worker had stopped, and
+    /// the turn fails with `message`. The next turn seals the call as
+    /// interrupted.
+    pub stop: bool,
+}
+
+impl ToolError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            stop: false,
+        }
+    }
+
+    /// An error that stops the turn at this call.
+    pub fn stop(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            stop: true,
+        }
+    }
+}
 
 impl fmt::Display for ToolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -68,13 +94,13 @@ impl std::error::Error for ToolError {}
 
 impl From<String> for ToolError {
     fn from(message: String) -> Self {
-        Self(message)
+        Self::new(message)
     }
 }
 
 impl From<&str> for ToolError {
     fn from(message: &str) -> Self {
-        Self(message.to_owned())
+        Self::new(message)
     }
 }
 
@@ -245,7 +271,8 @@ impl fmt::Debug for ToolContext {
 pub struct ToolOutcome {
     pub ok: bool,
     /// What the model reads. Text longer than 512 characters moves into the
-    /// result's `text`, and the message says `<tool> result`.
+    /// result's `text`, and the message says `<tool> result`. A failure's
+    /// message reaches the model in the result's failure either way.
     pub text: String,
     /// Structured data, such as typed datums, kept with the result.
     pub result: Map<String, Value>,
@@ -365,9 +392,14 @@ pub(crate) struct Execution {
     pub effects: Vec<Effect>,
     pub operation: Option<Operation>,
     pub arguments: Option<Map<String, Value>>,
+    /// Why the handler stopped the turn, when it did: nothing is recorded.
+    pub stop: Option<String>,
 }
 
 impl Execution {
+    /// A failure the engine records for a call. Its result carries the
+    /// failure; the text the model reads is only what a tool said, so a
+    /// call that never reported anything says nothing.
     pub fn failure(
         kind: &str,
         message: String,
@@ -377,7 +409,7 @@ impl Execution {
     ) -> Self {
         let mut failure = Map::new();
         failure.insert("kind".into(), kind.into());
-        failure.insert("message".into(), message.clone().into());
+        failure.insert("message".into(), message.into());
         failure.insert("tool".into(), tool.into());
         failure.insert("certainty".into(), certainty(settlement.certainty).into());
         failure.insert("retry_safe".into(), settlement.retry_safe.into());
@@ -386,7 +418,7 @@ impl Execution {
         }
         Self {
             ok: false,
-            text: message,
+            text: String::new(),
             result: Map::new(),
             failure: Some(Value::Object(failure)),
             invalid: None,
@@ -395,6 +427,7 @@ impl Execution {
             effects: Vec::new(),
             operation: None,
             arguments: None,
+            stop: None,
         }
     }
 
@@ -482,7 +515,11 @@ pub(crate) fn execute(tools: &ToolSet, request: &ToolRequest, context: &ToolCont
         Dispatched::Finished(outcome) => settle(outcome, operation.unwrap_or_default(), name),
         Dispatched::Refused(refusal) => refused(&refusal, name),
         Dispatched::Failed { error, settlement } => {
-            Execution::failure("tool", error.0, name, settlement, Map::new())
+            let stop = error.stop.then(|| error.message.clone());
+            let mut failed =
+                Execution::failure("tool", error.message, name, settlement, Map::new());
+            failed.stop = stop;
+            failed
         }
     };
     execution.operation = operation;
@@ -525,9 +562,7 @@ fn settle(outcome: ToolOutcome, operation: Operation, name: &str) -> Execution {
             settlement,
             failure.detail,
         );
-        if !outcome.text.is_empty() {
-            execution.text = outcome.text;
-        }
+        execution.text = outcome.text;
         execution.result = outcome.result;
         execution.effects = outcome.effects;
         return execution;
@@ -543,6 +578,7 @@ fn settle(outcome: ToolOutcome, operation: Operation, name: &str) -> Execution {
         effects: outcome.effects,
         operation: None,
         arguments: None,
+        stop: None,
     }
 }
 

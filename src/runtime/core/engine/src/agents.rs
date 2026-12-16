@@ -296,7 +296,9 @@ pub(crate) fn lifecycle_of(state: &State) -> Lifecycle {
     if matches!(state.holdoff(), Some(Holdoff::NeedsInput)) {
         return Lifecycle::NeedsInput;
     }
-    if state.runs.is_empty() {
+    // A turn that worked on it, even one that could make no request yet,
+    // leaves a status or a request behind.
+    if state.runs.is_empty() && state.statuses.is_empty() {
         Lifecycle::Pending
     } else {
         Lifecycle::Running
@@ -318,13 +320,56 @@ pub(crate) fn lifecycle(engine: &Engine, conversation: &Conversation) -> Result<
     Ok(lifecycle)
 }
 
+/// The entries that bind an ended agent again for a new term: its new
+/// `spec`, a status that reopens it, and its `first` messages.
+pub(crate) fn rebind(
+    engine: &Engine,
+    agent: &Conversation,
+    spec: Value,
+    first: Vec<NewEntry>,
+) -> Result<Effect, Error> {
+    let term = agent.term + 1;
+    let statuses = state::load(engine, &agent.id)?.statuses.len();
+    let mut entries = vec![
+        NewEntry::new(format!("{SPEC}:{term}"), SPEC, spec),
+        entries::status(statuses + 1, json!({"state": REOPENED, "term": term})),
+    ];
+    entries.extend(first);
+    Ok(Effect {
+        conversation: agent.id.clone(),
+        entries,
+    })
+}
+
+/// The agent under `id` when its current term has ended, so a spawn under
+/// its id binds it again. A cancelled agent stays cancelled.
+fn ended_agent(engine: &Engine, id: &str) -> Result<Option<Conversation>, Error> {
+    let agent = match engine.conversation(id) {
+        Ok(agent) if agent.kind == Kind::Agent => agent,
+        Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match lifecycle(engine, &agent)? {
+        Lifecycle::Completed | Lifecycle::Failed => Ok(Some(agent)),
+        Lifecycle::Cancelled => Err(Error::Invalid(format!(
+            "agent {id} was cancelled and cannot be spawned again"
+        ))),
+        _ => Ok(None),
+    }
+}
+
 /// The one terminal status of a run, or of an agent's current term.
 pub(crate) fn end_status(of: &Conversation, end: Lifecycle, result: &Value) -> NewEntry {
+    end_entry(of.term, end, result)
+}
+
+/// The terminal status of an agent's `term`.
+pub(crate) fn end_entry(term: u64, end: Lifecycle, result: &Value) -> NewEntry {
     let mut body = json!({"state": end.as_str()});
     if !result.is_null() {
         body["result"] = result.clone();
     }
-    NewEntry::new(end_id(of.term), STATUS, body).with("state", end.as_str())
+    NewEntry::new(end_id(term), STATUS, body).with("state", end.as_str())
 }
 
 /// Where a child's result goes: its spec's `returns_to`, or its parent.
@@ -842,14 +887,29 @@ impl Engine {
     /// Spawn an agent under `caller`. The conversation it returns to awaits
     /// `pending:<child>` and is woken by its result. The host's spawn policy,
     /// the tool allowance and the depth, children and budget limits apply.
+    /// Under the id of an agent that completed or failed, the spawn binds
+    /// that agent again for a new term, which its caller awaits as
+    /// `pending:<child>#<term>`.
     pub fn spawn(&self, caller: &str, spawn: Spawn) -> Result<Spawned, Error> {
         let caller = self.conversation(caller)?;
         let id = spawn.id.unwrap_or_else(|| fresh("agent"));
         valid_id(&id)?;
-        let child = prepare_spawn(self, &caller, id, spawn.spec, &[&spawn.assignment], true)?
+        let ended = ended_agent(self, &id)?;
+        let mut child = prepare_spawn(self, &caller, id, spawn.spec, &[&spawn.assignment], true)?
             .map_err(|denial| Error::Invalid(denial.message))?;
+        // An agent whose term ended is bound again for a new one, with the
+        // new spec and assignment, as a workflow revisit binds it.
+        let handle = match &ended {
+            Some(agent) => {
+                let mut created = std::mem::take(&mut child.creation.entries).into_iter();
+                let spec = created.nth(1).map_or(Value::Null, |entry| entry.body);
+                child.creation = rebind(self, agent, spec, created.collect())?;
+                agent_handle(&agent.id, agent.term + 1)
+            }
+            None => child.id.clone(),
+        };
         let pending = entries::pending(&PendingBody {
-            handle: child.id.clone(),
+            handle,
             kind: Kind::Agent.as_str().into(),
             call_id: String::new(),
             tool: String::new(),
@@ -1278,7 +1338,7 @@ pub(crate) fn denied(denial: Denial) -> ToolOutcome {
 }
 
 pub(crate) fn tool_error(error: Error) -> ToolError {
-    ToolError(error.to_string())
+    ToolError::new(error.to_string())
 }
 
 /// A non-empty JSON object completion, the argument every completion tool

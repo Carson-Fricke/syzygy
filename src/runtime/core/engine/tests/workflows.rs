@@ -1090,3 +1090,57 @@ fn a_revisit_binds_the_phase_agent_again_and_continues_its_conversation() {
     assert_eq!(f.turn(&run).ended, Ended::Completed);
     assert_eq!(f.engine.run(&run).unwrap().state, RunState::Completed);
 }
+
+#[test]
+fn a_refused_seed_fails_the_attempts_agent_and_the_run() {
+    let f = fixture(memory());
+    f.chat("chat");
+    *lock(&f.extension.seed_refusal) = Some("the assignment has unsupported characters".into());
+    let run = f
+        .engine
+        .launch("chat", Launch::new("review", json!({"topic": "logs"})))
+        .unwrap()
+        .id;
+    f.turn(&run);
+    let view = f.engine.run(&run).unwrap();
+    assert_eq!(view.state, RunState::Failed);
+    assert_eq!(
+        view.outcome.unwrap()["reason"],
+        "the assignment has unsupported characters"
+    );
+    // The attempt's agent shows who could not start it.
+    let writer = agent(&run, "draft", 1);
+    let node = f.engine.agent(&writer).unwrap();
+    assert_eq!(
+        (node.status, node.phase.as_deref()),
+        (Lifecycle::Failed, Some("draft"))
+    );
+    assert_eq!(
+        f.entry(&writer, "status:end")["result"]["failure"],
+        "the assignment has unsupported characters"
+    );
+    assert_eq!(f.texts(&writer)[0].1, "Draft the note.");
+}
+
+#[test]
+fn a_phase_agents_interruptions_reach_the_conversation_that_launched_its_run() {
+    let f = fixture(memory());
+    let (run, writer) = drafting(&f);
+    for _ in 0..4 {
+        f.script.then(vec![Step::Fail(
+            syzygy_runtime_contracts::model::ProviderError::disconnected("connection reset"),
+        )]);
+    }
+    assert!(matches!(f.turn(&writer).ended, Ended::Scheduled(_)));
+    let report = format!("report:recovery:{writer}:status:1");
+    assert!(
+        f.ids("chat").contains(&report),
+        "the run never runs a model, so its caller hears of it"
+    );
+    assert!(!f.ids(&run).contains(&report));
+    assert_eq!(
+        f.result("chat", &report)["childRecovery"]["sub_agent_id"],
+        json!(writer)
+    );
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+}

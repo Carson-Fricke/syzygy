@@ -712,3 +712,54 @@ fn a_host_ends_an_agent_once_and_its_caller_hears_how() {
         Err(Error::Invalid(_))
     ));
 }
+
+#[test]
+fn a_spawn_under_an_ended_agents_id_binds_it_again_for_a_new_term() {
+    let f = fixture(memory());
+    f.chat("chat");
+    spawn(&f, "chat", "helper", one_shot("helper", 0)).unwrap();
+    assert!(
+        f.engine
+            .end_agent("helper", true, json!({"summary": "first"}))
+            .unwrap()
+    );
+    let again = f
+        .engine
+        .spawn(
+            "chat",
+            Spawn {
+                id: Some("helper".into()),
+                spec: one_shot("helper", 0),
+                assignment: support::incoming("assignment-2", "Help again.", "parent"),
+            },
+        )
+        .unwrap();
+    assert!(again.new);
+    assert_eq!(f.entry("helper", "spec:2")["role"], "helper");
+    assert_eq!(f.engine.conversation("helper").unwrap().term, 2);
+    assert!(!f.engine.agent("helper").unwrap().status.terminal());
+    assert!(
+        f.texts("helper")
+            .contains(&("assignment-2".into(), "Help again.".into()))
+    );
+    f.entry("chat", "pending:helper#2");
+
+    assert!(
+        f.engine
+            .end_agent("helper", false, json!({"failure": "second"}))
+            .unwrap()
+    );
+    assert_eq!(f.entry("helper", "status:end:2")["state"], "failed");
+    assert_eq!(
+        f.answers("chat", "return:helper#2"),
+        Some("pending:helper#2".into()),
+        "the caller hears how the new term ended"
+    );
+
+    spawn(&f, "chat", "quitter", one_shot("quitter", 0)).unwrap();
+    f.engine.cancel_tree("quitter").unwrap();
+    assert!(matches!(
+        spawn(&f, "chat", "quitter", one_shot("quitter", 0)),
+        Err(Error::Invalid(_))
+    ));
+}

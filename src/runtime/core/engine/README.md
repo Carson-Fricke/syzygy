@@ -34,11 +34,24 @@ invocation is the position of its `model` entry, and its reply is
   is dropped, the partial reply is sealed and the turn goes again. A stop ends
   the running request or batch, and results of a batch that a stop, a
   recovery or a terminal result ended wake nothing. A turn that sees another
-  worker write as a turn stops writing at once.
+  worker write as a turn stops writing at once. `Engine::turn_now` runs a
+  turn that goes now: a model request even without new input, and work a
+  continuation holds for later at once.
+- A host port that cannot answer now (`model` or `tools` returning an
+  `Interruption`, such as an unreachable tool catalog) continues the turn
+  later with the host's failure, as a transient provider failure does; a
+  batch it holds off waits unclaimed. Any other host error fails the turn.
 - Tool arguments are recovered from fenced or embedded JSON and checked with
   `tools::ArgumentSchema` before a handler runs with trusted context. A
   terminal result, a stop or a cancel skips the rest of the batch; three
-  identical batches of schema failures end the turn with a continuation. An
+  identical batches of schema failures end the turn with a continuation. A
+  failed call's result carries its failure; its text is only what the tool
+  said. A reply's calls run with the tools its request offered when the same
+  turn made the request, and the host is asked again otherwise. A reply's
+  content names its source `agent`; its entry's source is the model. A
+  handler error that stops the turn (`ToolError::stop`, for a host
+  that is stopping) records nothing: the call stays open, as if its worker
+  had stopped, and the next turn seals it as interrupted. An
   asynchronous tool answers with a handle: its result is the receipt plus a
   `pending` entry, and `Engine::answer` later delivers the real result, which
   wakes the conversation. An answer that arrives before its handle is
@@ -48,8 +61,10 @@ invocation is the position of its `model` entry, and its reply is
   automatically after 30·2^(n−1) seconds, at most 300, and a client-error
   rejection blocks the conversation until new input arrives. Both are `status`
   entries, with a notice the model reads; input past the input the failed
-  request covered lifts them. A supervising conversation is told at attempts
-  1, 4, 16 and 64 and on a block, in the same append.
+  request covered lifts them. A supervising conversation (the one an agent
+  returns to, or its parent; for a phase agent, the conversation that
+  launched its run, since a run never runs a model) is told at attempts 1,
+  4, 16 and 64 and on a block, in the same append.
 - `Worker` watches the log, scans at start and now and then, wakes retries at
   their time and runs turns, reopening its watch after a failure. Any number
   of workers can share a log.
@@ -95,7 +110,9 @@ under names and descriptions it chooses: `SpawnTool`, `CompleteTool`,
   or running children (`max_children`), and a budget no more than the caller
   has left after its unfinished children. The child, its assignment and the
   caller's `pending:<child>` land with the call's result; the call is
-  answered at once with the handle.
+  answered at once with the handle. `Engine::spawn` under the id of an agent
+  that completed or failed binds it again for a new term, as a workflow
+  revisit does, awaited as `pending:<child>#<term>`.
 - A child ends with one `status:end` entry, and `return:<child>` tells the
   conversation it returns to how it ended, answering its pending entry and
   waking it. A text-mode agent completes when its turn ends in a text reply
@@ -115,6 +132,8 @@ under names and descriptions it chooses: `SpawnTool`, `CompleteTool`,
   participants, a current attempt and steering epoch.
 - `Engine::agent` and `Engine::agents` are the tree view: role, kind,
   status, parent, return target, run, phase, attempt, profile, tools, budget.
+  An agent is pending until a turn works on it, even one that could make no
+  request yet.
 - `Engine::end_agent` ends an agent completed or failed for a host, telling
   the conversation it returns to and cancelling its open descendants.
 
@@ -137,7 +156,9 @@ FCA's framework plugs in: `validate_launch`, `state`, `seed`, `participants`,
   `entered`, `invoked`, `completed`): an agent phase spawns its root agent
   (`<run>:<phase>:<attempt>`) and any participants as children of the run;
   the seed may shape the assignment and add messages the agent reads before
-  it. An agent phase that reuses its agent binds the root agent of its
+  it. A seed the extension refuses fails the run with its reason, and the
+  attempt's root agent is recorded failed, from the phase's own prompt, so
+  the attempt shows. An agent phase that reuses its agent binds the root agent of its
   earlier attempt again on a revisit, continuing that conversation: a new
   `spec:<term>` and a `reopened` status open the agent's next term, whose end
   (`status:end:<term>`) and pending handle (`<agent>#<term>`) are its own.

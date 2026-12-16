@@ -1398,3 +1398,247 @@ fn output_becomes_durable_while_the_provider_is_idle() {
     let texts = f.texts("chat");
     assert!(texts.contains(&("reply:3".into(), "First and second and third".into())));
 }
+
+#[test]
+fn failed_and_skipped_calls_say_nothing_beyond_their_failure() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply(
+        "r1",
+        "Trying.",
+        &[
+            ("c1", "missing", "{}"),
+            ("c2", "finish", "{}"),
+            ("c3", "count", "{}"),
+        ],
+    );
+    f.engine
+        .send("chat", "input-1", "Try", Value::Null)
+        .unwrap();
+    assert_eq!(f.turn("chat").ended, Ended::Completed);
+    let texts = f.texts("chat");
+    for (call, kind, message) in [
+        ("c1", "unknown_tool", "unknown tool: missing"),
+        (
+            "c3",
+            "skipped",
+            "tool call skipped after terminal completion",
+        ),
+    ] {
+        let id = format!("result:{call}");
+        assert!(texts.contains(&(id.clone(), String::new())), "{texts:?}");
+        let failure = &f.result("chat", &id)["failure"];
+        assert_eq!(
+            (failure["kind"].clone(), failure["message"].clone()),
+            (json!(kind), json!(message))
+        );
+    }
+}
+
+/// The notice a continuation leaves for a failure with this message.
+fn continuation_notice(message: &str) -> String {
+    format!(
+        "Automatically continuing this task: {message}. \
+        Resume from retained results and pending job IDs; reconcile uncertain mutations before any new submission. \
+        Repair rejected arguments from their exact violations. If an approach repeatedly fails, change it, \
+        use smaller executable steps, or return a scoped technical blocker to your supervisor. \
+        Routine recovery requires no operator response."
+    )
+}
+
+fn turn_now(f: &support::Fixture, conversation: &str) -> syzygy_runtime_engine::TurnOutcome {
+    match f.engine.turn_now(conversation).unwrap() {
+        syzygy_runtime_engine::Turned::Ran(outcome) => outcome,
+        busy => panic!("{busy:?}"),
+    }
+}
+
+#[test]
+fn a_tool_catalog_that_cannot_be_read_now_continues_later() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let unreachable = json!({"kind": "transport", "message": "catalog TLS failed"});
+    lock(&f.catalog).push_back(Some(unreachable.clone()));
+    f.engine
+        .send("chat", "input-1", "Check", Value::Null)
+        .unwrap();
+    let outcome = f.turn("chat");
+    assert_eq!(outcome.requests, 0, "no request goes without the tools");
+    let Ended::Scheduled(at) = outcome.ended else {
+        panic!("{:?}", outcome.ended);
+    };
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Scheduled(at));
+    let status = f.newest("chat", kinds::STATUS);
+    assert_eq!(status["state"], "retry");
+    assert_eq!(
+        status["failure"], unreachable,
+        "the host's failure, as it gave it"
+    );
+    assert_eq!(f.result("chat", "notice:status:1")["failure"], unreachable);
+    assert!(f.texts("chat").contains(&(
+        "notice:status:1".into(),
+        continuation_notice("catalog TLS failed")
+    )));
+
+    f.clock.advance(Duration::from_secs(30));
+    f.script.reply("r1", "Checked.", &[]);
+    let outcome = f.turn("chat");
+    assert_eq!((outcome.requests, outcome.ended), (1, Ended::Idle));
+
+    // The calls of a reply a host wrote ask for the tools: a batch the
+    // catalog cannot supply waits, unclaimed, for its continuation.
+    let request = session::ToolRequest::new("x1", "count", "{}").unwrap();
+    let content = MessageContent::new("Counting", "agent", None, None, vec![request]).unwrap();
+    let written =
+        SessionMessage::new("written", MessageDirection::Outgoing, Arc::new(content), 0).unwrap();
+    let mut body = serde_json::to_value(&written).unwrap();
+    body.as_object_mut().unwrap().remove("position");
+    let entry = NewEntry::new(
+        "written",
+        kinds::MESSAGE,
+        json!({"message": body, "data": null}),
+    )
+    .with("direction", "outgoing")
+    .with("source", "model");
+    let write = Write {
+        conversation: "chat",
+        after: None,
+        entries: &[entry],
+    };
+    f.engine
+        .log()
+        .append(f.engine.workspace(), &[write])
+        .unwrap();
+    lock(&f.catalog).push_back(Some(unreachable));
+    let outcome = f.turn("chat");
+    assert!(matches!(outcome.ended, Ended::Scheduled(_)), "{outcome:?}");
+    assert_eq!((outcome.requests, outcome.calls), (0, 0));
+    assert!(!f.ids("chat").contains(&"call:x1".to_owned()));
+    assert_eq!(f.turn("chat").calls, 0, "nothing runs before it is due");
+
+    // A turn asked to go now runs the held batch at once.
+    f.script.reply("r2", "Counted.", &[]);
+    let outcome = turn_now(&f, "chat");
+    assert_eq!((outcome.calls, outcome.requests), (1, 1));
+    assert_eq!(f.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.ended, Ended::Idle);
+}
+
+#[test]
+fn an_agent_a_turn_worked_on_is_running_even_before_its_first_request() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let child = NewConversation {
+        messages: vec![incoming("assignment", "Check the build.", "parent")],
+        ..NewConversation::child("child", Kind::Agent, "chat", json!({"role": "builder"}))
+    };
+    f.engine.create(child).unwrap();
+    let status = || f.engine.agent("child").unwrap().status;
+    assert_eq!(status(), syzygy_runtime_engine::Lifecycle::Pending);
+    lock(&f.catalog).push_back(Some(json!({"kind": "transport", "message": "down"})));
+    assert!(matches!(f.turn("child").ended, Ended::Scheduled(_)));
+    assert_eq!(status(), syzygy_runtime_engine::Lifecycle::Running);
+    assert!(
+        f.ids("chat")
+            .contains(&"report:recovery:child:status:1".to_owned()),
+        "its supervisor hears of the interruption"
+    );
+}
+
+#[test]
+fn a_replys_calls_run_with_the_tools_its_request_offered() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply("r1", "Counting.", &[("c1", "count", "{}")]);
+    // The host answers the first ask; it could not answer another.
+    let unreachable = json!({"kind": "transport", "message": "catalog TLS failed"});
+    lock(&f.catalog).extend([None, Some(unreachable)]);
+    f.engine
+        .send("chat", "input-1", "Count", Value::Null)
+        .unwrap();
+    let outcome = f.turn("chat");
+    assert_eq!(
+        (outcome.requests, outcome.calls),
+        (1, 1),
+        "the batch ran without asking the host again"
+    );
+    assert_eq!(f.runs.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(outcome.ended, Ended::Scheduled(_)),
+        "the next request asked, and waits for its continuation: {outcome:?}"
+    );
+}
+
+#[test]
+fn a_turn_asked_to_go_now_makes_a_request_without_new_input() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply("r1", "Hello.", &[]);
+    f.engine.send("chat", "input-1", "Hi", Value::Null).unwrap();
+    assert_eq!(f.turn("chat").ended, Ended::Idle);
+    assert_eq!(f.turn("chat").requests, 0, "an idle conversation waits");
+    f.script.reply("r2", "Hello again.", &[]);
+    let outcome = turn_now(&f, "chat");
+    assert_eq!((outcome.requests, outcome.ended), (1, Ended::Idle));
+    let requests = f.script.requests();
+    assert_eq!(
+        requests[1][..requests[0].len()],
+        requests[0][..],
+        "the same history, then the reply it already has"
+    );
+    assert_eq!(requests[1].len(), requests[0].len() + 1);
+
+    // A continuation the engine scheduled for later goes now as well.
+    for _ in 0..4 {
+        f.script
+            .then(vec![Step::Fail(ProviderError::transient("overloaded"))]);
+    }
+    f.engine
+        .send("chat", "input-2", "Again", Value::Null)
+        .unwrap();
+    assert!(matches!(f.turn("chat").ended, Ended::Scheduled(_)));
+    f.script.reply("r3", "Back.", &[]);
+    let outcome = turn_now(&f, "chat");
+    assert_eq!((outcome.requests, outcome.ended), (1, Ended::Idle));
+    assert_eq!(f.script.unplayed(), 0);
+}
+
+#[test]
+fn a_tool_that_stops_the_turn_leaves_its_call_open_for_the_next_turn() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply(
+        "r1",
+        "Halting.",
+        &[("c1", "halt", "{}"), ("c2", "count", "{}")],
+    );
+    f.engine.send("chat", "input-1", "Go", Value::Null).unwrap();
+    match f.engine.turn("chat") {
+        Err(Error::Host(message)) => assert_eq!(message, "the host is stopping"),
+        other => panic!("{other:?}"),
+    }
+    let ids = f.ids("chat");
+    assert!(ids.contains(&"call:c1".to_owned()));
+    assert!(
+        !ids.contains(&"result:c1".to_owned()),
+        "nothing is recorded"
+    );
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::InFlight);
+
+    f.script.reply("r2", "Recovered.", &[]);
+    let outcome = f.turn("chat");
+    assert!(outcome.recovered);
+    assert_eq!(
+        f.result("chat", "result:c1")["failure"]["kind"],
+        "interrupted"
+    );
+    assert!(
+        f.texts("chat")
+            .contains(&("result:c1".into(), String::new()))
+    );
+    assert_eq!(
+        f.result("chat", "result:c2")["failure"]["kind"],
+        "interrupted"
+    );
+    assert_eq!(f.runs.load(Ordering::SeqCst), 0, "nothing is repeated");
+}
