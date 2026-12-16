@@ -39,6 +39,51 @@ fn tool_calls_are_checked_claimed_and_answered_once_each() {
 }
 
 #[test]
+fn a_joined_request_or_tool_claim_never_authorizes_dispatch() {
+    for kind in [kinds::MODEL, kinds::CALL] {
+        let log = Arc::new(support::InterruptedLog::default());
+        let f = fixture(log.clone());
+        f.chat("chat");
+        f.engine.send("chat", "ask", "Count", Value::Null).unwrap();
+        f.script.reply("r1", "Counting.", &[("c1", "count", "{}")]);
+        *lock(&log.join) = Some(kind);
+        assert!(matches!(f.engine.turn("chat"), Err(Error::Lost)));
+        assert_eq!(f.engine.activity("chat").unwrap(), Activity::InFlight);
+        assert!(f.turn("chat").recovered);
+        assert_eq!(f.script.count(), usize::from(kind == kinds::CALL));
+        assert_eq!(f.runs.load(Ordering::SeqCst), 0);
+        assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    }
+}
+
+#[test]
+fn a_provider_reply_cannot_publish_after_its_turn_loses_the_hold() {
+    let log = Arc::new(support::InterruptedLog::default());
+    let f = fixture_with(log.clone(), |settings| {
+        settings.poll = Duration::from_secs(30);
+    });
+    f.chat("chat");
+    f.engine.send("chat", "ask", "Count", Value::Null).unwrap();
+    let paused = Gate::new();
+    f.script.then(vec![
+        Step::Gate(Arc::clone(&paused)),
+        Step::Complete(reply("r1", "Counting.", &[("c1", "count", "{}")])),
+    ]);
+    let engine = f.engine.clone();
+    let running = thread::spawn(move || engine.turn("chat"));
+    paused.reached();
+    log.disconnected.store(true, Ordering::SeqCst);
+    paused.open();
+    assert!(matches!(running.join().unwrap(), Err(Error::Lost)));
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::InFlight);
+    assert_eq!(f.texts("chat").len(), 1, "only the input was committed");
+    log.disconnected.store(false, Ordering::SeqCst);
+    assert!(f.turn("chat").recovered);
+    assert_eq!(f.script.count(), 1);
+    assert_eq!(f.runs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn an_asynchronous_result_arriving_later_wakes_the_conversation() {
     support::async_result(memory());
 }
@@ -350,6 +395,44 @@ fn a_stop_ends_the_running_request_and_nothing_resumes() {
     assert_eq!(f.result("chat", "reply:3")["stopped"], true);
     assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
     assert_eq!(f.turn("chat").requests, 0);
+}
+
+#[test]
+fn stop_and_steering_do_not_wait_for_another_provider_frame() {
+    for steer in [false, true] {
+        let f = fixture_with(memory(), |settings| {
+            settings.poll = Duration::from_millis(10);
+            settings.flush = Duration::from_secs(30);
+        });
+        f.chat("chat");
+        let paused = Gate::new();
+        f.script.then(vec![
+            Step::Text("Working"),
+            Step::Gate(Arc::clone(&paused)),
+            Step::Complete(reply("late", "Stale", &[("c1", "count", "{}")])),
+        ]);
+        f.engine.send("chat", "ask", "Go", Value::Null).unwrap();
+        let engine = f.engine.clone();
+        let (sent, done) = std::sync::mpsc::channel();
+        let running = thread::spawn(move || sent.send(engine.turn("chat")).unwrap());
+        paused.reached();
+        if steer {
+            f.script.reply("fresh", "New answer", &[]);
+            f.engine.send("chat", "steer", "Instead", Value::Null).unwrap();
+        } else {
+            f.engine.control("chat", Control::new(Action::Stop)).unwrap();
+        }
+        let outcome = done.recv_timeout(Duration::from_secs(2));
+        paused.open();
+        running.join().unwrap();
+        let syzygy_runtime_engine::Turned::Ran(turn) = outcome.unwrap().unwrap() else {
+            panic!("turn was busy");
+        };
+        assert_eq!(turn.ended, if steer { Ended::Idle } else { Ended::Stopped });
+        assert_eq!(f.script.count(), if steer { 2 } else { 1 });
+        assert_eq!(f.result("chat", "reply:3")["interrupted"], true);
+        assert_eq!(f.runs.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[test]
@@ -1073,6 +1156,10 @@ fn chats_keep_their_newest_attributes_and_deletion_removes_the_tree() {
         ))
         .unwrap();
     assert_eq!(f.engine.tree("chat").unwrap(), ["chat", "child", "run"]);
+    let busy = f.engine.log().hold("turn:tests:child").unwrap().unwrap();
+    assert!(matches!(f.engine.delete("chat"), Err(Error::Conflict(_))));
+    assert_eq!(f.engine.tree("chat").unwrap(), ["chat", "child", "run"]);
+    drop(busy);
     assert!(matches!(
         f.engine.create(NewConversation::child(
             "orphan",

@@ -480,6 +480,68 @@ fn steering_moves_the_epoch_and_reaches_the_active_phase_agents() {
 }
 
 #[test]
+fn steering_between_phases_reaches_the_next_agent_once() {
+    let f = fixture(memory());
+    let (run, writer) = drafting(&f);
+    let done = complete(
+        &f,
+        &writer,
+        "c1",
+        json!({"target": "check", "text": "draft"}),
+    );
+    assert_eq!(done.ended, Ended::Completed);
+    for _ in 0..2 {
+        assert_eq!(
+            f.engine
+                .steer_workflow(&run, steering("next", "Check storage."))
+                .unwrap(),
+            1
+        );
+    }
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    let editor = agent(&run, "revise", 1);
+    let copies: Vec<_> = f
+        .texts(&editor)
+        .into_iter()
+        .filter(|(_, text)| text == "Check storage.")
+        .collect();
+    assert_eq!(
+        copies,
+        [(format!("steer:{run}:1"), String::from("Check storage."))]
+    );
+}
+
+#[test]
+fn a_mismatched_definition_blocks_the_whole_active_group() {
+    let f = fixture(memory());
+    *lock(&f.extension.critic) = true;
+    let (_, writer) = drafting(&f);
+    f.register(review(Arc::clone(&f.extension), "2"));
+    for agent in [format!("{writer}:critic"), writer] {
+        assert_eq!(f.engine.activity(&agent).unwrap(), Activity::Blocked);
+        assert_eq!(f.turn(&agent).ended, Ended::Blocked);
+        assert!(
+            matches!(f.engine.turn_now(&agent).unwrap(), Turned::Ran(result) if result.ended == Ended::Blocked)
+        );
+    }
+}
+
+#[test]
+fn the_whole_phase_group_must_fit_before_any_agent_is_admitted() {
+    let f = control::fixture_with(memory(), |settings| settings.max_children = 1);
+    *lock(&f.extension.critic) = true;
+    f.chat("chat");
+    let run = f
+        .engine
+        .launch("chat", Launch::new("review", json!({"topic": "logs"})))
+        .unwrap()
+        .id;
+    f.turn(&run);
+    assert_eq!(f.engine.run(&run).unwrap().state, RunState::Failed);
+    assert_eq!(f.engine.tree(&run).unwrap(), [run]);
+}
+
+#[test]
 fn a_stopped_run_enters_no_new_phase_until_it_starts_again() {
     let f = fixture(memory());
     let (run, writer) = drafting(&f);

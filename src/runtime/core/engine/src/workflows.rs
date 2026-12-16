@@ -719,12 +719,12 @@ impl Ledger {
                             self.deferred.clear();
                         }
                         self.entered.push(Entered {
-                        phase,
-                        attempt,
-                        attempt_id,
-                        handle: text("handle").or_else(|| text("agent")),
-                        agent: text("agent"),
-                    });
+                            phase,
+                            attempt,
+                            attempt_id,
+                            handle: text("handle").or_else(|| text("agent")),
+                            agent: text("agent"),
+                        });
                     }
                     Some("invoked") => {
                         self.invoked.insert((phase, attempt));
@@ -762,12 +762,21 @@ impl Ledger {
                     if let Some(message) = body.pointer("/detail/message").and_then(Value::as_str) {
                         self.steering.push((epoch, message.to_owned()));
                         if let Some(text) = body.pointer("/detail/text").and_then(Value::as_str) {
-                            self.deferred.push((epoch, Steering {
-                                id: message.to_owned(),
-                                text: text.to_owned(),
-                                actor: body.pointer("/detail/actor").and_then(Value::as_str).map(str::to_owned),
-                                data: body.pointer("/detail/data").cloned().unwrap_or(Value::Null),
-                            }));
+                            self.deferred.push((
+                                epoch,
+                                Steering {
+                                    id: message.to_owned(),
+                                    text: text.to_owned(),
+                                    actor: body
+                                        .pointer("/detail/actor")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                    data: body
+                                        .pointer("/detail/data")
+                                        .cloned()
+                                        .unwrap_or(Value::Null),
+                                },
+                            ));
                         }
                     }
                 }
@@ -1028,8 +1037,12 @@ fn phase_entry(phase: &str, attempt: u64, event: &str, mut body: Map<String, Val
 }
 
 /// Append, reporting whether the writes landed rather than lost a race.
-fn landed(engine: &Engine, writes: &[Write<'_>]) -> Result<bool, Error> {
-    match engine.log().append(engine.workspace(), writes) {
+fn landed(engine: &Engine, writes: &[Write<'_>], hold: Option<&mut Hold>) -> Result<bool, Error> {
+    let result = match hold {
+        Some(hold) => engine.log().append_held(engine.workspace(), writes, hold),
+        None => engine.log().append(engine.workspace(), writes),
+    };
+    match result {
         Ok(_) => Ok(true),
         Err(LogError::Stale) => Ok(false),
         Err(error) => Err(error.into()),
@@ -1090,8 +1103,8 @@ fn steering_entry(run: &str, epoch: u64, steering: &Steering) -> Result<NewEntry
 }
 
 /// A joined invocation is evidence the work may already have started.
-fn claim(engine: &Engine, write: Write<'_>) -> Result<bool, Error> {
-    match engine.log().append(engine.workspace(), &[write]) {
+fn claim(engine: &Engine, write: Write<'_>, hold: &mut Hold) -> Result<bool, Error> {
+    match engine.log().append_held(engine.workspace(), &[write], hold) {
         Ok(rows) if rows.last().is_some_and(|row| row.new) => Ok(true),
         Ok(_) => Err(Error::Lost),
         Err(LogError::Stale) => Ok(false),
@@ -1371,10 +1384,10 @@ pub(crate) fn drive(
             }
             Step::Block(reason) => {
                 let body = json!({"state": "blocked", "reason": reason});
-                status(engine, &ledger, body)?;
+                status(engine, &ledger, body, &mut hold)?;
             }
             Step::Unblock => {
-                status(engine, &ledger, json!({"state": "running"}))?;
+                status(engine, &ledger, json!({"state": "running"}), &mut hold)?;
             }
             Step::Fail(reason) => fail(reason, &mut hold)?,
             Step::Finish {
@@ -1398,7 +1411,15 @@ pub(crate) fn drive(
                 phase,
                 position,
             } => {
-                if let Err(reason) = enter(engine, run, &ledger, &definition, &phase, &position, &mut hold)? {
+                if let Err(reason) = enter(
+                    engine,
+                    run,
+                    &ledger,
+                    &definition,
+                    &phase,
+                    &position,
+                    &mut hold,
+                )? {
                     fail(reason, &mut hold)?;
                 }
             }
@@ -1415,7 +1436,7 @@ pub(crate) fn drive(
                         after: Some(ledger.newest),
                         entries: &[invoked],
                     };
-                    if !claim(engine, write)? {
+                    if !claim(engine, write, &mut hold)? {
                         continue;
                     }
                 }
@@ -1425,14 +1446,7 @@ pub(crate) fn drive(
                         let spec = spec.ok_or_else(|| {
                             Error::Invalid(format!("phase {phase:?} is not declared"))
                         })?;
-                        execute(
-                            engine,
-                            &run.id,
-                            &definition,
-                            &spec,
-                            &input,
-                            &mut hold,
-                        )?;
+                        execute(engine, &run.id, &definition, &spec, &input, &mut hold)?;
                     }
                     Err(reason) => fail(reason, &mut hold)?,
                 }
@@ -1444,14 +1458,14 @@ pub(crate) fn drive(
 }
 
 /// Record a run status after the ledger the driver read.
-fn status(engine: &Engine, ledger: &Ledger, body: Value) -> Result<bool, Error> {
+fn status(engine: &Engine, ledger: &Ledger, body: Value, hold: &mut Hold) -> Result<bool, Error> {
     let status = entries::status(ledger.statuses + 1, body);
     let write = Write {
         conversation: &ledger.id,
         after: Some(ledger.newest),
         entries: &[status],
     };
-    landed(engine, &[write])
+    landed(engine, &[write], Some(hold))
 }
 
 /// Enter a phase attempt: spawn an agent phase's root agent, or record and
@@ -1516,7 +1530,7 @@ fn enter(
                 Err(reason) => {
                     ensure_held(hold)?;
                     if reused.is_none() {
-                        refused(engine, run, &root, spec, &agent.prompt, &reason)?;
+                        refused(engine, run, &root, spec, &agent.prompt, &reason, hold)?;
                     }
                     return Ok(Err(reason));
                 }
@@ -1561,7 +1575,9 @@ fn enter(
             }) else {
                 return Ok(Err("phase children exceed the delegated budget".into()));
             };
-            if let Some(denial) = agents::check_batch_limits(engine, run, 1 + participants.len(), total)? {
+            if let Some(denial) =
+                agents::check_batch_limits(engine, run, 1 + participants.len(), total)?
+            {
                 return Ok(Err(denial.message));
             }
             for mut participant in participants {
@@ -1645,7 +1661,7 @@ fn enter(
                 entries: &child.creation.entries,
             }));
             ensure_held(hold)?;
-            landed(engine, &writes)?;
+            landed(engine, &writes, Some(hold))?;
             Ok(Ok(()))
         }
         PhaseKind::Deterministic { .. } => {
@@ -1660,7 +1676,7 @@ fn enter(
                 entries: &own,
             };
             ensure_held(hold)?;
-            if claim(engine, write)? {
+            if claim(engine, write, hold)? {
                 execute(engine, &run.id, definition, phase, &input, hold)?;
             }
             Ok(Ok(()))
@@ -1679,6 +1695,7 @@ fn refused(
     spec: AgentSpec,
     prompt: &str,
     reason: &str,
+    hold: &mut Hold,
 ) -> Result<(), Error> {
     if blank(prompt) {
         return Ok(());
@@ -1702,7 +1719,7 @@ fn refused(
         after: None,
         entries: &entries,
     };
-    match engine.log().append(engine.workspace(), &[write]) {
+    match engine.log().append_held(engine.workspace(), &[write], hold) {
         Ok(_) | Err(LogError::Reused) => Ok(()),
         Err(error) => Err(error.into()),
     }
@@ -1787,7 +1804,11 @@ fn execute(
     // steering that had no live recipient during the computation.
     loop {
         let ledger = Ledger::load(engine, run)?;
-        if ledger.closed() || ledger.completed_attempt(&input.phase, input.attempt).is_some() {
+        if ledger.closed()
+            || ledger
+                .completed_attempt(&input.phase, input.attempt)
+                .is_some()
+        {
             return Ok(());
         }
         let mut current = input.clone();
@@ -1802,24 +1823,34 @@ fn execute(
         let checked = match check(definition, phase, &current, &completion) {
             Ok(checked) => checked,
             Err(reason) => {
-                return fail(hold, format!(
-                    "deterministic phase {:?} produced an invalid contract: {reason}",
-                    phase.name
-                ));
+                return fail(
+                    hold,
+                    format!(
+                        "deterministic phase {:?} produced an invalid contract: {reason}",
+                        phase.name
+                    ),
+                );
             }
         };
         let report = match definition.extension.report(&current, &checked) {
             Ok(report) => report,
             Err(reason) => return fail(hold, reason),
         };
-        let done = completed(&current, &current.attempt_id, &checked, &completion, report, None);
+        let done = completed(
+            &current,
+            &current.attempt_id,
+            &checked,
+            &completion,
+            report,
+            None,
+        );
         let write = Write {
             conversation: run,
             after: Some(ledger.newest),
             entries: &[done],
         };
         ensure_held(hold)?;
-        if landed(engine, &[write])? {
+        if landed(engine, &[write], Some(hold))? {
             return Ok(());
         }
     }
@@ -1892,7 +1923,7 @@ fn finish(
         if let Some(hold) = hold.as_deref_mut() {
             ensure_held(hold)?;
         }
-        if landed(engine, &writes)? {
+        if landed(engine, &writes, hold.as_deref_mut())? {
             break;
         }
     }
@@ -2391,7 +2422,9 @@ impl Engine {
             || delivery.message.direction() != MessageDirection::Incoming
             || blank(delivery.message.content().text())
         {
-            return Err(Error::Invalid("steering requires operator input at a chat".into()));
+            return Err(Error::Invalid(
+                "steering requires operator input at a chat".into(),
+            ));
         }
         let steering = Steering {
             id: delivery.message.message_id().to_owned(),
@@ -2406,9 +2439,14 @@ impl Engine {
             for (run, epoch) in runs {
                 let ledger = Ledger::load(self, run)?;
                 if !targets.insert(run)
-                    || ledger.launch.as_ref().is_none_or(|launch| launch.chat != conversation)
+                    || ledger
+                        .launch
+                        .as_ref()
+                        .is_none_or(|launch| launch.chat != conversation)
                 {
-                    return Err(Error::Invalid("invalid steering targets for this chat".into()));
+                    return Err(Error::Invalid(
+                        "invalid steering targets for this chat".into(),
+                    ));
                 }
                 if ledger.steering.iter().any(|(_, id)| id == &steering.id) {
                     continue;
@@ -2429,10 +2467,12 @@ impl Engine {
                 effect.add_to(&mut writes);
             }
             match self.log().append(self.workspace(), &writes) {
-                Ok(rows) => return Ok(crate::Delivered {
-                    position: rows[0].position,
-                    new: rows[0].new,
-                }),
+                Ok(rows) => {
+                    return Ok(crate::Delivered {
+                        position: rows[0].position,
+                        new: rows[0].new,
+                    });
+                }
                 Err(LogError::Stale) => continue,
                 Err(error) => return Err(error.into()),
             }
@@ -2461,13 +2501,17 @@ impl Engine {
             let effect = self.steering_effect(&ledger, &steering)?;
             let mut writes = Vec::new();
             effect.add_to(&mut writes);
-            if landed(self, &writes)? {
+            if landed(self, &writes, None)? {
                 return Ok(ledger.epoch + 1);
             }
         }
     }
 
-    fn steering_effect(&self, ledger: &Ledger, steering: &Steering) -> Result<SteeringEffect, Error> {
+    fn steering_effect(
+        &self,
+        ledger: &Ledger,
+        steering: &Steering,
+    ) -> Result<SteeringEffect, Error> {
         let run = ledger.id.as_str();
         let epoch = ledger.epoch + 1;
         let mut agents = Vec::new();

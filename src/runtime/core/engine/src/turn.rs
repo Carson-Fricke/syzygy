@@ -129,7 +129,7 @@ enum Skip {
 pub(crate) struct Turn<'e> {
     pub engine: &'e Engine,
     pub conversation: Conversation,
-    hold: Hold,
+    pub(crate) hold: Hold,
     /// The newest position this turn knows the conversation holds.
     pub newest: u64,
     pub policy: SessionPolicy,
@@ -161,7 +161,8 @@ impl Engine {
     }
 
     fn run_turn(&self, conversation: &str, now: bool) -> Result<Turned, Error> {
-        let Some(hold) = self.log().hold(&hold_key(self.workspace(), conversation))? else {
+        let key = hold_key(self.workspace(), conversation);
+        let Some(hold) = self.log().hold_in(self.workspace(), &key)? else {
             return Ok(Turned::Busy);
         };
         let conversation = self.conversation(conversation)?;
@@ -345,9 +346,6 @@ impl Turn<'_> {
         own: &[NewEntry],
         effects: &[Effect],
     ) -> Result<bool, Error> {
-        // A provider, tool or host hook may have outlived the hold. Recheck
-        // before every publication, including retries after a stale read.
-        self.alive()?;
         let mut writes = vec![Write {
             conversation: &self.conversation.id,
             after: Some(self.newest),
@@ -358,7 +356,7 @@ impl Turn<'_> {
             after: None,
             entries: &effect.entries,
         }));
-        let result = self.engine.log().append(self.engine.workspace(), &writes);
+        let result = self.engine.log().append_held(self.engine.workspace(), &writes, &mut self.hold);
         drop(writes);
         match result {
             Ok(appended) => {

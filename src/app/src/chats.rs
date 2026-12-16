@@ -250,16 +250,15 @@ struct Observed {
     runs: Arc<Runs>,
 }
 
-impl Log for Observed {
-    fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {
-        let appended = self.log.append(workspace, writes)?;
+impl Observed {
+    fn publish(&self, workspace: &str, writes: &[Write<'_>], appended: &[Appended]) {
         let entries = writes.iter().flat_map(|write| {
             write
                 .entries
                 .iter()
                 .map(move |entry| (write.conversation, entry))
         });
-        for ((conversation, entry), landed) in entries.zip(&appended) {
+        for ((conversation, entry), landed) in entries.zip(appended) {
             if let Some(run) = self.runs.get(conversation) {
                 (run.observe)(&Entry {
                     workspace: workspace.to_owned(),
@@ -273,7 +272,29 @@ impl Log for Observed {
                 });
             }
         }
+    }
+}
+
+impl Log for Observed {
+    fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {
+        let appended = self.log.append(workspace, writes)?;
+        self.publish(workspace, writes, &appended);
         Ok(appended)
+    }
+
+    fn append_held(
+        &self,
+        workspace: &str,
+        writes: &[Write<'_>],
+        hold: &mut Hold,
+    ) -> Result<Vec<Appended>, LogError> {
+        let appended = self.log.append_held(workspace, writes, hold)?;
+        self.publish(workspace, writes, &appended);
+        Ok(appended)
+    }
+
+    fn hold_in(&self, workspace: &str, key: &str) -> Result<Option<Hold>, LogError> {
+        self.log.hold_in(workspace, key)
     }
 
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {

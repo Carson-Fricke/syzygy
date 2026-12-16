@@ -69,6 +69,7 @@ impl Default for Settings {
 
 const COLUMNS: &str = "workspace, conversation, position, id, kind, answers, metadata::text, body";
 
+#[derive(Clone)]
 pub struct PostgresLog {
     pool: Arc<Pool>,
     table: Arc<str>,
@@ -456,7 +457,7 @@ impl Log for PostgresLog {
             .query_one("SELECT pg_try_advisory_lock($1)", &[&lock])
             .map_err(store)?
             .get(0);
-        Ok(held.then(|| Hold::new(SessionLock { client, lock })))
+        Ok(held.then(|| Hold::new(SessionLock { client, lock, log: self.clone() })))
     }
 
     fn watch(&self) -> Result<Box<dyn Watch>, LogError> {
@@ -582,12 +583,42 @@ fn notice(workspace: &str, conversation: &str) -> String {
 struct SessionLock {
     client: Client,
     lock: i64,
+    log: PostgresLog,
 }
 
 impl Holding for SessionLock {
     /// The lock lasts as long as its session, so check the connection.
     fn alive(&mut self) -> bool {
         self.client.is_valid(Duration::from_secs(5)).is_ok()
+    }
+
+    /// Run the transaction on the session that owns the advisory lock.
+    /// Losing that session aborts uncommitted writes as it releases the lock.
+    fn append(
+        &mut self,
+        _log: &dyn Log,
+        workspace: &str,
+        writes: &[Write<'_>],
+    ) -> Result<Vec<Appended>, LogError> {
+        validate(workspace, writes)?;
+        let log = &self.log;
+        let client = &mut self.client;
+        append_transaction(
+            || {
+                if client.is_closed() {
+                    return Err(AppendFailure::Rejected(LogError::Lost));
+                }
+                let result = log.attempt(client, workspace, writes);
+                if result.is_err() && client.batch_execute("ROLLBACK").is_err() {
+                    return Err(match result {
+                        Err(AppendFailure::Unknown(error)) => AppendFailure::Unknown(error),
+                        _ => AppendFailure::Rejected(LogError::Lost),
+                    });
+                }
+                result
+            },
+            || log.landed(workspace, writes),
+        )
     }
 }
 

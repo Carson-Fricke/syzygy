@@ -426,7 +426,9 @@ pub(crate) fn return_with_delivery(
     if let Some(delivery) = delivery {
         let content = Arc::clone(delivery.message.content());
         if content.correlation().is_some() {
-            return Err(Error::Invalid("a workflow outcome cannot answer a tool call".into()));
+            return Err(Error::Invalid(
+                "a workflow outcome cannot answer a tool call".into(),
+            ));
         }
         let message = SessionMessage::new(id, MessageDirection::Incoming, content, 0)?;
         return Ok(Some(Effect {

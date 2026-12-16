@@ -136,13 +136,12 @@ impl Turn<'_> {
             .observe_operator_inputs(operator.map(|message| message.id().to_owned()).collect());
         // The request covers exactly what was read: anything newer stays
         // pending for the next request.
-        self.alive()?;
         let write = Write {
             conversation: &self.conversation.id,
             after: Some(through),
             entries: &[entries::model_start(&start)],
         };
-        match engine.log().append(engine.workspace(), &[write]) {
+        match engine.log().append_held(engine.workspace(), &[write], &mut self.hold) {
             Ok(appended) => {
                 self.admit_dispatch(&appended)?;
                 self.newest = through + 1;

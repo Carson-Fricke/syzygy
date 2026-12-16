@@ -141,6 +141,8 @@ pub enum LogError {
     Reused,
     /// Another entry landed after the position the writer expected.
     Stale,
+    /// The hold required by an append is no longer in force.
+    Lost,
     /// The append or query breaks a rule of the log.
     Invalid(String),
     /// The store failed, or could not tell whether a write landed.
@@ -152,6 +154,7 @@ impl fmt::Display for LogError {
         match self {
             Self::Reused => f.write_str("a log entry id was reused for different content"),
             Self::Stale => f.write_str("the conversation changed since it was read"),
+            Self::Lost => f.write_str("the log hold ended before the append"),
             Self::Invalid(message) => f.write_str(message),
             Self::Store(error) => write!(f, "log storage failed: {error}"),
         }
@@ -299,6 +302,21 @@ pub trait Holding: Send {
     fn alive(&mut self) -> bool {
         true
     }
+
+    /// Commit while this hold excludes other writers. In-process guards
+    /// cannot be released while borrowed. Stores with independently expiring
+    /// guards must check ownership inside the storage transaction.
+    fn append(
+        &mut self,
+        log: &dyn Log,
+        workspace: &str,
+        writes: &[Write<'_>],
+    ) -> Result<Vec<Appended>, LogError> {
+        if !self.alive() {
+            return Err(LogError::Lost);
+        }
+        log.append(workspace, writes)
+    }
 }
 
 /// Exclusive use of a key, released when dropped.
@@ -318,6 +336,16 @@ impl Hold {
     pub fn alive(&mut self) -> bool {
         self.guard.alive()
     }
+
+    /// Forward a guarded append through a wrapping hold.
+    pub fn append(
+        &mut self,
+        log: &dyn Log,
+        workspace: &str,
+        writes: &[Write<'_>],
+    ) -> Result<Vec<Appended>, LogError> {
+        self.guard.append(log, workspace, writes)
+    }
 }
 
 pub trait Log: Send + Sync {
@@ -329,11 +357,27 @@ pub trait Log: Send + Sync {
     /// with different content fail with `Reused`.
     fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError>;
 
+    /// As append, conditional on the same workspace hold at commit time.
+    fn append_held(
+        &self,
+        workspace: &str,
+        writes: &[Write<'_>],
+        hold: &mut Hold,
+    ) -> Result<Vec<Appended>, LogError> {
+        hold.append(&self, workspace, writes)
+    }
+
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError>;
 
     /// Hold `key` until the result is dropped, or until this process or its
     /// connection to the store dies. `None` while someone else holds it.
     fn hold(&self, key: &str) -> Result<Option<Hold>, LogError>;
+
+    /// A hold for writes in one workspace. Partitioned stores keep this
+    /// guard in the same transactional partition as those writes.
+    fn hold_in(&self, _workspace: &str, key: &str) -> Result<Option<Hold>, LogError> {
+        self.hold(key)
+    }
 
     /// Changes from now on.
     fn watch(&self) -> Result<Box<dyn Watch>, LogError>;
@@ -343,6 +387,19 @@ pub trait Log: Send + Sync {
 }
 
 impl<L: Log + ?Sized> Log for &L {
+    fn append_held(
+        &self,
+        workspace: &str,
+        writes: &[Write<'_>],
+        hold: &mut Hold,
+    ) -> Result<Vec<Appended>, LogError> {
+        (**self).append_held(workspace, writes, hold)
+    }
+
+    fn hold_in(&self, workspace: &str, key: &str) -> Result<Option<Hold>, LogError> {
+        (**self).hold_in(workspace, key)
+    }
+
     fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {
         (**self).append(workspace, writes)
     }
@@ -365,6 +422,19 @@ impl<L: Log + ?Sized> Log for &L {
 }
 
 impl<L: Log + ?Sized> Log for Arc<L> {
+    fn append_held(
+        &self,
+        workspace: &str,
+        writes: &[Write<'_>],
+        hold: &mut Hold,
+    ) -> Result<Vec<Appended>, LogError> {
+        (**self).append_held(workspace, writes, hold)
+    }
+
+    fn hold_in(&self, workspace: &str, key: &str) -> Result<Option<Hold>, LogError> {
+        (**self).hold_in(workspace, key)
+    }
+
     fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {
         (**self).append(workspace, writes)
     }

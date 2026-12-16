@@ -391,7 +391,7 @@ impl Engine {
         let mut holds = Vec::with_capacity(tree.len());
         for id in &tree {
             let key = entries::hold_key(self.workspace(), id);
-            let hold = self.log().hold(&key)?.ok_or_else(|| {
+            let hold = self.log().hold_in(self.workspace(), &key)?.ok_or_else(|| {
                 Error::Conflict(format!("conversation {id:?} still has an active turn"))
             })?;
             holds.push(hold);

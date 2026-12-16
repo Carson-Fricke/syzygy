@@ -7,7 +7,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Condvar, Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -26,10 +26,59 @@ use syzygy_runtime_engine::{
     Interruption, Model, Operation, Pending, Settings, ToolContext, ToolError, ToolOutcome,
     ToolSet, ToolSpec, TurnOutcome, Turned, Window, Worker, WorkerOptions, kinds,
 };
-use syzygy_runtime_storage::{Log, Metadata, NewEntry, Write};
+use syzygy_runtime_storage::{
+    Appended, Entry, Hold, Holding, Log, LogError, MemoryLog, Metadata, NewEntry, Query, Watch, Write,
+};
 
 pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A store that can lose an append acknowledgement or a live connection.
+/// A read-back after a lost acknowledgement returns a real joined append.
+#[derive(Default)]
+pub struct InterruptedLog {
+    log: MemoryLog,
+    pub join: Mutex<Option<&'static str>>,
+    pub disconnected: Arc<AtomicBool>,
+}
+
+struct Connection(Hold, Arc<AtomicBool>);
+
+impl Holding for Connection {
+    fn alive(&mut self) -> bool {
+        !self.1.load(Ordering::SeqCst) && self.0.alive()
+    }
+}
+
+impl Log for InterruptedLog {
+    fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {
+        if lock(&self.join)
+            .take_if(|kind| writes.iter().any(|write| write.entries.iter().any(|e| e.kind == *kind)))
+            .is_some()
+        {
+            self.log.append(workspace, writes)?;
+        }
+        self.log.append(workspace, writes)
+    }
+
+    fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {
+        self.log.read(query)
+    }
+
+    fn hold(&self, key: &str) -> Result<Option<Hold>, LogError> {
+        Ok(self.log.hold(key)?.map(|hold| {
+            Hold::new(Connection(hold, Arc::clone(&self.disconnected)))
+        }))
+    }
+
+    fn watch(&self) -> Result<Box<dyn Watch>, LogError> {
+        self.log.watch()
+    }
+
+    fn remove(&self, workspace: &str, conversations: &[&str]) -> Result<(), LogError> {
+        self.log.remove(workspace, conversations)
+    }
 }
 
 /// A clock that moves only when told to, or when the engine sleeps.

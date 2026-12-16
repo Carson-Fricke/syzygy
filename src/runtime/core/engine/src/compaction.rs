@@ -829,13 +829,12 @@ impl Turn<'_> {
     /// Write a request's `model` entry exactly after `through`, as a
     /// conversation request's is. False when something landed first.
     fn start(&mut self, through: u64, start: &ModelStart) -> Result<bool, Error> {
-        self.alive()?;
         let write = Write {
             conversation: &self.conversation.id,
             after: Some(through),
             entries: &[entries::model_start(start)],
         };
-        match self.engine.log().append(self.engine.workspace(), &[write]) {
+        match self.engine.log().append_held(self.engine.workspace(), &[write], &mut self.hold) {
             Ok(appended) => {
                 self.admit_dispatch(&appended)?;
                 self.newest = through + 1;
