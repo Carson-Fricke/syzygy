@@ -168,6 +168,20 @@ fn a_hold_ends_when_its_connection_dies() {
         thread::sleep(Duration::from_millis(50));
     }
     assert!(retaken.is_some(), "the hold ends with its connection");
+    let writes = [Write {
+        conversation: "chat",
+        after: Some(0),
+        entries: &[NewEntry::conversation(None, Metadata::new())],
+    }];
+    assert!(matches!(
+        log.append_held("workspace", &writes, &mut held),
+        Err(LogError::Lost)
+    ));
+    assert!(
+        log.append_held("workspace", &writes, retaken.as_mut().unwrap())
+            .unwrap()[0]
+            .new
+    );
     assert!(!held.alive(), "a hold knows its connection ended");
     drop(held);
 }

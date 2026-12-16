@@ -27,7 +27,8 @@ use syzygy_runtime_engine::{
     ToolSet, ToolSpec, TurnOutcome, Turned, Window, Worker, WorkerOptions, kinds,
 };
 use syzygy_runtime_storage::{
-    Appended, Entry, Hold, Holding, Log, LogError, MemoryLog, Metadata, NewEntry, Query, Watch, Write,
+    Appended, Entry, Hold, Holding, Log, LogError, MemoryLog, Metadata, NewEntry, Query, Watch,
+    Write,
 };
 
 pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -54,7 +55,11 @@ impl Holding for Connection {
 impl Log for InterruptedLog {
     fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {
         if lock(&self.join)
-            .take_if(|kind| writes.iter().any(|write| write.entries.iter().any(|e| e.kind == *kind)))
+            .take_if(|kind| {
+                writes
+                    .iter()
+                    .any(|write| write.entries.iter().any(|e| e.kind == *kind))
+            })
             .is_some()
         {
             self.log.append(workspace, writes)?;
@@ -67,9 +72,10 @@ impl Log for InterruptedLog {
     }
 
     fn hold(&self, key: &str) -> Result<Option<Hold>, LogError> {
-        Ok(self.log.hold(key)?.map(|hold| {
-            Hold::new(Connection(hold, Arc::clone(&self.disconnected)))
-        }))
+        Ok(self
+            .log
+            .hold(key)?
+            .map(|hold| Hold::new(Connection(hold, Arc::clone(&self.disconnected)))))
     }
 
     fn watch(&self) -> Result<Box<dyn Watch>, LogError> {

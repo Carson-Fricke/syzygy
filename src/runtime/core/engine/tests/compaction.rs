@@ -1219,7 +1219,10 @@ fn a_joined_summary_request_is_left_for_recovery_without_dispatch() {
     f.seed("chat", 0, 6, 1_000);
     f.send("chat", "continue", "Continue");
     *lock(&log.join) = Some(kinds::MODEL);
-    assert!(matches!(f.engine.turn("chat"), Err(syzygy_runtime_engine::Error::Lost)));
+    assert!(matches!(
+        f.engine.turn("chat"),
+        Err(syzygy_runtime_engine::Error::Lost)
+    ));
     assert!(f.summaries().is_empty());
     assert!(f.engine.checkpoints("chat").unwrap().is_empty());
     assert_eq!(f.engine.activity("chat").unwrap(), Activity::InFlight);

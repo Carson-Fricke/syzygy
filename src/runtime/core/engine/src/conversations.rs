@@ -13,7 +13,9 @@ use syzygy_runtime_contracts::{
     MessageDirection,
     session::{MessageContent, SessionMessage},
 };
-use syzygy_runtime_storage::{CONVERSATION, Entry, LogError, Metadata, NewEntry, Query, Watch, Write};
+use syzygy_runtime_storage::{
+    CONVERSATION, Entry, LogError, Metadata, NewEntry, Query, Watch, Write,
+};
 use syzygy_subagent_tree::subtree_order;
 use uuid::Uuid;
 

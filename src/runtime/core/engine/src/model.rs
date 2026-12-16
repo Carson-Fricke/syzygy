@@ -17,8 +17,8 @@ use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel, OutputDelta,
     model::{
-        ErrorKind, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
-        RequestOptions, ToolCall, ToolInput, checked_stream,
+        Cancellation, ErrorKind, Frame, FrameStream, ModelItem, ModelReply, Provider,
+        ProviderError, RequestOptions, ToolCall, ToolInput, checked_stream,
     },
     session::{MessageContent, SessionMessage, ToolRequest},
 };
@@ -141,7 +141,10 @@ impl Turn<'_> {
             after: Some(through),
             entries: &[entries::model_start(&start)],
         };
-        match engine.log().append_held(engine.workspace(), &[write], &mut self.hold) {
+        match engine
+            .log()
+            .append_held(engine.workspace(), &[write], &mut self.hold)
+        {
             Ok(appended) => {
                 self.admit_dispatch(&appended)?;
                 self.newest = through + 1;
@@ -164,8 +167,10 @@ impl Turn<'_> {
         invocation: &mut Invocation,
         provider: Arc<dyn Provider>,
         history: Vec<ModelItem>,
-        options: RequestOptions,
+        mut options: RequestOptions,
     ) -> Result<Streamed, Error> {
+        let lifetime = Arc::new(());
+        options.cancellation = Some(Cancellation::new(&lifetime));
         if let Err(error) = provider.capabilities().check(&options) {
             return Ok(Streamed::Failed(error));
         }

@@ -117,7 +117,7 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
         serde_json::from_str::<Value>(&initial.body).unwrap(),
         fixture["requests"][0]
     );
-    let (first_deltas, first) = drain(client.stream(&session, initial).unwrap());
+    let (first_deltas, first) = drain(client.stream(&session, initial, None).unwrap());
     let first = first.unwrap();
     assert_eq!(
         first.calls,
@@ -147,7 +147,7 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
     });
     let request =
         PreparedRequest::from_history("gpt-5.4", &scope, &history, &options, &settings).unwrap();
-    let (deltas, final_response) = drain(client.stream(&session, request).unwrap());
+    let (deltas, final_response) = drain(client.stream(&session, request, None).unwrap());
     let final_response = final_response.unwrap();
     assert!(
         deltas
@@ -214,7 +214,7 @@ fn missing_content_type_requires_a_created_event_and_a_completed_reply() {
     )
     .unwrap();
     let respond = || {
-        let stream = client.stream(&session, request.clone())?;
+        let stream = client.stream(&session, request.clone(), None)?;
         let (deltas, reply) = drain(stream);
         assert!(deltas.is_empty(), "unexpected output delta");
         reply

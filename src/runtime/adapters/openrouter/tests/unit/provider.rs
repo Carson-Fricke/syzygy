@@ -356,6 +356,7 @@ fn request_bodies_carry_each_requests_options() {
             strict: Some(true),
         }),
         reasoning_effort: Some("high".into()),
+        cancellation: None,
     };
     let history = [ModelItem::User("Hi".into())];
     let sent = body("provider/model", &routed, &history, &options);

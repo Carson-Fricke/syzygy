@@ -6705,6 +6705,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "syzygy-provider-http",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
  "syzygy-runtime-engine",
@@ -6722,6 +6723,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "sha2 0.10.9",
+ "syzygy-provider-http",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
  "tiny_http",
@@ -6756,6 +6758,16 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "syzygy-provider-http"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "reqwest",
+ "syzygy-runtime-contracts",
+ "tokio",
 ]
 
 [[package]]

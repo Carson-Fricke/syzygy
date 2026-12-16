@@ -95,7 +95,8 @@ impl Provider for ResponsesProvider {
         }
         Ok(checked_stream(
             history,
-            self.client.stream(&session, request)?,
+            self.client
+                .stream(&session, request, options.cancellation.as_ref())?,
         ))
     }
 }
@@ -262,18 +263,25 @@ impl ChatGpt {
         &self,
         session: &Session,
         request: PreparedRequest,
+        cancellation: Option<&syzygy_runtime_contracts::model::Cancellation>,
     ) -> Result<ResponseStream, Error> {
-        let response = checked(
-            self.http
-                .post(format!("{}/responses", self.api))
+        let http = reqwest::Client::builder()
+            .user_agent(CLIENT_NAME)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .map_err(transport)?;
+        let response = syzygy_provider_http::send(
+            http.post(format!("{}/responses", self.api))
                 .timeout(Duration::from_secs(600))
                 .bearer_auth(session.bearer()?)
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::ACCEPT, "text/event-stream")
-                .body(request.body.clone())
-                .send()
-                .map_err(transport)?,
-        )?;
+                .body(request.body.clone()),
+            cancellation,
+        )
+        .map_err(transport)?;
+        let response = check_status(response.status(), response.headers().clone(), response)?;
         let content_type = response.headers().get(header::CONTENT_TYPE);
         let require_created = content_type.is_none();
         if content_type.is_some_and(|value| !value.to_str().is_ok_and(is_event_stream)) {
@@ -321,13 +329,19 @@ pub(crate) fn error_code(value: &serde_json::Value) -> Option<String> {
 pub(crate) fn checked(
     response: reqwest::blocking::Response,
 ) -> Result<reqwest::blocking::Response, Error> {
-    let status = response.status();
+    check_status(response.status(), response.headers().clone(), response)
+}
+
+fn check_status<T: Read>(
+    status: reqwest::StatusCode,
+    headers: header::HeaderMap,
+    response: T,
+) -> Result<T, Error> {
     if status.is_success() {
         return Ok(response);
     }
     let retry_after = retry_after(
-        response
-            .headers()
+        headers
             .get(header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok()),
     );

@@ -25,12 +25,17 @@ invocation is the position of its `model` entry, and its reply is
   open as interrupted, never repeating it; runs the newest reply's unstarted
   calls, each claimed with a `call` entry and answered by one result; and
   makes model requests while input is pending or a failed request is due.
+  Dispatch requires a fresh claim. Joining a claim or reconciling a lost
+  acknowledgement never authorizes another external call. The store checks
+  the turn hold in the same transaction that publishes a result.
   Each request's `model` entry lands exactly after the snapshot it covers,
   with what the provider sends when it keeps an audit (`Provider::audit`).
   Streamed output becomes durable `output` entries, read on a thread of its
   own so output that waits is stored while the provider is idle, and the
   reply commits only if no operator input, stop or cancel landed meanwhile;
-  those are looked for as frames arrive. Operator input steers: the stream
+  controls are polled even while opening a request or awaiting a frame.
+  OpenRouter and Responses drop outstanding HTTP reads when the request
+  lifetime ends. Operator input steers the turn. The stream
   is dropped, the partial reply is sealed and the turn goes again. A stop ends
   the running request or batch, and results of a batch that a stop, a
   recovery or a terminal result ended wake nothing. A turn that sees another
@@ -149,7 +154,7 @@ outcome, named routes `{phase: {route: [destinations]}}` to input ports, and
 the initial phase. The `workflows` crate validates the topology and replays
 accepted completions into the frontier. A definition's `Extension` is where
 FCA's framework plugs in: `validate_launch`, `state`, `seed`, `participants`,
-`execute`, `validate` and `report`.
+`execute`, `validate`, `report` and `outcome`.
 
 - `LaunchTool` or `Engine::launch` creates the run with its `launch` entry
   and the caller's `pending:<run>`, under the same limits as a spawn.
@@ -173,15 +178,26 @@ FCA's framework plugs in: `validate_launch`, `state`, `seed`, `participants`,
   with the agent's end in one append conditioned on the ledger;
   `Engine::complete_phase` does the same for a host. A terminal
   phase writes `finished`, ends the run and delivers its outcome to the
-  caller; a phase agent that ends unfinished fails the run.
+  caller in one append. The outcome hook can supply the typed delivery.
+  A phase agent that ends unfinished fails the run. Every phase participant
+  must still match the run's registered version and current binding before
+  dispatch. Phase entry checks all proposed children together.
 - Controls: `start_workflow`, `stop_workflow` (no new phase is entered until
   it starts again), `Engine::cancel_tree`, `fail_workflow` and
   `steer_workflow`, which records the next epoch and delivers the steering
   message to the active phase agents as operator input, cancelling nothing
-  already submitted. `Engine::run` is the run's view (state, active phases,
+  already submitted. `Engine::deliver_and_steer` commits an operator input
+  and the selected runs' epoch changes and deliveries together. A directive
+  received during deterministic work follows the run to the next agent.
+  `Engine::run` is the run's view (state, active phases,
   epoch, steering ids, job handles, and the graph frontier with each
   position's attempt id, history, source and inputs) and `Engine::run_events`
   its ledger, each entry's position its cursor.
+
+Deleting a tree cancels it first. `Engine::delete` returns a conflict if a
+turn is busy or the tree changes. Once all holds are acquired and live,
+deletion proceeds from descendants to root so an interrupted removal can
+resume from the same root.
 
 ## Files
 

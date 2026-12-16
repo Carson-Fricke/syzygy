@@ -695,6 +695,7 @@ impl Turn<'_> {
         ))];
         let capabilities = model.provider.capabilities();
         let options = RequestOptions {
+            cancellation: None,
             instructions: Some(format!(
                 "{}\n\nKeep the summary under {} tokens.",
                 summary.compaction.instructions.trim_end(),
@@ -738,27 +739,31 @@ impl Turn<'_> {
             return Ok(Next::Continue);
         }
         let mut invocation = Invocation::new(&start);
-        let reply =
-            match self.stream(&mut invocation, Arc::clone(&model.provider), history, options)? {
-                Streamed::Completed(reply) => reply,
-                Streamed::Interrupted(interrupt) => {
+        let reply = match self.stream(
+            &mut invocation,
+            Arc::clone(&model.provider),
+            history,
+            options,
+        )? {
+            Streamed::Completed(reply) => reply,
+            Streamed::Interrupted(interrupt) => {
+                return self.abandon(&start.invocation, interrupt);
+            }
+            Streamed::Failed(error) => {
+                if let Some(interrupt @ (Interrupt::Stopped | Interrupt::Cancelled)) =
+                    self.seen.interrupt()
+                {
                     return self.abandon(&start.invocation, interrupt);
                 }
-                Streamed::Failed(error) => {
-                    if let Some(interrupt @ (Interrupt::Stopped | Interrupt::Cancelled)) =
-                        self.seen.interrupt()
-                    {
-                        return self.abandon(&start.invocation, interrupt);
-                    }
-                    let mut end = ModelEnd::new(&start.invocation, "failed");
-                    end.failure = Some(provider_failure(&error));
-                    let failure = failure(
-                        "compaction_failed",
-                        format!("The checkpoint summary request failed: {error}."),
-                    );
-                    return self.overflow(state, failure, vec![entries::model_end(&end)]);
-                }
-            };
+                let mut end = ModelEnd::new(&start.invocation, "failed");
+                end.failure = Some(provider_failure(&error));
+                let failure = failure(
+                    "compaction_failed",
+                    format!("The checkpoint summary request failed: {error}."),
+                );
+                return self.overflow(state, failure, vec![entries::model_end(&end)]);
+            }
+        };
         let size = host.estimate_tokens(&Value::String(reply.text.clone()).to_string());
         let reason = if !reply.calls.is_empty() {
             Some("tool_requests")
@@ -834,7 +839,11 @@ impl Turn<'_> {
             after: Some(through),
             entries: &[entries::model_start(start)],
         };
-        match self.engine.log().append_held(self.engine.workspace(), &[write], &mut self.hold) {
+        match self
+            .engine
+            .log()
+            .append_held(self.engine.workspace(), &[write], &mut self.hold)
+        {
             Ok(appended) => {
                 self.admit_dispatch(&appended)?;
                 self.newest = through + 1;

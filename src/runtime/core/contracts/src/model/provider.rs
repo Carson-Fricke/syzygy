@@ -53,10 +53,32 @@ pub trait Provider: Send + Sync {
     }
 }
 
+/// A request's lifetime. Dropping its owner cancels pending transport I/O.
+#[derive(Clone, Debug)]
+pub struct Cancellation(std::sync::Weak<()>);
+
+impl Cancellation {
+    pub fn new(owner: &std::sync::Arc<()>) -> Self {
+        Self(std::sync::Arc::downgrade(owner))
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
+
+impl PartialEq for Cancellation {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
 /// What one request asks of the model besides the history: the agent's
 /// instructions and tools, and the shape of the reply.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RequestOptions {
+    /// Local lifetime only. Never included in a request body or audit.
+    pub cancellation: Option<Cancellation>,
     /// Instructions the model follows for this request.
     pub instructions: Option<String>,
     /// Tools the model may call.

@@ -356,11 +356,17 @@ impl Turn<'_> {
             after: None,
             entries: &effect.entries,
         }));
-        let result = self.engine.log().append_held(self.engine.workspace(), &writes, &mut self.hold);
+        let result =
+            self.engine
+                .log()
+                .append_held(self.engine.workspace(), &writes, &mut self.hold);
         drop(writes);
         match result {
             Ok(appended) => {
-                if own.first().is_some_and(|entry| matches!(entry.kind.as_str(), CALL | MODEL)) {
+                if own
+                    .first()
+                    .is_some_and(|entry| matches!(entry.kind.as_str(), CALL | MODEL))
+                {
                     self.admit_dispatch(&appended)?;
                 }
                 let landed = appended

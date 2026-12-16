@@ -5,12 +5,9 @@ mod wire;
 
 use std::{collections::VecDeque, io::Read, net::IpAddr, sync::Arc, thread, time::Duration};
 
-use reqwest::{
-    Url,
-    blocking::{Client, Response},
-    header,
-};
+use reqwest::{Client, Url, header};
 use sha2::{Digest, Sha256};
+use syzygy_provider_http::{Response, SendError};
 use syzygy_provider_projection::{
     CompletionStream, SseDecoder, http_failure, is_event_stream, retry_after,
 };
@@ -219,15 +216,17 @@ impl OpenRouter {
 
     /// Send a request body. Only a request known never to have reached
     /// OpenRouter is sent again.
-    fn send(&self, body: &str) -> Result<Response, ProviderError> {
+    fn send(&self, body: &str, options: &RequestOptions) -> Result<Response, ProviderError> {
         let send = || {
-            self.http
-                .post(self.endpoint.clone())
-                .body(body.to_owned())
-                .send()
+            let request = self.http.post(self.endpoint.clone()).body(body.to_owned());
+            syzygy_provider_http::send(request, options.cancellation.as_ref())
         };
-        retrying(send, reqwest::Error::is_connect, thread::sleep)
-            .map_err(|error| transport_error(&error))
+        let unsent =
+            |error: &SendError| matches!(error, SendError::Transport(error) if error.is_connect());
+        retrying(send, unsent, thread::sleep).map_err(|error| match error {
+            SendError::Transport(error) => transport_error(&error),
+            SendError::Local(error) => ProviderError::disconnected(error.to_string()),
+        })
     }
 }
 
@@ -272,7 +271,7 @@ impl Provider for OpenRouter {
             history,
             options,
         )?;
-        let response = self.send(&body)?;
+        let response = self.send(&body, options)?;
         let status = response.status();
         if !status.is_success() {
             let header = response

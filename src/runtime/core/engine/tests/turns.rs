@@ -418,9 +418,13 @@ fn stop_and_steering_do_not_wait_for_another_provider_frame() {
         paused.reached();
         if steer {
             f.script.reply("fresh", "New answer", &[]);
-            f.engine.send("chat", "steer", "Instead", Value::Null).unwrap();
+            f.engine
+                .send("chat", "steer", "Instead", Value::Null)
+                .unwrap();
         } else {
-            f.engine.control("chat", Control::new(Action::Stop)).unwrap();
+            f.engine
+                .control("chat", Control::new(Action::Stop))
+                .unwrap();
         }
         let outcome = done.recv_timeout(Duration::from_secs(2));
         paused.open();

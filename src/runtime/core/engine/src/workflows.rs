@@ -1099,7 +1099,7 @@ fn steering_entry(run: &str, epoch: u64, steering: &Steering) -> Result<NewEntry
         wake: true,
         answers: None,
     };
-    Ok(entries::message(&message, &steering.data, meta)?)
+    entries::message(&message, &steering.data, meta)
 }
 
 /// A joined invocation is evidence the work may already have started.

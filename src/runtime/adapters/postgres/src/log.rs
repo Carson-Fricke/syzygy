@@ -457,7 +457,13 @@ impl Log for PostgresLog {
             .query_one("SELECT pg_try_advisory_lock($1)", &[&lock])
             .map_err(store)?
             .get(0);
-        Ok(held.then(|| Hold::new(SessionLock { client, lock, log: self.clone() })))
+        Ok(held.then(|| {
+            Hold::new(SessionLock {
+                client,
+                lock,
+                log: self.clone(),
+            })
+        }))
     }
 
     fn watch(&self) -> Result<Box<dyn Watch>, LogError> {
