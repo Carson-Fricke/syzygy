@@ -1642,3 +1642,32 @@ fn a_tool_that_stops_the_turn_leaves_its_call_open_for_the_next_turn() {
     );
     assert_eq!(f.runs.load(Ordering::SeqCst), 0, "nothing is repeated");
 }
+
+#[test]
+fn a_failed_request_keeps_what_the_provider_answered() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let usage = json!({"usage": {"input_tokens": 7, "output_tokens": 19}});
+    f.script.then(vec![Step::Fail(
+        ProviderError::transient("the reply was cut short").with_evidence(usage.clone()),
+    )]);
+    f.script.reply("r1", "Done.", &[]);
+    f.engine.send("chat", "input-1", "Go", Value::Null).unwrap();
+    assert_eq!(f.turn("chat").requests, 2);
+    let ends: Vec<Value> = f
+        .engine
+        .entries(
+            "chat",
+            Window {
+                kinds: &[kinds::MODEL_END],
+                ..Window::default()
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.body)
+        .collect();
+    assert_eq!(ends[0]["outcome"], "failed");
+    assert_eq!(ends[0]["evidence"], usage, "its usage is kept");
+    assert!(ends[1].get("evidence").is_none());
+}

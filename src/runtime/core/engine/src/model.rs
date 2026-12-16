@@ -354,6 +354,7 @@ impl Turn<'_> {
         let mut own = Vec::new();
         let mut end = ModelEnd::new(&invocation.id, "failed");
         end.failure = Some(failure.clone());
+        end.evidence = (!error.evidence.is_null()).then(|| error.evidence.clone());
         if !blank(invocation.text()) || !blank(invocation.reasoning()) {
             let message = partial(
                 &invocation.id,

@@ -163,6 +163,10 @@ pub struct ProviderError {
     /// whether it acted on the request is unknown. Such failures are transient.
     pub disconnected: bool,
     pub message: String,
+    /// What the provider did answer before the answer was judged unusable,
+    /// such as a reply cut short: its native evidence, usage included. Null
+    /// when there was no answer.
+    pub evidence: Value,
 }
 
 impl ProviderError {
@@ -172,7 +176,14 @@ impl ProviderError {
             status: None,
             disconnected: false,
             message: message.into(),
+            evidence: Value::Null,
         }
+    }
+
+    /// The same failure, keeping what the provider answered.
+    pub fn with_evidence(mut self, evidence: Value) -> Self {
+        self.evidence = evidence;
+        self
     }
 
     /// A failure of the connection itself, before a definite answer.
