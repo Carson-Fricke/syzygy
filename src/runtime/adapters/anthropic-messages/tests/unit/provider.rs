@@ -1,11 +1,11 @@
 use super::*;
 use serde_json::json;
-use std::{net::TcpListener, thread};
+use std::{net::TcpListener, sync::Arc, thread};
 use syzygy_runtime_contracts::{
     OutputChannel, OutputDelta,
     model::{
-        ErrorKind, FunctionTool, ModelReply, OutputFormat, ReplayScope, Tool, ToolCall, ToolChoice,
-        ToolInput, ToolNamespace, ToolOutput, ToolPart, ToolResult,
+        ErrorKind, FileReader, FunctionTool, ModelReply, OutputFormat, Part, ReplayScope, Tool,
+        ToolCall, ToolChoice, ToolInput, ToolNamespace, ToolOutput, ToolResult,
     },
 };
 use tiny_http::{Header, Request, Server};
@@ -48,9 +48,15 @@ fn prepare(history: &[ModelItem], options: &RequestOptions) -> Result<Value, Pro
 }
 
 fn catalog(connection: &str) -> Catalog {
-    let history = [ModelItem::User("Hi".into())];
+    let history = [ModelItem::user("Hi")];
     let settings = Settings::default();
-    wire::prepare(MODEL, connection, &settings, &history, &options())
+    let sources = wire::Sources {
+        files: None,
+        connection,
+        until: 0,
+        audit: true,
+    };
+    wire::prepare(MODEL, connection, &settings, &history, &options(), &sources)
         .unwrap()
         .0
 }
@@ -91,7 +97,7 @@ fn first_turn() -> (ModelReply, Vec<ToolResult>) {
 }
 
 fn opening() -> ModelItem {
-    ModelItem::User("Read the result for trial-7.".into())
+    ModelItem::user("Read the result for trial-7.")
 }
 
 #[test]
@@ -186,7 +192,7 @@ fn developer_messages_after_the_start_are_reminders_after_tool_results() {
         opening(),
         ModelItem::Assistant { reply, results },
         ModelItem::Developer("The user is waiting.".into()),
-        ModelItem::User("  ".into()),
+        ModelItem::user("  "),
     ];
     let body = prepare(&history, &options()).unwrap();
     let system: Vec<&str> = body["system"]
@@ -264,15 +270,15 @@ fn results_send_their_images_and_data_and_say_when_a_call_failed() {
     };
     let shown = ToolOutput {
         parts: vec![
-            ToolPart::Text {
+            Part::Text {
                 text: "Chart attached.".into(),
             },
-            ToolPart::Text { text: " \n".into() },
-            ToolPart::Image {
+            Part::Text { text: " \n".into() },
+            Part::Image {
                 media_type: "image/png".into(),
                 data: "iVBORw0KGgo=".into(),
             },
-            ToolPart::Json {
+            Part::Json {
                 value: json!({"passed": true, "runs": 3}),
             },
         ],
@@ -777,4 +783,248 @@ fn replay_scopes_name_this_adapter() {
     };
     let (reply, _) = first_turn();
     assert!(scope.open(&reply.replay).is_ok());
+}
+
+/// Files a test host keeps, and the uploads providers record.
+#[derive(Default)]
+struct Kept {
+    bytes: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    uploads: std::sync::Mutex<std::collections::HashMap<(String, String), Uploaded>>,
+}
+
+impl Kept {
+    fn keep(&self, media_type: &str, name: Option<&str>, bytes: &[u8]) -> FileRef {
+        let sha256 = format!("{:x}", Sha256::digest(bytes));
+        self.bytes
+            .lock()
+            .unwrap()
+            .insert(sha256.clone(), bytes.to_vec());
+        FileRef {
+            sha256,
+            media_type: media_type.into(),
+            size: bytes.len() as u64,
+            name: name.map(str::to_owned),
+        }
+    }
+}
+
+impl FileReader for Kept {
+    fn read(&self, file: &FileRef) -> Result<Vec<u8>, ProviderError> {
+        self.bytes
+            .lock()
+            .unwrap()
+            .get(&file.sha256)
+            .cloned()
+            .ok_or_else(|| ProviderError::invalid("no such file"))
+    }
+
+    fn uploaded(&self, account: &str, file: &FileRef) -> Option<Uploaded> {
+        let key = (account.to_owned(), file.sha256.clone());
+        self.uploads.lock().unwrap().get(&key).cloned()
+    }
+
+    fn record_upload(&self, account: &str, file: &FileRef, upload: &Uploaded) {
+        let key = (account.to_owned(), file.sha256.clone());
+        self.uploads.lock().unwrap().insert(key, upload.clone());
+    }
+}
+
+const REPORT: &[u8] = b"%PDF-1.7 the quarterly report";
+
+#[test]
+fn user_parts_go_as_text_image_and_document_blocks() {
+    let kept = Arc::new(Kept::default());
+    let notes = kept.keep("text/markdown", Some("notes.md"), b"# Notes\nRuns: 3");
+    let sheet = kept.keep("application/vnd.ms-excel", Some("runs.xls"), b"xls");
+    let gone = FileRef {
+        sha256: "0".repeat(64),
+        media_type: "application/pdf".into(),
+        size: 3,
+        name: Some("old.pdf".into()),
+    };
+    let encoded = |bytes: &[u8]| {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    let parts = vec![
+        Part::Text {
+            text: "Compare these.".into(),
+        },
+        Part::Image {
+            media_type: "image/png".into(),
+            data: "iVBORw0KGgo=".into(),
+        },
+        Part::Document {
+            media_type: "application/pdf".into(),
+            data: encoded(REPORT),
+            name: Some("report.pdf".into()),
+        },
+        Part::File(notes),
+        Part::File(sheet),
+        Part::File(gone),
+    ];
+    let mut options = options();
+    options.files = Some(Files::new(kept));
+    let sources = wire::Sources {
+        files: options.files.as_ref(),
+        connection: "fixture",
+        until: 0,
+        audit: false,
+    };
+    let (_, body) = wire::prepare(
+        MODEL,
+        "fixture",
+        &Settings::default(),
+        &[ModelItem::User(parts)],
+        &options,
+        &sources,
+    )
+    .unwrap();
+    assert_eq!(
+        body["messages"][0]["content"],
+        json!([
+            {"type":"text","text":"Compare these."},
+            {"type":"image","source":{"type":"base64","media_type":"image/png",
+                "data":"iVBORw0KGgo="}},
+            {"type":"document","source":{"type":"base64","media_type":"application/pdf",
+                "data":encoded(REPORT)},"title":"report.pdf"},
+            {"type":"document","source":{"type":"text","media_type":"text/plain",
+                "data":"# Notes\nRuns: 3"},"title":"notes.md"},
+            {"type":"text","text":"[application/vnd.ms-excel file \"runs.xls\" not shown]"},
+            {"type":"text","text":"[application/pdf file \"old.pdf\" is no longer available]"},
+        ])
+    );
+}
+
+fn complete_with(
+    claude: &Claude,
+    history: &[ModelItem],
+    options: &RequestOptions,
+) -> Result<ModelReply, ProviderError> {
+    for frame in claude.stream(history, options)? {
+        if let Frame::Completed(reply) = frame? {
+            return Ok(reply);
+        }
+    }
+    Err(ProviderError::transient("the stream ended without a reply"))
+}
+
+fn raw(server: &Server) -> (Request, String) {
+    let mut request = server
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("a request");
+    let mut body = String::new();
+    request.as_reader().read_to_string(&mut body).unwrap();
+    (request, body)
+}
+
+#[test]
+fn a_stored_file_is_uploaded_once_and_sent_by_its_id() {
+    let (server, claude) = server();
+    let kept = Arc::new(Kept::default());
+    let report = kept.keep("application/pdf", Some("report.pdf"), REPORT);
+    let mut options = options();
+    options.files = Some(Files::new(kept.clone()));
+    let history = [ModelItem::User(vec![
+        Part::Text {
+            text: "Summarize it.".into(),
+        },
+        Part::File(report.clone()),
+    ])];
+    let audited = claude.audit(&history, &options).unwrap();
+    assert_eq!(
+        audited["messages"][0]["content"][1],
+        json!({"type":"document","source":{"type":"stored_file","sha256":report.sha256},
+            "title":"report.pdf"}),
+        "an audit names a file not uploaded yet by its digest, never its bytes"
+    );
+
+    let fixture = fixture();
+    let stream = events(fixture["streams"][0].as_array().unwrap());
+    let worker = thread::spawn(move || {
+        let (upload, form) = raw(&server);
+        assert_eq!(upload.url(), "/v1/files");
+        assert_eq!(header(&upload, "x-api-key"), Some("fixture-key"));
+        assert_eq!(header(&upload, "anthropic-version"), Some(VERSION));
+        assert_eq!(header(&upload, "anthropic-beta"), None);
+        assert!(
+            header(&upload, "content-type")
+                .unwrap()
+                .starts_with("multipart/form-data")
+        );
+        assert!(form.contains("filename=\"report.pdf\""));
+        assert!(form.contains("Content-Type: application/pdf"));
+        assert!(form.contains("%PDF-1.7 the quarterly report"));
+        assert!(form.contains("name=\"expires_in_seconds\"\r\n\r\n604800"));
+        respond(
+            upload,
+            200,
+            &[("Content-Type", "application/json")],
+            json!({"id":"file_report","type":"file"}).to_string(),
+        );
+        for _ in 0..2 {
+            let (request, body) = receive(&server);
+            assert_eq!(request.url(), "/v1/messages");
+            assert_eq!(
+                body["messages"][0]["content"][1],
+                json!({"type":"document","source":{"type":"file","file_id":"file_report"},
+                    "title":"report.pdf"})
+            );
+            respond(
+                request,
+                200,
+                &[("Content-Type", "text/event-stream")],
+                stream.clone(),
+            );
+        }
+    });
+    complete_with(&claude, &history, &options).unwrap();
+    // The upload is remembered: the next request sends no file again.
+    complete_with(&claude, &history, &options).unwrap();
+    worker.join().unwrap();
+    let upload = kept.uploaded(claude.connection(), &report).unwrap();
+    assert_eq!(upload.id, "file_report");
+    assert_eq!(
+        claude.audit(&history, &options).unwrap()["messages"][0]["content"][1]["source"],
+        json!({"type":"file","file_id":"file_report"})
+    );
+}
+
+#[test]
+fn a_file_that_cannot_be_uploaded_goes_inline() {
+    let (server, claude) = server();
+    let kept = Arc::new(Kept::default());
+    let chart = kept.keep("image/png", None, b"png bytes");
+    let mut options = options();
+    options.files = Some(Files::new(kept.clone()));
+    let history = [ModelItem::User(vec![
+        Part::Text {
+            text: "Describe it.".into(),
+        },
+        Part::File(chart.clone()),
+    ])];
+    let fixture = fixture();
+    let stream = events(fixture["streams"][0].as_array().unwrap());
+    let worker = thread::spawn(move || {
+        let (upload, _) = raw(&server);
+        assert_eq!(upload.url(), "/v1/files");
+        respond(upload, 403, &[], json!({"type":"error"}).to_string());
+        let (request, body) = receive(&server);
+        assert_eq!(request.url(), "/v1/messages");
+        assert_eq!(
+            body["messages"][0]["content"][1],
+            json!({"type":"image","source":{"type":"base64","media_type":"image/png",
+                "data":"cG5nIGJ5dGVz"}})
+        );
+        respond(
+            request,
+            200,
+            &[("Content-Type", "text/event-stream")],
+            stream,
+        );
+    });
+    complete_with(&claude, &history, &options).unwrap();
+    worker.join().unwrap();
+    assert!(kept.uploaded(claude.connection(), &chart).is_none());
 }

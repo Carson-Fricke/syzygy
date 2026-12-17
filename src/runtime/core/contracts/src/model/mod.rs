@@ -1,5 +1,6 @@
 //! Provider-neutral model input, output, streaming, and tool contracts.
 
+mod files;
 mod provider;
 mod results;
 mod tools;
@@ -11,13 +12,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use crate::OutputDelta;
+pub use files::{FileReader, Files, Uploaded};
 pub use provider::{
     Cancellation, Capabilities, ErrorKind, Frame, FrameStream, OutputFormat, Provider,
     ProviderError, ReplayScope, RequestOptions, ToolChoice, checked_stream, settled_calls,
 };
 pub use results::{
-    ChangeKind, CommandRun, FileChange, PlanStep, PlanUpdate, StepStatus, ToolEffect, ToolOutput,
-    ToolPart,
+    ChangeKind, CommandRun, FileChange, FileRef, Part, PlanStep, PlanUpdate, StepStatus,
+    ToolEffect, ToolOutput,
 };
 pub use tools::{FunctionTool, Tool, ToolNamespace, valid_tool_name, validate_tools};
 pub use usage::{ProviderOutcome, TokenUsage};
@@ -58,11 +60,19 @@ pub struct ModelReply {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelItem {
     Developer(String),
-    User(String),
+    /// Input the model answers: text, and images, documents and files.
+    User(Vec<Part>),
     Assistant {
         reply: ModelReply,
         results: Vec<ToolResult>,
     },
+}
+
+impl ModelItem {
+    /// User input that is text alone.
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::User(vec![Part::Text { text: text.into() }])
+    }
 }
 
 /// A provider call needs a name and a unique identity in the conversation.

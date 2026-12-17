@@ -1,0 +1,163 @@
+//! Files beside the log. A host stores a file's bytes and sends a message
+//! with a file part; the log keeps the part, a reference by the file's
+//! SHA-256, and the store keeps the bytes. Images and documents a tool
+//! returns are stored the same way. A model request reads the files its
+//! parts refer to through the engine's store, and remembers the ids a
+//! provider gave the files it uploaded.
+
+use std::{collections::BTreeSet, sync::Arc};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use syzygy_runtime_contracts::model::{FileReader, FileRef, Files, Part, ProviderError, Uploaded};
+use syzygy_runtime_storage::{FileStore, Query, Upload, file_hash};
+
+use crate::{Engine, Error, kinds::MESSAGE};
+
+/// The metadata key prefix that marks an entry referring to a file: one key
+/// per file, `file:<sha256>`.
+pub(crate) const FILE_KEY: &str = "file:";
+
+impl Engine {
+    /// The same engine with a file store, which file parts refer to.
+    /// Without one, the engine refuses to store files and tool results keep
+    /// their images and documents inline in the log.
+    pub fn with_files(self, files: Arc<dyn FileStore>) -> Self {
+        let mut inner = Arc::unwrap_or_clone(self.0);
+        inner.files = Some(files);
+        Self(Arc::new(inner))
+    }
+
+    fn file_store(&self) -> Result<&Arc<dyn FileStore>, Error> {
+        self.0
+            .files
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("this engine has no file store".into()))
+    }
+
+    /// Keep a file's bytes and return the reference a file part carries.
+    /// Storing the same bytes again returns the same reference.
+    pub fn store_file(
+        &self,
+        bytes: &[u8],
+        media_type: &str,
+        name: Option<&str>,
+    ) -> Result<FileRef, Error> {
+        if media_type.trim().is_empty() || !media_type.contains('/') {
+            return Err(Error::Invalid(format!(
+                "{media_type:?} is not a media type"
+            )));
+        }
+        let sha256 = file_hash(bytes);
+        self.file_store()?.put(self.workspace(), &sha256, bytes)?;
+        Ok(FileRef {
+            sha256,
+            media_type: media_type.to_owned(),
+            size: bytes.len() as u64,
+            name: name.map(str::to_owned),
+        })
+    }
+
+    /// A stored file's bytes.
+    pub fn file(&self, sha256: &str) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.file_store()?.get(self.workspace(), sha256)?)
+    }
+
+    /// The parts a tool returned, with each image and document stored and
+    /// replaced by its file part. Without a file store they stay inline.
+    pub(crate) fn store_parts(&self, parts: Vec<Part>) -> Result<Vec<Part>, Error> {
+        if self.0.files.is_none() {
+            return Ok(parts);
+        }
+        parts
+            .into_iter()
+            .map(|part| {
+                let (media_type, data, name) = match &part {
+                    Part::Image { media_type, data } => (media_type, data, None),
+                    Part::Document {
+                        media_type,
+                        data,
+                        name,
+                    } => (media_type, data, name.as_deref()),
+                    _ => return Ok(part),
+                };
+                let bytes = STANDARD
+                    .decode(data)
+                    .map_err(|_| Error::Invalid(format!("a {media_type} part is not base64")))?;
+                self.store_file(&bytes, media_type, name).map(Part::File)
+            })
+            .collect()
+    }
+
+    /// The request's access to this workspace's files.
+    pub(crate) fn request_files(&self) -> Option<Files> {
+        let store = self.0.files.clone()?;
+        Some(Files::new(Arc::new(Reader {
+            store,
+            workspace: self.workspace().to_owned(),
+        })))
+    }
+
+    /// Forget the stored files that `removed` entries referred to and no
+    /// entry left in the workspace still refers to.
+    pub(crate) fn forget_files(&self, removed: &BTreeSet<String>) -> Result<(), Error> {
+        let Some(store) = &self.0.files else {
+            return Ok(());
+        };
+        let mut unused = Vec::new();
+        for sha256 in removed {
+            let key = format!("{FILE_KEY}{sha256}");
+            let pairs = [(key.as_str(), "1")];
+            let query = Query::workspace(self.workspace())
+                .kinds(&[MESSAGE])
+                .metadata(&pairs)
+                .limit(1);
+            if self.log().read(&query)?.is_empty() {
+                unused.push(sha256.as_str());
+            }
+        }
+        store.remove(self.workspace(), &unused)?;
+        Ok(())
+    }
+}
+
+struct Reader {
+    store: Arc<dyn FileStore>,
+    workspace: String,
+}
+
+impl FileReader for Reader {
+    fn read(&self, file: &FileRef) -> Result<Vec<u8>, ProviderError> {
+        match self.store.get(&self.workspace, &file.sha256) {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => Err(ProviderError::invalid(format!(
+                "file {} is not in the file store",
+                file.sha256
+            ))),
+            Err(error) => Err(ProviderError::transient(format!(
+                "could not read file {}: {error}",
+                file.sha256
+            ))),
+        }
+    }
+
+    fn uploaded(&self, account: &str, file: &FileRef) -> Option<Uploaded> {
+        let upload = self
+            .store
+            .upload(&self.workspace, &file.sha256, account)
+            .ok()??;
+        Some(Uploaded {
+            id: upload.id,
+            expires: upload.expires,
+        })
+    }
+
+    fn record_upload(&self, account: &str, file: &FileRef, upload: &Uploaded) {
+        let upload = Upload {
+            id: upload.id.clone(),
+            expires: upload.expires,
+        };
+        let _ = self
+            .store
+            .record_upload(&self.workspace, &file.sha256, account, &upload);
+    }
+}

@@ -27,7 +27,7 @@ use runtime::{
         Turned, Window,
         read::{Event, Failure, Notice, NoticeKind, Status, failures},
     },
-    storage::{Appended, Entry, Hold, Log, LogError, Metadata, Query, Watch, Write},
+    storage::{Appended, Entry, FileStore, Hold, Log, LogError, Metadata, Query, Watch, Write},
 };
 use serde_json::{Value, json};
 use syzygy_agent::workspace::Approve;
@@ -325,7 +325,8 @@ pub(crate) struct Chats {
 }
 
 impl Chats {
-    pub(crate) fn new(log: Arc<dyn Log>) -> Result<Self, Error> {
+    /// Chats in `log`, with their files in `files`.
+    pub(crate) fn new(log: Arc<dyn Log>, files: Arc<dyn FileStore>) -> Result<Self, Error> {
         let runs = Arc::new(Runs::default());
         let log = Arc::new(Observed {
             log,
@@ -336,7 +337,7 @@ impl Chats {
             max_iterations: STEP_LIMIT,
             ..Settings::default()
         };
-        let engine = Engine::new(log, WORKSPACE, host, settings)?;
+        let engine = Engine::new(log, WORKSPACE, host, settings)?.with_files(files);
         Ok(Self { engine, runs })
     }
 

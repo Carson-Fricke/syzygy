@@ -4,10 +4,10 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
-use syzygy_provider_projection::{ToolNames, token_usage};
+use syzygy_provider_projection::{Kind, Media, ToolNames, kind, media, token_usage};
 use syzygy_runtime_contracts::model::{
-    ErrorKind, ModelItem, ModelReply, OutputFormat, ProviderError, ReplayScope, RequestOptions,
-    Tool, ToolCall, ToolChoice, ToolInput, ToolPart, ToolResult, settled_calls,
+    ErrorKind, FileRef, Files, ModelItem, ModelReply, OutputFormat, Part, ProviderError,
+    ReplayScope, RequestOptions, Tool, ToolCall, ToolChoice, ToolInput, ToolResult, settled_calls,
 };
 
 use crate::{DEFAULT_MAX_TOKENS, PROVIDER, Settings};
@@ -40,6 +40,7 @@ pub(crate) fn prepare(
     settings: &Settings,
     history: &[ModelItem],
     options: &RequestOptions,
+    sources: &Sources<'_>,
 ) -> Result<(Catalog, Value), ProviderError> {
     if model.trim().is_empty() {
         return Err(invalid("Claude needs a model"));
@@ -59,9 +60,13 @@ pub(crate) fn prepare(
             ModelItem::Developer(text) => {
                 transcript.text(&format!("<system-reminder>\n{text}\n</system-reminder>"))
             }
-            ModelItem::User(text) => transcript.text(text),
+            ModelItem::User(parts) => {
+                for block in sources.blocks(parts)? {
+                    transcript.user(block);
+                }
+            }
             ModelItem::Assistant { reply, results } => {
-                catalog.assistant(reply, results, &mut transcript)?
+                catalog.assistant(reply, results, sources, &mut transcript)?
             }
         }
     }
@@ -262,31 +267,104 @@ fn same_call(stored: &ToolCall, native: &ToolCall) -> bool {
         && input(stored).is_some_and(|stored| Some(stored) == input(native))
 }
 
-/// A tool's result as a `tool_result` block: its parts in order as text and
-/// image blocks, structured data as its compact JSON text, and `is_error`
-/// when the call failed. Blank text is not sent: the API refuses it, so a
-/// result with nothing else sends no content.
-fn tool_result(call: &ToolCall, result: &ToolResult) -> Value {
+/// A tool's result as a `tool_result` block: its parts in order as content
+/// blocks, and `is_error` when the call failed. A result with no content
+/// sends none.
+fn tool_result(
+    call: &ToolCall,
+    result: &ToolResult,
+    sources: &Sources<'_>,
+) -> Result<Value, ProviderError> {
     let mut block = json!({"type":"tool_result","tool_use_id":call.call_id});
-    let content: Vec<Value> = result
-        .output
-        .parts
-        .iter()
-        .filter_map(|part| match part {
-            ToolPart::Text { text } if text.trim().is_empty() => None,
-            ToolPart::Text { text } => Some(json!({"type":"text","text":text})),
-            ToolPart::Image { media_type, data } => Some(json!({"type":"image",
-                "source":{"type":"base64","media_type":media_type,"data":data}})),
-            ToolPart::Json { value } => Some(json!({"type":"text","text":value.to_string()})),
-        })
-        .collect();
+    let content = sources.blocks(&result.output.parts)?;
     if !content.is_empty() {
         block["content"] = content.into();
     }
     if result.output.error {
         block["is_error"] = true.into();
     }
+    Ok(block)
+}
+
+/// How a request sends parts: text as text blocks, an image as an image
+/// block and a PDF or text document as a document block. A stored file goes
+/// by the id its upload to the Files API gave it while that upload lasts
+/// past `until`, and otherwise inline. An audit names a stored file not
+/// uploaded yet by its SHA-256 instead of reading it.
+pub(crate) struct Sources<'a> {
+    pub files: Option<&'a Files>,
+    pub connection: &'a str,
+    /// Milliseconds since the Unix epoch.
+    pub until: u64,
+    pub audit: bool,
+}
+
+impl Sources<'_> {
+    /// Content blocks for parts. Blank text is not sent: the API refuses it.
+    fn blocks(&self, parts: &[Part]) -> Result<Vec<Value>, ProviderError> {
+        let mut blocks = Vec::new();
+        for part in parts {
+            match part {
+                Part::Text { text } if text.trim().is_empty() => {}
+                Part::Text { text } => blocks.push(json!({"type":"text","text":text})),
+                Part::Json { value } => {
+                    blocks.push(json!({"type":"text","text":value.to_string()}))
+                }
+                Part::File(file) => match self.stored(file) {
+                    Some(block) => blocks.push(block),
+                    None => blocks.extend(media(part, self.files)?.map(inline)),
+                },
+                _ => blocks.extend(media(part, self.files)?.map(inline)),
+            }
+        }
+        Ok(blocks)
+    }
+
+    /// A stored file's block by reference: by its upload's id, or in an
+    /// audit by its SHA-256. `None` sends it inline.
+    fn stored(&self, file: &FileRef) -> Option<Value> {
+        let kind = kind(&file.media_type)?;
+        let files = self.files?;
+        let source = match files.uploaded(self.connection, file, self.until) {
+            Some(id) => json!({"type":"file","file_id":id}),
+            None if self.audit => json!({"type":"stored_file","sha256":file.sha256}),
+            None => return None,
+        };
+        Some(block(kind, source, file.name.as_deref()))
+    }
+}
+
+fn block(kind: Kind, source: Value, name: Option<&str>) -> Value {
+    let mut block = match kind {
+        Kind::Image => return json!({"type":"image","source":source}),
+        Kind::Pdf | Kind::Text => json!({"type":"document","source":source}),
+    };
+    if let Some(name) = name {
+        block["title"] = name.into();
+    }
     block
+}
+
+/// Inline media as a content block; a note is a text block.
+fn inline(media: Media) -> Value {
+    match media {
+        Media::Image { media_type, data } => block(
+            Kind::Image,
+            json!({"type":"base64","media_type":media_type,"data":data}),
+            None,
+        ),
+        Media::Pdf { data, name } => block(
+            Kind::Pdf,
+            json!({"type":"base64","media_type":"application/pdf","data":data}),
+            name.as_deref(),
+        ),
+        Media::Text { text, name } => block(
+            Kind::Text,
+            json!({"type":"text","media_type":"text/plain","data":text}),
+            name.as_deref(),
+        ),
+        Media::Note(text) => json!({"type":"text","text":text}),
+    }
 }
 
 impl Catalog {
@@ -336,6 +414,7 @@ impl Catalog {
         &self,
         reply: &ModelReply,
         results: &[ToolResult],
+        sources: &Sources<'_>,
         transcript: &mut Transcript,
     ) -> Result<(), ProviderError> {
         let content = if reply.replay.is_null() {
@@ -347,7 +426,7 @@ impl Catalog {
             transcript.assistant(content);
         }
         for (call, result) in settled_calls(reply, results)? {
-            transcript.user(tool_result(call, result));
+            transcript.user(tool_result(call, result, sources)?);
         }
         Ok(())
     }

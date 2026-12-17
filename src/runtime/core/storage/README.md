@@ -12,6 +12,12 @@ position atomically with the other writes, even when their entries already
 exist. A mismatch fails the append with `Stale`. A check adds no entry,
 result or notification.
 
+A `FileStore` keeps file bytes beside the log, once per workspace under
+their SHA-256, and the ids providers gave a file when they uploaded it; it
+forgets a file's uploads with the file. `MemoryFiles` keeps them in memory,
+and `conformance::check_files` is the check every file store passes.
+
 - `Cargo.toml` declares the storage library.
+- `src/files.rs` defines the file store and keeps files in memory.
 - `src/` contains durable identity and append contracts.
 - `src/local_projection.rs` reads plain local projection files and replaces complete snapshots atomically.

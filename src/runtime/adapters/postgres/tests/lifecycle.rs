@@ -18,7 +18,7 @@ use std::{
 use serde_json::{Map, Value, json};
 use support::{Schema, log_in};
 use syzygy_runtime_contracts::model::{
-    Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
+    Capabilities, Frame, FrameStream, ModelItem, ModelReply, Part, Provider, ProviderError,
     RequestOptions, ToolCall, ToolInput,
 };
 use syzygy_runtime_engine::{
@@ -257,7 +257,9 @@ fn a_claim_whose_acknowledgement_was_lost_is_sealed_and_never_run() {
             panic!("unexpected history {history:?}");
         };
         assert_eq!(saved.replay, json!({"provider_evidence": "r1"}));
-        assert!(notice.contains("Execution was interrupted."));
+        assert!(
+            matches!(&notice[..], [Part::Text { text }] if text.contains("Execution was interrupted."))
+        );
         let ids: Vec<_> = results
             .iter()
             .map(|result| result.call_id.as_str())

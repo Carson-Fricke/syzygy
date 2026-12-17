@@ -24,9 +24,7 @@ use std::{collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
 
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
-    model::{
-        FunctionTool, Tool as Advertised, ToolEffect, ToolNamespace, ToolPart, valid_tool_name,
-    },
+    model::{FunctionTool, Part, Tool as Advertised, ToolEffect, ToolNamespace, valid_tool_name},
     session::ToolRequest,
 };
 use syzygy_runtime_storage::NewEntry;
@@ -284,7 +282,7 @@ pub struct ToolOutcome {
     pub text: String,
     /// What the model reads after the text, such as an image or structured
     /// data. The result keeps them as its `parts`.
-    pub parts: Vec<ToolPart>,
+    pub parts: Vec<Part>,
     /// Structured data, such as typed datums, kept with the result.
     pub result: Map<String, Value>,
     /// Why it failed, when `ok` is false.
@@ -340,7 +338,7 @@ impl ToolOutcome {
     }
 
     /// Add a part the model reads after the text.
-    pub fn with_part(mut self, part: ToolPart) -> Self {
+    pub fn with_part(mut self, part: Part) -> Self {
         self.parts.push(part);
         self
     }
@@ -412,7 +410,7 @@ pub struct Append {
 pub(crate) struct Execution {
     pub ok: bool,
     pub text: String,
-    pub parts: Vec<ToolPart>,
+    pub parts: Vec<Part>,
     pub result: Map<String, Value>,
     pub failure: Option<Value>,
     /// The violations, when the arguments broke the schema.

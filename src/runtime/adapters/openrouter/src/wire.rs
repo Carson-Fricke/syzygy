@@ -5,11 +5,12 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 use syzygy_provider_projection::{
-    REASONING_DETAILS, SCALAR_REASONING_FIELDS, StreamCompletion, token_usage,
+    Media, REASONING_DETAILS, SCALAR_REASONING_FIELDS, StreamCompletion, media, text_document,
+    token_usage,
 };
 use syzygy_runtime_contracts::model::{
-    ModelItem, ModelReply, OutputFormat, ProviderError, ReplayScope, RequestOptions, Tool,
-    ToolCall, ToolChoice, ToolInput, ToolResult, settled_calls,
+    Files, ModelItem, ModelReply, OutputFormat, Part, ProviderError, ReplayScope, RequestOptions,
+    Tool, ToolCall, ToolChoice, ToolInput, ToolResult, settled_calls,
 };
 
 use crate::{PROVIDER, Settings, ToolNames, family::Family};
@@ -59,9 +60,10 @@ pub(crate) fn prepare(
     for item in history {
         match item {
             ModelItem::Developer(text) => messages.push(json!({"role":"system","content":text})),
-            ModelItem::User(text) => messages.push(json!({"role":"user","content":text})),
+            ModelItem::User(parts) => messages.push(json!({"role":"user",
+                "content":content(parts, options.files.as_ref())?})),
             ModelItem::Assistant { reply, results } => {
-                catalog.assistant(reply, results, &mut messages)?
+                catalog.assistant(reply, results, options.files.as_ref(), &mut messages)?
             }
         }
     }
@@ -93,6 +95,35 @@ pub(crate) fn prepare(
         body["provider"] = routing.into();
     }
     Ok((catalog, body.to_string()))
+}
+
+/// Parts as user content. Text alone is one string; otherwise each part in
+/// order: text and structured data as text, an image as an image URL and a
+/// PDF as a file, each inline, and a text document as its text.
+fn content(parts: &[Part], files: Option<&Files>) -> Result<Value, ProviderError> {
+    let text = |part: &Part| matches!(part, Part::Text { .. } | Part::Json { .. });
+    if parts.iter().all(text) {
+        let texts: Vec<String> = parts.iter().map(Part::to_text).collect();
+        return Ok(texts.join("\n").into());
+    }
+    let mut content = Vec::new();
+    for part in parts {
+        content.push(match (part, media(part, files)?) {
+            (Part::Text { text }, _) => json!({"type":"text","text":text}),
+            (Part::Json { value }, _) => json!({"type":"text","text":value.to_string()}),
+            (_, Some(Media::Image { media_type, data })) => json!({"type":"image_url",
+                "image_url":{"url":Media::data_url(&media_type, &data)}}),
+            (_, Some(Media::Pdf { data, name })) => json!({"type":"file","file":{
+                "filename":name.as_deref().unwrap_or("document.pdf"),
+                "file_data":Media::data_url("application/pdf", &data)}}),
+            (_, Some(Media::Text { text, name })) => {
+                json!({"type":"text","text":text_document(name.as_deref(), &text)})
+            }
+            (_, Some(Media::Note(text))) => json!({"type":"text","text":text}),
+            (_, None) => continue,
+        });
+    }
+    Ok(content.into())
 }
 
 fn response_format(format: &OutputFormat) -> Value {
@@ -156,6 +187,7 @@ impl Catalog {
         &self,
         reply: &ModelReply,
         results: &[ToolResult],
+        files: Option<&Files>,
         messages: &mut Vec<Value>,
     ) -> Result<(), ProviderError> {
         let mut message = Map::new();
@@ -188,6 +220,7 @@ impl Catalog {
         }
         let mut wire_calls = Vec::new();
         let mut outputs = Vec::new();
+        let mut attached = Vec::new();
         for (call, result) in settled_calls(reply, results)? {
             let ToolInput::Function { arguments } = &call.input else {
                 return Err(ProviderError::invalid("unsupported OpenRouter tool input"));
@@ -200,16 +233,44 @@ impl Catalog {
             };
             wire_calls.push(json!({"type":"function","id":call.call_id,
                 "function":{"name":name,"arguments":arguments}}));
-            // A tool message takes text alone: data is its JSON text, an
-            // image a note, and a failed call says so in its own text.
-            let content = result.output.to_text();
-            outputs.push(json!({"role":"tool","tool_call_id":call.call_id,"content":content}));
+            // A tool message takes text alone: data is its JSON text, and a
+            // failed call says so in its own text. Its images and documents
+            // follow the tool messages in a user message.
+            let text = |part: &Part| matches!(part, Part::Text { .. } | Part::Json { .. });
+            let content: Vec<String> = result
+                .output
+                .parts
+                .iter()
+                .map(|part| match text(part) {
+                    true => part.to_text(),
+                    false => "[attached below]".to_owned(),
+                })
+                .collect();
+            outputs.push(json!({"role":"tool","tool_call_id":call.call_id,
+                "content":content.join("\n")}));
+            let media: Vec<Part> = result
+                .output
+                .parts
+                .iter()
+                .filter(|part| !text(part))
+                .cloned()
+                .collect();
+            if !media.is_empty() {
+                let mut parts = vec![Part::Text {
+                    text: format!("Attached by the result of call {}:", call.call_id),
+                }];
+                parts.extend(media);
+                attached.extend(parts);
+            }
         }
         if !wire_calls.is_empty() {
             message.insert("tool_calls".into(), wire_calls.into());
         }
         messages.push(Value::Object(message));
         messages.extend(outputs);
+        if !attached.is_empty() {
+            messages.push(json!({"role":"user","content":content(&attached, files)?}));
+        }
         Ok(())
     }
 

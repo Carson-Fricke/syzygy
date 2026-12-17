@@ -23,9 +23,16 @@ earlier messages therefore never change, which keeps the prompt cache and the
 replayed thinking valid. The last system block carries a cache breakpoint and
 the request asks for automatic caching of the conversation.
 
-A tool's result is a `tool_result` block whose content is the result's parts
-in order: text blocks, base64 `image` blocks, and structured data as its JSON
-text. Blank text is left out, as the API refuses it, and a failed call carries
+User input and a tool's result carry their parts in order: text blocks, an
+image as an `image` block, a PDF or text document as a `document` block (a
+text document as its text), structured data as its JSON text, and any other
+file as a note naming it. A stored file is uploaded once to the Files API,
+to expire after `Settings::file_lifetime` (seven days by default), and
+requests refer to it by `file_id` while the upload has at least an hour left;
+a file that fails to upload goes inline. With no lifetime set nothing is
+uploaded. An audit names a stored file not yet uploaded by its SHA-256 and
+never holds its bytes. A tool's result is a `tool_result` block. Blank text
+is left out, as the API refuses it, and a failed call carries
 `is_error: true`.
 
 A settled reply goes back exactly as Claude sent it, thinking blocks and

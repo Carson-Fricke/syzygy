@@ -17,8 +17,7 @@ use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel, OutputDelta,
     model::{
         Capabilities, ChangeKind, CommandRun, FileChange, Frame, FrameStream, ModelItem,
-        ModelReply, Provider, ProviderError, RequestOptions, ToolCall, ToolEffect, ToolInput,
-        ToolPart,
+        ModelReply, Part, Provider, ProviderError, RequestOptions, ToolCall, ToolEffect, ToolInput,
     },
     session::{MessageContent, SessionMessage},
 };
@@ -640,11 +639,11 @@ fn tools(runs: Arc<AtomicUsize>, overlap: Arc<Overlap>, answers: Answers) -> Too
         |_: &ToolContext, _: &Map<String, Value>| {
             let [change, command] = inspected();
             Ok(ToolOutcome::ok("Inspected.")
-                .with_part(ToolPart::Image {
+                .with_part(Part::Image {
                     media_type: "image/png".into(),
                     data: PIXEL.into(),
                 })
-                .with_part(ToolPart::Json {
+                .with_part(Part::Json {
                     value: json!({"width": 1, "height": 1}),
                 })
                 .with_effect(change)
@@ -806,7 +805,12 @@ pub fn texts_of(history: &[ModelItem]) -> Vec<String> {
     history
         .iter()
         .map(|item| match item {
-            ModelItem::Developer(text) | ModelItem::User(text) => text.clone(),
+            ModelItem::Developer(text) => text.clone(),
+            ModelItem::User(parts) => parts
+                .iter()
+                .map(Part::to_text)
+                .collect::<Vec<_>>()
+                .join("\n"),
             ModelItem::Assistant { reply, .. } => reply.text.clone(),
         })
         .collect()
@@ -847,8 +851,8 @@ pub fn plain_reply(log: Arc<dyn Log>) {
     let requests = f.script.requests();
     assert_eq!(
         requests[0],
-        [ModelItem::User(
-            r#"{"correlation":null,"result":null,"source":"operator","text":"Hi"}"#.into()
+        [ModelItem::user(
+            r#"{"correlation":null,"result":null,"source":"operator","text":"Hi"}"#
         )]
     );
     let options = &f.script.options()[0];
@@ -1064,11 +1068,11 @@ pub fn tool_parts_and_effects(log: Arc<dyn Log>) {
     assert_eq!(
         inspect.result.as_ref().unwrap().parts,
         [
-            ToolPart::Image {
+            Part::Image {
                 media_type: "image/png".into(),
                 data: PIXEL.into()
             },
-            ToolPart::Json {
+            Part::Json {
                 value: json!({"width": 1, "height": 1})
             },
         ]
@@ -1084,7 +1088,7 @@ pub fn tool_parts_and_effects(log: Arc<dyn Log>) {
     };
     let inspected = &results[0].output;
     assert!(!inspected.error);
-    let [ToolPart::Text { text }, image, data] = inspected.parts.as_slice() else {
+    let [Part::Text { text }, image, data] = inspected.parts.as_slice() else {
         panic!("the result's text, then its parts: {inspected:?}");
     };
     assert!(text.contains("Inspected."));
@@ -1094,14 +1098,14 @@ pub fn tool_parts_and_effects(log: Arc<dyn Log>) {
     );
     assert_eq!(
         image,
-        &ToolPart::Image {
+        &Part::Image {
             media_type: "image/png".into(),
             data: PIXEL.into()
         }
     );
     assert_eq!(
         data,
-        &ToolPart::Json {
+        &Part::Json {
             value: json!({"width": 1, "height": 1})
         }
     );

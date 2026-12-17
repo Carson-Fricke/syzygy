@@ -4,12 +4,18 @@
 use std::{sync::Arc, thread, time::Duration};
 
 use syzygy_runtime_storage::{
-    Log, MemoryLog, Metadata, NewEntry, Query, Write, conformance::check_log,
+    Log, MemoryFiles, MemoryLog, Metadata, NewEntry, Query, Write,
+    conformance::{check_files, check_log},
 };
 
 #[test]
 fn memory_log_keeps_the_log_guarantees() {
     check_log(&MemoryLog::default());
+}
+
+#[test]
+fn memory_files_keep_the_file_store_guarantees() {
+    check_files(&MemoryFiles::default());
 }
 
 #[test]

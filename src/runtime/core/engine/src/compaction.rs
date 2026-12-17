@@ -696,7 +696,7 @@ impl Turn<'_> {
                 data,
             ));
         }
-        let history = vec![ModelItem::User(canonical_json(
+        let history = vec![ModelItem::user(canonical_json(
             &json!({"transcript": rows}),
         ))];
         let capabilities = model.provider.capabilities();
@@ -718,6 +718,7 @@ impl Turn<'_> {
                 .then(|| u32::try_from(policy.summary_tokens).unwrap_or(u32::MAX)),
             output_format: None,
             reasoning_effort: model.options.reasoning_effort.clone(),
+            files: None,
         };
         let limit = policy.window_tokens.saturating_sub(policy.summary_tokens);
         if context::estimate(host, &history, &options) >= limit {

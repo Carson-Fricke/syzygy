@@ -23,7 +23,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwn
 use serde_json::{Map, Value};
 use syzygy_runtime_contracts::{
     OutputChannel, ToolCorrelation,
-    model::{ProviderError, ProviderOutcome, TokenUsage, ToolPart},
+    model::{Part, ProviderError, ProviderOutcome, TokenUsage},
 };
 use syzygy_runtime_storage::{CONVERSATION, Entry, Metadata};
 
@@ -641,7 +641,7 @@ pub struct CallResult {
     /// The arguments it ran with, when they parsed.
     pub arguments: Option<Map<String, Value>>,
     /// What the model reads after the output text, such as images.
-    pub parts: Vec<ToolPart>,
+    pub parts: Vec<Part>,
     /// The call ended the conversation's work, as an agent's completion
     /// does.
     pub terminal: bool,

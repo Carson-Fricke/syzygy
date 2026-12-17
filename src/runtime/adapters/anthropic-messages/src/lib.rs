@@ -5,25 +5,36 @@
 //! progress updates between tool calls, the request's effort, a cached
 //! system prompt and conversation, and replies replayed with their native
 //! thinking blocks. The adapter identifies itself as Syzygy.
+//!
+//! Images and PDF and text documents go as image and document blocks. A
+//! stored file is uploaded once to the Files API, to expire after
+//! `Settings::file_lifetime`, and requests refer to it by its id while the
+//! upload lasts; a file that could not be uploaded goes inline.
 
 mod stream;
 mod wire;
 
-use std::{collections::VecDeque, io::Read, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    io::Read,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use reqwest::{Client, Url, header};
+use reqwest::{Client, Url, header, multipart};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use syzygy_provider_http::{Response, deliver, endpoint};
-use syzygy_provider_projection::{SseDecoder, http_failure, is_event_stream, retry_after};
+use syzygy_provider_projection::{
+    Kind, SseDecoder, http_failure, is_event_stream, kind, retry_after,
+};
 use syzygy_runtime_contracts::model::{
-    Capabilities, ErrorKind, Frame, FrameStream, ModelItem, Provider, ProviderError,
-    RequestOptions, checked_stream,
+    Capabilities, ErrorKind, FileRef, Files, Frame, FrameStream, ModelItem, Part, Provider,
+    ProviderError, RequestOptions, Uploaded, checked_stream,
 };
 
 use stream::{Assembler, Step};
 pub use syzygy_provider_projection::ToolNames;
-use wire::Catalog;
+use wire::{Catalog, Sources};
 
 const PROVIDER: &str = "anthropic-messages";
 /// How failures name the service.
@@ -63,6 +74,9 @@ pub struct Settings {
     /// How long the response may send nothing. Long replies keep the stream
     /// alive, so there is no limit on a whole response.
     pub idle_timeout: Duration,
+    /// How long a file uploaded to the Files API lasts there, between an
+    /// hour and 90 days. `None` uploads nothing and sends every file inline.
+    pub file_lifetime: Option<Duration>,
 }
 
 impl Default for Settings {
@@ -73,6 +87,7 @@ impl Default for Settings {
             connection: None,
             connect_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(300),
+            file_lifetime: Some(Duration::from_secs(7 * 24 * 60 * 60)),
         }
     }
 }
@@ -82,6 +97,9 @@ impl Default for Settings {
 pub struct Claude {
     http: Client,
     endpoint: Url,
+    /// The Files API, without the Messages API's betas and accepted types.
+    uploads: Client,
+    files: Url,
     model: String,
     connection: String,
     settings: Settings,
@@ -106,7 +124,53 @@ pub fn request_body(
     options: &RequestOptions,
 ) -> Result<Value, ProviderError> {
     CAPABILITIES.check(options)?;
-    wire::prepare(model, connection, settings, history, options).map(|(_, body)| body)
+    let sources = Sources {
+        files: options.files.as_ref(),
+        connection,
+        until: until(settings),
+        audit: true,
+    };
+    wire::prepare(model, connection, settings, history, options, &sources).map(|(_, body)| body)
+}
+
+/// The shortest an upload may still last for a request to refer to it:
+/// an hour, or half the uploads' lifetime if that is shorter.
+fn until(settings: &Settings) -> u64 {
+    let margin = settings.file_lifetime.map_or(Duration::ZERO, |lifetime| {
+        (lifetime / 2).min(Duration::from_secs(3600))
+    });
+    now().saturating_add(millis(margin))
+}
+
+fn now() -> u64 {
+    millis(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default(),
+    )
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Every stored file a history refers to, once each.
+fn stored_files(history: &[ModelItem]) -> Vec<&FileRef> {
+    let mut seen = HashSet::new();
+    let parts = history.iter().flat_map(|item| match item {
+        ModelItem::User(parts) => parts.iter().collect::<Vec<_>>(),
+        ModelItem::Assistant { results, .. } => results
+            .iter()
+            .flat_map(|result| &result.output.parts)
+            .collect(),
+        ModelItem::Developer(_) => Vec::new(),
+    });
+    parts
+        .filter_map(|part| match part {
+            Part::File(file) if seen.insert(&file.sha256) => Some(file),
+            _ => None,
+        })
+        .collect()
 }
 
 impl Claude {
@@ -117,6 +181,7 @@ impl Claude {
         if model.trim().is_empty() {
             return Err(ProviderError::invalid("Claude needs a model"));
         }
+        let files = endpoint(&settings.base_url, "files", LABEL)?;
         let endpoint = endpoint(&settings.base_url, "messages", LABEL)?;
         let connection = match &settings.connection {
             Some(identity) if identity.trim().is_empty() => {
@@ -129,7 +194,17 @@ impl Claude {
             .map_err(|_| ProviderError::auth("invalid Anthropic API key"))?;
         key.set_sensitive(true);
         let mut headers = header::HeaderMap::new();
-        headers.insert("x-api-key", key);
+        headers.insert("x-api-key", key.clone());
+        let mut upload_headers = header::HeaderMap::new();
+        upload_headers.insert("x-api-key", key);
+        upload_headers.insert(
+            "anthropic-version",
+            header::HeaderValue::from_static(VERSION),
+        );
+        upload_headers.insert(
+            "accept",
+            header::HeaderValue::from_static("application/json"),
+        );
         for (name, value) in [
             ("anthropic-version", VERSION),
             ("anthropic-beta", BETAS),
@@ -149,9 +224,20 @@ impl Claude {
             .read_timeout(settings.idle_timeout)
             .build()
             .map_err(|_| ProviderError::invalid("could not build the Anthropic client"))?;
+        let uploads = Client::builder()
+            .default_headers(upload_headers)
+            .user_agent(CLIENT_NAME)
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
+            .connect_timeout(settings.connect_timeout)
+            .read_timeout(settings.idle_timeout)
+            .build()
+            .map_err(|_| ProviderError::invalid("could not build the Anthropic client"))?;
         Ok(Self {
             http,
             endpoint,
+            uploads,
+            files,
             model: model.into(),
             connection,
             settings,
@@ -166,6 +252,79 @@ impl Claude {
             options.cancellation.as_ref(),
             LABEL,
         )
+    }
+
+    /// Upload each stored file the history refers to that has no upload
+    /// lasting past `until`, and remember the upload. A file that fails to
+    /// upload is sent inline.
+    fn upload_files(&self, history: &[ModelItem], options: &RequestOptions, until: u64) {
+        let (Some(files), Some(lifetime)) = (&options.files, self.settings.file_lifetime) else {
+            return;
+        };
+        let lifetime = lifetime.clamp(Duration::from_secs(3600), Duration::from_secs(7_776_000));
+        for file in stored_files(history) {
+            let Some(kind) = kind(&file.media_type) else {
+                continue;
+            };
+            if files.uploaded(&self.connection, file, until).is_some() {
+                continue;
+            }
+            let expires = now().saturating_add(millis(lifetime));
+            if let Some(id) = self.upload(files, file, kind, lifetime, options) {
+                let upload = Uploaded {
+                    id,
+                    expires: Some(expires),
+                };
+                files.record_upload(&self.connection, file, &upload);
+            }
+        }
+    }
+
+    /// Upload one file; `None` if it could not be.
+    fn upload(
+        &self,
+        files: &Files,
+        file: &FileRef,
+        kind: Kind,
+        lifetime: Duration,
+        options: &RequestOptions,
+    ) -> Option<String> {
+        let bytes = files.read(file).ok()?;
+        // A text document is read as plain text whatever its text type.
+        let media_type = match kind {
+            Kind::Text => "text/plain",
+            Kind::Image | Kind::Pdf => file.media_type.as_str(),
+        };
+        let name = file.name.clone().unwrap_or_else(|| {
+            match kind {
+                Kind::Image => "image",
+                Kind::Pdf => "document.pdf",
+                Kind::Text => "document.txt",
+            }
+            .to_owned()
+        });
+        multipart::Part::bytes(Vec::new())
+            .mime_str(media_type)
+            .ok()?;
+        let build = || {
+            let part = multipart::Part::bytes(bytes.clone())
+                .file_name(name.clone())
+                .mime_str(media_type)
+                .expect("the media type was checked");
+            let form = multipart::Form::new()
+                .part("file", part)
+                .text("expires_in_seconds", lifetime.as_secs().to_string());
+            self.uploads.post(self.files.clone()).multipart(form)
+        };
+        let response = deliver(build, options.cancellation.as_ref(), LABEL).ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body: Value = serde_json::from_reader(response.take(1024 * 1024)).ok()?;
+        body["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
     }
 }
 
@@ -184,12 +343,21 @@ impl Provider for Claude {
         options: &RequestOptions,
     ) -> Result<FrameStream, ProviderError> {
         self.capabilities().check(options)?;
+        let until = until(&self.settings);
+        self.upload_files(history, options, until);
+        let sources = Sources {
+            files: options.files.as_ref(),
+            connection: &self.connection,
+            until,
+            audit: false,
+        };
         let (catalog, body) = wire::prepare(
             &self.model,
             &self.connection,
             &self.settings,
             history,
             options,
+            &sources,
         )?;
         let response = self.send(&body.to_string(), options)?;
         let status = response.status();

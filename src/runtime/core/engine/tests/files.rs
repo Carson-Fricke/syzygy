@@ -1,0 +1,178 @@
+//! Files beside the log: a host stores a file and sends it, a tool's image
+//! is stored instead of kept inline, a model request reads both through the
+//! engine's store, and removing the last conversation that refers to a file
+//! forgets it.
+
+mod support;
+
+use std::sync::Arc;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use support::{PIXEL, fixture};
+use syzygy_runtime_contracts::model::{FileRef, ModelItem, Part, Uploaded};
+use syzygy_runtime_engine::{Ended, Error};
+use syzygy_runtime_storage::{FileStore, Log, MemoryFiles, MemoryLog, file_hash};
+
+fn memory() -> Arc<dyn Log> {
+    Arc::new(MemoryLog::default())
+}
+
+const PDF: &[u8] = b"%PDF-1.7 the quarterly report";
+
+fn stored(name: Option<&str>, media_type: &str, bytes: &[u8]) -> FileRef {
+    FileRef {
+        sha256: file_hash(bytes),
+        media_type: media_type.into(),
+        size: bytes.len() as u64,
+        name: name.map(str::to_owned),
+    }
+}
+
+#[test]
+fn files_reach_the_model_by_reference_and_tool_images_are_stored() {
+    let files = Arc::new(MemoryFiles::default());
+    let mut f = fixture(memory());
+    f.engine = f.engine.clone().with_files(files.clone());
+    f.chat("chat");
+
+    let report = f
+        .engine
+        .store_file(PDF, "application/pdf", Some("report.pdf"))
+        .unwrap();
+    assert_eq!(report, stored(Some("report.pdf"), "application/pdf", PDF));
+    assert_eq!(
+        f.engine
+            .store_file(PDF, "application/pdf", Some("report.pdf"))
+            .unwrap(),
+        report,
+        "the same bytes are the same file"
+    );
+    assert_eq!(f.engine.file(&report.sha256).unwrap().as_deref(), Some(PDF));
+    assert!(matches!(
+        f.engine.store_file(PDF, "pdf", None),
+        Err(Error::Invalid(_))
+    ));
+
+    f.script.reply("r1", "Looking.", &[("c1", "inspect", "{}")]);
+    f.script.reply("r2", "Done.", &[]);
+    f.engine
+        .send_parts(
+            "chat",
+            "input-1",
+            "Read the report.",
+            vec![Part::File(report.clone())],
+            Value::Null,
+        )
+        .unwrap();
+    let outcome = f.turn("chat");
+    assert_eq!((outcome.ended, outcome.calls), (Ended::Idle, 1));
+
+    // The log keeps references, never the bytes.
+    assert_eq!(
+        f.result("chat", "input-1")["parts"],
+        json!([{"type": "file", "sha256": report.sha256, "media_type": "application/pdf",
+            "size": PDF.len(), "name": "report.pdf"}])
+    );
+    let pixel = STANDARD.decode(PIXEL).unwrap();
+    let image = stored(None, "image/png", &pixel);
+    assert_eq!(
+        f.result("chat", "result:c1")["parts"],
+        json!([
+            {"type": "file", "sha256": image.sha256, "media_type": "image/png", "size": pixel.len()},
+            {"type": "json", "value": {"width": 1, "height": 1}},
+        ])
+    );
+    assert_eq!(f.engine.file(&image.sha256).unwrap(), Some(pixel.clone()));
+
+    // The model reads the input's text, then its file; the result's image
+    // is a file too.
+    let requests = f.script.requests();
+    let ModelItem::User(input) = &requests[0][0] else {
+        panic!("the input is user input: {:?}", requests[0]);
+    };
+    assert!(matches!(&input[..], [Part::Text { text }, Part::File(file)]
+        if text.contains("Read the report.") && file == &report));
+    let ModelItem::Assistant { results, .. } = &requests[1][1] else {
+        panic!("the call's result follows the reply: {:?}", requests[1]);
+    };
+    assert!(matches!(&results[0].output.parts[1], Part::File(file) if file == &image));
+
+    // Each request reads the files through the engine's store, and the
+    // uploads a provider records last until they expire.
+    let options = f.script.options();
+    let files_of = options[0].files.as_ref().expect("requests carry files");
+    assert_eq!(files_of.read(&report).unwrap(), PDF);
+    assert!(files_of.uploaded("account", &report, 0).is_none());
+    files_of.record_upload(
+        "account",
+        &report,
+        &Uploaded {
+            id: "file_1".into(),
+            expires: Some(1_000),
+        },
+    );
+    assert_eq!(
+        files_of.uploaded("account", &report, 999).as_deref(),
+        Some("file_1")
+    );
+    assert_eq!(files_of.uploaded("account", &report, 1_000), None);
+    assert_eq!(files_of.uploaded("other", &report, 0), None);
+}
+
+#[test]
+fn removing_a_conversation_forgets_the_files_nothing_else_refers_to() {
+    let files = Arc::new(MemoryFiles::default());
+    let mut f = fixture(memory());
+    f.engine = f.engine.clone().with_files(files.clone());
+    f.chat("first");
+    f.chat("second");
+    let report = f.engine.store_file(PDF, "application/pdf", None).unwrap();
+    let notes = f
+        .engine
+        .store_file(b"notes", "text/plain", Some("notes.txt"))
+        .unwrap();
+    let part = |file: &FileRef| vec![Part::File(file.clone())];
+    f.engine
+        .send_parts(
+            "first",
+            "a",
+            "Both.",
+            [part(&report), part(&notes)].concat(),
+            Value::Null,
+        )
+        .unwrap();
+    f.engine
+        .send_parts("second", "b", "One.", part(&report), Value::Null)
+        .unwrap();
+
+    f.engine.delete("first").unwrap();
+    assert!(f.engine.file(&notes.sha256).unwrap().is_none());
+    assert!(
+        f.engine.file(&report.sha256).unwrap().is_some(),
+        "the second chat still refers to the report"
+    );
+    f.engine.delete("second").unwrap();
+    assert!(files.get("tests", &report.sha256).unwrap().is_none());
+}
+
+#[test]
+fn without_a_file_store_tool_images_stay_inline() {
+    let f = fixture(memory());
+    f.chat("chat");
+    assert!(matches!(
+        f.engine.store_file(PDF, "application/pdf", None),
+        Err(Error::Invalid(_))
+    ));
+    f.script.reply("r1", "Looking.", &[("c1", "inspect", "{}")]);
+    f.script.reply("r2", "Done.", &[]);
+    f.engine
+        .send("chat", "input-1", "Look", Value::Null)
+        .unwrap();
+    f.turn("chat");
+    assert_eq!(
+        f.result("chat", "result:c1")["parts"][0],
+        json!({"type": "image", "media_type": "image/png", "data": PIXEL})
+    );
+    assert!(f.script.options()[0].files.is_none());
+}

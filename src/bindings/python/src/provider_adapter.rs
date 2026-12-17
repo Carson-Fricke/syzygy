@@ -18,7 +18,7 @@ use pyo3::{
 use runtime::contracts::{
     MessageDirection,
     model::{
-        Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
+        Capabilities, Frame, FrameStream, ModelItem, ModelReply, Part, Provider, ProviderError,
         RequestOptions, Tool, ToolCall, ToolInput,
     },
     model::{TokenUsage, checked_stream},
@@ -115,7 +115,11 @@ fn provider_messages<'py>(
     for item in history {
         match item {
             ModelItem::Developer(text) => messages.push(message.call1(("system", text))?),
-            ModelItem::User(text) => messages.push(message.call1(("user", text))?),
+            // A provider message takes text alone: media as notes naming it.
+            ModelItem::User(parts) => {
+                let text: Vec<String> = parts.iter().map(Part::to_text).collect();
+                messages.push(message.call1(("user", text.join("\n")))?);
+            }
             ModelItem::Assistant { reply, results } => {
                 let calls = reply
                     .calls

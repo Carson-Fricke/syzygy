@@ -19,6 +19,11 @@ include the schema and table, so logs in different schemas never contend.
 Connections come from a small pool and do not use TLS, so point it only at
 a loopback or otherwise trusted server.
 
+`PostgresLog::files` is the file store beside the log: bytes in the log
+table's `_files` table by workspace and SHA-256, and providers' uploads in its
+`_uploads` table, which forgets a file's uploads with the file. Opening the
+log creates both.
+
 `PostgresLog::connect_with` takes a URL and `Settings` naming the table, the
 notice channel, the pool size and the timeouts. A hold's `alive` checks its
 connection, since the lock ends with it.

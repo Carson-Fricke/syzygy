@@ -17,7 +17,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use support::{Schema, database_url};
 use syzygy_runtime_storage::{
-    Log, LogError, Metadata, NewEntry, Query, Write, conformance::check_log,
+    Log, LogError, Metadata, NewEntry, Query, Write,
+    conformance::{check_files, check_log},
 };
 use uuid::Uuid;
 
@@ -37,6 +38,12 @@ fn create(log: &dyn Log, conversation: &str) {
 fn postgres_log_keeps_the_log_guarantees() {
     let schema = Schema::new();
     check_log(&schema.log());
+}
+
+#[test]
+fn postgres_files_keep_the_file_store_guarantees() {
+    let schema = Schema::new();
+    check_files(&schema.log().files());
 }
 
 #[test]

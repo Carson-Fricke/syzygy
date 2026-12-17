@@ -10,6 +10,7 @@ use syzygy_runtime_contracts::ToolCorrelation;
 
 mod completion;
 mod http;
+mod media;
 mod names;
 mod reasoning;
 mod sse;
@@ -17,6 +18,7 @@ mod usage;
 
 pub use completion::{CompletionStream, StreamCompletion, StreamError};
 pub use http::{http_failure, http_failure_usage, is_event_stream, retry_after};
+pub use media::{Kind, Media, kind, media, text_document};
 pub use names::ToolNames;
 pub use reasoning::{REASONING_DETAILS, SCALAR_REASONING_FIELDS, readable_block_field};
 pub use sse::{FrameError, SseDecoder};

@@ -36,7 +36,7 @@ pub(crate) fn history(messages: &Bound<'_, PyAny>) -> PyResult<Vec<ModelItem>> {
         let text = message.getattr("content")?.extract::<String>()?;
         match message.getattr("role")?.extract::<String>()?.as_str() {
             "system" => items.push(ModelItem::Developer(text)),
-            "user" => items.push(ModelItem::User(text)),
+            "user" => items.push(ModelItem::user(text)),
             "assistant" => {
                 let retained = message.getattr("continuation")?;
                 let native: Option<String> = if retained.is_none() {

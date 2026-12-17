@@ -22,8 +22,7 @@ use syzygy_provider_projection::{Continuation, IncompleteReason, Item, Message, 
 use syzygy_runtime_contracts::{
     MessageDirection,
     model::{
-        ModelItem, ModelReply, RequestOptions, ToolCall, ToolInput, ToolOutput, ToolPart,
-        ToolResult,
+        ModelItem, ModelReply, Part, RequestOptions, ToolCall, ToolInput, ToolOutput, ToolResult,
     },
     session::{SessionMessage, ToolRequest},
 };
@@ -41,6 +40,17 @@ const STOPPED: &str = "Model output stopped before it completed.\n";
 /// An image's share of a request estimate, about what a large image costs
 /// with Claude or GPT. Providers count an image by its size, not its bytes.
 pub(crate) const IMAGE_TOKENS: usize = 1_600;
+
+/// A document's share of a request estimate: a text document like any text,
+/// a third of its bytes, and another, such as a PDF, a tenth of its bytes,
+/// about what a PDF's pages cost as text and page images.
+fn document_tokens(media_type: &str, size: usize) -> usize {
+    if media_type.starts_with("text/") {
+        size / 3
+    } else {
+        size / 10
+    }
+}
 
 /// The profile and connection a request goes to. Replay evidence from any
 /// other is never sent.
@@ -217,7 +227,7 @@ fn ordinary(message: &StoredMessage, origin: Origin<'_>, host: &dyn Host) -> Mod
         MessageDirection::Incoming => {
             let mut output = ToolOutput::default();
             shown(&mut output, message, host.render(&message.message, None));
-            ModelItem::User(output.to_text())
+            ModelItem::User(output.parts)
         }
         MessageDirection::Outgoing => {
             let text = if message.interrupted() {
@@ -267,7 +277,7 @@ fn incomplete(message: &StoredMessage, reason: IncompleteReason) -> ModelItem {
     if let Some(Value::Object(result)) = value.pointer_mut("/content/result") {
         result.remove("replay");
     }
-    ModelItem::User(format!("{label}{}", canonical_json(&value)))
+    ModelItem::user(format!("{label}{}", canonical_json(&value)))
 }
 
 fn group(
@@ -349,10 +359,10 @@ fn output(
 /// empty text is left out.
 fn shown(output: &mut ToolOutput, message: &StoredMessage, rendered: String) {
     let parts = &mut output.parts;
-    for part in std::iter::once(ToolPart::Text { text: rendered }).chain(message.parts()) {
+    for part in std::iter::once(Part::Text { text: rendered }).chain(message.parts()) {
         match (parts.last_mut(), part) {
-            (_, ToolPart::Text { text }) if text.is_empty() => {}
-            (Some(ToolPart::Text { text: last }), ToolPart::Text { text }) => {
+            (_, Part::Text { text }) if text.is_empty() => {}
+            (Some(Part::Text { text: last }), Part::Text { text }) => {
                 last.push('\n');
                 last.push_str(&text);
             }
@@ -418,18 +428,26 @@ pub fn canonical_json(value: &Value) -> String {
     ascii
 }
 
-/// Everything a request sends, as JSON, and how many images its results
-/// hold. Without `images`, each image's bytes are left out.
-fn request(history: &[ModelItem], options: &RequestOptions, images: bool) -> (String, usize) {
-    let mut count = 0;
+/// Everything a request sends, as JSON, and the tokens its images,
+/// documents and files count for. Without `bytes`, their bytes are left
+/// out.
+fn request(history: &[ModelItem], options: &RequestOptions, bytes: bool) -> (String, usize) {
+    let mut media = 0;
     let items: Vec<Value> = history
         .iter()
         .map(|item| match item {
             ModelItem::Developer(text) => json!({"developer": text}),
-            ModelItem::User(text) => json!({"user": text}),
+            ModelItem::User(parts) => {
+                let mut parts = json!(parts);
+                media += elide(parts.as_array_mut(), bytes);
+                json!({"user": parts})
+            }
             ModelItem::Assistant { reply, results } => {
                 let mut results = json!(results);
-                count += elide(&mut results, images);
+                for result in results.as_array_mut().into_iter().flatten() {
+                    let parts = result.pointer_mut("/output/parts");
+                    media += elide(parts.and_then(Value::as_array_mut), bytes);
+                }
                 json!({"assistant": reply, "results": results})
             }
         })
@@ -443,27 +461,33 @@ fn request(history: &[ModelItem], options: &RequestOptions, images: bool) -> (St
         "output_format": options.output_format.as_ref().map(|format| format!("{format:?}")),
         "reasoning_effort": options.reasoning_effort,
     });
-    (request.to_string(), count)
+    (request.to_string(), media)
 }
 
-/// Count the images in serialized results, leaving out their bytes unless
-/// `keep`.
-fn elide(results: &mut Value, keep: bool) -> usize {
-    let mut count = 0;
-    for result in results.as_array_mut().into_iter().flatten() {
-        let parts = result
-            .pointer_mut("/output/parts")
-            .and_then(Value::as_array_mut);
-        for part in parts.into_iter().flatten() {
-            if part["type"] == "image" {
-                count += 1;
-                if !keep && let Value::Object(fields) = part {
-                    fields.remove("data");
-                }
+/// The tokens serialized parts' images, documents and files count for,
+/// leaving out inline bytes unless `keep`.
+fn elide(parts: Option<&mut Vec<Value>>, keep: bool) -> usize {
+    let mut tokens = 0;
+    for part in parts.into_iter().flatten() {
+        let media_type = part["media_type"].as_str().unwrap_or_default().to_owned();
+        tokens += match part["type"].as_str() {
+            Some("image") => IMAGE_TOKENS,
+            Some("document") => {
+                let encoded = part["data"].as_str().map_or(0, str::len);
+                document_tokens(&media_type, encoded / 4 * 3)
             }
+            Some("file") if media_type.starts_with("image/") => IMAGE_TOKENS,
+            Some("file") => {
+                let size = part["size"].as_u64().unwrap_or_default();
+                document_tokens(&media_type, usize::try_from(size).unwrap_or(usize::MAX))
+            }
+            _ => continue,
+        };
+        if !keep && let Value::Object(fields) = part {
+            fields.remove("data");
         }
     }
-    count
+    tokens
 }
 
 /// A digest of everything a request sends.
@@ -474,8 +498,9 @@ pub(crate) fn snapshot(history: &[ModelItem], options: &RequestOptions) -> Strin
 
 /// The approximate size of everything a request sends: its instructions,
 /// tools, history and native replay evidence, with each image counted by
-/// [`IMAGE_TOKENS`] rather than its bytes.
+/// [`IMAGE_TOKENS`] and each document or file by its size, rather than
+/// their bytes as text.
 pub(crate) fn estimate(host: &dyn Host, history: &[ModelItem], options: &RequestOptions) -> usize {
-    let (request, images) = request(history, options, false);
-    host.estimate_tokens(&request) + images * IMAGE_TOKENS
+    let (request, media) = request(history, options, false);
+    host.estimate_tokens(&request) + media
 }

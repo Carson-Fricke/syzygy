@@ -16,7 +16,7 @@ use runtime::{
         },
     },
     engine::read::Event,
-    storage::MemoryLog,
+    storage::{MemoryFiles, MemoryLog},
 };
 use serde_json::Value;
 use syzygy_agent::workspace::Approval;
@@ -167,7 +167,11 @@ pub(crate) fn reply(id: &str, text: &str, calls: &[(&str, &str, &str)]) -> Model
 }
 
 pub(crate) fn chats() -> Chats {
-    Chats::new(Arc::new(MemoryLog::default())).unwrap()
+    Chats::new(
+        Arc::new(MemoryLog::default()),
+        Arc::new(MemoryFiles::default()),
+    )
+    .unwrap()
 }
 
 /// A chat bound to the scripted model in `workspace`.

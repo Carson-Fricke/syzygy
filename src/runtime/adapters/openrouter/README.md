@@ -8,8 +8,13 @@ The terminal app reads the key from `OPENROUTER_API_KEY`.
 The adapter advertises JSON function tools with names scoped to their original
 namespace. It uses the shared SSE and completion assemblers, retains native
 reasoning fields for the selected model, and replays settled results in call
-order. A tool message takes text alone: structured data is its JSON text, an
-image is a note naming its media type, and a failed call says so in its text.
+order. User input carries its parts in order: text, an image as an
+`image_url` and a PDF as a `file`, each inline as a data URL, a text
+document as its text, and any other file as a note naming it; input that is
+only text stays one string. A tool message takes text alone: structured data
+is its JSON text, an image or document is `[attached below]`, and a failed
+call says so in its text. The images and documents of a reply's results then
+follow its tool messages in one user message.
 Truncated streams and incomplete function calls cannot authorize tools.
 Free-form custom tools require a provider that supports them.
 

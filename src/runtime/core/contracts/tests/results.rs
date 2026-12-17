@@ -2,22 +2,22 @@
 
 use serde_json::{Value, json};
 use syzygy_runtime_contracts::model::{
-    ChangeKind, CommandRun, FileChange, PlanStep, PlanUpdate, StepStatus, ToolEffect, ToolOutput,
-    ToolPart,
+    ChangeKind, CommandRun, FileChange, Part, PlanStep, PlanUpdate, StepStatus, ToolEffect,
+    ToolOutput,
 };
 
 #[test]
 fn a_result_keeps_its_parts_in_order_and_says_when_it_failed() {
     let output = ToolOutput {
         parts: vec![
-            ToolPart::Text {
+            Part::Text {
                 text: "Read logo.png".into(),
             },
-            ToolPart::Image {
+            Part::Image {
                 media_type: "image/png".into(),
                 data: "iVBORw0KGgo=".into(),
             },
-            ToolPart::Json {
+            Part::Json {
                 value: json!({"width": 640, "height": 480}),
             },
         ],
@@ -47,13 +47,13 @@ fn a_result_keeps_its_parts_in_order_and_says_when_it_failed() {
 fn text_alone_shows_data_as_json_and_names_each_image() {
     let output = ToolOutput {
         parts: vec![
-            ToolPart::Text {
+            Part::Text {
                 text: "Two parts follow.".into(),
             },
-            ToolPart::Json {
+            Part::Json {
                 value: json!({"b": 1, "a": [true, null]}),
             },
-            ToolPart::Image {
+            Part::Image {
                 media_type: "image/jpeg".into(),
                 data: "/9j/".into(),
             },

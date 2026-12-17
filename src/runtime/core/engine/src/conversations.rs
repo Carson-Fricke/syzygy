@@ -2,7 +2,7 @@
 //! them.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection,
+    model::Part,
     session::{MessageContent, SessionMessage},
 };
 use syzygy_runtime_storage::{
@@ -23,7 +24,8 @@ use uuid::Uuid;
 use crate::{
     Activity, Append, Conversation, Engine, Error, Kind, PhaseTarget,
     admission::Admission,
-    entries::{self, Meta, StoredMessage, kinds::*, sources},
+    entries::{self, Meta, PARTS, StoredMessage, kinds::*, sources},
+    files::FILE_KEY,
     read::{self, Awaiting, Fact},
 };
 
@@ -529,11 +531,25 @@ impl Engine {
         if holds.iter_mut().any(|hold| !hold.alive()) {
             return Err(Error::Lost);
         }
+        let mut files = BTreeSet::new();
+        for id in &tree {
+            let messages = Query::conversation(self.workspace(), id).kinds(&[MESSAGE]);
+            for entry in self.log().read(&messages)? {
+                files.extend(
+                    entry
+                        .metadata
+                        .keys()
+                        .filter_map(|key| key.strip_prefix(FILE_KEY))
+                        .map(str::to_owned),
+                );
+            }
+        }
         // Non-transactional removals must leave a discoverable tree after
         // interruption. Keep each parent until all its children are gone.
         let ids: Vec<&str> = tree.iter().rev().map(String::as_str).collect();
         self.log().remove(self.workspace(), &ids)?;
-        Ok(())
+        // Files the tree referred to go once nothing else refers to them.
+        self.forget_files(&files)
     }
 
     /// Operator input. Sending the same id and text again joins the first.
@@ -546,10 +562,29 @@ impl Engine {
         text: &str,
         data: Value,
     ) -> Result<Delivered, Error> {
+        self.send_parts(conversation, message_id, text, Vec::new(), data)
+    }
+
+    /// Operator input with parts the model reads after its text, such as
+    /// the file parts of files the host stored with `store_file`.
+    pub fn send_parts(
+        &self,
+        conversation: &str,
+        message_id: &str,
+        text: &str,
+        parts: Vec<Part>,
+        data: Value,
+    ) -> Result<Delivered, Error> {
         if text.trim().is_empty() {
             return Err(Error::Invalid("operator input is empty".into()));
         }
-        let content = MessageContent::new(text, sources::OPERATOR, None, None, Vec::new())?;
+        let result = (!parts.is_empty())
+            .then(|| {
+                serde_json::to_value(&parts).map(|parts| Map::from_iter([(PARTS.into(), parts)]))
+            })
+            .transpose()
+            .map_err(|error| Error::Invalid(format!("unserializable parts: {error}")))?;
+        let content = MessageContent::new(text, sources::OPERATOR, None, result, Vec::new())?;
         let message =
             SessionMessage::new(message_id, MessageDirection::Incoming, Arc::new(content), 0)?;
         self.deliver(

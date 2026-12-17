@@ -23,7 +23,7 @@ use std::{
 };
 
 use syzygy_runtime_contracts::session::MessageError;
-use syzygy_runtime_storage::{Log, LogError, Metadata};
+use syzygy_runtime_storage::{FileStore, Log, LogError, Metadata};
 
 mod admission;
 mod agents;
@@ -31,6 +31,7 @@ mod compaction;
 mod context;
 mod conversations;
 mod entries;
+mod files;
 mod host;
 mod jobs;
 mod model;
@@ -75,11 +76,13 @@ pub use workflows::{
 #[derive(Clone)]
 pub struct Engine(Arc<Inner>);
 
+#[derive(Clone)]
 struct Inner {
     log: Arc<dyn Log>,
     workspace: String,
     host: Arc<dyn Host>,
     settings: Settings,
+    files: Option<Arc<dyn FileStore>>,
 }
 
 impl Engine {
@@ -108,6 +111,7 @@ impl Engine {
             workspace,
             host,
             settings,
+            files: None,
         })))
     }
 

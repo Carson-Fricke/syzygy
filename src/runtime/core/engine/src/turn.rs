@@ -723,6 +723,8 @@ impl Turn<'_> {
         execution: Execution,
         rest: Vec<NewEntry>,
     ) -> Result<(), Error> {
+        let mut execution = execution;
+        execution.parts = self.engine.store_parts(execution.parts)?;
         let wake = !execution.terminal;
         let mut own = vec![self.receipt(reply_id, request, &execution, true, wake)?];
         for (n, effect) in execution.effects.iter().enumerate() {

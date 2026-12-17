@@ -27,7 +27,7 @@ use syzygy_runtime_storage::{
     Metadata, Plan, Query, Watch, Write, append_log_transaction, combine, plan, validate,
 };
 
-use crate::{lock_key, pool::Pool};
+use crate::{PostgresFiles, lock_key, pool::Pool};
 
 /// How a log reaches and uses its table.
 #[derive(Clone, Debug)]
@@ -80,6 +80,12 @@ pub struct PostgresLog {
 }
 
 impl PostgresLog {
+    /// The file store beside this log, in its `_files` and `_uploads`
+    /// tables, over the same connections.
+    pub fn files(&self) -> PostgresFiles {
+        PostgresFiles::new(self.pool.clone(), &self.table)
+    }
+
     /// Connect with a `postgresql://` URL and the default settings.
     pub fn connect(url: &str) -> Result<Self, LogError> {
         Self::connect_with(url, Settings::default())
@@ -542,7 +548,22 @@ fn tables(table: &str) -> String {
             WHERE answers IS NOT NULL;
         CREATE INDEX IF NOT EXISTS {table}_parent ON {table} (workspace, parent)
             WHERE parent IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS {table}_metadata ON {table} USING gin (metadata jsonb_path_ops);"
+        CREATE INDEX IF NOT EXISTS {table}_metadata ON {table} USING gin (metadata jsonb_path_ops);
+        CREATE TABLE IF NOT EXISTS {table}_files (
+            workspace TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            bytes BYTEA NOT NULL,
+            PRIMARY KEY (workspace, sha256)
+        );
+        CREATE TABLE IF NOT EXISTS {table}_uploads (
+            workspace TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            account TEXT NOT NULL,
+            id TEXT NOT NULL,
+            expires BIGINT,
+            PRIMARY KEY (workspace, sha256, account),
+            FOREIGN KEY (workspace, sha256) REFERENCES {table}_files ON DELETE CASCADE
+        );"
     )
 }
 

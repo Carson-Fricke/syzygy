@@ -3,7 +3,7 @@ use crate::support::{self, Gate, Script, Seen, Step};
 use runtime::{
     contracts::{
         ToolCorrelation,
-        model::{ModelItem, ProviderError, ToolOutput, ToolResult},
+        model::{ModelItem, Part, ProviderError, ToolOutput, ToolResult},
     },
     engine::{Action, Control},
 };
@@ -19,7 +19,12 @@ fn texts(history: &[ModelItem]) -> Vec<String> {
     history
         .iter()
         .map(|item| match item {
-            ModelItem::Developer(text) | ModelItem::User(text) => text.clone(),
+            ModelItem::Developer(text) => text.clone(),
+            ModelItem::User(parts) => parts
+                .iter()
+                .map(Part::to_text)
+                .collect::<Vec<_>>()
+                .join("\n"),
             ModelItem::Assistant { reply, .. } => reply.text.clone(),
         })
         .collect()
@@ -67,7 +72,7 @@ fn a_run_streams_output_runs_tools_and_gives_the_agent_plain_text() {
     let requests = script.requests();
     assert_eq!(requests.len(), 2);
     let (first, options) = &requests[0];
-    assert_eq!(first, &[ModelItem::User("What is here?".into())]);
+    assert_eq!(first, &[ModelItem::user("What is here?")]);
     assert_eq!(
         options.instructions.as_deref(),
         Some(syzygy_agent::INSTRUCTIONS)

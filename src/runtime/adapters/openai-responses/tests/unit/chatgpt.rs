@@ -8,7 +8,7 @@ use std::{
 use serde_json::{Value, json};
 use syzygy_runtime_contracts::{
     OutputChannel, OutputDelta,
-    model::{ErrorKind, ModelReply, ToolCall, ToolInput, ToolOutput, ToolPart, ToolResult},
+    model::{ErrorKind, FileRef, ModelReply, Part, ToolCall, ToolInput, ToolOutput, ToolResult},
 };
 use tiny_http::{Header, Response, Server};
 
@@ -110,7 +110,7 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
     let scope = session.replay_scope();
     let options = research_options();
     let settings = research_settings();
-    let mut history = vec![ModelItem::User("Read the result for trial-7.".into())];
+    let mut history = vec![ModelItem::user("Read the result for trial-7.")];
     let initial =
         PreparedRequest::from_history("gpt-5.4", &scope, &history, &options, &settings).unwrap();
     assert_eq!(
@@ -214,7 +214,7 @@ fn missing_content_type_requires_a_created_event_and_a_completed_reply() {
     let request = PreparedRequest::from_history(
         "gpt-6.2-sol",
         &session.replay_scope(),
-        &[ModelItem::User("Reply READY.".into())],
+        &[ModelItem::user("Reply READY.")],
         &RequestOptions::default(),
         &Settings::default(),
     )
@@ -285,7 +285,7 @@ fn failed_or_interrupted_stream_never_returns_a_completion() {
     let request = PreparedRequest::from_history(
         "gpt-5.4",
         &scope,
-        &[ModelItem::User("Produce a result.".into())],
+        &[ModelItem::user("Produce a result.")],
         &RequestOptions::default(),
         &Settings::default(),
     )
@@ -339,7 +339,7 @@ fn a_completed_assistant_refusal_is_an_answer() {
     let request = PreparedRequest::from_history(
         "gpt-5.4",
         &scope,
-        &[ModelItem::User("Hi".into())],
+        &[ModelItem::user("Hi")],
         &RequestOptions::default(),
         &Settings::default(),
     )
@@ -359,7 +359,7 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
     let scope = fixture_session().replay_scope();
     let mut history = vec![
         ModelItem::Developer("Use the available research tools.".into()),
-        ModelItem::User("Look up and label the trial.".into()),
+        ModelItem::user("Look up and label the trial."),
     ];
     let options = RequestOptions::default();
     let settings = Settings::default();
@@ -381,10 +381,10 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
     // A failed result with data reads as text; one with an image as items.
     let labeled = ToolOutput {
         parts: vec![
-            ToolPart::Text {
+            Part::Text {
                 text: "Not labeled.".into(),
             },
-            ToolPart::Json {
+            Part::Json {
                 value: json!({"flag": 7}),
             },
         ],
@@ -392,10 +392,10 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
     };
     let found = ToolOutput {
         parts: vec![
-            ToolPart::Text {
+            Part::Text {
                 text: "found".into(),
             },
-            ToolPart::Image {
+            Part::Image {
                 media_type: "image/png".into(),
                 data: "iVBORw0KGgo=".into(),
             },
@@ -468,7 +468,7 @@ fn requests_are_checked_against_its_capabilities() {
     .unwrap();
     assert!(provider.capabilities().custom_tools);
     let scope = fixture_session().replay_scope();
-    let history = [ModelItem::User("Patch the trial.".into())];
+    let history = [ModelItem::user("Patch the trial.")];
     let body = |options: &RequestOptions| {
         request_body("gpt-5.4", &scope, &history, options, &Settings::default())
     };
@@ -509,4 +509,54 @@ fn requests_are_checked_against_its_capabilities() {
     for refused in [duplicated, limited] {
         assert_eq!(body(&refused).unwrap_err().kind, ErrorKind::Invalid);
     }
+}
+
+#[test]
+fn user_input_carries_images_pdfs_and_text_documents_inline() {
+    let history = [ModelItem::User(vec![
+        Part::Text {
+            text: "Compare.".into(),
+        },
+        Part::Image {
+            media_type: "image/jpeg".into(),
+            data: "/9j/4A==".into(),
+        },
+        Part::Document {
+            media_type: "application/pdf".into(),
+            data: "JVBERi0xLjc=".into(),
+            name: None,
+        },
+        Part::Document {
+            media_type: "text/plain".into(),
+            data: "cnVucyA9IDM=".into(),
+            name: Some("notes.txt".into()),
+        },
+        Part::File(FileRef {
+            sha256: "0".repeat(64),
+            media_type: "image/png".into(),
+            size: 4,
+            name: None,
+        }),
+    ])];
+    let body = request_body(
+        "gpt-5.4",
+        "account",
+        &history,
+        &RequestOptions::default(),
+        &Settings::default(),
+    )
+    .unwrap();
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body["input"][0],
+        json!({"type":"message","role":"user","content":[
+            {"type":"input_text","text":"Compare."},
+            {"type":"input_image","image_url":"data:image/jpeg;base64,/9j/4A=="},
+            {"type":"input_file","filename":"document.pdf",
+                "file_data":"data:application/pdf;base64,JVBERi0xLjc="},
+            {"type":"input_text","text":"File \"notes.txt\":\nruns = 3"},
+            {"type":"input_text","text":"[image/png file not shown]"},
+        ]}),
+        "a request without the host's files names a stored file instead"
+    );
 }

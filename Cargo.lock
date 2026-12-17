@@ -5506,6 +5506,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -6751,6 +6752,7 @@ dependencies = [
 name = "syzygy-adapter-anthropic-messages"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "reqwest",
  "serde_json",
  "sha2 0.10.9",
@@ -6840,6 +6842,7 @@ dependencies = [
 name = "syzygy-provider-projection"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "httpdate",
  "serde_json",
  "sha2 0.10.9",
@@ -6870,6 +6873,7 @@ dependencies = [
 name = "syzygy-runtime-engine"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "indexmap",
  "postgres",
  "serde",

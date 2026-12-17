@@ -24,8 +24,8 @@ use support::{Gate, ManualClock, Script, Step, incoming, lock, reply, texts_of};
 use syzygy_runtime_contracts::{
     MessageDirection,
     model::{
-        Capabilities, FrameStream, ModelItem, Provider, ProviderError, RequestOptions, TokenUsage,
-        ToolChoice, ToolPart,
+        Capabilities, FrameStream, ModelItem, Part, Provider, ProviderError, RequestOptions,
+        TokenUsage, ToolChoice,
     },
     session::{MessageContent, SessionMessage, ToolRequest, correlation},
 };
@@ -161,7 +161,7 @@ fn tools(runs: Arc<AtomicUsize>) -> ToolSet {
     set.add(
         spec("picture", Operation::Read, json!({"type": "object"})),
         |_: &ToolContext, _: &Map<String, Value>| {
-            Ok(ToolOutcome::ok("Pictured.").with_part(ToolPart::Image {
+            Ok(ToolOutcome::ok("Pictured.").with_part(Part::Image {
                 media_type: "image/png".into(),
                 data: "~".repeat(2_000),
             }))
@@ -375,8 +375,11 @@ impl F {
 /// The rows of a summary request's transcript.
 fn transcript(history: &[ModelItem]) -> Vec<Value> {
     assert_eq!(history.len(), 1, "the retiring history travels as one item");
-    let ModelItem::User(text) = &history[0] else {
+    let ModelItem::User(parts) = &history[0] else {
         panic!("the retiring history is data: {history:?}");
+    };
+    let [Part::Text { text }] = &parts[..] else {
+        panic!("the retiring history is one text: {parts:?}");
     };
     let data: Value = serde_json::from_str(text).unwrap();
     data["transcript"].as_array().unwrap().clone()
@@ -573,7 +576,7 @@ fn an_image_counts_by_its_size_and_its_bytes_never_reach_a_summary() {
         _ => None,
     });
     assert!(
-        matches!(image, Some(ToolPart::Image { data, .. }) if data.len() == 2_000),
+        matches!(image, Some(Part::Image { data, .. }) if data.len() == 2_000),
         "the model gets the whole image"
     );
 
@@ -1500,7 +1503,8 @@ fn a_result_whose_request_retired_is_shown_as_evidence() {
     assert!(
         request
             .iter()
-            .any(|item| matches!(item, ModelItem::User(text) if text.contains("echo-1"))),
+            .any(|item| matches!(item, ModelItem::User(parts)
+                if parts.iter().any(|part| part.to_text().contains("echo-1")))),
         "its result is incoming evidence, not a tool result"
     );
 }

@@ -3,11 +3,13 @@
 use sha2::{Digest, Sha256};
 
 pub mod conformance;
+mod files;
 mod local_projection;
 mod log;
 mod notifications;
 mod timeline;
 
+pub use files::{FileStore, MemoryFiles, Upload, file_hash};
 pub use local_projection::{
     ReadProjectionError, create_projection, projection_parent, read_projection, replace_projection,
 };

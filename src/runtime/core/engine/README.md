@@ -63,7 +63,7 @@ an invocation is the position of its `model` entry, and its reply is
   wakes the conversation. An answer that arrives before its handle is
   recorded waits for it while the call runs.
 - A tool returns text and, after it, `parts` the model also reads: images
-  and structured data (`contracts::model::ToolPart`), kept as the result's
+  and structured data (`contracts::model::Part`), kept as the result's
   `parts`. The model gets each call's results as one neutral `ToolOutput`,
   the rendered text and then the parts, failed when a result says
   `ok: false`, and each adapter maps it onto its wire. A tool also reports
@@ -287,6 +287,26 @@ and deleting a tree already removed does nothing. Once all holds are acquired
 and live, removal proceeds from descendants to root so an interrupted removal
 can resume from the same root.
 
+## Stored files
+
+Messages and tool results carry parts after their text: images, documents
+such as PDFs, and file parts that refer to a stored file by the SHA-256 of
+its bytes, its media type, size and name. `Engine::with_files` gives the
+engine a `FileStore` beside the log. A host keeps uploads and scanning to
+itself; once a file is ready it stores the bytes with `Engine::store_file`
+and sends the returned reference with `Engine::send_parts`. Images and
+documents a tool returns are stored the same way, so the log keeps
+references, never bytes; without a store they stay inline. Each message
+entry that refers to a file carries a `file:<sha256>` metadata key, and
+removing a tree forgets each file it referred to once no entry left in the
+workspace does. A removal interrupted before that leaves its files stored.
+
+Each model request gets `RequestOptions::files`, through which its provider
+reads the bytes and remembers the id its own file store gave a file it
+uploaded, so the file is not sent again with every request. A request's
+estimate counts an image as `IMAGE_TOKENS`, a text document as a third of
+its bytes and any other document as a tenth.
+
 ## Files
 
 - `src/entries.rs` lists every entry kind, id and body.
@@ -306,6 +326,8 @@ can resume from the same root.
 - `src/conversations.rs` creates, reads, controls and deletes conversations,
   and keeps deletion records.
 - `src/jobs.rs` submits, starts, ends and reads jobs.
+- `src/files.rs` stores files, stores the images and documents tools
+  return, gives requests their files and forgets files nothing refers to.
 - `src/agents.rs` spawns, completes, asks, cancels, messages and views
   sub-agents, and holds the control tools.
 - `src/workflows.rs` holds definitions, launches, the driver, controls and

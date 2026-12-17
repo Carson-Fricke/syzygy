@@ -51,13 +51,14 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel,
-    model::{ToolEffect, ToolPart},
+    model::{Part, ToolEffect},
     session::SessionMessage,
 };
 use syzygy_runtime_storage::{CONVERSATION, Entry, NewEntry};
 
 use crate::{
     Error,
+    files::FILE_KEY,
     read::{Awaiting, CallStart, RequestEnd, RequestStart},
 };
 
@@ -307,7 +308,7 @@ impl StoredMessage {
 
     /// The parts a tool result keeps for the model after its text, such as
     /// images. Parts that do not read as parts are left out.
-    pub fn parts(&self) -> Vec<ToolPart> {
+    pub fn parts(&self) -> Vec<Part> {
         self.result(PARTS)
             .and_then(|parts| serde_json::from_value(parts.clone()).ok())
             .unwrap_or_default()
@@ -357,6 +358,18 @@ pub(crate) fn message(
     }
     if meta.wake {
         entry = entry.with("wake", "true");
+    }
+    // Each file the message refers to marks the entry, so removing a
+    // conversation can tell which files nothing refers to any more.
+    let parts = message
+        .content()
+        .result()
+        .and_then(|result| result.get(PARTS))
+        .and_then(|parts| serde_json::from_value::<Vec<Part>>(parts.clone()).ok());
+    for part in parts.into_iter().flatten() {
+        if let Part::File(file) = part {
+            entry = entry.with(format!("{FILE_KEY}{}", file.sha256), "1");
+        }
     }
     entry.answers = meta.answers;
     Ok(entry)

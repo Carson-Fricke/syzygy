@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::{Appended, Entry, Log, LogError, Metadata, NewEntry, Query, Write};
+use crate::{
+    Appended, Entry, FileStore, Log, LogError, Metadata, NewEntry, Query, Upload, Write, file_hash,
+};
 
 const WORKSPACE: &str = "conformance";
 const OTHER: &str = "conformance-other";
@@ -538,4 +540,60 @@ fn landed(positions: &[(u64, bool)]) -> Vec<Appended> {
 fn conversation(log: &dyn Log, workspace: &str, conversation: &str) -> Vec<Entry> {
     log.read(&Query::conversation(workspace, conversation))
         .unwrap()
+}
+
+/// The guarantees every file store keeps, against a fresh store.
+pub fn check_files(files: &dyn FileStore) {
+    let bytes = b"%PDF-1.7 conformance";
+    let sha256 = file_hash(bytes);
+    assert_eq!(files.get(WORKSPACE, &sha256).unwrap(), None);
+    assert!(matches!(
+        files.put(WORKSPACE, &file_hash(b"other"), bytes),
+        Err(LogError::Invalid(_))
+    ));
+    assert!(matches!(
+        files.record_upload(WORKSPACE, &sha256, "account", &upload("early", None)),
+        Err(LogError::Invalid(_))
+    ));
+    files.put(WORKSPACE, &sha256, bytes).unwrap();
+    files.put(WORKSPACE, &sha256, bytes).unwrap();
+    assert_eq!(
+        files.get(WORKSPACE, &sha256).unwrap().as_deref(),
+        Some(&bytes[..])
+    );
+    // Workspaces keep their own files.
+    assert_eq!(files.get(OTHER, &sha256).unwrap(), None);
+
+    assert_eq!(files.upload(WORKSPACE, &sha256, "account").unwrap(), None);
+    files
+        .record_upload(WORKSPACE, &sha256, "account", &upload("first", Some(10)))
+        .unwrap();
+    files
+        .record_upload(WORKSPACE, &sha256, "account", &upload("second", None))
+        .unwrap();
+    files
+        .record_upload(WORKSPACE, &sha256, "elsewhere", &upload("third", Some(5)))
+        .unwrap();
+    assert_eq!(
+        files.upload(WORKSPACE, &sha256, "account").unwrap(),
+        Some(upload("second", None))
+    );
+    assert_eq!(
+        files.upload(WORKSPACE, &sha256, "elsewhere").unwrap(),
+        Some(upload("third", Some(5)))
+    );
+
+    files.put(OTHER, &sha256, bytes).unwrap();
+    files.remove(WORKSPACE, &[&sha256, "absent"]).unwrap();
+    assert_eq!(files.get(WORKSPACE, &sha256).unwrap(), None);
+    assert_eq!(files.upload(WORKSPACE, &sha256, "account").unwrap(), None);
+    assert!(files.get(OTHER, &sha256).unwrap().is_some());
+    files.remove(OTHER, &[&sha256]).unwrap();
+}
+
+fn upload(id: &str, expires: Option<u64>) -> Upload {
+    Upload {
+        id: id.into(),
+        expires,
+    }
 }

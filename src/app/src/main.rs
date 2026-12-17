@@ -391,7 +391,9 @@ fn open_chats() -> Result<Chats> {
 }
 
 fn connect_chats(url: &str) -> Result<Chats> {
-    Ok(Chats::new(Arc::new(PostgresLog::connect(url)?))?)
+    let log = PostgresLog::connect(url)?;
+    let files = Arc::new(log.files());
+    Ok(Chats::new(Arc::new(log), files)?)
 }
 
 fn printable(input: &str) -> String {

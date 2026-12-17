@@ -1,10 +1,10 @@
 //! Ordered Responses items, request encoding, and correlated tool replay.
 
 use serde_json::{Map, Value, json};
-use syzygy_provider_projection::token_usage;
+use syzygy_provider_projection::{Media, media, text_document, token_usage};
 use syzygy_runtime_contracts::model::{
-    ErrorKind, ModelItem, ModelReply, OutputFormat, ReplayScope, RequestOptions, ToolCall,
-    ToolInput, ToolOutput, ToolPart, settled_calls, valid_tool_name,
+    ErrorKind, Files, ModelItem, ModelReply, OutputFormat, Part, ReplayScope, RequestOptions,
+    ToolCall, ToolInput, ToolOutput, settled_calls, valid_tool_name,
 };
 
 use crate::{Error, PROVIDER};
@@ -60,7 +60,10 @@ impl PreparedRequest {
         for item in history {
             match item {
                 ModelItem::Developer(text) => input.push(text_message("developer", text)),
-                ModelItem::User(text) => input.push(text_message("user", text)),
+                ModelItem::User(parts) => input.push(json!({
+                    "type": "message", "role": "user",
+                    "content": content(parts, options.files.as_ref())?,
+                })),
                 ModelItem::Assistant { reply, results } => {
                     if reply.replay.is_null() && reply.calls.is_empty() {
                         input.push(json!({"role":"assistant","content":reply.text}));
@@ -74,7 +77,7 @@ impl PreparedRequest {
                             ToolInput::Function { .. } => "function_call_output",
                             ToolInput::Custom { .. } => "custom_tool_call_output",
                         };
-                        let output = tool_output(&result.output);
+                        let output = tool_output(&result.output, options.files.as_ref())?;
                         input.push(json!({"type":kind, "call_id":call.call_id, "output":output}));
                     }
                 }
@@ -132,24 +135,40 @@ impl PreparedRequest {
 }
 
 /// A tool's result as call output. Text alone is one string, as Codex sends
-/// it; a result with an image is its parts in order as input text and input
-/// images. Structured data is its compact JSON text. Call output has no
-/// failure flag, so a failed call says so in its own text.
-fn tool_output(output: &ToolOutput) -> Value {
-    let image = |part: &ToolPart| matches!(part, ToolPart::Image { .. });
-    if !output.parts.iter().any(image) {
-        return output.to_text().into();
+/// it; a result with an image, document or file is its parts in order as
+/// input content. Call output has no failure flag, so a failed call says so
+/// in its own text.
+fn tool_output(output: &ToolOutput, files: Option<&Files>) -> Result<Value, Error> {
+    let text = |part: &Part| matches!(part, Part::Text { .. } | Part::Json { .. });
+    if output.parts.iter().all(text) {
+        return Ok(output.to_text().into());
     }
-    output
-        .parts
-        .iter()
-        .map(|part| match part {
-            ToolPart::Text { text } => json!({"type":"input_text","text":text}),
-            ToolPart::Image { media_type, data } => json!({"type":"input_image",
-                "image_url":format!("data:{media_type};base64,{data}")}),
-            ToolPart::Json { value } => json!({"type":"input_text","text":value.to_string()}),
-        })
-        .collect()
+    content(&output.parts, files).map(Value::Array)
+}
+
+/// Parts as input content: text and structured data as input text, an
+/// image as an input image and a PDF as an input file, each inline, and a
+/// text document as its text.
+fn content(parts: &[Part], files: Option<&Files>) -> Result<Vec<Value>, Error> {
+    let mut content = Vec::new();
+    for part in parts {
+        let media = media(part, files).map_err(|error| Error::Transport(error.to_string()))?;
+        content.push(match (part, media) {
+            (Part::Text { text }, _) => json!({"type":"input_text","text":text}),
+            (Part::Json { value }, _) => json!({"type":"input_text","text":value.to_string()}),
+            (_, Some(Media::Image { media_type, data })) => json!({"type":"input_image",
+                "image_url":Media::data_url(&media_type, &data)}),
+            (_, Some(Media::Pdf { data, name })) => json!({"type":"input_file",
+                "filename":name.as_deref().unwrap_or("document.pdf"),
+                "file_data":Media::data_url("application/pdf", &data)}),
+            (_, Some(Media::Text { text, name })) => {
+                json!({"type":"input_text","text":text_document(name.as_deref(), &text)})
+            }
+            (_, Some(Media::Note(text))) => json!({"type":"input_text","text":text}),
+            (_, None) => continue,
+        });
+    }
+    Ok(content)
 }
 
 fn text_message(role: &str, text: &str) -> Value {

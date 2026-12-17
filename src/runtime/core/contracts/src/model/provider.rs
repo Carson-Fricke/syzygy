@@ -7,8 +7,8 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{
-    ModelItem, ModelReply, OutputDelta, ProviderOutcome, TokenUsage, Tool, ToolCall, ToolNamespace,
-    ToolResult, validate_calls, validate_tools,
+    Files, ModelItem, ModelReply, OutputDelta, ProviderOutcome, TokenUsage, Tool, ToolCall,
+    ToolNamespace, ToolResult, validate_calls, validate_tools,
 };
 
 /// One step of a streamed response.
@@ -91,6 +91,8 @@ pub struct RequestOptions {
     pub output_format: Option<OutputFormat>,
     /// How hard the model should reason, in the provider's own terms.
     pub reasoning_effort: Option<String>,
+    /// The host's files, which file parts refer to.
+    pub files: Option<Files>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]

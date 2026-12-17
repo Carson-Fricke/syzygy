@@ -1,8 +1,11 @@
-//! PostgreSQL storage for the runtime's append-only log.
+//! PostgreSQL storage for the runtime's append-only log and the files
+//! beside it.
 
+mod files;
 mod log;
 mod pool;
 
+pub use files::PostgresFiles;
 pub use log::{PostgresLog, Settings};
 
 use sha2::{Digest, Sha256};

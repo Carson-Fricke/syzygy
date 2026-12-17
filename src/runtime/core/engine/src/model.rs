@@ -123,6 +123,7 @@ impl Turn<'_> {
         let history = context::assemble(state, through, origin, host)?;
         let mut options = model.options.clone();
         options.tools = tools.advertised();
+        options.files = engine.request_files();
         // A checkpoint, a failure to fit or a usage notice comes first; the
         // turn then reads the conversation again before any request.
         if let Some(next) = self.prepare(state, &model, &tools, &history, &options)? {

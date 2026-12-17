@@ -5,10 +5,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// One part of what a call returned.
+/// One part of what a message or a call's result carries.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ToolPart {
+pub enum Part {
     Text {
         text: String,
     },
@@ -17,6 +17,18 @@ pub enum ToolPart {
         media_type: String,
         data: String,
     },
+    /// A document's bytes in base64 and their media type, such as
+    /// `application/pdf` or `text/plain`, with its file name if it has one.
+    Document {
+        media_type: String,
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// A file kept in the host's file store, named by its content. A
+    /// provider reads its bytes, or the id it gave the file on upload,
+    /// through the request's [`Files`](super::Files).
+    File(FileRef),
     /// Structured data. A provider whose results take no structured data
     /// reads it as compact JSON text.
     Json {
@@ -24,11 +36,57 @@ pub enum ToolPart {
     },
 }
 
+impl Part {
+    /// The part as a provider that takes only text reads it: structured
+    /// data as compact JSON, and an image, document or file as a note
+    /// naming it.
+    pub fn to_text(&self) -> String {
+        match self {
+            Self::Text { text } => text.clone(),
+            Self::Image { media_type, .. } => format!("[{media_type} image not shown]"),
+            Self::Document {
+                media_type, name, ..
+            } => format!("[{} not shown]", described(media_type, name.as_deref())),
+            Self::File(file) => format!(
+                "[{} not shown]",
+                described(&file.media_type, file.name.as_deref())
+            ),
+            Self::Json { value } => value.to_string(),
+        }
+    }
+}
+
+fn described(media_type: &str, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("{media_type} file {name:?}"),
+        None => format!("{media_type} file"),
+    }
+}
+
+/// A file in the host's file store: the SHA-256 of its bytes in lowercase
+/// hex, its media type and size, and its name if it has one. The log keeps
+/// this reference, never the bytes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FileRef {
+    pub sha256: String,
+    pub media_type: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl FileRef {
+    /// Whether the file is an image, which providers take as one.
+    pub fn is_image(&self) -> bool {
+        self.media_type.starts_with("image/")
+    }
+}
+
 /// What a call returned, as every provider receives it: its parts in order,
 /// and whether the call failed.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolOutput {
-    pub parts: Vec<ToolPart>,
+    pub parts: Vec<Part>,
     /// The call failed, and its parts say why.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub error: bool,
@@ -38,7 +96,7 @@ impl ToolOutput {
     /// Output that is one text part.
     pub fn text(text: impl Into<String>) -> Self {
         Self {
-            parts: vec![ToolPart::Text { text: text.into() }],
+            parts: vec![Part::Text { text: text.into() }],
             error: false,
         }
     }
@@ -52,18 +110,9 @@ impl ToolOutput {
     }
 
     /// The output as text alone, for a provider whose results take only
-    /// text: one line per part, structured data as compact JSON and each
-    /// image as a note naming its media type.
+    /// text: one line per part, as [`Part::to_text`] reads each.
     pub fn to_text(&self) -> String {
-        let parts: Vec<String> = self
-            .parts
-            .iter()
-            .map(|part| match part {
-                ToolPart::Text { text } => text.clone(),
-                ToolPart::Image { media_type, .. } => format!("[{media_type} image not shown]"),
-                ToolPart::Json { value } => value.to_string(),
-            })
-            .collect();
+        let parts: Vec<String> = self.parts.iter().map(Part::to_text).collect();
         parts.join("\n")
     }
 }

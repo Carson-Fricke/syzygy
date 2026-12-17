@@ -2,8 +2,8 @@ use super::*;
 use serde_json::{Value, json};
 use std::{net::TcpListener, thread};
 use syzygy_runtime_contracts::model::{
-    ErrorKind, FunctionTool, ModelReply, OutputFormat, ReplayScope, Tool, ToolCall, ToolChoice,
-    ToolInput, ToolNamespace, ToolOutput, ToolPart, ToolResult,
+    ErrorKind, FunctionTool, ModelReply, OutputFormat, Part, ReplayScope, Tool, ToolCall,
+    ToolChoice, ToolInput, ToolNamespace, ToolOutput, ToolResult,
 };
 use tiny_http::{Header, Request, Response, Server};
 
@@ -189,7 +189,7 @@ fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
             true,
         );
     });
-    let mut history = vec![ModelItem::User("Read a file".into())];
+    let mut history = vec![ModelItem::user("Read a file")];
     let (first, _) = complete(&provider, &history).unwrap();
     assert_eq!(first.calls[0].namespace.as_deref(), Some("workspace"));
     assert_eq!(first.calls[0].name, "read");
@@ -277,7 +277,7 @@ fn incomplete_replies_are_retryable_and_unknown_tools_reach_the_host() {
             send(request, &chunks, done);
         }
     });
-    let history = [ModelItem::User("Hi".into())];
+    let history = [ModelItem::user("Hi")];
     let mut outcomes = (0..6).map(|_| complete(&provider, &history));
     let mut failure = || outcomes.next().unwrap().unwrap_err().kind;
     assert!(matches!(failure(), ErrorKind::Transient { .. })); // no [DONE]
@@ -321,7 +321,7 @@ fn refused_requests_report_their_status_and_requested_delay() {
             request.respond(response).unwrap();
         }
     });
-    let history = [ModelItem::User("Hi".into())];
+    let history = [ModelItem::user("Hi")];
     let errors: Vec<_> = (0..3)
         .map(|_| provider.stream(&history, &options()).err().unwrap())
         .collect();
@@ -363,8 +363,9 @@ fn request_bodies_carry_each_requests_options() {
         }),
         reasoning_effort: Some("high".into()),
         cancellation: None,
+        files: None,
     };
-    let history = [ModelItem::User("Hi".into())];
+    let history = [ModelItem::user("Hi")];
     let sent = body("provider/model", &routed, &history, &options);
     let expected = json!({
         "model": "provider/model",
@@ -432,7 +433,7 @@ fn a_call_to_an_unoffered_tool_replays_under_the_name_the_model_used() {
         },
     };
     let history = [
-        ModelItem::User("Hi".into()),
+        ModelItem::user("Hi"),
         ModelItem::Assistant {
             reply: sealed("provider/model", "r1", json!({}), vec![call]),
             results: vec![ToolResult {
@@ -450,7 +451,7 @@ fn a_call_to_an_unoffered_tool_replays_under_the_name_the_model_used() {
 }
 
 #[test]
-fn tool_messages_carry_a_result_as_text() {
+fn tool_messages_carry_a_result_as_text_and_its_media_follows() {
     let call = ToolCall {
         call_id: "c".into(),
         namespace: Some("workspace".into()),
@@ -461,13 +462,13 @@ fn tool_messages_carry_a_result_as_text() {
     };
     let output = ToolOutput {
         parts: vec![
-            ToolPart::Text {
+            Part::Text {
                 text: "Unreadable.".into(),
             },
-            ToolPart::Json {
+            Part::Json {
                 value: json!({"path": "chart.png"}),
             },
-            ToolPart::Image {
+            Part::Image {
                 media_type: "image/png".into(),
                 data: "iVBORw0KGgo=".into(),
             },
@@ -475,7 +476,7 @@ fn tool_messages_carry_a_result_as_text() {
         error: true,
     };
     let history = [
-        ModelItem::User("Hi".into()),
+        ModelItem::user("Hi"),
         ModelItem::Assistant {
             reply: sealed("provider/model", "r1", json!({}), vec![call]),
             results: vec![ToolResult {
@@ -488,7 +489,62 @@ fn tool_messages_carry_a_result_as_text() {
     assert_eq!(
         sent["messages"][3],
         json!({"role":"tool","tool_call_id":"c",
-            "content":"Unreadable.\n{\"path\":\"chart.png\"}\n[image/png image not shown]"})
+            "content":"Unreadable.\n{\"path\":\"chart.png\"}\n[attached below]"})
+    );
+    assert_eq!(
+        sent["messages"][4],
+        json!({"role":"user","content":[
+            {"type":"text","text":"Attached by the result of call c:"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},
+        ]}),
+        "a tool message takes no images, so they follow the tool messages"
+    );
+    assert_eq!(sent["messages"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn user_content_carries_images_pdfs_and_text_documents() {
+    let history = [ModelItem::User(vec![
+        Part::Text {
+            text: "Compare.".into(),
+        },
+        Part::Image {
+            media_type: "image/webp".into(),
+            data: "UklGRg==".into(),
+        },
+        Part::Document {
+            media_type: "application/pdf".into(),
+            data: "JVBERi0xLjc=".into(),
+            name: Some("report.pdf".into()),
+        },
+        Part::Document {
+            media_type: "text/csv".into(),
+            data: "YSxiCjEsMg==".into(),
+            name: Some("runs.csv".into()),
+        },
+        Part::Document {
+            media_type: "application/zip".into(),
+            data: "UEsDBA==".into(),
+            name: None,
+        },
+    ])];
+    let sent = body("provider/model", &Settings::default(), &history, &options());
+    assert_eq!(
+        sent["messages"][1],
+        json!({"role":"user","content":[
+            {"type":"text","text":"Compare."},
+            {"type":"image_url","image_url":{"url":"data:image/webp;base64,UklGRg=="}},
+            {"type":"file","file":{"filename":"report.pdf",
+                "file_data":"data:application/pdf;base64,JVBERi0xLjc="}},
+            {"type":"text","text":"File \"runs.csv\":\na,b\n1,2"},
+            {"type":"text","text":"[application/zip file not shown]"},
+        ]})
+    );
+    let text = [ModelItem::user("Just text.")];
+    let sent = body("provider/model", &Settings::default(), &text, &options());
+    assert_eq!(
+        sent["messages"][1]["content"], "Just text.",
+        "text alone stays a string"
     );
 }
 
@@ -505,7 +561,7 @@ fn deepseek_requests_get_its_schema_and_reasoning_changes() {
         ..RequestOptions::default()
     };
     let history = [
-        ModelItem::User("First".into()),
+        ModelItem::user("First"),
         ModelItem::Assistant {
             reply: sealed(model, "r1", json!({"reasoning":null}), Vec::new()),
             results: Vec::new(),
@@ -519,7 +575,7 @@ fn deepseek_requests_get_its_schema_and_reasoning_changes() {
             ),
             results: Vec::new(),
         },
-        ModelItem::User("Next".into()),
+        ModelItem::user("Next"),
     ];
     let sent = body(model, &Settings::default(), &history, &options);
     let pattern = &sent["tools"][0]["function"]["parameters"]["properties"]["path"]["pattern"];
@@ -532,7 +588,7 @@ fn deepseek_requests_get_its_schema_and_reasoning_changes() {
     let generic = body(
         "provider/model",
         &Settings::default(),
-        &[ModelItem::User("Hi".into())],
+        &[ModelItem::user("Hi")],
         &options,
     );
     assert_eq!(
@@ -561,7 +617,7 @@ fn requests_outside_its_capabilities_are_refused_before_sending() {
         }],
         ..RequestOptions::default()
     };
-    let history = [ModelItem::User("Hi".into())];
+    let history = [ModelItem::user("Hi")];
     let Err(error) = provider.stream(&history, &custom) else {
         panic!("OpenRouter accepted a custom tool");
     };
@@ -577,7 +633,7 @@ fn transport_failures_are_transient_and_keep_transport_text_out() {
         ..Settings::default()
     };
     let provider = OpenRouter::new("fixture-key", "provider/model", unreachable).unwrap();
-    let history = [ModelItem::User("Hi".into())];
+    let history = [ModelItem::user("Hi")];
     let error = provider.stream(&history, &options()).err().unwrap();
     assert!(error.is_transient() && error.disconnected);
     assert_eq!(error.message, "OpenRouter is unreachable");
@@ -660,7 +716,7 @@ fn unusable_replies_keep_evidence_and_usage_without_offering_calls() {
             false,
         );
     });
-    let history = [ModelItem::User("Hi".into())];
+    let history = [ModelItem::user("Hi")];
     let failure = || complete(&provider, &history).unwrap_err();
     let cut = failure();
     assert_eq!(cut.kind, ErrorKind::Truncated);
