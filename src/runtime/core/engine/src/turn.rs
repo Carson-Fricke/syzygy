@@ -728,8 +728,8 @@ impl Turn<'_> {
         self.receipt(reply_id, request, &skipped, false, false)
     }
 
-    /// Record a call's result, its pending return, its effects and `rest`
-    /// in one append.
+    /// Record a call's result, what it did, its pending return, its effects
+    /// and `rest` in one append.
     fn settle(
         &mut self,
         reply_id: &str,
@@ -739,6 +739,9 @@ impl Turn<'_> {
     ) -> Result<(), Error> {
         let wake = !execution.terminal;
         let mut own = vec![self.receipt(reply_id, request, &execution, true, wake)?];
+        for (n, effect) in execution.tool_effects.iter().enumerate() {
+            own.push(entries::effect(request.id(), request.name(), n + 1, effect));
+        }
         if let Some(pending) = &execution.pending {
             own.push(entries::pending(&PendingBody {
                 handle: pending.handle.clone(),

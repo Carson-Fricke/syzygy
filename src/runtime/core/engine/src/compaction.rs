@@ -30,7 +30,7 @@ use syzygy_session_policy::{ContextEntry, group_ranges, retiring_boundary, selec
 
 use crate::{
     Ended, Engine, Error, HostError, Model, ToolContext, ToolError, ToolOutcome, ToolSet,
-    context::{self, Order, Origin, canonical_json},
+    context::{self, Order, Origin, PARTS, canonical_json},
     entries::{self, ModelEnd, ModelStart, StoredMessage, kinds::CHECKPOINT, sources},
     model::{Invocation, Streamed, provider_failure},
     state::State,
@@ -362,11 +362,19 @@ fn links(message: &SessionMessage) -> ContextEntry {
 }
 
 /// A message as one row of a summary request's transcript: all of it but
-/// the provider's opaque replay evidence.
+/// the provider's opaque replay evidence and the bytes of its images.
 fn row(message: &SessionMessage) -> Value {
     let mut value = serde_json::to_value(message).unwrap_or(Value::Null);
     if let Some(Value::Object(result)) = value.pointer_mut("/content/result") {
         result.remove("replay");
+        let parts = result.get_mut(PARTS).and_then(Value::as_array_mut);
+        for part in parts.into_iter().flatten() {
+            if part["type"] == "image"
+                && let Value::Object(fields) = part
+            {
+                fields.remove("data");
+            }
+        }
     }
     value
 }

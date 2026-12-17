@@ -8,6 +8,12 @@
 //! [`Pending`] handle; the conversation waits for the result, which the host
 //! delivers with `Engine::answer`.
 //!
+//! A tool reports what it returned, as text and further parts such as
+//! images and structured data, and what it did, as normalized
+//! [`ToolEffect`]s: a file change with its diff, a command with its exit
+//! code and output, a plan update. The log keeps each effect beside the
+//! call, the same whichever provider's model made it.
+//!
 //! Engine control tools (spawning agents, launching workflows, completing,
 //! asking the operator, compacting) are [`Tool`]s too. They use the engine
 //! handle in the context, end the turn with a terminal outcome, and land
@@ -18,7 +24,9 @@ use std::{collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
 
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
-    model::{FunctionTool, Tool as Advertised, ToolNamespace, valid_tool_name},
+    model::{
+        FunctionTool, Tool as Advertised, ToolEffect, ToolNamespace, ToolPart, valid_tool_name,
+    },
     session::ToolRequest,
 };
 use syzygy_runtime_storage::NewEntry;
@@ -27,7 +35,7 @@ use syzygy_tool_dispatch::{
     first_document,
 };
 
-use crate::{Engine, Error, Kind, canonical_json};
+use crate::{Engine, Error, Kind, canonical_json, context::PARTS};
 
 const NOT_AN_OBJECT: &str = "tool arguments were not a JSON object, even after tolerant recovery of fenced or embedded JSON; send one raw JSON object";
 
@@ -274,6 +282,9 @@ pub struct ToolOutcome {
     /// result's `text`, and the message says `<tool> result`. A failure's
     /// message reaches the model in the result's failure either way.
     pub text: String,
+    /// What the model reads after the text, such as an image or structured
+    /// data. The result keeps them as its `parts`.
+    pub parts: Vec<ToolPart>,
     /// Structured data, such as typed datums, kept with the result.
     pub result: Map<String, Value>,
     /// Why it failed, when `ok` is false.
@@ -283,6 +294,10 @@ pub struct ToolOutcome {
     pub terminal: bool,
     /// The real result arrives later, answering this handle.
     pub pending: Option<Pending>,
+    /// What the call did, normalized, such as a file it changed or a
+    /// command it ran. Each lands with the result as an `effect` entry
+    /// beside the call; the model never reads them.
+    pub tool_effects: Vec<ToolEffect>,
     /// Entries that land atomically with the call's result.
     pub effects: Vec<Effect>,
 }
@@ -320,6 +335,18 @@ impl ToolOutcome {
 
     pub fn terminal(mut self) -> Self {
         self.terminal = true;
+        self
+    }
+
+    /// Add a part the model reads after the text.
+    pub fn with_part(mut self, part: ToolPart) -> Self {
+        self.parts.push(part);
+        self
+    }
+
+    /// Record something the call did.
+    pub fn with_tool_effect(mut self, effect: ToolEffect) -> Self {
+        self.tool_effects.push(effect);
         self
     }
 
@@ -383,12 +410,14 @@ pub struct Effect {
 pub(crate) struct Execution {
     pub ok: bool,
     pub text: String,
+    pub parts: Vec<ToolPart>,
     pub result: Map<String, Value>,
     pub failure: Option<Value>,
     /// The violations, when the arguments broke the schema.
     pub invalid: Option<String>,
     pub terminal: bool,
     pub pending: Option<Pending>,
+    pub tool_effects: Vec<ToolEffect>,
     pub effects: Vec<Effect>,
     pub operation: Option<Operation>,
     pub arguments: Option<Map<String, Value>>,
@@ -419,11 +448,13 @@ impl Execution {
         Self {
             ok: false,
             text: String::new(),
+            parts: Vec::new(),
             result: Map::new(),
             failure: Some(Value::Object(failure)),
             invalid: None,
             terminal: false,
             pending: None,
+            tool_effects: Vec::new(),
             effects: Vec::new(),
             operation: None,
             arguments: None,
@@ -563,18 +594,22 @@ fn settle(outcome: ToolOutcome, operation: Operation, name: &str) -> Execution {
             failure.detail,
         );
         execution.text = outcome.text;
+        execution.parts = outcome.parts;
         execution.result = outcome.result;
+        execution.tool_effects = outcome.tool_effects;
         execution.effects = outcome.effects;
         return execution;
     }
     Execution {
         ok: true,
         text: outcome.text,
+        parts: outcome.parts,
         result: outcome.result,
         failure: None,
         invalid: None,
         terminal: outcome.terminal,
         pending: outcome.pending,
+        tool_effects: outcome.tool_effects,
         effects: outcome.effects,
         operation: None,
         arguments: None,
@@ -582,7 +617,8 @@ fn settle(outcome: ToolOutcome, operation: Operation, name: &str) -> Execution {
     }
 }
 
-/// The result message's text and structured result for a call.
+/// The result message's text and structured result for a call. Parts the
+/// model reads after the text are the result's `parts`.
 pub(crate) fn receipt(name: &str, execution: &Execution) -> (String, Map<String, Value>) {
     let mut result = execution.result.clone();
     let text = if execution.text.chars().count() <= 512 {
@@ -593,6 +629,10 @@ pub(crate) fn receipt(name: &str, execution: &Execution) -> (String, Map<String,
             .or_insert_with(|| execution.text.clone().into());
         format!("{name} result")
     };
+    if !execution.parts.is_empty() {
+        let parts = serde_json::to_value(&execution.parts).unwrap_or(Value::Null);
+        result.insert(PARTS.into(), parts);
+    }
     result.insert("ok".into(), execution.ok.into());
     if let Some(failure) = &execution.failure {
         result.insert("failure".into(), failure.clone());

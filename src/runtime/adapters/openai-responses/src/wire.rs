@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use syzygy_provider_projection::token_usage;
 use syzygy_runtime_contracts::model::{
     ErrorKind, ModelItem, ModelReply, OutputFormat, ReplayScope, RequestOptions, ToolCall,
-    ToolInput, settled_calls, valid_tool_name,
+    ToolInput, ToolOutput, ToolPart, settled_calls, valid_tool_name,
 };
 
 use crate::{Error, PROVIDER};
@@ -74,9 +74,8 @@ impl PreparedRequest {
                             ToolInput::Function { .. } => "function_call_output",
                             ToolInput::Custom { .. } => "custom_tool_call_output",
                         };
-                        input.push(
-                            json!({"type":kind, "call_id":call.call_id, "output":result.output}),
-                        );
+                        let output = tool_output(&result.output);
+                        input.push(json!({"type":kind, "call_id":call.call_id, "output":output}));
                     }
                 }
             }
@@ -130,6 +129,27 @@ impl PreparedRequest {
             replay: self.scope().seal(native),
         })
     }
+}
+
+/// A tool's result as call output. Text alone is one string, as Codex sends
+/// it; a result with an image is its parts in order as input text and input
+/// images. Structured data is its compact JSON text. Call output has no
+/// failure flag, so a failed call says so in its own text.
+fn tool_output(output: &ToolOutput) -> Value {
+    let image = |part: &ToolPart| matches!(part, ToolPart::Image { .. });
+    if !output.parts.iter().any(image) {
+        return output.to_text().into();
+    }
+    output
+        .parts
+        .iter()
+        .map(|part| match part {
+            ToolPart::Text { text } => json!({"type":"input_text","text":text}),
+            ToolPart::Image { media_type, data } => json!({"type":"input_image",
+                "image_url":format!("data:{media_type};base64,{data}")}),
+            ToolPart::Json { value } => json!({"type":"input_text","text":value.to_string()}),
+        })
+        .collect()
 }
 
 fn text_message(role: &str, text: &str) -> Value {

@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use support::{Schema, log_in};
 use syzygy_runtime_contracts::model::{
     Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
-    RequestOptions, ToolCall, ToolInput, ToolOutput,
+    RequestOptions, ToolCall, ToolInput,
 };
 use syzygy_runtime_engine::{
     Activity, Conversation, Ended, Engine, Error, Host, HostError, Model, Operation, Settings,
@@ -263,10 +263,8 @@ fn a_claim_whose_acknowledgement_was_lost_is_sealed_and_never_run() {
             .map(|result| result.call_id.as_str())
             .collect();
         assert_eq!(ids, ["c1", "c2"]);
-        let ToolOutput::Text(first) = &results[0].output else {
-            panic!("tool output is text");
-        };
-        assert!(first.contains("unknown_outcome"));
+        assert!(results[0].output.error, "an interrupted call failed");
+        assert!(results[0].output.to_text().contains("unknown_outcome"));
         // A reply that reuses a call id is refused before any call runs.
         reply("r2", &["new", "c1"])
     };
@@ -387,10 +385,8 @@ fn a_process_exiting_mid_call_leaves_the_call_sealed_and_never_repeated() {
         let Some(ModelItem::Assistant { results, .. }) = history.get(1) else {
             panic!("unexpected history {history:?}");
         };
-        let ToolOutput::Text(sealed) = &results[0].output else {
-            panic!("tool output is text");
-        };
-        assert!(sealed.contains("interrupted"));
+        assert!(results[0].output.error, "an interrupted call failed");
+        assert!(results[0].output.to_text().contains("interrupted"));
         reply("r2", &[])
     };
     let resumed = engine(schema.log(), follow_up, never);

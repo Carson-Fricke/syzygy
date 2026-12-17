@@ -16,15 +16,17 @@ use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel, OutputDelta,
     model::{
-        Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
-        RequestOptions, ToolCall, ToolInput, ToolOutput,
+        Capabilities, ChangeKind, CommandRun, FileChange, Frame, FrameStream, ModelItem,
+        ModelReply, Provider, ProviderError, RequestOptions, ToolCall, ToolEffect, ToolInput,
+        ToolPart,
     },
     session::{MessageContent, SessionMessage},
 };
 use syzygy_runtime_engine::{
     Activity, Clock, Conversation, Delivered, Delivery, Ended, Engine, Error, Host, HostError,
-    Interruption, Model, Operation, Pending, Settings, ToolContext, ToolError, ToolOutcome,
-    ToolSet, ToolSpec, TurnOutcome, Turned, Window, Worker, WorkerOptions, kinds,
+    Interruption, Model, Operation, Pending, Settings, StoredEffect, ToolContext, ToolError,
+    ToolFailure, ToolOutcome, ToolSet, ToolSpec, TurnOutcome, Turned, Window, Worker,
+    WorkerOptions, kinds,
 };
 use syzygy_runtime_storage::{
     Appended, Entry, Hold, Holding, Log, LogError, MemoryLog, Metadata, NewEntry, Query, Watch,
@@ -470,12 +472,34 @@ fn spec(name: &str, operation: Operation, parameters: Value) -> ToolSpec {
 /// Answers that `fast` sent from threads of their own.
 pub type Answers = Arc<Mutex<Vec<std::thread::JoinHandle<Result<Delivered, Error>>>>>;
 
+/// The image `inspect` returns.
+pub const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/// What `inspect` did.
+pub fn inspected() -> [ToolEffect; 2] {
+    [
+        ToolEffect::FileChange(FileChange {
+            path: "notes.md".into(),
+            kind: ChangeKind::Added,
+            diff: "--- /dev/null\n+++ b/notes.md\n@@ -0,0 +1 @@\n+seen\n".into(),
+        }),
+        ToolEffect::Command(CommandRun {
+            command: vec!["identify".into(), "pixel.png".into()],
+            exit_code: Some(0),
+            stdout: "pixel.png PNG 1x1\n".into(),
+            stderr: String::new(),
+            truncated: false,
+        }),
+    ]
+}
+
 /// The test tools: `echo` repeats its text, `submit` answers later, `fast`
 /// answers before its own result is recorded, `finish` ends the turn,
 /// `cancel` and `stop` act on their own conversation, `vanish` removes it,
 /// `usurp` writes as another worker would, `count` counts its runs, `crash`
-/// kills the process, `halt` stops the turn as a stopping host would and
-/// `slow` takes its time.
+/// kills the process, `halt` stops the turn as a stopping host would,
+/// `slow` takes its time, `inspect` returns an image and data and records
+/// what it did, and `refuse` fails after running a command.
 fn tools(runs: Arc<AtomicUsize>, overlap: Arc<Overlap>, answers: Answers) -> ToolSet {
     let mut set = ToolSet::new("test", "Tools for tests.");
     let text = json!({
@@ -603,11 +627,42 @@ fn tools(runs: Arc<AtomicUsize>, overlap: Arc<Overlap>, answers: Answers) -> Too
     )
     .unwrap();
     set.add(
-        spec("slow", Operation::Execute, none),
+        spec("slow", Operation::Execute, none.clone()),
         move |context: &ToolContext, _: &Map<String, Value>| {
             let _inside = overlap.enter(&context.conversation);
             std::thread::sleep(Duration::from_millis(5));
             Ok(ToolOutcome::ok("Slow done."))
+        },
+    )
+    .unwrap();
+    set.add(
+        spec("inspect", Operation::Execute, none.clone()),
+        |_: &ToolContext, _: &Map<String, Value>| {
+            let [change, command] = inspected();
+            Ok(ToolOutcome::ok("Inspected.")
+                .with_part(ToolPart::Image {
+                    media_type: "image/png".into(),
+                    data: PIXEL.into(),
+                })
+                .with_part(ToolPart::Json {
+                    value: json!({"width": 1, "height": 1}),
+                })
+                .with_tool_effect(change)
+                .with_tool_effect(command))
+        },
+    )
+    .unwrap();
+    set.add(
+        spec("refuse", Operation::Execute, none),
+        |_: &ToolContext, _: &Map<String, Value>| {
+            let failed = ToolOutcome::failed(ToolFailure::new("tool", "Refused."));
+            Ok(failed.with_tool_effect(ToolEffect::Command(CommandRun {
+                command: vec!["false".into()],
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+            })))
         },
     )
     .unwrap();
@@ -901,15 +956,126 @@ pub fn tool_calls(log: Arc<dyn Log>) {
     assert_eq!(reply.calls.len(), 6);
     assert_eq!(reply.calls[0].namespace.as_deref(), Some("test"));
     assert_eq!(results.len(), 6);
-    let ToolOutput::Text(first) = &results[0].output else {
-        panic!("tool output is text");
-    };
+    let first = results[0].output.to_text();
+    assert_eq!(results[0].output.parts.len(), 1, "tool output is text");
+    assert!(!results[0].output.error);
+    assert!(
+        results[2].output.error,
+        "a call whose arguments break the schema failed"
+    );
     assert!(first.contains(r#""text":"one""#));
     assert!(
         !first.contains("arguments"),
         "arguments the call already shows are left out"
     );
     assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+}
+
+/// What a call returned beyond text, and what it did: the result keeps the
+/// parts the model reads after its text, each effect lands beside the call,
+/// and the next request carries the parts and which calls failed.
+pub fn tool_parts_and_effects(log: Arc<dyn Log>) {
+    let f = fixture(log);
+    f.chat("chat");
+    f.script.reply(
+        "r1",
+        "Looking.",
+        &[("c1", "inspect", "{}"), ("c2", "refuse", "{}")],
+    );
+    f.script.reply("r2", "Done.", &[]);
+    f.engine
+        .send("chat", "input-1", "Look", Value::Null)
+        .unwrap();
+    let outcome = f.turn("chat");
+    assert_eq!((outcome.ended, outcome.calls), (Ended::Idle, 2));
+
+    let ids = f.ids("chat");
+    let result = ids.iter().position(|id| id == "result:c1").unwrap();
+    assert_eq!(
+        ids[result - 1..result + 3],
+        ["call:c1", "result:c1", "effect:c1:1", "effect:c1:2"],
+        "the effects land with the result"
+    );
+    assert!(ids.contains(&"effect:c2:1".to_owned()));
+    let stored = f.result("chat", "result:c1");
+    assert_eq!(
+        stored["parts"],
+        json!([
+            {"type": "image", "media_type": "image/png", "data": PIXEL},
+            {"type": "json", "value": {"width": 1, "height": 1}},
+        ])
+    );
+    assert_eq!(f.result("chat", "result:c2")["ok"], false);
+
+    let window = Window {
+        kinds: &[kinds::EFFECT],
+        ..Window::default()
+    };
+    let entries = f.engine.entries("chat", window).unwrap();
+    assert_eq!(entries[0].metadata["type"], "file_change");
+    assert_eq!(entries[1].metadata["type"], "command");
+    let effects: Vec<StoredEffect> = entries
+        .iter()
+        .map(|entry| StoredEffect::read(entry).unwrap())
+        .collect();
+    assert_eq!(effects.len(), 3);
+    assert_eq!(
+        (effects[0].call_id.as_str(), effects[0].tool.as_str()),
+        ("c1", "inspect")
+    );
+    assert_eq!(effects[0].position, entries[0].position);
+    assert_eq!(
+        [effects[0].effect.clone(), effects[1].effect.clone()],
+        inspected()
+    );
+    assert_eq!(
+        (effects[2].call_id.as_str(), effects[2].tool.as_str()),
+        ("c2", "refuse")
+    );
+    assert!(matches!(
+        &effects[2].effect,
+        ToolEffect::Command(CommandRun {
+            exit_code: Some(1),
+            ..
+        })
+    ));
+    let message = f.engine.entries("chat", Window::default()).unwrap();
+    assert!(
+        StoredEffect::read(&message[1]).is_err(),
+        "only an effect reads as one"
+    );
+
+    let second = &f.script.requests()[1];
+    let ModelItem::Assistant { results, .. } = &second[1] else {
+        panic!("the calls were not grouped: {second:?}");
+    };
+    let inspected = &results[0].output;
+    assert!(!inspected.error);
+    let [ToolPart::Text { text }, image, data] = inspected.parts.as_slice() else {
+        panic!("the result's text, then its parts: {inspected:?}");
+    };
+    assert!(text.contains("Inspected."));
+    assert!(
+        !text.contains(PIXEL),
+        "the text leaves the parts to themselves"
+    );
+    assert_eq!(
+        image,
+        &ToolPart::Image {
+            media_type: "image/png".into(),
+            data: PIXEL.into()
+        }
+    );
+    assert_eq!(
+        data,
+        &ToolPart::Json {
+            value: json!({"width": 1, "height": 1})
+        }
+    );
+    let refused = &results[1].output;
+    assert!(refused.error);
+    assert!(refused.to_text().contains("Refused."));
+    assert_eq!(refused.parts.len(), 1);
 }
 
 /// An asynchronous result: the call is answered at once with a handle, the

@@ -7,6 +7,7 @@
 //! | `chat`      | `chat:<update>`            |                      |
 //! | `message`   | the message id             | `call:` or `pending:`|
 //! | `call`      | `call:<call id>`           |                      |
+//! | `effect`    | `effect:<call id>:<n>`     |                      |
 //! | `pending`   | `pending:<handle>`         |                      |
 //! | `model`     | `model:<invocation>`       |                      |
 //! | `model.end` | `model:<invocation>:end`   | `model:<invocation>` |
@@ -24,6 +25,11 @@
 //! invoked and completed, per attempt) and `finished`; steering copies to its
 //! phase agents are `steer:<run>:<epoch>`, and messages between agents are
 //! `agent-message:<digest>`.
+//!
+//! An `effect` is something a call did, normalized (a file change, a
+//! command run, a plan update), landing with the call's result. Its body is
+//! the `contracts::model::ToolEffect`, and its metadata names the call
+//! (`call_id`), the tool and the effect's `type`.
 //!
 //! Messages the engine writes have ids `reply:<invocation>` (a reply, or a
 //! partial one sealed as interrupted), `result:<call id>` (one per call,
@@ -45,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel,
-    model::{ProviderError, TokenUsage},
+    model::{ProviderError, TokenUsage, ToolEffect},
     session::SessionMessage,
 };
 use syzygy_runtime_storage::{CONVERSATION, Entry, NewEntry};
@@ -56,6 +62,8 @@ use crate::Error;
 pub mod kinds {
     pub const MESSAGE: &str = "message";
     pub const CALL: &str = "call";
+    /// Something a call did, normalized, beside the call's result.
+    pub const EFFECT: &str = "effect";
     pub const PENDING: &str = "pending";
     pub const MODEL: &str = "model";
     pub const MODEL_END: &str = "model.end";
@@ -95,8 +103,9 @@ use kinds::*;
 
 /// Id prefixes the engine writes under. Hosts may not deliver messages with
 /// them.
-const RESERVED: [&str; 18] = [
+const RESERVED: [&str; 19] = [
     "call:",
+    "effect:",
     "pending:",
     "model:",
     "output:",
@@ -183,6 +192,11 @@ pub mod ids {
     /// A call's claim, written just before it runs.
     pub fn call(call_id: &str) -> String {
         format!("call:{call_id}")
+    }
+
+    /// The `n`th thing a call did, counting from one.
+    pub fn effect(call_id: &str, n: usize) -> String {
+        format!("effect:{call_id}:{n}")
     }
 
     /// An asynchronous return the conversation awaits.
@@ -434,6 +448,48 @@ pub(crate) struct CallBody {
 
 pub(crate) fn call(body: &CallBody) -> NewEntry {
     NewEntry::new(call_id(&body.call_id), CALL, self::body(body)).with("tool", body.tool.as_str())
+}
+
+/// The `n`th thing a call did. It answers nothing, so the call's claim
+/// stays open until its result lands.
+pub(crate) fn effect(call_id: &str, tool: &str, n: usize, effect: &ToolEffect) -> NewEntry {
+    NewEntry::new(ids::effect(call_id, n), EFFECT, body(effect))
+        .with("call_id", call_id)
+        .with("tool", tool)
+        .with("type", effect.name())
+}
+
+/// Something a call did, as the log holds it beside the call's result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredEffect {
+    /// The entry's position in its conversation.
+    pub position: u64,
+    pub call_id: String,
+    pub tool: String,
+    pub effect: ToolEffect,
+}
+
+impl StoredEffect {
+    /// The effect an `effect` entry holds, such as one read with
+    /// `Engine::entries` or seen as it landed.
+    pub fn read(entry: &Entry) -> Result<Self, Error> {
+        if entry.kind != EFFECT {
+            return Err(Error::Invalid(format!(
+                "entry {:?} is not an effect",
+                entry.id
+            )));
+        }
+        let effect = serde_json::from_value(entry.body.clone()).map_err(|error| {
+            Error::Invalid(format!("unreadable effect {:?}: {error}", entry.id))
+        })?;
+        let metadata = |key: &str| entry.metadata.get(key).cloned().unwrap_or_default();
+        Ok(Self {
+            position: entry.position,
+            call_id: metadata("call_id"),
+            tool: metadata("tool"),
+            effect,
+        })
+    }
 }
 
 /// An asynchronous return the conversation awaits.

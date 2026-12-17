@@ -1,6 +1,7 @@
 //! Provider-neutral model input, output, streaming, and tool contracts.
 
 mod provider;
+mod results;
 mod tools;
 mod usage;
 
@@ -13,6 +14,10 @@ pub use crate::OutputDelta;
 pub use provider::{
     Cancellation, Capabilities, ErrorKind, Frame, FrameStream, OutputFormat, Provider,
     ProviderError, ReplayScope, RequestOptions, ToolChoice, checked_stream, settled_calls,
+};
+pub use results::{
+    ChangeKind, CommandRun, FileChange, PlanStep, PlanUpdate, StepStatus, ToolEffect, ToolOutput,
+    ToolPart,
 };
 pub use tools::{FunctionTool, Tool, ToolNamespace, valid_tool_name, validate_tools};
 pub use usage::{ProviderOutcome, TokenUsage};
@@ -30,13 +35,6 @@ pub struct ToolCall {
 pub enum ToolInput {
     Function { arguments: String },
     Custom { input: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ToolOutput {
-    Text(String),
-    Content(Vec<Value>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

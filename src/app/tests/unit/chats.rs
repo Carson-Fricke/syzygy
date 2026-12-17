@@ -81,7 +81,7 @@ fn a_run_streams_output_runs_tools_and_gives_the_agent_plain_text() {
         results,
         &[ToolResult {
             call_id: "c1".into(),
-            output: ToolOutput::Text(r#"{"entries":["notes.md"],"truncated":false}"#.into()),
+            output: ToolOutput::text(r#"{"entries":["notes.md"],"truncated":false}"#),
         }]
     );
     assert_eq!(seen.text(), "Looking.There is one file.");

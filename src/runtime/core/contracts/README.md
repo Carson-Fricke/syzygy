@@ -5,6 +5,16 @@ Neutral types exchanged by the runtime's provider and session implementations.
 - `Cargo.toml` declares the independent contracts crate.
 - `src/` defines the provider contract, incremental model output, and scoped transcript settlement.
 
+## Tool results and effects
+
+Every provider receives a tool's result as one `ToolOutput`: its text, image
+and structured JSON parts in order, and whether the call failed. Each adapter
+maps it onto its own wire; one whose results take only text reads it with
+`ToolOutput::to_text`. A `ToolEffect` is what a call did, the same for every
+provider's tools: a file change with its unified diff, a command with its exit
+code and output, or the plan as the call left it. The engine keeps effects in
+the log beside the call, and no model reads them.
+
 ## Model outcomes and usage
 
 Only `Frame::Completed` contains an actionable `ModelReply`. A normal text

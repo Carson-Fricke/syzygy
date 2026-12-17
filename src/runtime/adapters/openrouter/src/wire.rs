@@ -9,7 +9,7 @@ use syzygy_provider_projection::{
 };
 use syzygy_runtime_contracts::model::{
     ModelItem, ModelReply, OutputFormat, ProviderError, ReplayScope, RequestOptions, Tool,
-    ToolCall, ToolChoice, ToolInput, ToolOutput, ToolResult, settled_calls,
+    ToolCall, ToolChoice, ToolInput, ToolResult, settled_calls,
 };
 
 use crate::{PROVIDER, Settings, ToolNames, family::Family};
@@ -200,10 +200,9 @@ impl Catalog {
             };
             wire_calls.push(json!({"type":"function","id":call.call_id,
                 "function":{"name":name,"arguments":arguments}}));
-            let content = match &result.output {
-                ToolOutput::Text(text) => text.clone(),
-                ToolOutput::Content(parts) => Value::Array(parts.clone()).to_string(),
-            };
+            // A tool message takes text alone: data is its JSON text, an
+            // image a note, and a failed call says so in its own text.
+            let content = result.output.to_text();
             outputs.push(json!({"role":"tool","tool_call_id":call.call_id,"content":content}));
         }
         if !wire_calls.is_empty() {

@@ -39,6 +39,11 @@ fn tool_calls_are_checked_claimed_and_answered_once_each() {
 }
 
 #[test]
+fn a_result_keeps_its_parts_and_its_effects_land_beside_the_call() {
+    support::tool_parts_and_effects(memory());
+}
+
+#[test]
 fn a_joined_request_or_tool_claim_never_authorizes_dispatch() {
     for kind in [kinds::MODEL, kinds::CALL] {
         let log = Arc::new(support::InterruptedLog::default());

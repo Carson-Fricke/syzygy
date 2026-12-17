@@ -81,7 +81,7 @@ pub(crate) fn history(messages: &Bound<'_, PyAny>) -> PyResult<Vec<ModelItem>> {
                 };
                 results.push(ToolResult {
                     call_id: message.getattr("tool_call_id")?.extract()?,
-                    output: ToolOutput::Text(text),
+                    output: ToolOutput::text(text),
                 });
             }
             _ => return Err(invalid_input("unknown projected provider message role")),

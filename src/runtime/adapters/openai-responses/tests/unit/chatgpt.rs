@@ -8,7 +8,7 @@ use std::{
 use serde_json::{Value, json};
 use syzygy_runtime_contracts::{
     OutputChannel, OutputDelta,
-    model::{ErrorKind, ModelReply, ToolCall, ToolInput, ToolOutput, ToolResult},
+    model::{ErrorKind, ModelReply, ToolCall, ToolInput, ToolOutput, ToolPart, ToolResult},
 };
 use tiny_http::{Header, Response, Server};
 
@@ -142,7 +142,7 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
         reply: first,
         results: vec![ToolResult {
             call_id: "call_fixture".into(),
-            output: ToolOutput::Text(r#"{"passed":true}"#.into()),
+            output: ToolOutput::text(r#"{"passed":true}"#),
         }],
     });
     let request =
@@ -378,14 +378,38 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
     ]);
     let (_, completion) = drain(crate::stream::decode(events.as_bytes(), &request));
     let completion = completion.unwrap();
+    // A failed result with data reads as text; one with an image as items.
+    let labeled = ToolOutput {
+        parts: vec![
+            ToolPart::Text {
+                text: "Not labeled.".into(),
+            },
+            ToolPart::Json {
+                value: json!({"flag": 7}),
+            },
+        ],
+        error: true,
+    };
+    let found = ToolOutput {
+        parts: vec![
+            ToolPart::Text {
+                text: "found".into(),
+            },
+            ToolPart::Image {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            },
+        ],
+        error: false,
+    };
     let mut results = vec![
         ToolResult {
             call_id: "p2".into(),
-            output: ToolOutput::Text("labeled".into()),
+            output: labeled,
         },
         ToolResult {
             call_id: "p1".into(),
-            output: ToolOutput::Content(vec![json!({"type":"input_text","text":"found"})]),
+            output: found,
         },
     ];
     history.push(ModelItem::Assistant {
@@ -414,11 +438,16 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
     let body: Value = serde_json::from_str(&next.body).unwrap();
     let input = body["input"].as_array().unwrap();
     assert_eq!(input[2..4], *output.as_array().unwrap());
-    assert_eq!(input[4]["type"], "function_call_output");
-    assert_eq!(input[4]["call_id"], "p1");
+    assert_eq!(
+        input[4],
+        json!({"type":"function_call_output","call_id":"p1","output":[
+            {"type":"input_text","text":"found"},
+            {"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]})
+    );
     assert_eq!(
         input[5],
-        json!({"type":"custom_tool_call_output","call_id":"p2","output":"labeled"})
+        json!({"type":"custom_tool_call_output","call_id":"p2",
+            "output":"Not labeled.\n{\"flag\":7}"})
     );
     // A terminal provider event reusing a previous ID fails before callers receive a dispatchable reply.
     let reused = checked_stream(&history, crate::stream::decode(events.as_bytes(), &next));

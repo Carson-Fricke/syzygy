@@ -22,6 +22,12 @@ fn tool_calls_on_postgres() {
 }
 
 #[test]
+fn tool_parts_and_effects_on_postgres() {
+    let schema = Schema::new();
+    support::tool_parts_and_effects(Arc::new(schema.log()));
+}
+
+#[test]
 fn an_asynchronous_result_wakes_the_conversation_on_postgres() {
     let schema = Schema::new();
     support::async_result(Arc::new(schema.log()));

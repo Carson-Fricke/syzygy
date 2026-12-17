@@ -1,21 +1,27 @@
 //! The agent's workspace tools: list, read and edit files and run commands
 //! inside the chat's workspace. The host approves each edit and command.
+//! An edit reports the file it changed, with its diff, and a command what
+//! it ran, with its exit code and output: the log keeps both beside the
+//! call.
 
 use runtime::{
-    contracts::model::ToolNamespace,
+    contracts::model::{ChangeKind, CommandRun, FileChange, ToolEffect, ToolNamespace},
     engine::{Certainty, Operation, ToolContext, ToolFailure, ToolOutcome, ToolSet, ToolSpec},
 };
 use serde_json::{Map, Value, json};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
+    iter::once,
     path::{Component, Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
+
+use crate::diff;
 
 const FILE_LIMIT: usize = 1024 * 1024;
 const OUTPUT_LIMIT: usize = 32 * 1024;
@@ -58,6 +64,9 @@ enum Failure {
     Known(io::Error),
     /// An effect may have happened and must be checked before repeating it.
     Uncertain(io::Error),
+    /// A command was stopped before it finished: what it did is unknown,
+    /// and the effect says what ran and what it printed.
+    Stopped(io::Error, ToolEffect),
 }
 
 impl From<io::Error> for Failure {
@@ -66,9 +75,25 @@ impl From<io::Error> for Failure {
     }
 }
 
+/// What a tool's code returns: the JSON the model reads, and what the call
+/// did, when it did something.
+struct Done {
+    value: Value,
+    effect: Option<ToolEffect>,
+}
+
+impl From<Value> for Done {
+    fn from(value: Value) -> Self {
+        Self {
+            value,
+            effect: None,
+        }
+    }
+}
+
 /// One workspace tool's code: it runs in the canonical workspace root with
 /// arguments that fit the tool's schema.
-type Handler = fn(&Path, &Value, &dyn Approve) -> Result<Value, Failure>;
+type Handler = fn(&Path, &Value, &dyn Approve) -> Result<Done, Failure>;
 
 /// The workspace tools for the chat's canonical workspace directory `root`.
 /// Each edit and command asks `approve` first. The engine checks every
@@ -139,18 +164,26 @@ pub fn advertised() -> Vec<ToolNamespace> {
 }
 
 /// What the model reads: the tool's JSON output, or what went wrong and
-/// whether its effects are known.
-fn outcome(ran: Result<Value, Failure>) -> ToolOutcome {
-    match ran {
-        Ok(value) => ToolOutcome::ok(value.to_string()),
-        Err(Failure::Known(error)) => {
-            ToolOutcome::failed(ToolFailure::new("tool", error.to_string()))
-        }
-        Err(Failure::Uncertain(error)) => ToolOutcome::failed(ToolFailure {
+/// whether its effects are known. What the call did goes with it.
+fn outcome(ran: Result<Done, Failure>) -> ToolOutcome {
+    let uncertain = |error: io::Error| {
+        ToolOutcome::failed(ToolFailure {
             certainty: Some(Certainty::UnknownOutcome),
             ..ToolFailure::new("tool", error.to_string())
-        }),
-    }
+        })
+    };
+    let (outcome, effect) = match ran {
+        Ok(Done { value, effect }) => (ToolOutcome::ok(value.to_string()), effect),
+        Err(Failure::Known(error)) => (
+            ToolOutcome::failed(ToolFailure::new("tool", error.to_string())),
+            None,
+        ),
+        Err(Failure::Uncertain(error)) => (uncertain(error), None),
+        Err(Failure::Stopped(error, effect)) => (uncertain(error), Some(effect)),
+    };
+    effect
+        .into_iter()
+        .fold(outcome, ToolOutcome::with_tool_effect)
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -219,7 +252,19 @@ fn within(root: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-fn list(root: &Path, args: &Value, _: &dyn Approve) -> Result<Value, Failure> {
+/// A path inside the workspace as the log names it: relative to the root,
+/// with `/` between its parts.
+fn relative(root: &Path, path: &Path) -> String {
+    let parts: Vec<_> = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect();
+    parts.join("/")
+}
+
+fn list(root: &Path, args: &Value, _: &dyn Approve) -> Result<Done, Failure> {
     let path = path_in(root, string(args, "path")?, false)?;
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)?.take(201) {
@@ -229,10 +274,10 @@ fn list(root: &Path, args: &Value, _: &dyn Approve) -> Result<Value, Failure> {
     let truncated = entries.len() > 200;
     entries.truncate(200);
     entries.sort();
-    Ok(json!({"entries":entries, "truncated":truncated}))
+    Ok(json!({"entries":entries, "truncated":truncated}).into())
 }
 
-fn read(root: &Path, args: &Value, _: &dyn Approve) -> Result<Value, Failure> {
+fn read(root: &Path, args: &Value, _: &dyn Approve) -> Result<Done, Failure> {
     let start = args["start_line"]
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
@@ -253,10 +298,12 @@ fn read(root: &Path, args: &Value, _: &dyn Approve) -> Result<Value, Failure> {
         size += line.len() + 1;
         lines.push(line);
     }
-    Ok(json!({"start_line":start,"lines":lines,"next_line":next}))
+    Ok(json!({"start_line":start,"lines":lines,"next_line":next}).into())
 }
 
-fn edit(root: &Path, args: &Value, approve: &dyn Approve) -> Result<Value, Failure> {
+/// Replace one exact match, or create a file. A write that changed the
+/// file reports the change, with its diff.
+fn edit(root: &Path, args: &Value, approve: &dyn Approve) -> Result<Done, Failure> {
     let before = string(args, "before")?;
     let after = string(args, "after")?;
     let target = string(args, "path")?;
@@ -278,7 +325,7 @@ fn edit(root: &Path, args: &Value, approve: &dyn Approve) -> Result<Value, Failu
         before,
         after,
     })? {
-        return Ok(json!({"denied":true}));
+        return Ok(json!({"denied":true}).into());
     }
     let content = if before.is_empty() {
         after.into()
@@ -310,10 +357,26 @@ fn edit(root: &Path, args: &Value, approve: &dyn Approve) -> Result<Value, Failu
     File::open(path.parent().expect("validated parent directory"))
         .and_then(|directory| directory.sync_all())
         .map_err(Failure::Uncertain)?;
-    Ok(json!({"written":content.len()}))
+    let name = relative(root, &path);
+    let (kind, old) = if before.is_empty() {
+        (ChangeKind::Added, None)
+    } else {
+        (ChangeKind::Modified, Some(prior.as_str()))
+    };
+    let effect = (old != Some(content.as_str())).then(|| {
+        ToolEffect::FileChange(FileChange {
+            diff: diff::unified(&name, old, Some(&content)),
+            path: name,
+            kind,
+        })
+    });
+    Ok(Done {
+        value: json!({"written":content.len()}),
+        effect,
+    })
 }
 
-fn command(root: &Path, args: &Value, approve: &dyn Approve) -> Result<Value, Failure> {
+fn command(root: &Path, args: &Value, approve: &dyn Approve) -> Result<Done, Failure> {
     let program = string(args, "program")?;
     let argv = args["args"]
         .as_array()
@@ -329,7 +392,7 @@ fn command(root: &Path, args: &Value, approve: &dyn Approve) -> Result<Value, Fa
         program,
         args: &argv,
     })? {
-        return Ok(json!({"denied":true}));
+        return Ok(json!({"denied":true}).into());
     }
     if root.canonicalize()? != root {
         return Err(invalid("workspace directory changed since preview").into());
@@ -337,9 +400,8 @@ fn command(root: &Path, args: &Value, approve: &dyn Approve) -> Result<Value, Fa
     run_command(root, program, &argv)
 }
 
-fn captured(file: File) -> io::Result<(String, bool)> {
+fn captured(mut file: &File) -> io::Result<(String, bool)> {
     use std::io::{Seek, SeekFrom};
-    let mut file = file;
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
     file.take((OUTPUT_LIMIT + 1) as u64)
@@ -349,7 +411,9 @@ fn captured(file: File) -> io::Result<(String, bool)> {
     Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
 
-fn run_command(root: &Path, program: &str, args: &[&str]) -> Result<Value, Failure> {
+/// Run the command and report what ran and what it printed, also when it
+/// was stopped at a limit.
+fn run_command(root: &Path, program: &str, args: &[&str]) -> Result<Done, Failure> {
     let out = tempfile::tempfile()?;
     let err = tempfile::tempfile()?;
     let mut child = Command::new(program)
@@ -359,19 +423,48 @@ fn run_command(root: &Path, program: &str, args: &[&str]) -> Result<Value, Failu
         .stdout(out.try_clone()?)
         .stderr(err.try_clone()?)
         .spawn()?;
-    let result = collect_output(&mut child, out, err);
-    if result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+    let waited = wait(&mut child, &out, &err);
+    if waited.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
         let _ = child.kill();
         let _ = child.wait();
     }
-    result.map_err(Failure::Uncertain)
+    let ran = |exit_code| -> io::Result<CommandRun> {
+        let (stdout, out_cut) = captured(&out)?;
+        let (stderr, err_cut) = captured(&err)?;
+        Ok(CommandRun {
+            command: once(program)
+                .chain(args.iter().copied())
+                .map(str::to_owned)
+                .collect(),
+            exit_code,
+            stdout,
+            stderr,
+            truncated: out_cut || err_cut,
+        })
+    };
+    match waited {
+        Ok(status) => {
+            let run = ran(status.code()).map_err(Failure::Uncertain)?;
+            let value = json!({"exit_code":run.exit_code,"stdout":run.stdout,
+                "stderr":run.stderr,"truncated":run.truncated});
+            Ok(Done {
+                value,
+                effect: Some(ToolEffect::Command(run)),
+            })
+        }
+        Err(error) => Err(match ran(None) {
+            Ok(run) => Failure::Stopped(error, ToolEffect::Command(run)),
+            Err(_) => Failure::Uncertain(error),
+        }),
+    }
 }
 
-fn collect_output(child: &mut Child, out: File, err: File) -> io::Result<Value> {
+/// Wait for the command to exit within its time and output limits.
+fn wait(child: &mut Child, out: &File, err: &File) -> io::Result<ExitStatus> {
     let start = Instant::now();
-    let status = loop {
+    loop {
         if let Some(status) = child.try_wait()? {
-            break status;
+            return Ok(status);
         }
         if start.elapsed() >= Duration::from_secs(120)
             || out.metadata()?.len() + err.metadata()?.len() > 16 * 1024 * 1024
@@ -382,12 +475,7 @@ fn collect_output(child: &mut Child, out: File, err: File) -> io::Result<Value> 
             ));
         }
         thread::sleep(Duration::from_millis(50));
-    };
-    let (stdout, out_cut) = captured(out)?;
-    let (stderr, err_cut) = captured(err)?;
-    Ok(
-        json!({"exit_code":status.code(),"stdout":stdout,"stderr":stderr,"truncated":out_cut||err_cut}),
-    )
+    }
 }
 
 #[cfg(test)]

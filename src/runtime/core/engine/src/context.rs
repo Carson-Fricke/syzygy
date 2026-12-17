@@ -8,6 +8,11 @@
 //! its newest checkpoint: the instructions, the checkpoint's summary, the
 //! retired messages it kept verbatim, then every message after it. A result
 //! whose request a checkpoint retired is shown as incoming evidence.
+//!
+//! A call's result is what the host renders for each message answering it,
+//! then the parts each message keeps, such as images and structured data;
+//! the call failed when any of them says `ok` is false. Evidence shows the
+//! parts as text.
 
 use std::{collections::HashMap, fmt::Write as _};
 
@@ -16,7 +21,10 @@ use sha2::{Digest, Sha256};
 use syzygy_provider_projection::{Continuation, IncompleteReason, Item, Message, Request, project};
 use syzygy_runtime_contracts::{
     MessageDirection,
-    model::{ModelItem, ModelReply, RequestOptions, ToolCall, ToolInput, ToolOutput, ToolResult},
+    model::{
+        ModelItem, ModelReply, RequestOptions, ToolCall, ToolInput, ToolOutput, ToolPart,
+        ToolResult,
+    },
     session::{SessionMessage, ToolRequest},
 };
 
@@ -25,6 +33,14 @@ use crate::{Checkpoint, Error, Host, entries::StoredMessage, state::State};
 const STEERED: &str = "Model output interrupted by operator steering.\n";
 const FAILED: &str = "Model output interrupted by provider failure; partial evidence only.\n";
 const STOPPED: &str = "Model output stopped before it completed.\n";
+
+/// The structured result's field holding the parts the model reads after a
+/// message's text.
+pub(crate) const PARTS: &str = "parts";
+
+/// An image's share of a request estimate, about what a large image costs
+/// with Claude or GPT. Providers count an image by its size, not its bytes.
+pub(crate) const IMAGE_TOKENS: usize = 1_600;
 
 /// The profile and connection a request goes to. Replay evidence from any
 /// other is never sent.
@@ -198,7 +214,11 @@ fn ordinary(message: &StoredMessage, origin: Origin<'_>, host: &dyn Host) -> Mod
     let content = message.message.content();
     match message.message.direction() {
         MessageDirection::Instruction => ModelItem::Developer(content.text().to_owned()),
-        MessageDirection::Incoming => ModelItem::User(host.render(&message.message, None)),
+        MessageDirection::Incoming => {
+            let mut output = ToolOutput::default();
+            shown(&mut output, message, host.render(&message.message, None));
+            ModelItem::User(output.to_text())
+        }
         MessageDirection::Outgoing => {
             let text = if message.interrupted() {
                 interrupted(message)
@@ -292,15 +312,9 @@ fn group(
         .requests()
         .iter()
         .zip(results)
-        .map(|(request, receipts)| {
-            let evidence: Vec<String> = receipts
-                .iter()
-                .map(|receipt| host.render(&scope[*receipt].message, Some(request)))
-                .collect();
-            ToolResult {
-                call_id: request.id().to_owned(),
-                output: ToolOutput::Text(evidence.join("\n")),
-            }
+        .map(|(request, receipts)| ToolResult {
+            call_id: request.id().to_owned(),
+            output: output(scope, receipts, request, host),
         })
         .collect();
     ModelItem::Assistant {
@@ -309,15 +323,64 @@ fn group(
     }
 }
 
+/// A call's result from the messages answering it, in order. The call
+/// failed when any of them says `ok` is false.
+fn output(
+    scope: &[&StoredMessage],
+    receipts: &[usize],
+    request: &ToolRequest,
+    host: &dyn Host,
+) -> ToolOutput {
+    let mut output = ToolOutput::default();
+    for receipt in receipts {
+        let message = scope[*receipt];
+        shown(
+            &mut output,
+            message,
+            host.render(&message.message, Some(request)),
+        );
+        output.error |= message.result("ok") == Some(&Value::Bool(false));
+    }
+    output
+}
+
+/// Add what the model reads of a message: the host's rendering of it, then
+/// the parts it keeps. Text that follows text joins it on a new line, and
+/// empty text is left out.
+fn shown(output: &mut ToolOutput, message: &StoredMessage, rendered: String) {
+    let parts = &mut output.parts;
+    for part in std::iter::once(ToolPart::Text { text: rendered }).chain(self::parts(message)) {
+        match (parts.last_mut(), part) {
+            (_, ToolPart::Text { text }) if text.is_empty() => {}
+            (Some(ToolPart::Text { text: last }), ToolPart::Text { text }) => {
+                last.push('\n');
+                last.push_str(&text);
+            }
+            (_, part) => parts.push(part),
+        }
+    }
+}
+
+/// The parts a message keeps for the model after its text. Parts that do
+/// not read as parts are not shown.
+fn parts(message: &StoredMessage) -> Vec<ToolPart> {
+    message
+        .result(PARTS)
+        .and_then(|parts| serde_json::from_value(parts.clone()).ok())
+        .unwrap_or_default()
+}
+
 /// FCA's rendering of an incoming message: its content as canonical JSON,
-/// without requests or native replay evidence. A tool result leaves out the
-/// arguments when they repeat the call's own.
+/// without requests, native replay evidence or the parts the model reads
+/// after it. A tool result leaves out the arguments when they repeat the
+/// call's own.
 pub fn render(message: &SessionMessage, request: Option<&ToolRequest>) -> String {
     let mut value = serde_json::to_value(message.content()).unwrap_or(Value::Null);
     if let Value::Object(fields) = &mut value {
         fields.remove("requests");
         if let Some(Value::Object(result)) = fields.get_mut("result") {
             result.remove("replay");
+            result.remove(PARTS);
             let repeated = request
                 .and_then(|request| serde_json::from_str::<Value>(request.arguments()).ok())
                 .filter(Value::is_object)
@@ -364,19 +427,23 @@ pub fn canonical_json(value: &Value) -> String {
     ascii
 }
 
-/// Everything a request sends, as JSON.
-fn request(history: &[ModelItem], options: &RequestOptions) -> String {
+/// Everything a request sends, as JSON, and how many images its results
+/// hold. Without `images`, each image's bytes are left out.
+fn request(history: &[ModelItem], options: &RequestOptions, images: bool) -> (String, usize) {
+    let mut count = 0;
     let items: Vec<Value> = history
         .iter()
         .map(|item| match item {
             ModelItem::Developer(text) => json!({"developer": text}),
             ModelItem::User(text) => json!({"user": text}),
             ModelItem::Assistant { reply, results } => {
+                let mut results = json!(results);
+                count += elide(&mut results, images);
                 json!({"assistant": reply, "results": results})
             }
         })
         .collect();
-    json!({
+    let request = json!({
         "items": items,
         "instructions": options.instructions,
         "tools": options.tools,
@@ -384,20 +451,40 @@ fn request(history: &[ModelItem], options: &RequestOptions) -> String {
         "max_output_tokens": options.max_output_tokens,
         "output_format": options.output_format.as_ref().map(|format| format!("{format:?}")),
         "reasoning_effort": options.reasoning_effort,
-    })
-    .to_string()
+    });
+    (request.to_string(), count)
+}
+
+/// Count the images in serialized results, leaving out their bytes unless
+/// `keep`.
+fn elide(results: &mut Value, keep: bool) -> usize {
+    let mut count = 0;
+    for result in results.as_array_mut().into_iter().flatten() {
+        let parts = result
+            .pointer_mut("/output/parts")
+            .and_then(Value::as_array_mut);
+        for part in parts.into_iter().flatten() {
+            if part["type"] == "image" {
+                count += 1;
+                if !keep && let Value::Object(fields) = part {
+                    fields.remove("data");
+                }
+            }
+        }
+    }
+    count
 }
 
 /// A digest of everything a request sends.
 pub(crate) fn snapshot(history: &[ModelItem], options: &RequestOptions) -> String {
-    format!(
-        "sha256:{:x}",
-        Sha256::digest(request(history, options).as_bytes())
-    )
+    let (request, _) = request(history, options, true);
+    format!("sha256:{:x}", Sha256::digest(request.as_bytes()))
 }
 
 /// The approximate size of everything a request sends: its instructions,
-/// tools, history and native replay evidence.
+/// tools, history and native replay evidence, with each image counted by
+/// [`IMAGE_TOKENS`] rather than its bytes.
 pub(crate) fn estimate(host: &dyn Host, history: &[ModelItem], options: &RequestOptions) -> usize {
-    host.estimate_tokens(&request(history, options))
+    let (request, images) = request(history, options, false);
+    host.estimate_tokens(&request) + images * IMAGE_TOKENS
 }

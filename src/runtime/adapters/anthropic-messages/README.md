@@ -23,6 +23,11 @@ earlier messages therefore never change, which keeps the prompt cache and the
 replayed thinking valid. The last system block carries a cache breakpoint and
 the request asks for automatic caching of the conversation.
 
+A tool's result is a `tool_result` block whose content is the result's parts
+in order: text blocks, base64 `image` blocks, and structured data as its JSON
+text. Blank text is left out, as the API refuses it, and a failed call carries
+`is_error: true`.
+
 A settled reply goes back exactly as Claude sent it, thinking blocks and
 signatures included, after the adapter checks that the stored message still
 reads as the settled reply. Replay is bound to the model and a digest of the

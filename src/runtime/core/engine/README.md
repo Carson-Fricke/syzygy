@@ -61,6 +61,16 @@ invocation is the position of its `model` entry, and its reply is
   `pending` entry, and `Engine::answer` later delivers the real result, which
   wakes the conversation. An answer that arrives before its handle is
   recorded waits for it while the call runs.
+- A tool returns text and, after it, `parts` the model also reads: images
+  and structured data (`contracts::model::ToolPart`), kept as the result's
+  `parts`. The model gets each call's results as one neutral `ToolOutput`,
+  the rendered text and then the parts, failed when a result says
+  `ok: false`, and each adapter maps it onto its wire. A tool also reports
+  what it did as normalized `ToolEffect`s: a file change with its diff, a
+  command with its exit code and output, a plan update. Each lands in the
+  result's append as an `effect:<call id>:<n>` entry beside the call. No
+  model reads them; hosts read them by kind (`kinds::EFFECT`) with
+  `StoredEffect::read`.
 - Each `model.end` entry records the invocation's `outcome` in its body and
   metadata. Provider outcomes are `completed`, `filtered`, `truncated` or
   `failed`. Steering, stops and other engine interruptions remain
@@ -90,7 +100,9 @@ invocation is the position of its `model` entry, and its reply is
   `ContextPolicy` with FCA's budgets, and its summary instructions). Before
   each model request the engine estimates the whole request, instructions,
   tools and replay evidence included, with `Host::estimate_tokens`: a third
-  of the UTF-8 bytes unless the host counts otherwise. From half the window
+  of the UTF-8 bytes unless the host counts otherwise. An image in a result
+  counts as 1,600 tokens whatever its size, and a summary request reads that
+  it was there without its bytes. From half the window
   on, a `notice:usage:` notice reports the estimate once per 5% band; it
   never wakes the conversation or covers input. When the model called the
   compact tool (`ToolSet::add_compact`, under the host's name; its `focus`

@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use syzygy_provider_projection::{ToolNames, token_usage};
 use syzygy_runtime_contracts::model::{
     ErrorKind, ModelItem, ModelReply, OutputFormat, ProviderError, ReplayScope, RequestOptions,
-    Tool, ToolCall, ToolChoice, ToolInput, ToolOutput, ToolResult, settled_calls,
+    Tool, ToolCall, ToolChoice, ToolInput, ToolPart, ToolResult, settled_calls,
 };
 
 use crate::{DEFAULT_MAX_TOKENS, PROVIDER, Settings};
@@ -262,13 +262,29 @@ fn same_call(stored: &ToolCall, native: &ToolCall) -> bool {
         && input(stored).is_some_and(|stored| Some(stored) == input(native))
 }
 
-/// A tool's result as a `tool_result` block. Blank output sends no content.
+/// A tool's result as a `tool_result` block: its parts in order as text and
+/// image blocks, structured data as its compact JSON text, and `is_error`
+/// when the call failed. Blank text is not sent: the API refuses it, so a
+/// result with nothing else sends no content.
 fn tool_result(call: &ToolCall, result: &ToolResult) -> Value {
     let mut block = json!({"type":"tool_result","tool_use_id":call.call_id});
-    match &result.output {
-        ToolOutput::Text(text) if text.trim().is_empty() => {}
-        ToolOutput::Text(text) => block["content"] = json!([{"type":"text","text":text}]),
-        ToolOutput::Content(blocks) => block["content"] = Value::Array(blocks.clone()),
+    let content: Vec<Value> = result
+        .output
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            ToolPart::Text { text } if text.trim().is_empty() => None,
+            ToolPart::Text { text } => Some(json!({"type":"text","text":text})),
+            ToolPart::Image { media_type, data } => Some(json!({"type":"image",
+                "source":{"type":"base64","media_type":media_type,"data":data}})),
+            ToolPart::Json { value } => Some(json!({"type":"text","text":value.to_string()})),
+        })
+        .collect();
+    if !content.is_empty() {
+        block["content"] = content.into();
+    }
+    if result.output.error {
+        block["is_error"] = true.into();
     }
     block
 }

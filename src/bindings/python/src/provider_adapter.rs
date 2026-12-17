@@ -19,7 +19,7 @@ use runtime::contracts::{
     MessageDirection,
     model::{
         Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
-        RequestOptions, Tool, ToolCall, ToolInput, ToolOutput,
+        RequestOptions, Tool, ToolCall, ToolInput,
     },
     model::{TokenUsage, checked_stream},
 };
@@ -144,11 +144,9 @@ fn provider_messages<'py>(
                     None => {}
                 }
                 messages.push(message.call(("assistant", &reply.text), Some(&fields))?);
+                // A provider message takes a result as text alone.
                 for result in results {
-                    let text = match &result.output {
-                        ToolOutput::Text(text) => text.clone(),
-                        ToolOutput::Content(parts) => Value::Array(parts.clone()).to_string(),
-                    };
+                    let text = result.output.to_text();
                     let fields = PyDict::new(py);
                     fields.set_item("tool_call_id", &result.call_id)?;
                     messages.push(message.call(("tool", text), Some(&fields))?);

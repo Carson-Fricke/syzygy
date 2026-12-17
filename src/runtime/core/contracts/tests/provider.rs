@@ -127,7 +127,7 @@ fn settled_results_pair_with_their_calls_in_order() {
     let settled = reply("r1", vec![call("a", "{}"), call("b", "{}")]);
     let result = |call_id: &str| ToolResult {
         call_id: call_id.into(),
-        output: ToolOutput::Text("ok".into()),
+        output: ToolOutput::text("ok"),
     };
     let results = [result("a"), result("b")];
     let pairs = settled_calls(&settled, &results).unwrap();

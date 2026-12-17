@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::{net::TcpListener, thread};
 use syzygy_runtime_contracts::model::{
     ErrorKind, FunctionTool, ModelReply, OutputFormat, ReplayScope, Tool, ToolCall, ToolChoice,
-    ToolInput, ToolNamespace, ToolOutput, ToolResult,
+    ToolInput, ToolNamespace, ToolOutput, ToolPart, ToolResult,
 };
 use tiny_http::{Header, Request, Response, Server};
 
@@ -201,7 +201,7 @@ fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
         reply: first,
         results: vec![ToolResult {
             call_id: "c".into(),
-            output: ToolOutput::Text("contents".into()),
+            output: ToolOutput::text("contents"),
         }],
     });
     let (reply, text) = complete(&provider, &history).unwrap();
@@ -437,7 +437,7 @@ fn a_call_to_an_unoffered_tool_replays_under_the_name_the_model_used() {
             reply: sealed("provider/model", "r1", json!({}), vec![call]),
             results: vec![ToolResult {
                 call_id: "c".into(),
-                output: ToolOutput::Text("no such tool".into()),
+                output: ToolOutput::text("no such tool"),
             }],
         },
     ];
@@ -447,6 +447,49 @@ fn a_call_to_an_unoffered_tool_replays_under_the_name_the_model_used() {
         "unsupported"
     );
     assert_eq!(sent["messages"][3]["content"], "no such tool");
+}
+
+#[test]
+fn tool_messages_carry_a_result_as_text() {
+    let call = ToolCall {
+        call_id: "c".into(),
+        namespace: Some("workspace".into()),
+        name: "read".into(),
+        input: ToolInput::Function {
+            arguments: "{}".into(),
+        },
+    };
+    let output = ToolOutput {
+        parts: vec![
+            ToolPart::Text {
+                text: "Unreadable.".into(),
+            },
+            ToolPart::Json {
+                value: json!({"path": "chart.png"}),
+            },
+            ToolPart::Image {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            },
+        ],
+        error: true,
+    };
+    let history = [
+        ModelItem::User("Hi".into()),
+        ModelItem::Assistant {
+            reply: sealed("provider/model", "r1", json!({}), vec![call]),
+            results: vec![ToolResult {
+                call_id: "c".into(),
+                output,
+            }],
+        },
+    ];
+    let sent = body("provider/model", &Settings::default(), &history, &options());
+    assert_eq!(
+        sent["messages"][3],
+        json!({"role":"tool","tool_call_id":"c",
+            "content":"Unreadable.\n{\"path\":\"chart.png\"}\n[image/png image not shown]"})
+    );
 }
 
 #[test]

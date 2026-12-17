@@ -19,6 +19,9 @@ supported per linked copy of the crate.
   rejection or disconnection exposes `outcome`, `recoverable` and any usage
   the provider reported. Successful replies and errors follow the
   [same accounting contract](../../runtime/core/contracts/) as Rust.
+- A `ProviderMessage` carries a tool result as text: a Python provider reads
+  the result's parts as `ToolOutput::to_text` writes them, and a projected
+  tool message reaches a Syzygy provider as one text part.
 - `provider_metadata` converts opaque replay data into display metadata and a
   scoped continuation. Application code should read the normalized
   `model.end` record for accounting and status.

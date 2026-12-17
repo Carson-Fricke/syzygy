@@ -4,7 +4,9 @@ use runtime::{
         Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
         RequestOptions, ToolCall, ToolInput,
     },
-    engine::{Conversation, Engine, Host, HostError, Model, Settings, Turned, Window},
+    engine::{
+        Conversation, Engine, Host, HostError, Model, Settings, StoredEffect, Turned, Window, kinds,
+    },
     storage::{MemoryLog, Metadata},
 };
 use std::sync::Mutex;
@@ -70,6 +72,17 @@ fn invoke(
     arguments: Value,
     approve: impl FnMut(Approval<'_>) -> io::Result<bool> + Send + 'static,
 ) -> Value {
+    run(root, name, arguments, approve).0
+}
+
+/// Run one call through the engine, as the app does, and return what the
+/// tool reported and the effects the log keeps beside the call.
+fn run(
+    root: &Path,
+    name: &str,
+    arguments: Value,
+    approve: impl FnMut(Approval<'_>) -> io::Result<bool> + Send + 'static,
+) -> (Value, Vec<ToolEffect>) {
     let approve = Mutex::new(approve);
     let tools = tools(root.to_owned(), move |action: Approval<'_>| {
         let mut approve = approve.lock().unwrap();
@@ -101,7 +114,7 @@ fn invoke(
         .expect("the call has a result");
     let content = result.message.content();
     let fields = content.result().unwrap();
-    if fields["ok"] == true {
+    let reported = if fields["ok"] == true {
         let text = fields
             .get("text")
             .and_then(Value::as_str)
@@ -109,7 +122,25 @@ fn invoke(
         serde_json::from_str(text).unwrap()
     } else {
         json!({"error": fields["failure"]["message"], "certainty": fields["failure"]["certainty"]})
-    }
+    };
+    let window = Window {
+        kinds: &[kinds::EFFECT],
+        ..Window::default()
+    };
+    let effects = engine
+        .entries("chat", window)
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let stored = StoredEffect::read(entry).unwrap();
+            assert_eq!(
+                (stored.call_id.as_str(), stored.tool.as_str()),
+                ("call", name)
+            );
+            stored.effect
+        })
+        .collect();
+    (reported, effects)
 }
 
 #[test]
@@ -252,6 +283,104 @@ fn executable_and_arguments_require_approval_and_record_exit_status() {
     );
     assert!(missing["error"].is_string());
     assert_eq!(missing["certainty"], "observed_failure");
+}
+
+#[test]
+fn edits_record_the_file_they_changed_with_its_diff() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let create = json!({"path":"notes.md","before":"","after":"first\nsecond\n"});
+    let (denied, effects) = run(&root, "edit", create.clone(), |_| Ok(false));
+    assert_eq!(
+        (denied["denied"].clone(), effects),
+        (json!(true), Vec::new())
+    );
+    let (_, effects) = run(&root, "edit", create, |_| Ok(true));
+    assert_eq!(
+        effects,
+        [ToolEffect::FileChange(FileChange {
+            path: "notes.md".into(),
+            kind: ChangeKind::Added,
+            diff: "--- /dev/null\n+++ b/notes.md\n@@ -0,0 +1,2 @@\n+first\n+second\n".into(),
+        })]
+    );
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src").join("lib.rs"), "a\nb\nc\n").unwrap();
+    let change = json!({"path":"./src/lib.rs","before":"b","after":"B"});
+    let (written, effects) = run(&root, "edit", change, |_| Ok(true));
+    assert_eq!(written, json!({"written": 6}));
+    assert_eq!(
+        effects,
+        [ToolEffect::FileChange(FileChange {
+            path: "src/lib.rs".into(),
+            kind: ChangeKind::Modified,
+            diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n".into(),
+        })],
+        "the change names the file relative to the workspace"
+    );
+    let same = json!({"path":"src/lib.rs","before":"B","after":"B"});
+    let (written, effects) = run(&root, "edit", same, |_| Ok(true));
+    assert_eq!(
+        (written["written"].clone(), effects),
+        (json!(6), Vec::new())
+    );
+}
+
+#[test]
+fn commands_record_what_ran_with_its_exit_code_and_output() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let version = json!({"program":"rustc","args":["--version"]});
+    let (denied, effects) = run(&root, "command", version.clone(), |_| Ok(false));
+    assert_eq!(
+        (denied["denied"].clone(), effects),
+        (json!(true), Vec::new())
+    );
+    let (executed, effects) = run(&root, "command", version, |_| Ok(true));
+    let [ToolEffect::Command(ran)] = effects.as_slice() else {
+        panic!("one command ran: {effects:?}");
+    };
+    assert_eq!(ran.command, ["rustc", "--version"]);
+    assert_eq!(ran.exit_code, Some(0));
+    assert!(ran.stdout.contains("rustc") && !ran.truncated);
+    assert_eq!(
+        executed,
+        json!({"exit_code":ran.exit_code,"stdout":ran.stdout,"stderr":ran.stderr,"truncated":false}),
+        "the model reads what the effect records"
+    );
+    let failing = json!({"program":"rustc","args":["--no-such-flag"]});
+    let (executed, effects) = run(&root, "command", failing, |_| Ok(true));
+    let [ToolEffect::Command(ran)] = effects.as_slice() else {
+        panic!("one command ran: {effects:?}");
+    };
+    assert_eq!(executed["exit_code"], 1);
+    assert_eq!(ran.exit_code, Some(1));
+    assert!(!ran.stderr.is_empty());
+    let missing = json!({"program":"nonexistent-syzygy-test-executable","args":[]});
+    let (_, effects) = run(&root, "command", missing, |_| Ok(true));
+    assert!(effects.is_empty(), "nothing ran");
+}
+
+#[test]
+fn a_stopped_command_fails_uncertain_and_still_records_what_ran() {
+    let ran = CommandRun {
+        command: vec!["sleep".into(), "999".into()],
+        exit_code: None,
+        stdout: "partial".into(),
+        stderr: String::new(),
+        truncated: false,
+    };
+    let limit = io::Error::new(io::ErrorKind::TimedOut, "command interrupted");
+    let stopped = outcome(Err(Failure::Stopped(
+        limit,
+        ToolEffect::Command(ran.clone()),
+    )));
+    assert!(!stopped.ok);
+    assert_eq!(
+        stopped.failure.unwrap().certainty,
+        Some(Certainty::UnknownOutcome)
+    );
+    assert_eq!(stopped.tool_effects, [ToolEffect::Command(ran)]);
 }
 
 #[test]

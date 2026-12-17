@@ -5,7 +5,7 @@ use syzygy_runtime_contracts::{
     OutputChannel, OutputDelta,
     model::{
         ErrorKind, FunctionTool, ModelReply, OutputFormat, ReplayScope, Tool, ToolCall, ToolChoice,
-        ToolInput, ToolNamespace, ToolOutput, ToolResult,
+        ToolInput, ToolNamespace, ToolOutput, ToolPart, ToolResult,
     },
 };
 use tiny_http::{Header, Request, Server};
@@ -85,7 +85,7 @@ fn first_turn() -> (ModelReply, Vec<ToolResult>) {
     .unwrap();
     let results = vec![ToolResult {
         call_id: reply.calls[0].call_id.clone(),
-        output: ToolOutput::Text("{\"passed\":true}\n".into()),
+        output: ToolOutput::text("{\"passed\":true}\n"),
     }];
     (reply, results)
 }
@@ -226,7 +226,7 @@ fn replies_without_native_evidence_carry_their_text_and_calls() {
     };
     let results = vec![ToolResult {
         call_id: "host_call".into(),
-        output: ToolOutput::Text(String::new()),
+        output: ToolOutput::text(""),
     }];
     let history = [ModelItem::Assistant {
         reply: written,
@@ -241,6 +241,73 @@ fn replies_without_native_evidence_carry_their_text_and_calls() {
                 {"type":"tool_use","id":"host_call","name":"research__read_trial",
                     "input":{"trial":"trial-8"}}]},
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"host_call"}]}
+        ])
+    );
+}
+
+#[test]
+fn results_send_their_images_and_data_and_say_when_a_call_failed() {
+    let call = |id: &str| ToolCall {
+        call_id: id.into(),
+        namespace: Some("research".into()),
+        name: "read_trial".into(),
+        input: ToolInput::Function {
+            arguments: r#"{"trial":"trial-8"}"#.into(),
+        },
+    };
+    let written = ModelReply {
+        id: "written".into(),
+        text: String::new(),
+        calls: vec![call("shown"), call("failed"), call("silent")],
+        usage: None,
+        replay: Value::Null,
+    };
+    let shown = ToolOutput {
+        parts: vec![
+            ToolPart::Text {
+                text: "Chart attached.".into(),
+            },
+            ToolPart::Text { text: " \n".into() },
+            ToolPart::Image {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            },
+            ToolPart::Json {
+                value: json!({"passed": true, "runs": 3}),
+            },
+        ],
+        error: false,
+    };
+    let results = vec![
+        ToolResult {
+            call_id: "shown".into(),
+            output: shown,
+        },
+        ToolResult {
+            call_id: "failed".into(),
+            output: ToolOutput::text("No such trial.").failed(),
+        },
+        ToolResult {
+            call_id: "silent".into(),
+            output: ToolOutput::default().failed(),
+        },
+    ];
+    let history = [ModelItem::Assistant {
+        reply: written,
+        results,
+    }];
+    let body = prepare(&history, &options()).unwrap();
+    assert_eq!(
+        body["messages"][1]["content"],
+        json!([
+            {"type":"tool_result","tool_use_id":"shown","content":[
+                {"type":"text","text":"Chart attached."},
+                {"type":"image","source":{"type":"base64","media_type":"image/png",
+                    "data":"iVBORw0KGgo="}},
+                {"type":"text","text":r#"{"passed":true,"runs":3}"#}]},
+            {"type":"tool_result","tool_use_id":"failed",
+                "content":[{"type":"text","text":"No such trial."}],"is_error":true},
+            {"type":"tool_result","tool_use_id":"silent","is_error":true}
         ])
     );
 }

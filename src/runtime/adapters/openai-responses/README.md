@@ -25,6 +25,11 @@ enable the `responses` feature and use `runtime::responses`.
   is a candidate for admission against that host's current snapshot, and
   deltas can be displayed while the response is in progress. Failures carry a
   kind and any `Retry-After` delay, so the host can decide whether to retry.
+- A tool's result is call output: one string when it holds no image, as
+  Codex sends it, and otherwise its parts in order as `input_text` and
+  `input_image` items, each image a data URL. Structured data is its JSON
+  text. Call output has no failure flag, so a failed call says so in its
+  text.
 - The adapter accepts a missing HTTP `Content-Type` only when the first decoded
   SSE event is `response.created` with a response ID. It rejects explicitly
   incompatible media types and requires `response.completed` for a reply.

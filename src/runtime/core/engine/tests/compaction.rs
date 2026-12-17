@@ -25,7 +25,7 @@ use syzygy_runtime_contracts::{
     MessageDirection,
     model::{
         Capabilities, FrameStream, ModelItem, Provider, ProviderError, RequestOptions, TokenUsage,
-        ToolChoice,
+        ToolChoice, ToolPart,
     },
     session::{MessageContent, SessionMessage, ToolRequest, correlation},
 };
@@ -116,8 +116,8 @@ impl Host for CompactingHost {
     }
 }
 
-/// `echo`, `submit` (answers later), `count` (counts its runs) and the
-/// engine's compact tool under FCA's name.
+/// `echo`, `submit` (answers later), `count` (counts its runs), `picture`
+/// (returns an image) and the engine's compact tool under FCA's name.
 fn tools(runs: Arc<AtomicUsize>) -> ToolSet {
     let mut set = ToolSet::new("test", "Tools for tests.");
     let spec = |name: &str, operation, parameters| ToolSpec {
@@ -154,6 +154,17 @@ fn tools(runs: Arc<AtomicUsize>) -> ToolSet {
         move |_: &ToolContext, _: &Map<String, Value>| {
             runs.fetch_add(1, Ordering::SeqCst);
             Ok(ToolOutcome::ok("Counted."))
+        },
+    )
+    .unwrap();
+    // An image whose bytes are tildes, so counting them would show.
+    set.add(
+        spec("picture", Operation::Read, json!({"type": "object"})),
+        |_: &ToolContext, _: &Map<String, Value>| {
+            Ok(ToolOutcome::ok("Pictured.").with_part(ToolPart::Image {
+                media_type: "image/png".into(),
+                data: "~".repeat(2_000),
+            }))
         },
     )
     .unwrap();
@@ -524,6 +535,74 @@ fn usage_notices_start_at_half_the_window_in_five_percent_steps() {
     assert_eq!(result["context_usage"]["estimated_input_tokens"], 560);
     assert_eq!(result["context_usage"]["estimated_used_percent"], 56.0);
     assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+}
+
+#[test]
+fn an_image_counts_by_its_size_and_its_bytes_never_reach_a_summary() {
+    let policy = ContextPolicy {
+        window_tokens: 3_200,
+        output_tokens: 100,
+        summary_tokens: 500,
+        recent_tokens: 100,
+        evidence_tokens: 50,
+        reserve_tokens: 100,
+    };
+    let f = open(Arc::new(MemoryLog::default()), Some(policy), 64);
+    f.chat("chat");
+    f.script
+        .reply("looks", "Looking.", &[("c1", "picture", "{}")]);
+    f.script.reply("seen", "Seen.", &[]);
+    f.send("chat", "input-1", "Show me.");
+    assert_eq!(f.turn("chat").requests, 2);
+    let usage: Vec<String> = f
+        .ids("chat")
+        .into_iter()
+        .filter(|id| id.starts_with("notice:usage:"))
+        .collect();
+    assert_eq!(usage.len(), 1, "the image fills half the window");
+    let (_, result) = f.message("chat", &usage[0]).unwrap();
+    assert_eq!(
+        result["context_usage"]["estimated_input_tokens"], 1_600,
+        "an image counts by its size, not its bytes"
+    );
+    let seen = f.requests().pop().unwrap();
+    let image = seen.iter().find_map(|item| match item {
+        ModelItem::Assistant { results, .. } if !results.is_empty() => {
+            results[0].output.parts.get(1).cloned()
+        }
+        _ => None,
+    });
+    assert!(
+        matches!(image, Some(ToolPart::Image { data, .. }) if data.len() == 2_000),
+        "the model gets the whole image"
+    );
+
+    f.script.reply(
+        "asks",
+        "",
+        &[(
+            "compact-once",
+            "compact_context",
+            r#"{"focus":"the picture"}"#,
+        )],
+    );
+    f.script.reply("summary-1", SUMMARY, &[]);
+    f.script.reply("final", "Done", &[]);
+    f.send("chat", "continue", "Continue");
+    f.turn("chat");
+    let summaries = f.summaries();
+    assert_eq!(summaries.len(), 1);
+    let rows = transcript(&summaries[0].0);
+    let row = rows
+        .iter()
+        .find(|row| row["message_id"] == "result:c1")
+        .expect("the image's result retires");
+    assert_eq!(
+        row["content"]["result"]["parts"],
+        json!([{"type": "image", "media_type": "image/png"}]),
+        "a summary reads that there was an image, without its bytes"
+    );
+    assert_eq!(f.engine.checkpoints("chat").unwrap().len(), 1);
 }
 
 #[test]

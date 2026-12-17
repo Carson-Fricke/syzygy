@@ -8,7 +8,9 @@ The terminal app reads the key from `OPENROUTER_API_KEY`.
 The adapter advertises JSON function tools with names scoped to their original
 namespace. It uses the shared SSE and completion assemblers, retains native
 reasoning fields for the selected model, and replays settled results in call
-order. Truncated streams and incomplete function calls cannot authorize tools.
+order. A tool message takes text alone: structured data is its JSON text, an
+image is a note naming its media type, and a failed call says so in its text.
+Truncated streams and incomplete function calls cannot authorize tools.
 Free-form custom tools require a provider that supports them.
 
 Only a normal finish can produce a completed reply. The adapter reports a

@@ -53,7 +53,7 @@ pub use context::{canonical_json, render};
 pub use conversations::{
     Action, Chat, Control, Delivered, Delivery, Expected, NewConversation, Window,
 };
-pub use entries::{StoredMessage, ids, kinds, sources};
+pub use entries::{StoredEffect, StoredMessage, ids, kinds, sources};
 pub use host::{Denial, Host, HostError, Interruption, Model};
 pub use state::Activity;
 pub use syzygy_tool_dispatch::{Certainty, Operation};
