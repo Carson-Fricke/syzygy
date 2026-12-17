@@ -47,16 +47,19 @@
 //! for the evidence selection of summary `<invocation>`, filed as
 //! `model:<invocation>:evidence`. Neither consumes input.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel,
-    model::{ProviderError, TokenUsage, ToolEffect},
+    model::{ToolEffect, ToolPart},
     session::SessionMessage,
 };
 use syzygy_runtime_storage::{CONVERSATION, Entry, NewEntry};
 
-use crate::Error;
+use crate::{
+    Error,
+    read::{Awaiting, CallStart, RequestEnd, RequestStart},
+};
 
 /// The kinds of entry the engine writes.
 pub mod kinds {
@@ -204,9 +207,19 @@ pub mod ids {
         format!("pending:{handle}")
     }
 
+    /// The handle a [`pending`] id names.
+    pub fn pending_handle(id: &str) -> Option<&str> {
+        id.strip_prefix("pending:")
+    }
+
     /// The message that tells a conversation how its child ended.
     pub fn returned(child: &str) -> String {
         format!("return:{child}")
+    }
+
+    /// The handle a [`returned`] id names.
+    pub fn returned_handle(id: &str) -> Option<&str> {
+        id.strip_prefix("return:")
     }
 }
 
@@ -214,6 +227,10 @@ pub(crate) use ids::{
     INTERRUPTED as RECOVERED, call as call_id, end as end_id, handle as agent_handle,
     pending as pending_id, reply as reply_id, result as result_id, returned as return_id,
 };
+
+/// The key of a tool result's structured result that holds the parts the
+/// model reads after its text.
+pub(crate) const PARTS: &str = "parts";
 
 pub(crate) fn hold_key(workspace: &str, conversation: &str) -> String {
     format!("turn:{workspace}:{conversation}")
@@ -267,6 +284,12 @@ impl StoredMessage {
         self.message.direction() == MessageDirection::Incoming
     }
 
+    /// The handle of the awaited return this message answers, if it
+    /// answers one.
+    pub fn answered(&self) -> Option<&str> {
+        ids::pending_handle(self.answers.as_deref()?)
+    }
+
     pub fn outgoing(&self) -> bool {
         self.message.direction() == MessageDirection::Outgoing
     }
@@ -274,6 +297,14 @@ impl StoredMessage {
     /// A field of the content's structured result.
     pub fn result(&self, key: &str) -> Option<&Value> {
         self.message.content().result()?.get(key)
+    }
+
+    /// The parts a tool result keeps for the model after its text, such as
+    /// images. Parts that do not read as parts are left out.
+    pub fn parts(&self) -> Vec<ToolPart> {
+        self.result(PARTS)
+            .and_then(|parts| serde_json::from_value(parts.clone()).ok())
+            .unwrap_or_default()
     }
 
     /// Whether this message wakes its conversation and was sent by the
@@ -329,86 +360,7 @@ fn body<T: Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
-/// A model request started: the input position it covers, a digest of the
-/// exact request and the host profile that served it.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct ModelStart {
-    pub invocation: String,
-    pub through: u64,
-    pub snapshot: String,
-    pub profile: String,
-    /// Set for a request that is not the conversation's own: `summary` or
-    /// `evidence`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub purpose: Option<String>,
-    /// What such a request was for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<Value>,
-    /// What the provider sends, when it keeps an audit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request: Option<Value>,
-}
-
-/// A provider outcome, or `interrupted` when the engine cut off the request.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub(crate) struct ModelEnd {
-    pub invocation: String,
-    pub outcome: String,
-    /// Provider-reported counts. Older logs and providers may omit these.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<TokenUsage>,
-    /// Why it was interrupted: steered, stopped, cancelled, recovered, or
-    /// unrecorded when the log refused its reply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// The outgoing message it wrote.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<Value>,
-    /// What the provider answered before its answer was judged unusable,
-    /// such as a reply cut short, usage included.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence: Option<Value>,
-    /// When the next request may go, in milliseconds since the Unix epoch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_at: Option<u64>,
-    /// The in-turn retry this failure led to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery: Option<usize>,
-    /// The automatic continuation this failure led to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continuation: Option<u32>,
-    /// The failure blocked the conversation at its input position.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub blocked: bool,
-    /// What a summary or evidence request produced: the checkpoint and the
-    /// compaction requests it settled, or the ranking and selection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<Value>,
-}
-
-impl ModelEnd {
-    pub fn new(invocation: &str, outcome: &str) -> Self {
-        Self {
-            invocation: invocation.to_owned(),
-            outcome: outcome.to_owned(),
-            ..Self::default()
-        }
-    }
-
-    pub fn failed(invocation: &str, error: &ProviderError, failure: Value) -> Self {
-        let evidence: &Value = &error.evidence;
-        Self {
-            usage: error.usage.as_deref().copied(),
-            evidence: (!evidence.is_null()).then(|| evidence.clone()),
-            failure: Some(failure),
-            ..Self::new(invocation, error.outcome().as_str())
-        }
-    }
-}
-
-pub(crate) fn model_start(start: &ModelStart) -> NewEntry {
+pub(crate) fn model_start(start: &RequestStart) -> NewEntry {
     let entry = NewEntry::new(ids::model(&start.invocation), MODEL, body(start))
         .with("profile", start.profile.as_str())
         .with("invocation", start.invocation.as_str());
@@ -418,7 +370,7 @@ pub(crate) fn model_start(start: &ModelStart) -> NewEntry {
     }
 }
 
-pub(crate) fn model_end(end: &ModelEnd) -> NewEntry {
+pub(crate) fn model_end(end: &RequestEnd) -> NewEntry {
     NewEntry::new(ids::model_end(&end.invocation), MODEL_END, body(end))
         .answering(ids::model(&end.invocation))
         .with("outcome", end.outcome.as_str())
@@ -437,17 +389,8 @@ pub(crate) fn output(
 }
 
 /// A call claimed just before it runs.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct CallBody {
-    pub call_id: String,
-    pub tool: String,
-    /// The outgoing message that requested it.
-    pub message: String,
-    pub invocation: String,
-}
-
-pub(crate) fn call(body: &CallBody) -> NewEntry {
-    NewEntry::new(call_id(&body.call_id), CALL, self::body(body)).with("tool", body.tool.as_str())
+pub(crate) fn call(start: &CallStart) -> NewEntry {
+    NewEntry::new(call_id(&start.call_id), CALL, body(start)).with("tool", start.tool.as_str())
 }
 
 /// The `n`th thing a call did. It answers nothing, so the call's claim
@@ -460,7 +403,7 @@ pub(crate) fn effect(call_id: &str, tool: &str, n: usize, effect: &ToolEffect) -
 }
 
 /// Something a call did, as the log holds it beside the call's result.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StoredEffect {
     /// The entry's position in its conversation.
     pub position: u64,
@@ -493,20 +436,10 @@ impl StoredEffect {
 }
 
 /// An asynchronous return the conversation awaits.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct PendingBody {
-    pub handle: String,
-    pub kind: String,
-    pub call_id: String,
-    pub tool: String,
-    #[serde(default)]
-    pub detail: Value,
-}
-
-pub(crate) fn pending(body: &PendingBody) -> NewEntry {
-    NewEntry::new(pending_id(&body.handle), PENDING, self::body(body))
-        .with("kind", body.kind.as_str())
-        .with("tool", body.tool.as_str())
+pub(crate) fn pending(awaiting: &Awaiting) -> NewEntry {
+    NewEntry::new(pending_id(&awaiting.handle), PENDING, body(awaiting))
+        .with("kind", awaiting.kind.as_str())
+        .with("tool", awaiting.tool.as_deref().unwrap_or_default())
 }
 
 /// A lifecycle or scheduling fact. Its body has a `state`; the newest

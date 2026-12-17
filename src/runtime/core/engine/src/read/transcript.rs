@@ -4,13 +4,17 @@
 use std::{collections::HashMap, time::SystemTime};
 
 use serde::Serialize;
-use syzygy_runtime_contracts::OutputChannel;
+use syzygy_runtime_contracts::{OutputChannel, model::ToolEffect};
 
 use super::{
     Awaiting, CallResult, CallStart, ControlAction, Event, Fact, Failure, Interrupt, NoticeKind,
     Reply, RequestEnd, RequestOutcome, RequestStart, Returned, Status,
 };
-use crate::{Checkpoint, Lifecycle, entries::StoredMessage, ids};
+use crate::{
+    Checkpoint, Lifecycle,
+    entries::{StoredEffect, StoredMessage},
+    ids,
+};
 
 /// A conversation as its events tell it: turns of input and the work that
 /// answered each, the model requests it made, the calls they asked for, the
@@ -206,6 +210,8 @@ pub struct Call {
     /// Its newest result: a host's answer to the return a call left
     /// pending supersedes the result that left it pending.
     pub result: Option<CallResult>,
+    /// What it did, in order, such as files it changed or commands it ran.
+    pub effects: Vec<ToolEffect>,
 }
 
 /// A return the conversation awaited.
@@ -279,6 +285,7 @@ impl Transcript {
             Fact::RequestEnded(end) => self.ended(position, end),
             Fact::Reply(reply) => self.replied(position, reply),
             Fact::CallStarted(start) => self.claimed(position, start),
+            Fact::Effect(effect) => self.effected(effect),
             Fact::CallResult(result) => self.resulted(position, result),
             Fact::Awaiting(awaiting) => self.awaiting(position, awaiting),
             Fact::Returned(returned) => self.returned(position, returned),
@@ -340,13 +347,10 @@ impl Transcript {
     /// The newest input position one of the conversation's own requests
     /// covered, or a host marked consumed. Input past it is pending.
     pub fn consumed(&self) -> u64 {
-        let covered = self
-            .requests
-            .iter()
-            .rev()
-            .find(|request| request.start.own())
-            .map_or(0, |request| request.start.through);
-        covered.max(self.acknowledged.unwrap_or(0))
+        super::consumed(
+            self.requests.iter().map(|request| &request.start),
+            self.acknowledged.unwrap_or(0),
+        )
     }
 
     /// The turn a request starting at `position` works for: the newest
@@ -404,14 +408,14 @@ impl Transcript {
             return turn;
         }
         self.index.settled = Some(position);
-        if let (Some(at), Some(attempt)) = (end.retry_at, end.recovery.map(as_u64)) {
+        if let (Some(at), Some(attempt)) = (end.retry_time(), end.recovery.map(as_u64)) {
             self.retry = Some(Retry {
                 at,
                 later: false,
                 attempt,
                 failure: end.failure.clone(),
             });
-        } else if let (Some(at), Some(attempt)) = (end.retry_at, end.continuation) {
+        } else if let (Some(at), Some(attempt)) = (end.retry_time(), end.continuation) {
             self.retry = Some(Retry {
                 at,
                 later: true,
@@ -460,12 +464,11 @@ impl Transcript {
         let turn = self.turn_of(&result.reply).or_else(|| self.current());
         let call = self.call_mut(&result.call_id, &result.tool, &result.reply, turn);
         call.result = Some(result.clone());
-        let answered = result
+        if let Some(&index) = result
             .message
-            .answers
-            .as_deref()
-            .and_then(|answers| answers.strip_prefix("pending:"));
-        if let Some(&index) = answered.and_then(|handle| self.index.returns.get(handle)) {
+            .answered()
+            .and_then(|handle| self.index.returns.get(handle))
+        {
             self.returns[index].answered = Some(position);
         }
         if result.terminal
@@ -488,11 +491,20 @@ impl Transcript {
                     turn,
                     started: None,
                     result: None,
+                    effects: Vec::new(),
                 });
                 self.calls.len() - 1
             }
         };
         &mut self.calls[index]
+    }
+
+    /// An effect belongs to its call, which its claim started.
+    fn effected(&mut self, effect: &StoredEffect) -> Option<usize> {
+        let &index = self.index.calls.get(&effect.call_id)?;
+        let call = &mut self.calls[index];
+        call.effects.push(effect.effect.clone());
+        call.turn
     }
 
     fn awaiting(&mut self, position: u64, awaiting: &Awaiting) -> Option<usize> {
@@ -592,7 +604,9 @@ impl Transcript {
                 };
                 self.finish_through(u64::MAX, cause, position);
             }
-            Status::NeedsInput { .. } | Status::Reopened { .. } => self.retry = None,
+            Status::Running | Status::NeedsInput { .. } | Status::Reopened { .. } => {
+                self.retry = None;
+            }
             Status::Other { .. } => {}
         }
         self.status = Some(status.clone());

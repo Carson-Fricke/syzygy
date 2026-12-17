@@ -26,7 +26,7 @@ use syzygy_runtime_engine::{
     Activity, Clock, Conversation, Delivered, Delivery, Ended, Engine, Error, Host, HostError,
     Interruption, Model, Operation, Pending, Settings, StoredEffect, ToolContext, ToolError,
     ToolFailure, ToolOutcome, ToolSet, ToolSpec, TurnOutcome, Turned, Window, Worker,
-    WorkerOptions, kinds,
+    WorkerOptions, kinds, read::Fact,
 };
 use syzygy_runtime_storage::{
     Appended, Entry, Hold, Holding, Log, LogError, MemoryLog, Metadata, NewEntry, Query, Watch,
@@ -647,8 +647,8 @@ fn tools(runs: Arc<AtomicUsize>, overlap: Arc<Overlap>, answers: Answers) -> Too
                 .with_part(ToolPart::Json {
                     value: json!({"width": 1, "height": 1}),
                 })
-                .with_tool_effect(change)
-                .with_tool_effect(command))
+                .with_effect(change)
+                .with_effect(command))
         },
     )
     .unwrap();
@@ -656,7 +656,7 @@ fn tools(runs: Arc<AtomicUsize>, overlap: Arc<Overlap>, answers: Answers) -> Too
         spec("refuse", Operation::Execute, none),
         |_: &ToolContext, _: &Map<String, Value>| {
             let failed = ToolOutcome::failed(ToolFailure::new("tool", "Refused."));
-            Ok(failed.with_tool_effect(ToolEffect::Command(CommandRun {
+            Ok(failed.with_effect(ToolEffect::Command(CommandRun {
                 command: vec!["false".into()],
                 exit_code: Some(1),
                 stdout: String::new(),
@@ -1044,6 +1044,39 @@ pub fn tool_parts_and_effects(log: Arc<dyn Log>) {
         StoredEffect::read(&message[1]).is_err(),
         "only an effect reads as one"
     );
+
+    // The typed reads carry the same: an effect event per effect, each
+    // call's effects in order, and each result's parts.
+    let read: Vec<StoredEffect> = f
+        .engine
+        .events("chat", Window::default())
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.fact {
+            Fact::Effect(effect) => Some(effect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(read, effects, "an effect event per effect entry");
+    let transcript = f.engine.transcript("chat").unwrap();
+    let inspect = transcript.call("c1").unwrap();
+    assert_eq!(inspect.effects, inspected());
+    assert_eq!(
+        inspect.result.as_ref().unwrap().parts,
+        [
+            ToolPart::Image {
+                media_type: "image/png".into(),
+                data: PIXEL.into()
+            },
+            ToolPart::Json {
+                value: json!({"width": 1, "height": 1})
+            },
+        ]
+    );
+    let refuse = transcript.call("c2").unwrap();
+    assert_eq!(refuse.effects, [effects[2].effect.clone()]);
+    assert!(!refuse.result.as_ref().unwrap().ok);
+    assert_eq!(inspect.turn, refuse.turn, "the effects stay in their turn");
 
     let second = &f.script.requests()[1];
     let ModelItem::Assistant { results, .. } = &second[1] else {

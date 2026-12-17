@@ -36,11 +36,12 @@ use syzygy_subagent_tree::subtree_order;
 use uuid::Uuid;
 
 use crate::{
-    Certainty, Conversation, Delivery, Denial, Effect, Engine, Error, Kind, Pending, Tool,
+    Append, Certainty, Conversation, Delivery, Denial, Engine, Error, Kind, Pending, Tool,
     ToolContext, ToolError, ToolFailure, ToolOutcome,
     admission::Admission,
     canonical_json,
-    entries::{self, Meta, PendingBody, agent_handle, end_id, kinds::*, sources},
+    entries::{self, Meta, agent_handle, end_id, kinds::*, sources},
+    read::{self, Awaiting, ControlAction, Fact, Status},
     state::{self, Holdoff, State},
     time,
     turn::{Ended, Turn, blank, continuation_text},
@@ -205,13 +206,21 @@ impl Lifecycle {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 
+    /// The lifecycle `name` names, as [`Lifecycle::as_str`] writes it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "pending" => Self::Pending,
+            "running" => Self::Running,
+            "needs_input" => Self::NeedsInput,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => return None,
+        })
+    }
+
     pub(crate) fn ended(name: &str) -> Option<Self> {
-        match name {
-            "completed" => Some(Self::Completed),
-            "failed" => Some(Self::Failed),
-            "cancelled" => Some(Self::Cancelled),
-            _ => None,
-        }
+        Self::from_name(name).filter(|lifecycle| lifecycle.terminal())
     }
 }
 
@@ -283,15 +292,22 @@ pub(crate) fn ended(state: &State) -> Option<Lifecycle> {
         .statuses
         .iter()
         .rev()
-        .take_while(|(_, status)| status.get("state").and_then(Value::as_str) != Some(REOPENED))
-        .find_map(|(_, status)| Lifecycle::ended(status.get("state")?.as_str()?))
+        .take_while(|(_, status)| !matches!(status, Status::Reopened { .. }))
+        .find_map(|(_, status)| match status {
+            Status::Ended { outcome, .. } => Some(*outcome),
+            _ => None,
+        })
 }
 
 pub(crate) fn lifecycle_of(state: &State) -> Lifecycle {
     if let Some(end) = ended(state) {
         return end;
     }
-    if state.controls.iter().any(|(_, action)| action == "cancel") {
+    if state
+        .controls
+        .iter()
+        .any(|(_, action)| *action == ControlAction::Cancel)
+    {
         return Lifecycle::Cancelled;
     }
     if matches!(state.holdoff(), Some(Holdoff::NeedsInput)) {
@@ -328,7 +344,7 @@ pub(crate) fn rebind(
     agent: &Conversation,
     spec: Value,
     first: Vec<NewEntry>,
-) -> Result<Effect, Error> {
+) -> Result<Append, Error> {
     let term = agent.term + 1;
     let statuses = state::load(engine, &agent.id)?.statuses.len();
     let mut entries = vec![
@@ -336,7 +352,7 @@ pub(crate) fn rebind(
         entries::status(statuses + 1, json!({"state": REOPENED, "term": term})),
     ];
     entries.extend(first);
-    Ok(Effect {
+    Ok(Append {
         conversation: agent.id.clone(),
         entries,
     })
@@ -385,12 +401,12 @@ pub(crate) fn returns_to(child: &Conversation) -> Option<String> {
 /// The message that tells the conversation a child returns to how it
 /// ended, answering the child's pending entry when it awaits one. None when
 /// that conversation is gone or was already told.
-pub(crate) fn return_effect(
+pub(crate) fn return_append(
     engine: &Engine,
     child: &Conversation,
     end: Lifecycle,
     result: &Value,
-) -> Result<Option<Effect>, Error> {
+) -> Result<Option<Append>, Error> {
     return_with_delivery(engine, child, end, result, None)
 }
 
@@ -400,7 +416,7 @@ pub(crate) fn return_with_delivery(
     end: Lifecycle,
     result: &Value,
     delivery: Option<Delivery>,
-) -> Result<Option<Effect>, Error> {
+) -> Result<Option<Append>, Error> {
     let Some(to) = returns_to(child) else {
         return Ok(None);
     };
@@ -432,7 +448,7 @@ pub(crate) fn return_with_delivery(
             ));
         }
         let message = SessionMessage::new(id, MessageDirection::Incoming, content, 0)?;
-        return Ok(Some(Effect {
+        return Ok(Some(Append {
             conversation: to,
             entries: vec![entries::message(&message, &delivery.data, meta)?],
         }));
@@ -471,7 +487,7 @@ pub(crate) fn return_with_delivery(
     };
     let content = MessageContent::new(text, sources::CHILD, None, Some(fields), Vec::new())?;
     let message = SessionMessage::new(id, MessageDirection::Incoming, Arc::new(content), 0)?;
-    Ok(Some(Effect {
+    Ok(Some(Append {
         conversation: to,
         entries: vec![entries::message(&message, &Value::Null, meta)?],
     }))
@@ -635,19 +651,19 @@ pub(crate) fn creation(
     kind: Kind,
     second: NewEntry,
     rest: Vec<NewEntry>,
-) -> Effect {
+) -> Append {
     let mut metadata = parent.metadata.clone();
     metadata.insert("kind".into(), kind.as_str().into());
     let mut entries = vec![NewEntry::conversation(Some(&parent.id), metadata), second];
     entries.extend(rest);
-    Effect {
+    Append {
         conversation: id.to_owned(),
         entries,
     }
 }
 
 /// A child id made from the call that creates it, so writing the call's
-/// effects again names the same child.
+/// entries again names the same child.
 pub(crate) fn derived(prefix: &str, caller: &str, call: &str) -> String {
     let digest = format!("{:x}", Sha256::digest(format!("{caller}\n{call}")));
     format!("{prefix}-{}", &digest[..24])
@@ -672,7 +688,7 @@ pub(crate) struct Child {
     pub id: String,
     pub role: String,
     pub returns_to: String,
-    pub creation: Effect,
+    pub creation: Append,
     pub dropped: Vec<String>,
 }
 
@@ -710,7 +726,7 @@ pub(crate) fn prepare_spawn(
         .map_err(|error| Error::Invalid(format!("unserializable spec: {error}")))?;
     let mut messages = Vec::with_capacity(first.len());
     for delivery in first {
-        messages.extend(Effect::delivery(&id, delivery)?.entries);
+        messages.extend(Append::delivery(&id, delivery)?.entries);
     }
     let creation = creation(
         &id,
@@ -734,13 +750,15 @@ pub(crate) fn covered_by(
     conversation: &str,
     invocation: &str,
 ) -> Result<Option<u64>, Error> {
-    let id = format!("model:{invocation}");
+    let id = entries::ids::model(invocation);
     let here = Query::conversation(engine.workspace(), conversation);
     let found = engine.log().read(&here.ids(&[&id]))?;
-    Ok(found
-        .first()
-        .and_then(|entry| entry.body.get("through"))
-        .and_then(Value::as_u64))
+    Ok(
+        match found.first().map(read::decode).transpose()?.flatten() {
+            Some(Fact::RequestStarted(start)) => Some(start.through),
+            _ => None,
+        },
+    )
 }
 
 /// The steering epoch an agent's work stands on: that of the newest steering
@@ -954,12 +972,9 @@ impl Engine {
             }
             None => child.id.clone(),
         };
-        let pending = entries::pending(&PendingBody {
-            handle,
-            kind: Kind::Agent.as_str().into(),
-            call_id: String::new(),
-            tool: String::new(),
+        let pending = entries::pending(&Awaiting {
             detail: json!({"role": child.role}),
+            ..Awaiting::new(handle, Kind::Agent.as_str())
         });
         let writes = [
             Write {
@@ -1015,7 +1030,7 @@ impl Engine {
             return Ok(false);
         }
         let own = [end_status(&conversation, end, &result)];
-        let back = return_effect(self, &conversation, end, &result)?;
+        let back = return_append(self, &conversation, end, &result)?;
         let mut writes = vec![Write {
             conversation: agent,
             after: None,
@@ -1081,7 +1096,7 @@ impl Engine {
                 Lifecycle::Cancelled,
                 &Value::Null,
             ));
-            return_effect(self, &conversation, Lifecycle::Cancelled, &Value::Null)?
+            return_append(self, &conversation, Lifecycle::Cancelled, &Value::Null)?
         };
         if own.is_empty() {
             return Ok(false);
@@ -1249,11 +1264,11 @@ pub(crate) fn ending(spec: &AgentSpec, state: &State) -> Option<Ending> {
         CompletionMode::Text => Some(Ending::Complete(content.text().to_owned())),
         CompletionMode::Explicit if executor || spec.input == InputKind::OneShot => {
             let asked = state.statuses.last().is_some_and(|(_, status)| {
-                status.pointer("/failure/kind").and_then(Value::as_str)
-                    == Some("completion_required")
+                status
+                    .failure()
+                    .is_some_and(|failure| failure.kind == "completion_required")
                     && status
-                        .get("position")
-                        .and_then(Value::as_u64)
+                        .position()
                         .is_some_and(|position| position >= reply.position())
             });
             (!asked).then_some(Ending::Repair)
@@ -1292,7 +1307,7 @@ impl Turn<'_> {
     /// to, unless it ended another way first.
     fn end_agent(&mut self, state: &State, end: Lifecycle, result: &Value) -> Result<Ended, Error> {
         let own = [end_status(&self.conversation, end, result)];
-        let mut back = return_effect(self.engine, &self.conversation, end, result)?;
+        let mut back = return_append(self.engine, &self.conversation, end, result)?;
         self.newest = self.newest.max(state.newest);
         loop {
             match self.try_write(&own, back.as_slice()) {
@@ -1530,19 +1545,18 @@ impl Tool for SpawnTool {
             };
             ToolOutcome::pending(SPAWNED, pending)
         } else {
-            let pending = entries::pending(&PendingBody {
-                handle: child.id,
-                kind: Kind::Agent.as_str().into(),
-                call_id: context.call_id.clone(),
-                tool: context.tool.clone(),
+            let pending = entries::pending(&Awaiting {
+                call_id: Some(context.call_id.clone()),
+                tool: Some(context.tool.clone()),
                 detail,
+                ..Awaiting::new(child.id, Kind::Agent.as_str())
             });
-            ToolOutcome::ok(SPAWNED).with_effect(Effect {
+            ToolOutcome::ok(SPAWNED).with_append(Append {
                 conversation: child.returns_to,
                 entries: vec![pending],
             })
         };
-        Ok(outcome.with_result(result).with_effect(child.creation))
+        Ok(outcome.with_result(result).with_append(child.creation))
     }
 }
 
@@ -1594,21 +1608,21 @@ impl Tool for CompleteTool {
             return Ok(rejected("the agent has already ended"));
         }
         let back =
-            return_effect(engine, &agent, Lifecycle::Completed, &result).map_err(tool_error)?;
+            return_append(engine, &agent, Lifecycle::Completed, &result).map_err(tool_error)?;
         let mut fields = Map::new();
         fields.insert("subAgentId".into(), agent.id.clone().into());
         fields.insert("status".into(), Lifecycle::Completed.as_str().into());
         fields.insert("result".into(), result.clone());
-        let end = Effect {
+        let end = Append {
             conversation: agent.id.clone(),
             entries: vec![end_status(&agent, Lifecycle::Completed, &result)],
         };
         let mut outcome = ToolOutcome::ok(COMPLETED)
             .terminal()
             .with_result(fields)
-            .with_effect(end);
+            .with_append(end);
         if let Some(back) = back {
-            outcome = outcome.with_effect(back);
+            outcome = outcome.with_append(back);
         }
         Ok(outcome)
     }
@@ -1663,14 +1677,14 @@ impl Tool for AskTool {
         );
         result.insert("question".into(), question.into());
         result.insert("reason".into(), reason.into());
-        let asked = Effect {
+        let asked = Append {
             conversation: context.conversation.clone(),
             entries: vec![status],
         };
         Ok(ToolOutcome::ok(PAUSED)
             .terminal()
             .with_result(result)
-            .with_effect(asked))
+            .with_append(asked))
     }
 }
 

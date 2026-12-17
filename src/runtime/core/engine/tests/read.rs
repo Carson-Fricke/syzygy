@@ -46,6 +46,7 @@ fn name(fact: &Fact) -> &'static str {
         Fact::RequestEnded(_) => "request_ended",
         Fact::Output(_) => "output",
         Fact::CallStarted(_) => "call_started",
+        Fact::Effect(_) => "effect",
         Fact::CallResult(_) => "call_result",
         Fact::Awaiting(_) => "awaiting",
         Fact::Returned(_) => "returned",

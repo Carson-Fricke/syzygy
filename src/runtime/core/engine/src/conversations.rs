@@ -20,9 +20,10 @@ use syzygy_subagent_tree::subtree_order;
 use uuid::Uuid;
 
 use crate::{
-    Activity, Conversation, Effect, Engine, Error, Kind, PhaseTarget,
+    Activity, Append, Conversation, Engine, Error, Kind, PhaseTarget,
     admission::Admission,
-    entries::{self, Meta, PendingBody, StoredMessage, kinds::*, sources},
+    entries::{self, Meta, StoredMessage, kinds::*, sources},
+    read::{self, Awaiting, Fact},
 };
 
 /// A message to deliver: incoming input, or an instruction.
@@ -43,7 +44,7 @@ pub struct Delivery {
     /// The term the host authorized, if it checked an agent policy.
     pub term: Option<u64>,
     /// Returns announced by this message, committed together with it.
-    pub expected: Vec<Expected>,
+    pub expected: Vec<Awaiting>,
 }
 
 impl Delivery {
@@ -100,7 +101,7 @@ pub struct NewConversation {
     pub messages: Vec<Delivery>,
     /// Entries elsewhere that land in the same append, such as the
     /// parent's `pending` entry for this child.
-    pub effects: Vec<Effect>,
+    pub appends: Vec<Append>,
 }
 
 impl NewConversation {
@@ -112,7 +113,7 @@ impl NewConversation {
             metadata: Metadata::new(),
             spec: None,
             messages: Vec::new(),
-            effects: Vec::new(),
+            appends: Vec::new(),
         }
     }
 
@@ -263,10 +264,10 @@ impl Engine {
             after: None,
             entries: &first,
         }];
-        writes.extend(new.effects.iter().map(|effect| Write {
-            conversation: &effect.conversation,
+        writes.extend(new.appends.iter().map(|append| Write {
+            conversation: &append.conversation,
             after: None,
-            entries: &effect.entries,
+            entries: &append.entries,
         }));
         let appended = self.log().append(self.workspace(), &writes)?;
         Ok(appended.first().is_some_and(|appended| appended.new))
@@ -490,7 +491,7 @@ impl Engine {
     /// that the host runs elsewhere (`call_id` names the request, which the
     /// engine then never runs). Each lands once; a handle already awaited
     /// is left as it is. Returns the handles that landed now.
-    pub fn expect(&self, conversation: &str, returns: &[Expected]) -> Result<Vec<String>, Error> {
+    pub fn expect(&self, conversation: &str, returns: &[Awaiting]) -> Result<Vec<String>, Error> {
         self.conversation(conversation)?;
         let (entries, handles) = self.new_expectations(conversation, returns)?;
         if !entries.is_empty() {
@@ -509,7 +510,7 @@ impl Engine {
     fn new_expectations(
         &self,
         conversation: &str,
-        returns: &[Expected],
+        returns: &[Awaiting],
     ) -> Result<(Vec<NewEntry>, Vec<String>), LogError> {
         let here = Query::conversation(self.workspace(), conversation);
         let mut entries = Vec::new();
@@ -522,7 +523,7 @@ impl Engine {
                 continue;
             }
             handles.push(expected.handle.clone());
-            entries.push(expected.entry());
+            entries.push(entries::pending(expected));
         }
         Ok((entries, handles))
     }
@@ -571,9 +572,13 @@ impl Engine {
                     "pending return {handle:?} in {conversation:?}"
                 )));
             }
-            // The result of an awaited call carries the call's correlation.
-            let call = awaited[0].body.get("call_id").and_then(Value::as_str);
-            let entry = delivery_entry(&delivery, Some(pending.clone()), call)?;
+            // The result of an awaited call carries the call's correlation;
+            // a return no call started may carry any.
+            let Some(Fact::Awaiting(awaiting)) = read::decode(&awaited[0])? else {
+                return Err(Error::Invalid(format!("unreadable entry {pending:?}")));
+            };
+            let call = awaiting.call_id.as_deref().unwrap_or_default();
+            let entry = delivery_entry(&delivery, Some(pending.clone()), Some(call))?;
             let answered = self.log().read(&here.answering(&pending))?;
             if answered
                 .iter()
@@ -721,7 +726,7 @@ fn delivery_entry(
     )
 }
 
-impl Effect {
+impl Append {
     /// A message delivered to `conversation` in the same append as the
     /// call that makes it, such as a message to another agent.
     pub fn delivery(conversation: impl Into<String>, delivery: &Delivery) -> Result<Self, Error> {
@@ -738,43 +743,11 @@ impl Effect {
 
     /// Returns `conversation` awaits, recorded with the call that announces
     /// them, such as the jobs a tool submitted.
-    pub fn expect(conversation: impl Into<String>, returns: &[Expected]) -> Self {
+    pub fn expect(conversation: impl Into<String>, returns: &[Awaiting]) -> Self {
         Self {
             conversation: conversation.into(),
-            entries: returns.iter().map(Expected::entry).collect(),
+            entries: returns.iter().map(entries::pending).collect(),
         }
-    }
-}
-
-/// An asynchronous return a conversation awaits from outside a tool call:
-/// its `handle`, what it is, and the request it answers when the host runs
-/// a call elsewhere (empty otherwise).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Expected {
-    pub handle: String,
-    pub kind: String,
-    pub call_id: String,
-    pub tool: String,
-    pub detail: Value,
-}
-
-impl Expected {
-    pub fn new(handle: impl Into<String>, kind: impl Into<String>) -> Self {
-        Self {
-            handle: handle.into(),
-            kind: kind.into(),
-            ..Self::default()
-        }
-    }
-
-    fn entry(&self) -> NewEntry {
-        entries::pending(&PendingBody {
-            handle: self.handle.clone(),
-            kind: self.kind.clone(),
-            call_id: self.call_id.clone(),
-            tool: self.tool.clone(),
-            detail: self.detail.clone(),
-        })
     }
 }
 

@@ -28,15 +28,15 @@ use syzygy_runtime_contracts::{
     session::{SessionMessage, ToolRequest},
 };
 
-use crate::{Checkpoint, Error, Host, entries::StoredMessage, state::State};
+use crate::{
+    Checkpoint, Error, Host,
+    entries::{PARTS, StoredMessage},
+    state::State,
+};
 
 const STEERED: &str = "Model output interrupted by operator steering.\n";
 const FAILED: &str = "Model output interrupted by provider failure; partial evidence only.\n";
 const STOPPED: &str = "Model output stopped before it completed.\n";
-
-/// The structured result's field holding the parts the model reads after a
-/// message's text.
-pub(crate) const PARTS: &str = "parts";
 
 /// An image's share of a request estimate, about what a large image costs
 /// with Claude or GPT. Providers count an image by its size, not its bytes.
@@ -349,7 +349,7 @@ fn output(
 /// empty text is left out.
 fn shown(output: &mut ToolOutput, message: &StoredMessage, rendered: String) {
     let parts = &mut output.parts;
-    for part in std::iter::once(ToolPart::Text { text: rendered }).chain(self::parts(message)) {
+    for part in std::iter::once(ToolPart::Text { text: rendered }).chain(message.parts()) {
         match (parts.last_mut(), part) {
             (_, ToolPart::Text { text }) if text.is_empty() => {}
             (Some(ToolPart::Text { text: last }), ToolPart::Text { text }) => {
@@ -359,15 +359,6 @@ fn shown(output: &mut ToolOutput, message: &StoredMessage, rendered: String) {
             (_, part) => parts.push(part),
         }
     }
-}
-
-/// The parts a message keeps for the model after its text. Parts that do
-/// not read as parts are not shown.
-fn parts(message: &StoredMessage) -> Vec<ToolPart> {
-    message
-        .result(PARTS)
-        .and_then(|parts| serde_json::from_value(parts.clone()).ok())
-        .unwrap_or_default()
 }
 
 /// FCA's rendering of an incoming message: its content as canonical JSON,

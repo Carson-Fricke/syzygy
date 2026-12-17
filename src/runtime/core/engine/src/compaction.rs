@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use syzygy_runtime_contracts::{
     MessageDirection,
-    model::{ModelItem, ModelReply, ProviderOutcome, RequestOptions, ToolChoice},
+    model::{ModelItem, ModelReply, RequestOptions, ToolChoice},
     session::SessionMessage,
 };
 use syzygy_runtime_storage::{NewEntry, Query};
@@ -30,9 +30,10 @@ use syzygy_session_policy::{ContextEntry, group_ranges, retiring_boundary, selec
 
 use crate::{
     Ended, Engine, Error, HostError, Model, ToolContext, ToolError, ToolOutcome, ToolSet,
-    context::{self, Order, Origin, PARTS, canonical_json},
-    entries::{self, ModelEnd, ModelStart, StoredMessage, kinds::CHECKPOINT, sources},
+    context::{self, Order, Origin, canonical_json},
+    entries::{self, PARTS, StoredMessage, kinds::CHECKPOINT, sources},
     model::{Invocation, Streamed, provider_failure},
+    read::{self, Fact, Failure, RequestEnd, RequestOutcome, RequestStart},
     state::State,
     turn::{Interrupt, Next, Turn, notice},
 };
@@ -212,12 +213,9 @@ impl Engine {
         self.log()
             .read(&query)?
             .into_iter()
-            .map(|entry| {
-                serde_json::from_value::<Checkpoint>(entry.body)
-                    .map(|checkpoint| checkpoint.at(entry.position))
-                    .map_err(|error| {
-                        Error::Invalid(format!("unreadable entry {:?}: {error}", entry.id))
-                    })
+            .map(|entry| match read::decode(&entry)? {
+                Some(Fact::Checkpoint(checkpoint)) => Ok(checkpoint),
+                _ => Err(Error::Invalid(format!("unreadable entry {:?}", entry.id))),
             })
             .collect()
     }
@@ -728,7 +726,7 @@ impl Turn<'_> {
         }
         let n = state.checkpoints.len() + 1;
         let (anchor, through, last) = summary.plan.boundary.clone();
-        let start = ModelStart {
+        let start = RequestStart {
             invocation: crate::entries::ids::invocation(state.newest + 1),
             through,
             snapshot: context::snapshot(&history, &options),
@@ -740,7 +738,7 @@ impl Turn<'_> {
                 "requests": summary.requested.ids,
                 "focus": focus,
             })),
-            request: model.provider.audit(&history, &options),
+            audit: model.provider.audit(&history, &options),
         };
         if !self.start_model(&start)? {
             return Ok(Next::Continue);
@@ -762,7 +760,8 @@ impl Turn<'_> {
                 {
                     return self.abandon(&start.invocation, interrupt);
                 }
-                let mut end = ModelEnd::failed(&start.invocation, &error, provider_failure(&error));
+                let mut end =
+                    RequestEnd::failed(&start.invocation, &error, provider_failure(&error));
                 end.detail = invocation.partial_detail();
                 let failure = failure(
                     "compaction_failed",
@@ -771,7 +770,7 @@ impl Turn<'_> {
                 return self.overflow(state, failure, vec![entries::model_end(&end)]);
             }
         };
-        let mut end = ModelEnd::new(&start.invocation, ProviderOutcome::Completed.as_str());
+        let mut end = RequestEnd::new(&start.invocation, RequestOutcome::Completed);
         end.usage = reply.usage.as_deref().copied();
         if !reply.replay.is_null() {
             end.evidence = Some(std::mem::take(&mut reply.replay));
@@ -843,8 +842,7 @@ impl Turn<'_> {
     /// End a summary request that steering, a stop or a cancel cut off. It
     /// leaves no reply behind; steering goes on with the new input.
     fn abandon(&mut self, invocation: &str, interrupt: Interrupt) -> Result<Next, Error> {
-        let mut end = ModelEnd::new(invocation, "interrupted");
-        end.reason = Some(interrupt.reason().into());
+        let end = RequestEnd::interrupted(invocation, interrupt.into());
         self.write(&[entries::model_end(&end)], &[])?;
         Ok(match interrupt {
             Interrupt::Steered => Next::Continue,
@@ -859,7 +857,7 @@ impl Turn<'_> {
     fn reject(
         &mut self,
         state: &State,
-        mut end: ModelEnd,
+        mut end: RequestEnd,
         rejected: Value,
         declined: Option<Vec<String>>,
     ) -> Result<Next, Error> {
@@ -877,8 +875,8 @@ impl Turn<'_> {
             shown["validation_reason"] = reason.into();
             shown
         };
-        end.outcome = ProviderOutcome::Failed.as_str().into();
-        end.failure = Some(rejected);
+        end.outcome = RequestOutcome::Failed;
+        end.failure = Some(rejected.into());
         if let Some(requests) = declined {
             end.detail = Some(json!({"requests": requests}));
             self.write(&[entries::model_end(&end)], &[])?;
@@ -969,7 +967,7 @@ impl Turn<'_> {
             .iter()
             .map(|group| group.iter().map(SessionMessage::message_id).collect())
             .collect();
-        let start = ModelStart {
+        let start = RequestStart {
             invocation: invocation.clone(),
             through: plan.boundary.1,
             snapshot: format!(
@@ -979,7 +977,7 @@ impl Turn<'_> {
             profile: String::new(),
             purpose: Some(EVIDENCE.into()),
             detail: Some(json!({"request": request, "groups": ids})),
-            request: None,
+            audit: None,
         };
         if !self.claim(entries::model_start(&start))? {
             return Ok(Vec::new());
@@ -994,24 +992,25 @@ impl Turn<'_> {
             .flatten()
             .map(|&index| messages[index].id().to_owned())
             .collect();
-        let mut end = ModelEnd::new(&invocation, "completed");
+        let mut end = RequestEnd::new(&invocation, RequestOutcome::Completed);
         let mut own = Vec::new();
         match (&ranked, &selected) {
             (Ok(ranked), Some(_)) => {
                 end.detail = Some(json!({"ranked": ranked, "retained": retained}));
             }
             (Ok(ranked), None) => {
-                end.outcome = "failed".into();
-                end.failure = Some(
+                end.outcome = RequestOutcome::Failed;
+                end.failure = Some(Failure::from(
                     json!({"kind": "evidence_selection_failed", "reason": "invalid_selection"}),
-                );
+                ));
                 end.detail = Some(json!({"ranked": ranked}));
                 own.push(unselected("invalid_selection")?);
             }
             (Err(_), _) => {
-                end.outcome = "failed".into();
-                end.failure =
-                    Some(json!({"kind": "evidence_selection_failed", "reason": "unavailable"}));
+                end.outcome = RequestOutcome::Failed;
+                end.failure = Some(Failure::from(
+                    json!({"kind": "evidence_selection_failed", "reason": "unavailable"}),
+                ));
                 own.push(unselected("unavailable")?);
             }
         }

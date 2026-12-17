@@ -12,9 +12,10 @@ request options with its instructions) and its `ToolSet`, and may render
 incoming messages its own way and watch replies stream live through
 `Host::output`. Tool names, descriptions, prompts and roles all come from
 the host, each tool choosing whether its schema is strict; the engine's own
-notices are mechanism text, worded as FCA words them. Hosts read entries
-back by window and kind (`Engine::entries`) and name them with `ids`: an
-invocation is the position of its `model` entry, and its reply is
+notices are mechanism text, worded as FCA words them. Hosts read what the
+log means through the typed reads (see below); `Engine::entries` reads raw
+entries by window and kind for export and debugging, and `ids` names them:
+an invocation is the position of its `model` entry, and its reply is
 `reply:<invocation>`.
 
 - Messages are `contracts::session::SessionMessage` values whose position is
@@ -69,8 +70,8 @@ invocation is the position of its `model` entry, and its reply is
   what it did as normalized `ToolEffect`s: a file change with its diff, a
   command with its exit code and output, a plan update. Each lands in the
   result's append as an `effect:<call id>:<n>` entry beside the call. No
-  model reads them; hosts read them by kind (`kinds::EFFECT`) with
-  `StoredEffect::read`.
+  model reads them; hosts read them as `Fact::Effect` events and on each
+  transcript call, and a result's parts on `CallResult::parts`.
 - Each `model.end` entry records the invocation's `outcome` in its body and
   metadata. Provider outcomes are `completed`, `filtered`, `truncated` or
   `failed`. Steering, stops and other engine interruptions remain
@@ -125,6 +126,29 @@ invocation is the position of its `model` entry, and its reply is
   conversation, with a notice, until new input arrives: nothing is truncated
   or retried by itself. Oversized history compacts in chunks, one summary
   request at a time, each counted against the turn's request limit.
+
+## Reading the log
+
+- `Engine::events` reads a window of a conversation as `Event`s, each a
+  `Fact`: input, a reply, a model request's start and end, streamed output,
+  a call's start, effects and result, an awaited return and its answer, a
+  notice, a status, a control, a checkpoint, an acknowledgement, a workflow
+  phase or outcome. An entry the engine did not write, or cannot read, is
+  `Fact::Other`. Every type serializes, so a binding hands events to another
+  language as plain data. `Event::read` decodes one stored entry, for a host
+  that reads its log store directly.
+- `Engine::transcript` folds the events into turns, each opened by input and
+  ended with a `Cause`; model requests with their streamed text and usage;
+  calls with their results and effects; and awaited returns.
+  `Transcript::consumed` is the input the conversation's own requests
+  covered or a host acknowledged. `Engine::status` is the newest status, and
+  `Engine::follow` yields the events of the conversations it follows as they
+  land.
+- The engine schedules from the same decoder. The request, call and pending
+  types the reads expose (`RequestStart`, `RequestEnd`, `CallStart`,
+  `Awaiting`) are the bodies it writes, and a host announces the returns a
+  conversation awaits with `Awaiting` too (`Engine::expect`,
+  `Delivery::expected`).
 
 ## Sub-agents
 
@@ -237,6 +261,8 @@ resume from the same root.
 ## Files
 
 - `src/entries.rs` lists every entry kind, id and body.
+- `src/read.rs` decodes entries once, for the engine's own folds and for
+  hosts; `src/read/` folds transcripts and follows conversations.
 - `src/state.rs` derives pending input, outstanding calls and returns, and
   whether a conversation is runnable, waiting, scheduled or blocked.
 - `src/context.rs` projects messages for the provider with

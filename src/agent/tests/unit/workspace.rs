@@ -380,7 +380,7 @@ fn a_stopped_command_fails_uncertain_and_still_records_what_ran() {
         stopped.failure.unwrap().certainty,
         Some(Certainty::UnknownOutcome)
     );
-    assert_eq!(stopped.tool_effects, [ToolEffect::Command(ran)]);
+    assert_eq!(stopped.effects, [ToolEffect::Command(ran)]);
 }
 
 #[test]

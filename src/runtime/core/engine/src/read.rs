@@ -1,14 +1,15 @@
 //! Typed reads of a conversation's log.
 //!
 //! [`Event::read`] says what an entry means as a [`Fact`]: input arrived, a
-//! model request started or ended, output streamed, a call started or
-//! returned, a child returned, a notice, a status, a control request, a
+//! model request started or ended, output streamed, a call started, did
+//! something or returned, a child returned, a notice, a status, a control request, a
 //! checkpoint, or a sub-agent's or workflow run's lifecycle fact. It never
 //! fails: an entry it cannot read is [`Fact::Other`]. A [`Transcript`] folds
 //! events into turns, model requests and calls, and a [`Follow`] yields the
 //! events of the conversations it follows as they land. Hosts read these
 //! instead of entry kinds and bodies; `Engine::entries` stays for export and
-//! debugging.
+//! debugging. The engine's own folds decode entries here too, strictly, so
+//! the log has one reader.
 //!
 //! Every type here serializes, so a binding can hand events to another
 //! language as plain data.
@@ -18,9 +19,12 @@ mod transcript;
 
 use std::time::{Duration, SystemTime};
 
-use serde::{Serialize, Serializer, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::{Map, Value};
-use syzygy_runtime_contracts::{OutputChannel, model::TokenUsage};
+use syzygy_runtime_contracts::{
+    OutputChannel, ToolCorrelation,
+    model::{ProviderError, ProviderOutcome, TokenUsage, ToolPart},
+};
 use syzygy_runtime_storage::{CONVERSATION, Entry, Metadata};
 
 pub use follow::Follow;
@@ -28,7 +32,7 @@ pub use transcript::{Call, Cause, Request, Retry, Return, Transcript, Turn, Turn
 
 use crate::{
     Certainty, Checkpoint, Engine, Error, Kind, Lifecycle, Operation, Window,
-    entries::{CallBody, ModelEnd, ModelStart, PendingBody, StoredMessage, ids, kinds::*, sources},
+    entries::{StoredEffect, StoredMessage, ids, kinds::*, sources},
     time,
 };
 
@@ -68,14 +72,14 @@ impl Event {
     /// What `entry` means. An entry the engine did not write, or one it
     /// cannot read, is [`Fact::Other`].
     pub fn read(entry: Entry) -> Self {
-        match fact(&entry) {
-            Some(fact) => Self {
+        match decode(&entry) {
+            Ok(Some(fact)) => Self {
                 conversation: entry.conversation,
                 position: entry.position,
                 id: entry.id,
                 fact,
             },
-            None => Self {
+            _ => Self {
                 conversation: entry.conversation.clone(),
                 position: entry.position,
                 id: entry.id.clone(),
@@ -111,6 +115,9 @@ pub enum Fact {
     Output(Output),
     /// A call was claimed just before it ran.
     CallStarted(CallStart),
+    /// Something a call did, such as a file it changed or a command it ran.
+    /// It lands with the call's result; the model never reads it.
+    Effect(StoredEffect),
     /// A call's result, or the answer to a call that left a return pending.
     CallResult(CallResult),
     /// The conversation awaits an asynchronous return, such as a child's.
@@ -151,6 +158,38 @@ impl Fact {
             _ => None,
         }
     }
+
+    /// The message a message entry holds, owned.
+    pub fn into_message(self) -> Option<StoredMessage> {
+        match self {
+            Self::Input(message) => Some(message),
+            Self::Reply(reply) => Some(reply.message),
+            Self::CallResult(result) => Some(result.message),
+            Self::Returned(returned) => Some(returned.message),
+            Self::Notice(notice) => Some(notice.message),
+            _ => None,
+        }
+    }
+
+    /// The awaited return this fact answers, by its handle: a child's
+    /// return or a host's answer to a call that left a return pending.
+    pub fn answers(&self) -> Option<&str> {
+        self.message()?.answered()
+    }
+}
+
+/// The newest input position the conversation's own model requests covered,
+/// or a host marked consumed: input past it is pending. `starts` are the
+/// requests' starts, oldest first.
+pub(crate) fn consumed<'a>(
+    starts: impl DoubleEndedIterator<Item = &'a RequestStart>,
+    acknowledged: u64,
+) -> u64 {
+    starts
+        .rev()
+        .find(|start| start.own())
+        .map_or(0, |start| start.through)
+        .max(acknowledged)
 }
 
 /// How a conversation was created.
@@ -260,14 +299,14 @@ impl CallRequest {
 }
 
 /// Why something failed, as the engine records it for a model request, a
-/// call or a status.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// call or a status. It reads and writes as its record, [`Failure::detail`];
+/// the other fields are read from it.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Failure {
     /// One of [`failures`], or a tool's own kind.
     pub kind: String,
     pub message: String,
     /// What is known about a failed call's effects.
-    #[serde(serialize_with = "certainty_name")]
     pub certainty: Option<Certainty>,
     /// Whether the same call can simply be made again.
     pub retry_safe: bool,
@@ -275,8 +314,37 @@ pub struct Failure {
     pub status: Option<u16>,
     /// Whether automatic retry may fix it.
     pub recoverable: bool,
-    /// The whole record, kind-specific fields included.
+    /// The whole record, kind-specific fields included, as the log holds
+    /// it.
     pub detail: Value,
+}
+
+impl From<Value> for Failure {
+    /// The failure a record describes. A record that names no kind reads
+    /// with an empty one.
+    fn from(record: Value) -> Self {
+        Self::read(&record).unwrap_or_else(|| Self {
+            kind: String::new(),
+            message: string(record.get("message")).unwrap_or_default(),
+            certainty: None,
+            retry_safe: false,
+            status: None,
+            recoverable: false,
+            detail: record,
+        })
+    }
+}
+
+impl Serialize for Failure {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.detail.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Failure {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Value::deserialize(deserializer).map(Self::from)
+    }
 }
 
 impl Failure {
@@ -299,10 +367,12 @@ impl Failure {
     }
 }
 
-/// A model request started.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// A model request started: the input position it covers, a digest of the
+/// exact request and the host profile that served it. It is the `model`
+/// entry's body.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RequestStart {
-    /// The request's name: the position this entry holds.
+    /// The request's name: the position its `model` entry holds.
     pub invocation: String,
     /// The newest input position it covers.
     pub through: u64,
@@ -313,10 +383,14 @@ pub struct RequestStart {
     /// Set for a request that is not one of the conversation's own:
     /// `summary` for a checkpoint's summary, `evidence` for its evidence
     /// selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
     /// What such a request was for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
-    /// What the provider sent, when it keeps an audit.
+    /// What the provider sent, when it keeps an audit, which the log holds
+    /// as `request`.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "request")]
     pub audit: Option<Value>,
 }
 
@@ -328,30 +402,42 @@ impl RequestStart {
     }
 }
 
-/// A model request ended.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// A model request ended: a provider outcome, or `interrupted` when the
+/// engine cut the request off. It is the `model.end` entry's body.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RequestEnd {
     pub invocation: String,
     pub outcome: RequestOutcome,
-    /// Why the engine cut it off, when it did.
-    pub reason: Option<Interrupt>,
     /// Provider-reported counts, when the provider reported any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// Why the engine cut it off, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Interrupt>,
     /// The reply it wrote, whole or partial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
-    /// What the provider answered before its answer was judged unusable.
+    /// What the provider answered before its answer was judged unusable,
+    /// such as a reply cut short, usage included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Value>,
-    /// When the next request may go.
-    #[serde(serialize_with = "optional_millis")]
-    pub retry_at: Option<SystemTime>,
+    /// When the next request may go, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<u64>,
     /// The in-turn retry this failure led to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<usize>,
     /// The automatic continuation this failure led to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<u32>,
     /// The failure blocked the conversation until new input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
-    /// What a summary or evidence request produced.
+    /// What a summary or evidence request produced: the checkpoint and the
+    /// compaction requests it settled, or the ranking and selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
 }
 
@@ -432,20 +518,64 @@ impl Interrupt {
 }
 
 impl RequestEnd {
-    fn read(end: ModelEnd) -> Self {
+    pub(crate) fn new(invocation: &str, outcome: RequestOutcome) -> Self {
         Self {
-            outcome: RequestOutcome::from_name(&end.outcome),
-            reason: end.reason.as_deref().map(Interrupt::from_name),
-            usage: end.usage,
-            reply: end.reply,
-            failure: end.failure.as_ref().and_then(Failure::read),
-            evidence: end.evidence,
-            retry_at: end.retry_at.map(time),
-            recovery: end.recovery,
-            continuation: end.continuation,
-            blocked: end.blocked,
-            detail: end.detail,
-            invocation: end.invocation,
+            invocation: invocation.to_owned(),
+            outcome,
+            usage: None,
+            reason: None,
+            reply: None,
+            failure: None,
+            evidence: None,
+            retry_at: None,
+            recovery: None,
+            continuation: None,
+            blocked: false,
+            detail: None,
+        }
+    }
+
+    /// The end of a request the engine cut off.
+    pub(crate) fn interrupted(invocation: &str, reason: Interrupt) -> Self {
+        Self {
+            reason: Some(reason),
+            ..Self::new(invocation, RequestOutcome::Interrupted)
+        }
+    }
+
+    /// The end of a request the provider failed, with what it answered.
+    pub(crate) fn failed(invocation: &str, error: &ProviderError, failure: Value) -> Self {
+        let evidence: &Value = &error.evidence;
+        Self {
+            usage: error.usage.as_deref().copied(),
+            evidence: (!evidence.is_null()).then(|| evidence.clone()),
+            failure: Some(failure.into()),
+            ..Self::new(invocation, error.outcome().into())
+        }
+    }
+
+    /// When the next request may go.
+    pub fn retry_time(&self) -> Option<SystemTime> {
+        self.retry_at.map(time)
+    }
+
+    /// Whether the provider answered unsuccessfully, so the request is due
+    /// again.
+    pub fn unsuccessful(&self) -> bool {
+        matches!(
+            self.outcome,
+            RequestOutcome::Failed | RequestOutcome::Filtered | RequestOutcome::Truncated
+        )
+    }
+}
+
+impl From<ProviderOutcome> for RequestOutcome {
+    fn from(outcome: ProviderOutcome) -> Self {
+        match outcome {
+            ProviderOutcome::Completed => Self::Completed,
+            ProviderOutcome::Filtered => Self::Filtered,
+            ProviderOutcome::Truncated => Self::Truncated,
+            ProviderOutcome::Failed => Self::Failed,
         }
     }
 }
@@ -461,12 +591,25 @@ pub struct Output {
     pub text: String,
 }
 
-/// A call claimed just before it ran.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+impl Output {
+    fn read(body: &Value) -> Option<Self> {
+        Some(Self {
+            invocation: string(body.get("invocation"))?,
+            channel: OutputChannel::from_name(body.get("channel")?.as_str()?)?,
+            offset: usize::try_from(body.get("offset")?.as_u64()?).ok()?,
+            text: string(body.get("text"))?,
+        })
+    }
+}
+
+/// A call claimed just before it ran: the `call` entry's body.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CallStart {
     pub call_id: String,
     pub tool: String,
-    /// The reply that asked for it.
+    /// The reply that asked for it, by its message id, which the log holds
+    /// as `message`.
+    #[serde(rename = "message")]
     pub reply: String,
     /// The request that wrote that reply.
     pub invocation: String,
@@ -487,6 +630,8 @@ pub struct CallResult {
     pub operation: Option<Operation>,
     /// The arguments it ran with, when they parsed.
     pub arguments: Option<Map<String, Value>>,
+    /// What the model reads after the output text, such as images.
+    pub parts: Vec<ToolPart>,
     /// The call ended the conversation's work, as an agent's completion
     /// does.
     pub terminal: bool,
@@ -495,8 +640,7 @@ pub struct CallResult {
 }
 
 impl CallResult {
-    fn read(message: StoredMessage) -> Option<Self> {
-        let link = message.message.content().correlation()?.clone();
+    fn read(message: StoredMessage, link: ToolCorrelation) -> Self {
         let failure = message.result("failure").and_then(Failure::read);
         let pending = message.result("pending").and_then(|pending| {
             Some(Handle {
@@ -504,7 +648,7 @@ impl CallResult {
                 kind: string(pending.get("kind")).unwrap_or_default(),
             })
         });
-        Some(Self {
+        Self {
             call_id: link.request_id,
             tool: link.tool_name,
             reply: link.request_message_id,
@@ -522,9 +666,10 @@ impl CallResult {
                 .and_then(Value::as_object)
                 .cloned(),
             terminal: message.result("terminal").and_then(Value::as_bool) == Some(true),
+            parts: message.parts(),
             pending,
             message,
-        })
+        }
     }
 
     /// What the tool reported: its whole text, which the structured result
@@ -541,18 +686,55 @@ pub struct Handle {
     pub kind: String,
 }
 
-/// An asynchronous return the conversation awaits.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// An asynchronous return the conversation awaits: the `pending` entry's
+/// body.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Awaiting {
     /// What the return answers: a child's id, `child#term` for a later term
     /// of an agent, or a host's own handle.
     pub handle: String,
     /// Such as `agent` or `workflow`, or a host's own kind.
     pub kind: String,
-    /// The call that started it, if one did.
+    /// The call that started it, if one did. The log holds an empty string
+    /// for none.
+    #[serde(default, with = "blank_none")]
     pub call_id: Option<String>,
+    #[serde(default, with = "blank_none")]
     pub tool: Option<String>,
+    #[serde(default)]
     pub detail: Value,
+}
+
+impl Awaiting {
+    /// A return under `handle` of `kind`, which no call started.
+    pub fn new(handle: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self {
+            handle: handle.into(),
+            kind: kind.into(),
+            call_id: None,
+            tool: None,
+            detail: Value::Null,
+        }
+    }
+}
+
+/// An optional name the log holds as an empty string when it is absent.
+mod blank_none {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        name: &Option<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(name.as_deref().unwrap_or_default())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        let name = Option::<String>::deserialize(deserializer)?;
+        Ok(name.filter(|name| !name.is_empty()))
+    }
 }
 
 /// A child's report of how it ended, or a host's answer to a return the
@@ -582,7 +764,7 @@ impl Returned {
             status: message
                 .result("status")
                 .and_then(Value::as_str)
-                .and_then(lifecycle),
+                .and_then(Lifecycle::from_name),
             handle,
             child,
             term,
@@ -773,6 +955,8 @@ pub enum Status {
         /// The notice that told the model and the operator.
         notice: Option<String>,
     },
+    /// A blocked workflow run went on.
+    Running,
     /// An agent asked the operator and waits for the answer.
     NeedsInput {
         question: String,
@@ -804,15 +988,17 @@ impl Status {
             name: state.to_owned(),
             body: body.clone(),
         };
-        if let Some(term) = end_term(id) {
-            return match lifecycle(state).filter(|outcome| outcome.terminal()) {
-                Some(outcome) => Self::Ended {
-                    term,
-                    outcome,
-                    result: field("result").cloned().unwrap_or(Value::Null),
-                },
-                None => other(),
+        // A terminal state ends the conversation whatever its id says; only
+        // an agent's later terms number their ends.
+        if let Some(outcome) = Lifecycle::ended(state) {
+            return Self::Ended {
+                term: end_term(id).unwrap_or(1),
+                outcome,
+                result: field("result").cloned().unwrap_or(Value::Null),
             };
+        }
+        if end_term(id).is_some() {
+            return other();
         }
         match state {
             "retry" => match (count("at"), count("position")) {
@@ -830,6 +1016,7 @@ impl Status {
                 reason: string(field("reason")),
                 notice: string(field("notice")),
             },
+            "running" => Self::Running,
             "needs_input" => Self::NeedsInput {
                 question: string(field("question")).unwrap_or_default(),
                 reason: string(field("reason")).unwrap_or_default(),
@@ -838,6 +1025,26 @@ impl Status {
                 term: count("term").unwrap_or(1),
             },
             _ => other(),
+        }
+    }
+}
+
+impl Status {
+    /// The input position the status covers, when it names one: input past
+    /// it lifts a retry or a block.
+    pub fn position(&self) -> Option<u64> {
+        match self {
+            Self::Retry { position, .. } => Some(*position),
+            Self::Blocked { position, .. } => *position,
+            _ => None,
+        }
+    }
+
+    /// The failure that holds the conversation off, when one does.
+    pub fn failure(&self) -> Option<&Failure> {
+        match self {
+            Self::Retry { failure, .. } | Self::Blocked { failure, .. } => failure.as_ref(),
+            _ => None,
         }
     }
 }
@@ -1003,17 +1210,42 @@ pub struct Finished {
 }
 
 impl Finished {
+    /// The `finished` entry's whole body, the outcome included.
+    pub fn record(&self) -> Value {
+        let mut record = self.detail.clone();
+        record.insert("outcome".into(), self.outcome.as_str().into());
+        Value::Object(record)
+    }
+
     fn read(body: &Value) -> Option<Self> {
         let mut detail = body.as_object()?.clone();
         let outcome = detail.remove("outcome")?;
         Some(Self {
-            outcome: lifecycle(outcome.as_str()?)?,
+            outcome: Lifecycle::from_name(outcome.as_str()?)?,
             detail,
         })
     }
 }
 
-fn fact(entry: &Entry) -> Option<Fact> {
+/// What `entry` means, for the engine's own folds: `None` for an entry the
+/// engine does not write, such as a host's own record. The kinds the engine
+/// schedules from must read; any other entry it cannot read is `None`, as
+/// one a newer version wrote may be.
+pub(crate) fn decode(entry: &Entry) -> Result<Option<Fact>, Error> {
+    Ok(Some(match entry.kind.as_str() {
+        MESSAGE => message(StoredMessage::read(entry)?),
+        MODEL => Fact::RequestStarted(body_of(entry)?),
+        MODEL_END => Fact::RequestEnded(body_of(entry)?),
+        CALL => Fact::CallStarted(body_of(entry)?),
+        PENDING => Fact::Awaiting(body_of(entry)?),
+        CHECKPOINT => Fact::Checkpoint(body_of::<Checkpoint>(entry)?.at(entry.position)),
+        _ => return Ok(lenient(entry)),
+    }))
+}
+
+/// What an entry of a kind the engine schedules nothing from means, if it
+/// reads.
+fn lenient(entry: &Entry) -> Option<Fact> {
     let body = &entry.body;
     Some(match entry.kind.as_str() {
         CONVERSATION => Fact::Created(Created {
@@ -1030,52 +1262,10 @@ fn fact(entry: &Entry) -> Option<Fact> {
         }),
         LAUNCH => Fact::Launched(body.clone()),
         CHAT => Fact::Attributes(body.as_object()?.clone()),
-        MESSAGE => message(StoredMessage::read(entry).ok()?)?,
-        MODEL => {
-            let start: ModelStart = decode(body)?;
-            Fact::RequestStarted(RequestStart {
-                invocation: start.invocation,
-                through: start.through,
-                snapshot: start.snapshot,
-                profile: start.profile,
-                purpose: start.purpose,
-                detail: start.detail,
-                audit: start.request,
-            })
-        }
-        MODEL_END => Fact::RequestEnded(RequestEnd::read(decode(body)?)),
-        OUTPUT => Fact::Output(Output {
-            invocation: string(body.get("invocation"))?,
-            channel: OutputChannel::from_name(body.get("channel")?.as_str()?)?,
-            offset: usize::try_from(body.get("offset")?.as_u64()?).ok()?,
-            text: string(body.get("text"))?,
-        }),
-        CALL => {
-            let call: CallBody = decode(body)?;
-            Fact::CallStarted(CallStart {
-                call_id: call.call_id,
-                tool: call.tool,
-                reply: call.message,
-                invocation: call.invocation,
-            })
-        }
-        PENDING => {
-            let pending: PendingBody = decode(body)?;
-            let named = |name: String| (!name.is_empty()).then_some(name);
-            Fact::Awaiting(Awaiting {
-                handle: pending.handle,
-                kind: pending.kind,
-                call_id: named(pending.call_id),
-                tool: named(pending.tool),
-                detail: pending.detail,
-            })
-        }
+        OUTPUT => Fact::Output(Output::read(body)?),
+        EFFECT => Fact::Effect(StoredEffect::read(entry).ok()?),
         STATUS => Fact::Status(Status::read(&entry.id, body)),
         CONTROL => Fact::Control(ControlRequest::read(entry)),
-        CHECKPOINT => {
-            let checkpoint: Checkpoint = decode(body)?;
-            Fact::Checkpoint(checkpoint.at(entry.position))
-        }
         ACKNOWLEDGED => Fact::Acknowledged(body.get("through")?.as_u64()?),
         PHASE => Fact::Phase(PhaseEvent::read(body)?),
         FINISHED => Fact::Finished(Finished::read(body)?),
@@ -1083,29 +1273,33 @@ fn fact(entry: &Entry) -> Option<Fact> {
     })
 }
 
+/// An entry's body as the type the engine wrote it from.
+fn body_of<T: DeserializeOwned>(entry: &Entry) -> Result<T, Error> {
+    serde_json::from_value(entry.body.clone())
+        .map_err(|error| Error::Invalid(format!("unreadable entry {:?}: {error}", entry.id)))
+}
+
 /// What a message entry means: replies are outgoing, call results answer
 /// a request, returns answer an awaited handle, and notices come from the
 /// engine or about a child. Anything else is input.
-fn message(message: StoredMessage) -> Option<Fact> {
+fn message(message: StoredMessage) -> Fact {
     if message.outgoing() {
-        return Some(Fact::Reply(Reply::read(message)));
+        return Fact::Reply(Reply::read(message));
     }
-    if message.message.content().correlation().is_some() {
-        return CallResult::read(message).map(Fact::CallResult);
+    if let Some(link) = message.message.content().correlation().cloned() {
+        return Fact::CallResult(CallResult::read(message, link));
     }
     let handle = message
-        .answers
-        .as_deref()
-        .and_then(|answers| answers.strip_prefix("pending:"))
-        .or_else(|| message.id().strip_prefix("return:"))
+        .answered()
+        .or_else(|| ids::returned_handle(message.id()))
         .map(str::to_owned);
     if let Some(handle) = handle {
-        return Some(Fact::Returned(Returned::read(message, handle)));
+        return Fact::Returned(Returned::read(message, handle));
     }
-    Some(match message.source.as_str() {
+    match message.source.as_str() {
         sources::RUNTIME | sources::CHILD => Fact::Notice(Notice::read(message)),
         _ => Fact::Input(message),
-    })
+    }
 }
 
 impl Engine {
@@ -1169,28 +1363,12 @@ impl Engine {
     }
 }
 
-fn decode<T: DeserializeOwned>(body: &Value) -> Option<T> {
-    serde_json::from_value(body.clone()).ok()
-}
-
 fn string(value: Option<&Value>) -> Option<String> {
     string_ref(value).map(str::to_owned)
 }
 
 fn string_ref(value: Option<&Value>) -> Option<&str> {
     value.and_then(Value::as_str)
-}
-
-fn lifecycle(name: &str) -> Option<Lifecycle> {
-    Some(match name {
-        "pending" => Lifecycle::Pending,
-        "running" => Lifecycle::Running,
-        "needs_input" => Lifecycle::NeedsInput,
-        "completed" => Lifecycle::Completed,
-        "failed" => Lifecycle::Failed,
-        "cancelled" => Lifecycle::Cancelled,
-        _ => return None,
-    })
 }
 
 fn certainty(name: &str) -> Option<Certainty> {
@@ -1231,6 +1409,19 @@ named!(
     Cause
 );
 
+/// Names that read back as themselves, or as `Other` when unknown.
+macro_rules! read_by_name {
+    ($($name:ty),*) => {$(
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                String::deserialize(deserializer).map(|name| Self::from_name(&name))
+            }
+        }
+    )*};
+}
+
+read_by_name!(RequestOutcome, Interrupt);
+
 fn raw<S: Serializer>(entry: &Entry, serializer: S) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeStruct;
     let mut fields = serializer.serialize_struct("Entry", 4)?;
@@ -1239,13 +1430,6 @@ fn raw<S: Serializer>(entry: &Entry, serializer: S) -> Result<S::Ok, S::Error> {
     fields.serialize_field("metadata", &entry.metadata)?;
     fields.serialize_field("body", &entry.body)?;
     fields.end()
-}
-
-fn certainty_name<S: Serializer>(
-    certainty: &Option<Certainty>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    certainty.map(crate::tools::certainty).serialize(serializer)
 }
 
 fn operation_name<S: Serializer>(
@@ -1263,13 +1447,6 @@ fn channel_name<S: Serializer>(channel: &OutputChannel, serializer: S) -> Result
 
 fn millis<S: Serializer>(at: &SystemTime, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_u64(crate::millis(*at))
-}
-
-fn optional_millis<S: Serializer>(
-    at: &Option<SystemTime>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    at.map(crate::millis).serialize(serializer)
 }
 
 fn seconds<S: Serializer>(delay: &Duration, serializer: S) -> Result<S::Ok, S::Error> {

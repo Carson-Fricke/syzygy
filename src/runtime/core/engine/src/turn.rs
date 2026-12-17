@@ -11,20 +11,18 @@ use std::{
 
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
-    MessageDirection,
+    MessageDirection, OutputChannel,
     session::{self, MessageContent, SessionMessage, ToolRequest},
 };
 use syzygy_runtime_storage::{Hold, LogError, NewEntry, Query, Write};
 use syzygy_session_policy::{SessionPolicy, wait_for_recovery};
 
 use crate::{
-    Conversation, Effect, Engine, Error, Kind, ToolContext, ToolSet,
-    entries::{
-        self, CallBody, Meta, ModelEnd, ModelStart, PendingBody, RECOVERED, hold_key, kinds::*,
-        sources,
-    },
+    Append, Conversation, Engine, Error, Kind, ToolContext, ToolSet,
+    entries::{self, Meta, RECOVERED, hold_key, kinds::*, sources},
     host::answer,
     model::{TRUNCATED, partial},
+    read::{self, Awaiting, CallStart, ControlAction, Fact, RequestEnd, RequestStart, Status},
     state::{self, Schedule, State},
     time,
     tools::{self, Execution},
@@ -89,12 +87,12 @@ pub(crate) enum Interrupt {
     Cancelled,
 }
 
-impl Interrupt {
-    pub fn reason(self) -> &'static str {
-        match self {
-            Self::Steered => "steered",
-            Self::Stopped => "stopped",
-            Self::Cancelled => "cancelled",
+impl From<Interrupt> for read::Interrupt {
+    fn from(interrupt: Interrupt) -> Self {
+        match interrupt {
+            Interrupt::Steered => Self::Steered,
+            Interrupt::Stopped => Self::Stopped,
+            Interrupt::Cancelled => Self::Cancelled,
         }
     }
 }
@@ -280,8 +278,10 @@ impl Turn<'_> {
                 .statuses
                 .iter()
                 .rev()
-                .find(|(_, status)| status["state"] == crate::agents::REOPENED)
-                .and_then(|(_, status)| status["term"].as_u64())
+                .find_map(|(_, status)| match status {
+                    Status::Reopened { term } => Some(*term),
+                    _ => None,
+                })
                 .unwrap_or(1);
             if term != self.conversation.term {
                 return Err(Error::Lost);
@@ -347,7 +347,7 @@ impl Turn<'_> {
     }
 
     /// A conversation or summary request covers exactly the state read.
-    pub(crate) fn start_model(&mut self, start: &ModelStart) -> Result<bool, Error> {
+    pub(crate) fn start_model(&mut self, start: &RequestStart) -> Result<bool, Error> {
         if !self.try_claim(&entries::model_start(start))? {
             return Ok(false);
         }
@@ -365,37 +365,27 @@ impl Turn<'_> {
         let landed = self.engine.log().read(&here.after(self.newest))?;
         for entry in &landed {
             self.newest = self.newest.max(entry.position);
-            let metadata = |key: &str| entry.metadata.get(key).map(String::as_str);
-            let turn_message = ["reply:", "result:", "notice:"]
-                .iter()
-                .any(|prefix| entry.id.starts_with(prefix));
-            match entry.kind.as_str() {
-                // A turn's pending entries land with its call's result
-                // message, so a pending entry alone is a host awaiting what
-                // it launched or spawned under this conversation, such as
-                // from a tool's handler.
-                SPEC | MODEL | MODEL_END | CALL | OUTPUT => return Err(Error::Lost),
-                MESSAGE if turn_message => return Err(Error::Lost),
-                MESSAGE => {
-                    if metadata("direction") == Some("incoming")
-                        && metadata("wake") == Some("true")
-                        && metadata("source") == Some(sources::OPERATOR)
-                    {
-                        self.seen.operator = true;
-                    }
-                }
-                CONTROL => match metadata("action") {
-                    Some("stop") => self.seen.stop = true,
-                    Some("cancel") => self.seen.cancel = true,
+            // A turn's pending entries land with its call's result message,
+            // so a pending entry alone is a host awaiting what it launched
+            // or spawned under this conversation, such as from a tool's
+            // handler.
+            let turn_message = entry.kind == MESSAGE
+                && ["reply:", "result:", "notice:"]
+                    .iter()
+                    .any(|prefix| entry.id.starts_with(prefix));
+            if turn_message || [SPEC, MODEL, MODEL_END, CALL, OUTPUT].contains(&entry.kind.as_str())
+            {
+                return Err(Error::Lost);
+            }
+            match read::decode(entry)? {
+                Some(Fact::Control(control)) => match control.action {
+                    ControlAction::Stop => self.seen.stop = true,
+                    ControlAction::Cancel => self.seen.cancel = true,
                     _ => {}
                 },
-                STATUS => {
-                    if matches!(
-                        metadata("state"),
-                        Some("completed" | "failed" | "cancelled")
-                    ) {
-                        self.seen.cancel = true;
-                    }
+                Some(Fact::Status(Status::Ended { .. })) => self.seen.cancel = true,
+                Some(fact) if fact.message().is_some_and(|message| message.steers()) => {
+                    self.seen.operator = true;
                 }
                 _ => {}
             }
@@ -405,8 +395,8 @@ impl Turn<'_> {
 
     /// Append after the newest position this turn knows, observing whatever
     /// landed meanwhile, until the entries land.
-    pub(crate) fn write(&mut self, own: &[NewEntry], effects: &[Effect]) -> Result<(), Error> {
-        while !self.try_write(own, effects)? {}
+    pub(crate) fn write(&mut self, own: &[NewEntry], appends: &[Append]) -> Result<(), Error> {
+        while !self.try_write(own, appends)? {}
         Ok(())
     }
 
@@ -415,17 +405,17 @@ impl Turn<'_> {
     pub(crate) fn try_write(
         &mut self,
         own: &[NewEntry],
-        effects: &[Effect],
+        appends: &[Append],
     ) -> Result<bool, Error> {
         let mut writes = vec![Write {
             conversation: &self.conversation.id,
             after: Some(self.newest),
             entries: own,
         }];
-        writes.extend(effects.iter().map(|effect| Write {
-            conversation: &effect.conversation,
+        writes.extend(appends.iter().map(|append| Write {
+            conversation: &append.conversation,
             after: None,
-            entries: &effect.entries,
+            entries: &append.entries,
         }));
         let result =
             self.engine
@@ -504,9 +494,8 @@ impl Turn<'_> {
             || state.unstarted().is_some();
         for run in state.open_runs() {
             let invocation = &run.start.invocation;
-            let mut end = ModelEnd::new(invocation, "interrupted");
-            end.reason = Some("recovered".into());
-            end.failure = Some(failure.clone());
+            let mut end = RequestEnd::interrupted(invocation, read::Interrupt::Recovered);
+            end.failure = Some(failure.clone().into());
             // A summary or evidence request leaves no reply behind.
             let (text, reasoning) = match run.start.purpose {
                 None => self.fragments(invocation)?,
@@ -527,9 +516,9 @@ impl Turn<'_> {
             own.push(entries::model_end(&end));
         }
         for claim in state.open_calls() {
-            let request = ToolRequest::new(&claim.body.call_id, &claim.body.tool, "")?;
+            let request = ToolRequest::new(&claim.call_id, &claim.tool, "")?;
             let interrupted = Execution::interrupted(request.name());
-            own.push(self.receipt(&claim.body.message, &request, &interrupted, true, false)?);
+            own.push(self.receipt(&claim.reply, &request, &interrupted, true, false)?);
         }
         if let Some((reply, requests)) = state.unstarted() {
             for request in requests {
@@ -559,14 +548,11 @@ impl Turn<'_> {
             .metadata(&filter);
         let (mut text, mut reasoning) = (String::new(), String::new());
         for entry in self.engine.log().read(&query)? {
-            let fragment = entry
-                .body
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            match entry.body.get("channel").and_then(Value::as_str) {
-                Some("reasoning") => reasoning.push_str(fragment),
-                _ => text.push_str(fragment),
+            if let Some(Fact::Output(output)) = read::decode(&entry)? {
+                match output.channel {
+                    OutputChannel::Reasoning => reasoning.push_str(&output.text),
+                    OutputChannel::Text => text.push_str(&output.text),
+                }
             }
         }
         Ok((text, reasoning))
@@ -614,10 +600,10 @@ impl Turn<'_> {
         let mut signature = Vec::new();
         let mut structural = true;
         for (index, request) in requests.iter().enumerate() {
-            let claim = CallBody {
+            let claim = CallStart {
                 call_id: request.id().to_owned(),
                 tool: request.name().to_owned(),
-                message: reply_id.clone(),
+                reply: reply_id.clone(),
                 invocation: invocation.clone(),
             };
             let mut context = None;
@@ -728,8 +714,8 @@ impl Turn<'_> {
         self.receipt(reply_id, request, &skipped, false, false)
     }
 
-    /// Record a call's result, what it did, its pending return, its effects
-    /// and `rest` in one append.
+    /// Record a call's result, what it did, its pending return, its entries
+    /// for other conversations and `rest` in one append.
     fn settle(
         &mut self,
         reply_id: &str,
@@ -739,29 +725,29 @@ impl Turn<'_> {
     ) -> Result<(), Error> {
         let wake = !execution.terminal;
         let mut own = vec![self.receipt(reply_id, request, &execution, true, wake)?];
-        for (n, effect) in execution.tool_effects.iter().enumerate() {
+        for (n, effect) in execution.effects.iter().enumerate() {
             own.push(entries::effect(request.id(), request.name(), n + 1, effect));
         }
         if let Some(pending) = &execution.pending {
-            own.push(entries::pending(&PendingBody {
+            own.push(entries::pending(&Awaiting {
                 handle: pending.handle.clone(),
                 kind: pending.kind.clone(),
-                call_id: request.id().to_owned(),
-                tool: request.name().to_owned(),
+                call_id: Some(request.id().to_owned()),
+                tool: Some(request.name().to_owned()),
                 detail: pending.detail.clone(),
             }));
         }
-        let mut others: Vec<Effect> = Vec::new();
-        for effect in execution.effects {
-            if effect.conversation == self.conversation.id {
-                own.extend(effect.entries);
+        let mut others: Vec<Append> = Vec::new();
+        for append in execution.appends {
+            if append.conversation == self.conversation.id {
+                own.extend(append.entries);
             } else if let Some(merged) = others
                 .iter_mut()
-                .find(|other| other.conversation == effect.conversation)
+                .find(|other| other.conversation == append.conversation)
             {
-                merged.entries.extend(effect.entries);
+                merged.entries.extend(append.entries);
             } else {
-                others.push(effect);
+                others.push(append);
             }
         }
         own.extend(rest);
@@ -818,7 +804,7 @@ impl Turn<'_> {
         )
     }
 
-    fn context(&mut self, claim: &CallBody) -> Result<ToolContext, Error> {
+    fn context(&mut self, claim: &CallStart) -> Result<ToolContext, Error> {
         let (chat, workflow) = self.scope()?;
         let conversation = &self.conversation;
         Ok(ToolContext {
@@ -831,7 +817,7 @@ impl Turn<'_> {
             workflow,
             actor: conversation.metadata.get("actor").cloned(),
             invocation: claim.invocation.clone(),
-            request_message: claim.message.clone(),
+            request_message: claim.reply.clone(),
             call_id: claim.call_id.clone(),
             tool: claim.tool.clone(),
             idempotency_key: format!(
@@ -900,7 +886,7 @@ impl Turn<'_> {
         id: String,
         text: String,
         result: Map<String, Value>,
-    ) -> Result<Option<Effect>, Error> {
+    ) -> Result<Option<Append>, Error> {
         let Some(supervisor) = self.supervisor()? else {
             return Ok(None);
         };
@@ -916,7 +902,7 @@ impl Turn<'_> {
                 answers: None,
             },
         )?;
-        Ok(Some(Effect {
+        Ok(Some(Append {
             conversation: supervisor,
             entries: vec![entry],
         }))
@@ -924,7 +910,7 @@ impl Turn<'_> {
 
     /// Write `own` with the supervisor's notice in the same append. A
     /// supervisor that is gone needs no notice.
-    fn write_reporting(&mut self, own: &[NewEntry], report: Option<Effect>) -> Result<(), Error> {
+    fn write_reporting(&mut self, own: &[NewEntry], report: Option<Append>) -> Result<(), Error> {
         let Some(report) = report else {
             return self.write(own, &[]);
         };

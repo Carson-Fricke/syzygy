@@ -14,8 +14,8 @@ use crate::{
     kinds,
 };
 
-fn landed(position: u64, entry: NewEntry) -> Event {
-    Event::read(Entry {
+fn stored(position: u64, entry: NewEntry) -> Entry {
+    Entry {
         workspace: "w".into(),
         conversation: "c".into(),
         position,
@@ -24,7 +24,11 @@ fn landed(position: u64, entry: NewEntry) -> Event {
         answers: entry.answers,
         metadata: entry.metadata,
         body: entry.body,
-    })
+    }
+}
+
+fn landed(position: u64, entry: NewEntry) -> Event {
+    Event::read(stored(position, entry))
 }
 
 fn message(id: &str, source: &str, text: &str, result: Value) -> NewEntry {
@@ -75,6 +79,76 @@ fn an_entry_the_engine_cannot_read_stays_whole() {
             "detail": {"kind": "host.custom", "answers": null, "metadata": {}, "body": {"a": 1}},
         })
     );
+}
+
+#[test]
+fn the_engine_reads_what_it_schedules_from_strictly_and_the_rest_as_it_can() {
+    let call = stored(
+        1,
+        NewEntry::new("call:c1", kinds::CALL, json!({"call_id": 5})),
+    );
+    assert!(matches!(decode(&call), Err(Error::Invalid(_))));
+    let effect = NewEntry::new("effect:c1:1", kinds::EFFECT, json!({"type": "teleport"}));
+    assert!(
+        decode(&stored(2, effect.clone())).unwrap().is_none(),
+        "an effect a newer version wrote"
+    );
+    assert!(matches!(landed(2, effect).fact, Fact::Other(_)));
+    let phase = stored(
+        3,
+        NewEntry::new("phase:p:1:entered", kinds::PHASE, json!({})),
+    );
+    assert!(decode(&phase).unwrap().is_none());
+}
+
+#[test]
+fn stored_bodies_read_back_as_written() {
+    let start = RequestStart {
+        invocation: "7".into(),
+        through: 6,
+        snapshot: "sha256:0".into(),
+        profile: "main".into(),
+        purpose: None,
+        detail: None,
+        audit: Some(json!({"model": "m"})),
+    };
+    let entry = entries::model_start(&start);
+    assert_eq!(
+        entry.body["request"],
+        json!({"model": "m"}),
+        "the log's own key"
+    );
+    assert_eq!(
+        landed(7, entry).fact,
+        Fact::RequestStarted(start),
+        "a request start"
+    );
+    let mut end = RequestEnd::interrupted("7", Interrupt::Steered);
+    end.failure = Some(Failure::from(
+        json!({"kind": "x", "message": "m", "extra": 1}),
+    ));
+    let entry = entries::model_end(&end);
+    assert_eq!(
+        (
+            &entry.body["outcome"],
+            &entry.body["reason"],
+            &entry.body["failure"]["extra"]
+        ),
+        (&json!("interrupted"), &json!("steered"), &json!(1))
+    );
+    assert!(
+        entry.body.get("usage").is_none(),
+        "absent fields stay absent"
+    );
+    assert_eq!(landed(8, entry).fact, Fact::RequestEnded(end));
+    let awaiting = Awaiting::new("job-1", "job");
+    let entry = entries::pending(&awaiting);
+    assert_eq!(
+        (&entry.body["call_id"], &entry.body["tool"]),
+        (&json!(""), &json!("")),
+        "no call is an empty name in the log"
+    );
+    assert_eq!(landed(9, entry).fact, Fact::Awaiting(awaiting));
 }
 
 #[test]
@@ -135,6 +209,22 @@ fn statuses_say_their_state_and_terminal_ones_their_term() {
         status(entries::status(4, json!({"state": "retry"}))),
         Status::Other { .. }
     ));
+    assert_eq!(
+        status(entries::status(6, json!({"state": "running"}))),
+        Status::Running,
+        "a blocked run went on"
+    );
+    assert!(
+        matches!(
+            status(entries::status(5, json!({"state": "cancelled"}))),
+            Status::Ended {
+                term: 1,
+                outcome: Lifecycle::Cancelled,
+                ..
+            }
+        ),
+        "a terminal state ends the conversation whatever its id"
+    );
 }
 
 #[test]

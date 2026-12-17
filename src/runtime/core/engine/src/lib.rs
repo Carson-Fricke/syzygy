@@ -50,15 +50,13 @@ pub use compaction::{
     select_evidence,
 };
 pub use context::{canonical_json, render};
-pub use conversations::{
-    Action, Chat, Control, Delivered, Delivery, Expected, NewConversation, Window,
-};
+pub use conversations::{Action, Chat, Control, Delivered, Delivery, NewConversation, Window};
 pub use entries::{StoredEffect, StoredMessage, ids, kinds, sources};
 pub use host::{Denial, Host, HostError, Interruption, Model};
 pub use state::Activity;
 pub use syzygy_tool_dispatch::{Certainty, Operation};
 pub use tools::{
-    Effect, Pending, Tool, ToolContext, ToolError, ToolFailure, ToolOutcome, ToolSet, ToolSpec,
+    Append, Pending, Tool, ToolContext, ToolError, ToolFailure, ToolOutcome, ToolSet, ToolSpec,
 };
 pub use turn::{Ended, TurnOutcome, Turned};
 pub use worker::{Ran, Worker, WorkerOptions};

@@ -25,9 +25,9 @@ use syzygy_runtime_storage::Query;
 
 use crate::{
     Checkpoint, Engine, Error,
-    entries::{
-        CallBody, ModelEnd, ModelStart, PendingBody, RECOVERED, StoredMessage, kinds::*, sources,
-    },
+    entries::{RECOVERED, StoredMessage, kinds::*, sources},
+    millis,
+    read::{self, Awaiting, CallStart, ControlAction, Fact, RequestEnd, RequestStart, Status},
     time,
 };
 
@@ -56,16 +56,12 @@ pub enum Activity {
 pub(crate) struct Run {
     /// Where the `model` entry landed.
     pub position: u64,
-    pub start: ModelStart,
-    pub end: Option<(u64, ModelEnd)>,
-}
-
-pub(crate) struct Claim {
-    pub body: CallBody,
+    pub start: RequestStart,
+    pub end: Option<(u64, RequestEnd)>,
 }
 
 pub(crate) struct Awaited {
-    pub body: PendingBody,
+    pub awaiting: Awaiting,
     pub answered: bool,
 }
 
@@ -74,15 +70,15 @@ pub(crate) struct State {
     /// The newest position in the conversation when it was read.
     pub newest: u64,
     pub messages: Vec<StoredMessage>,
-    pub claims: Vec<Claim>,
+    pub claims: Vec<CallStart>,
     pub awaited: Vec<Awaited>,
     pub runs: Vec<Run>,
     /// Summary and evidence requests: audited, but not the conversation's
     /// own, so they consume no input.
     pub audits: Vec<Run>,
-    pub statuses: Vec<(u64, Value)>,
+    pub statuses: Vec<(u64, Status)>,
     /// Each control's position and action.
-    pub controls: Vec<(u64, String)>,
+    pub controls: Vec<(u64, ControlAction)>,
     /// Context checkpoints, oldest first.
     pub checkpoints: Vec<Checkpoint>,
     /// The newest input position a host marked consumed.
@@ -134,65 +130,49 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
     };
     let mut answered = HashSet::new();
     let mut ends = HashMap::new();
-    let unreadable = |id: &str, error: serde_json::Error| {
-        Error::Invalid(format!("unreadable entry {id:?}: {error}"))
-    };
     for entry in entries {
         state.newest = state.newest.max(entry.position);
-        if let Some(answers) = &entry.answers {
-            answered.insert(answers.clone());
+        let position = entry.position;
+        let Some(fact) = read::decode(&entry)? else {
+            continue;
+        };
+        if let Some(handle) = fact.answers() {
+            answered.insert(handle.to_owned());
         }
-        let body = || entry.body.clone();
-        match entry.kind.as_str() {
-            MESSAGE => state.messages.push(StoredMessage::read(&entry)?),
-            CALL => state.claims.push(Claim {
-                body: serde_json::from_value(body())
-                    .map_err(|error| unreadable(&entry.id, error))?,
-            }),
-            PENDING => state.awaited.push(Awaited {
-                body: serde_json::from_value(body())
-                    .map_err(|error| unreadable(&entry.id, error))?,
+        match fact {
+            Fact::CallStarted(call) => state.claims.push(call),
+            Fact::Awaiting(awaiting) => state.awaited.push(Awaited {
+                awaiting,
                 answered: false,
             }),
-            MODEL => {
+            Fact::RequestStarted(start) => {
+                let own = start.own();
                 let run = Run {
-                    position: entry.position,
-                    start: serde_json::from_value(body())
-                        .map_err(|error| unreadable(&entry.id, error))?,
+                    position,
+                    start,
                     end: None,
                 };
-                match run.start.purpose {
-                    Some(_) => state.audits.push(run),
-                    None => state.runs.push(run),
+                if own {
+                    state.runs.push(run);
+                } else {
+                    state.audits.push(run);
                 }
             }
-            CHECKPOINT => {
-                let checkpoint: Checkpoint =
-                    serde_json::from_value(body()).map_err(|error| unreadable(&entry.id, error))?;
-                state.checkpoints.push(checkpoint.at(entry.position));
+            Fact::RequestEnded(end) => {
+                ends.insert(end.invocation.clone(), (position, end));
             }
-            MODEL_END => {
-                let end: ModelEnd =
-                    serde_json::from_value(body()).map_err(|error| unreadable(&entry.id, error))?;
-                ends.insert(end.invocation.clone(), (entry.position, end));
-            }
-            STATUS => state.statuses.push((entry.position, entry.body)),
-            ACKNOWLEDGED => {
-                let through = entry.body.get("through").and_then(Value::as_u64);
-                state.acknowledged = state.acknowledged.max(through.unwrap_or(0));
-            }
-            CONTROL => {
-                let action = entry.metadata.get("action").cloned().unwrap_or_default();
-                state.controls.push((entry.position, action));
-            }
-            _ => {}
+            Fact::Checkpoint(checkpoint) => state.checkpoints.push(checkpoint),
+            Fact::Status(status) => state.statuses.push((position, status)),
+            Fact::Acknowledged(through) => state.acknowledged = state.acknowledged.max(through),
+            Fact::Control(control) => state.controls.push((position, control.action)),
+            fact => state.messages.extend(fact.into_message()),
         }
     }
     for run in state.runs.iter_mut().chain(&mut state.audits) {
         run.end = ends.remove(&run.start.invocation);
     }
     for awaited in &mut state.awaited {
-        awaited.answered = answered.contains(&crate::entries::pending_id(&awaited.body.handle));
+        awaited.answered = answered.contains(&awaited.awaiting.handle);
     }
     Ok(state)
 }
@@ -201,10 +181,7 @@ impl State {
     /// The newest input position a model request covered, or a host
     /// marked consumed.
     pub fn consumed(&self) -> u64 {
-        self.runs
-            .last()
-            .map_or(0, |run| run.start.through)
-            .max(self.acknowledged)
+        read::consumed(self.runs.iter().map(|run| &run.start), self.acknowledged)
     }
 
     /// The newest stop. Work from before it is not resumed.
@@ -212,18 +189,15 @@ impl State {
         self.controls
             .iter()
             .rev()
-            .find(|(_, action)| action == "stop")
+            .find(|(_, action)| *action == ControlAction::Stop)
             .map_or(0, |(position, _)| *position)
     }
 
     pub fn cancelled(&self) -> bool {
-        self.controls.iter().any(|(_, action)| action == "cancel")
-            || matches!(self.status(), Some("completed" | "failed" | "cancelled"))
-    }
-
-    /// The newest status's state.
-    pub fn status(&self) -> Option<&str> {
-        self.statuses.last()?.1.get("state")?.as_str()
+        self.controls
+            .iter()
+            .any(|(_, action)| *action == ControlAction::Cancel)
+            || matches!(self.statuses.last(), Some((_, Status::Ended { .. })))
     }
 
     /// Where the newest recovery sealed a dead turn's work.
@@ -306,11 +280,11 @@ impl State {
         let started: HashSet<&str> = self
             .claims
             .iter()
-            .map(|claim| claim.body.call_id.as_str())
+            .map(|claim| claim.call_id.as_str())
             .chain(
                 self.awaited
                     .iter()
-                    .map(|awaited| awaited.body.call_id.as_str()),
+                    .filter_map(|awaited| awaited.awaiting.call_id.as_deref()),
             )
             .collect();
         let results = self.results();
@@ -327,13 +301,11 @@ impl State {
     }
 
     /// Claimed calls that no result answers.
-    pub fn open_calls(&self) -> Vec<&Claim> {
+    pub fn open_calls(&self) -> Vec<&CallStart> {
         let results = self.results();
         self.claims
             .iter()
-            .filter(|claim| {
-                !results.contains(&(claim.body.message.as_str(), claim.body.call_id.as_str()))
-            })
+            .filter(|claim| !results.contains(&(claim.reply.as_str(), claim.call_id.as_str())))
             .collect()
     }
 
@@ -365,33 +337,37 @@ impl State {
     pub fn model_due(&self) -> bool {
         self.runs.last().is_some_and(|run| {
             run.position > self.barrier()
-                && run.end.as_ref().is_some_and(|(_, end)| {
-                    matches!(end.outcome.as_str(), "failed" | "filtered" | "truncated")
-                })
+                && run.end.as_ref().is_some_and(|(_, end)| end.unsuccessful())
         })
     }
 
     /// The newest status, and the input position it covers: the `position`
     /// it records, or its own.
-    fn newest_status(&self) -> Option<(&str, u64, &Value)> {
+    fn newest_status(&self) -> Option<(&Status, u64)> {
         let (entry, status) = self.statuses.last()?;
-        let covered = status
-            .get("position")
-            .and_then(Value::as_u64)
-            .unwrap_or(*entry);
-        Some((status.get("state")?.as_str()?, covered, status))
+        let covered = match status {
+            Status::Retry { position, .. }
+            | Status::Blocked {
+                position: Some(position),
+                ..
+            } => *position,
+            _ => *entry,
+        };
+        Some((status, covered))
     }
 
     /// Whether the newest status holds work off. Waking input past the input
     /// it covers lifts it, even input that landed before the status did.
     pub fn holdoff(&self) -> Option<Holdoff> {
-        let (state, covered, status) = self.newest_status()?;
-        match state {
-            "retry" if !self.woken_after(covered, false) => {
-                Some(Holdoff::Until(status.get("at")?.as_u64()?))
+        let (status, covered) = self.newest_status()?;
+        match status {
+            Status::Retry { at, .. } if !self.woken_after(covered, false) => {
+                Some(Holdoff::Until(millis(*at)))
             }
-            "blocked" if !self.woken_after(covered, false) => Some(Holdoff::Blocked),
-            "needs_input" if !self.woken_after(covered, true) => Some(Holdoff::NeedsInput),
+            Status::Blocked { .. } if !self.woken_after(covered, false) => Some(Holdoff::Blocked),
+            Status::NeedsInput { .. } if !self.woken_after(covered, true) => {
+                Some(Holdoff::NeedsInput)
+            }
             _ => None,
         }
     }
@@ -400,7 +376,7 @@ impl State {
     /// from the last continuation, as FCA counts: new input, a successful
     /// tool result, a final reply and a block start a fresh streak.
     pub fn continuation_attempt(&self) -> u32 {
-        let Some(("retry", covered, status)) = self.newest_status() else {
+        let Some((Status::Retry { attempt, .. }, covered)) = self.newest_status() else {
             return 1;
         };
         let fresh = self
@@ -418,8 +394,7 @@ impl State {
         if fresh {
             return 1;
         }
-        let attempt = status.get("attempt").and_then(Value::as_u64).unwrap_or(0);
-        u32::try_from(attempt).unwrap_or(u32::MAX - 1) + 1
+        u32::try_from(*attempt).unwrap_or(u32::MAX - 1) + 1
     }
 
     pub fn next(&self, now: u64) -> Schedule {

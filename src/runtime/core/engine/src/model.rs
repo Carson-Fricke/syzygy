@@ -19,7 +19,7 @@ use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel, OutputDelta,
     model::{
         Cancellation, ErrorKind, Frame, FrameStream, ModelItem, ModelReply, Provider,
-        ProviderError, ProviderOutcome, RequestOptions, ToolCall, ToolInput, checked_stream,
+        ProviderError, RequestOptions, ToolCall, ToolInput, checked_stream,
     },
     session::{MessageContent, SessionMessage, ToolRequest},
 };
@@ -28,8 +28,9 @@ use syzygy_session_policy::OutputBuffer;
 use crate::{
     Error,
     context::{self, Origin},
-    entries::{self, ModelEnd, ModelStart},
+    entries,
     host::answer,
+    read::{self, Failure, RequestEnd, RequestOutcome, RequestStart},
     state::State,
     turn::{Interrupt, Next, Turn, blank, notice},
 };
@@ -56,7 +57,7 @@ pub(crate) struct Invocation {
 }
 
 impl Invocation {
-    pub(crate) fn new(start: &ModelStart) -> Self {
+    pub(crate) fn new(start: &RequestStart) -> Self {
         Self {
             id: start.invocation.clone(),
             through: start.through,
@@ -127,14 +128,14 @@ impl Turn<'_> {
         if let Some(next) = self.prepare(state, &model, &tools, &history, &options)? {
             return Ok(next);
         }
-        let start = ModelStart {
+        let start = RequestStart {
             invocation: entries::ids::invocation(through + 1),
             through,
             snapshot: context::snapshot(&history, &options),
             profile: model.profile.clone(),
             purpose: None,
             detail: None,
-            request: model.provider.audit(&history, &options),
+            audit: model.provider.audit(&history, &options),
         };
         if !self.start_model(&start)? {
             return Ok(Next::Continue);
@@ -269,7 +270,7 @@ impl Turn<'_> {
             );
         }
         let message = reply_message(&invocation, &reply)?;
-        let mut end = ModelEnd::new(&invocation.id, ProviderOutcome::Completed.as_str());
+        let mut end = RequestEnd::new(&invocation.id, RequestOutcome::Completed);
         end.usage = reply.usage.as_deref().copied();
         end.reply = Some(message.message_id().to_owned());
         let own = [self.model_message(&message)?, entries::model_end(&end)];
@@ -294,14 +295,13 @@ impl Turn<'_> {
         if matches!(error, Error::Lost | Error::NotFound(_)) {
             return error;
         }
-        let mut end = ModelEnd::new(&invocation.id, "interrupted");
-        end.reason = Some("unrecorded".into());
-        end.failure = Some(json!({
+        let mut end = RequestEnd::interrupted(&invocation.id, read::Interrupt::Unrecorded);
+        end.failure = Some(Failure::from(json!({
             "kind": "output_unrecorded",
             "message": format!("The reply could not be recorded: {error}."),
             "certainty": "unknown_outcome",
             "retry_safe": false,
-        }));
+        })));
         // The request stays open for recovery if this write fails too.
         let _ = self.write(&[entries::model_end(&end)], &[]);
         error
@@ -324,9 +324,8 @@ impl Turn<'_> {
             None,
             stopped,
         )?;
-        let mut end = ModelEnd::new(&invocation.id, "interrupted");
+        let mut end = RequestEnd::interrupted(&invocation.id, interrupt.into());
         end.usage = reply.and_then(|reply| reply.usage.as_deref()).copied();
-        end.reason = Some(interrupt.reason().into());
         end.reply = Some(message.message_id().to_owned());
         let own = [self.model_message(&message)?, entries::model_end(&end)];
         self.write(&own, &[])?;
@@ -354,7 +353,7 @@ impl Turn<'_> {
         }
         let failure = provider_failure(&error);
         let mut own = Vec::new();
-        let mut end = ModelEnd::failed(&invocation.id, &error, failure.clone());
+        let mut end = RequestEnd::failed(&invocation.id, &error, failure.clone());
         if !blank(invocation.text()) || !blank(invocation.reasoning()) {
             let message = partial(
                 &invocation.id,

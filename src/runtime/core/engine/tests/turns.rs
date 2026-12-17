@@ -19,8 +19,8 @@ use syzygy_runtime_contracts::{
     session::{self, MessageContent, SessionMessage},
 };
 use syzygy_runtime_engine::{
-    Action, Activity, Control, Delivery, Ended, Error, Expected, Kind, NewConversation, Operation,
-    ToolContext, ToolOutcome, ToolSet, ToolSpec, Window, ids, kinds,
+    Action, Activity, Control, Delivery, Ended, Error, Kind, NewConversation, Operation,
+    ToolContext, ToolOutcome, ToolSet, ToolSpec, Window, ids, kinds, read::Awaiting,
 };
 use syzygy_runtime_storage::{Log, MemoryLog, Metadata, NewEntry, Write};
 
@@ -102,7 +102,7 @@ fn returns_announced_outside_a_call_keep_the_conversation_waiting() {
         .send("chat", "input-1", "Submit the jobs", Value::Null)
         .unwrap();
     assert_eq!(f.turn("chat").ended, Ended::Idle);
-    let jobs = [Expected::new("job-1", "job"), Expected::new("job-2", "job")];
+    let jobs = [Awaiting::new("job-1", "job"), Awaiting::new("job-2", "job")];
     assert_eq!(f.engine.expect("chat", &jobs).unwrap(), ["job-1", "job-2"]);
     assert!(
         f.engine.expect("chat", &jobs).unwrap().is_empty(),
@@ -197,9 +197,9 @@ fn acknowledged_input_is_consumed_without_a_model_request() {
 fn a_call_the_host_runs_elsewhere_is_awaited_and_never_run() {
     let f = fixture(memory());
     f.chat("chat");
-    let mut call = Expected::new("c1", "call");
-    call.call_id = "c1".into();
-    call.tool = "count".into();
+    let mut call = Awaiting::new("c1", "call");
+    call.call_id = Some("c1".into());
+    call.tool = Some("count".into());
     f.engine.expect("chat", &[call]).unwrap();
     f.script
         .reply("r1", "Counting elsewhere.", &[("c1", "count", "{}")]);
@@ -264,9 +264,9 @@ fn a_reply_a_host_wrote_goes_to_the_model_as_a_tool_group() {
     )
     .with("direction", "outgoing")
     .with("source", "model");
-    let mut call = Expected::new("x1", "call");
-    call.call_id = "x1".into();
-    call.tool = "count".into();
+    let mut call = Awaiting::new("x1", "call");
+    call.call_id = Some("x1".into());
+    call.tool = Some("count".into());
     f.engine.expect("chat", &[call]).unwrap();
     f.engine
         .log()

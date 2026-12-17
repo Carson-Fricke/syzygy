@@ -181,9 +181,7 @@ fn outcome(ran: Result<Done, Failure>) -> ToolOutcome {
         Err(Failure::Uncertain(error)) => (uncertain(error), None),
         Err(Failure::Stopped(error, effect)) => (uncertain(error), Some(effect)),
     };
-    effect
-        .into_iter()
-        .fold(outcome, ToolOutcome::with_tool_effect)
+    effect.into_iter().fold(outcome, ToolOutcome::with_effect)
 }
 
 fn invalid(message: &str) -> io::Error {

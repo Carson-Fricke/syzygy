@@ -46,16 +46,17 @@ use syzygy_workflow_graph::{
 pub use syzygy_workflow_graph::Outcome;
 
 use crate::{
-    AgentSpec, Binding, CompletionMode, Conversation, Delivery, Denial, Effect, Engine, Error,
+    AgentSpec, Append, Binding, CompletionMode, Conversation, Delivery, Denial, Engine, Error,
     InputKind, Kind, Pending, Spawn, Tool, ToolContext, ToolError, ToolOutcome,
     admission::Admission,
     agents::{
         self, COMPLETED, Lifecycle, ancestors, check_limits, children, completion_argument,
         completion_parameters, covered_by, creation, denied, derived, end_status, ending,
-        epoch_seen, fresh, incoming, lifecycle, prepare_spawn, rejected, return_effect, tool_error,
+        epoch_seen, fresh, incoming, lifecycle, prepare_spawn, rejected, return_append, tool_error,
         valid_id,
     },
-    entries::{self, Meta, PendingBody, agent_handle, kinds::*, sources},
+    entries::{self, Meta, agent_handle, kinds::*, sources},
+    read::{self, Awaiting, ControlAction, Fact, PhaseEvent, PhaseStep, Status},
     state::Schedule,
     turn::{Ended, TurnOutcome, blank},
 };
@@ -674,8 +675,8 @@ pub(crate) struct Ledger {
     pub steering: Vec<(u64, String)>,
     /// Steering that arrived between agents or during deterministic work.
     deferred: Vec<(u64, Steering)>,
-    /// How each phase agent that returned ended.
-    pub returns: BTreeMap<String, String>,
+    /// How each awaited child that returned ended, by its handle.
+    pub returns: BTreeMap<String, Option<Lifecycle>>,
     pub statuses: usize,
     /// The reason the newest status gives, when it blocks the run.
     pub blocked: Option<String>,
@@ -686,113 +687,115 @@ impl Ledger {
         let entries = engine
             .log()
             .read(&Query::conversation(engine.workspace(), run))?;
-        let workflow = entries.first().is_some_and(|entry| {
-            entry.kind == CONVERSATION
-                && entry.metadata.get("kind").map(String::as_str) == Some(Kind::Workflow.as_str())
-        });
-        if !workflow {
-            return Err(Error::NotFound(format!("workflow run {run:?}")));
-        }
         let mut ledger = Self {
             id: run.to_owned(),
             ..Self::default()
         };
+        let mut workflow = false;
         for entry in &entries {
             ledger.newest = ledger.newest.max(entry.position);
-            ledger.fold(entry);
+            match read::decode(entry)? {
+                Some(Fact::Created(created)) => workflow = created.kind == Kind::Workflow,
+                Some(fact) => ledger.fold(fact),
+                None => {}
+            }
+        }
+        if !workflow {
+            return Err(Error::NotFound(format!("workflow run {run:?}")));
         }
         ledger.started |= ledger.launch.as_ref().is_some_and(|launch| launch.start);
         Ok(ledger)
     }
 
-    fn fold(&mut self, entry: &Entry) {
-        let body = &entry.body;
-        let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_owned);
-        match entry.kind.as_str() {
-            LAUNCH => self.launch = serde_json::from_value(body.clone()).ok(),
-            PHASE => {
-                let phase = text("phase").unwrap_or_default();
-                let attempt = body.get("attempt").and_then(Value::as_u64).unwrap_or(0);
-                let attempt_id = text("attempt_id").unwrap_or_default();
-                match body.get("event").and_then(Value::as_str) {
-                    Some("entered") => {
-                        if body.get("agent").is_some() {
+    fn fold(&mut self, fact: Fact) {
+        match fact {
+            Fact::Launched(launch) => self.launch = serde_json::from_value(launch).ok(),
+            Fact::Phase(PhaseEvent {
+                phase,
+                attempt,
+                attempt_id,
+                step,
+            }) => {
+                let attempt_id = attempt_id.unwrap_or_default();
+                match step {
+                    PhaseStep::Entered { handle, agent, .. } => {
+                        if agent.is_some() {
                             self.deferred.clear();
                         }
                         self.entered.push(Entered {
                             phase,
                             attempt,
                             attempt_id,
-                            handle: text("handle").or_else(|| text("agent")),
-                            agent: text("agent"),
+                            handle: handle.or_else(|| agent.clone()),
+                            agent,
                         });
                     }
-                    Some("invoked") => {
+                    PhaseStep::Invoked => {
                         self.invoked.insert((phase, attempt));
                     }
-                    Some("completed") => self.completed.push(Done {
+                    PhaseStep::Completed {
+                        route,
+                        output,
+                        completion,
+                        ..
+                    } => self.completed.push(Done {
                         phase,
                         attempt,
-                        route: text("route").unwrap_or_default(),
-                        output: body.get("output").cloned().unwrap_or(Value::Null),
-                        completion: body.get("completion").cloned().unwrap_or(Value::Null),
+                        route,
+                        output,
+                        completion,
                         attempt_id,
                     }),
-                    _ => {}
+                    PhaseStep::Other { .. } => {}
                 }
             }
-            FINISHED => self.finished = Some(body.clone()),
-            STATUS => {
+            Fact::Finished(finished) => self.finished = Some(finished.record()),
+            Fact::Status(status) => {
                 self.statuses += 1;
-                let state = text("state").unwrap_or_default();
-                if let Some(end) = Lifecycle::ended(&state) {
-                    self.ended.get_or_insert(end);
+                if let Status::Ended { outcome, .. } = &status {
+                    self.ended.get_or_insert(*outcome);
                 }
-                self.blocked = (state == "blocked").then(|| text("reason").unwrap_or_default());
+                self.blocked = match status {
+                    Status::Blocked { reason, .. } => Some(reason.unwrap_or_default()),
+                    _ => None,
+                };
             }
-            CONTROL => match entry.metadata.get("action").map(String::as_str) {
-                Some("cancel") => self.cancel = true,
-                Some("stop") => self.stopped = true,
-                Some("start") => {
+            Fact::Control(control) => match control.action {
+                ControlAction::Cancel => self.cancel = true,
+                ControlAction::Stop => self.stopped = true,
+                ControlAction::Start => {
                     self.stopped = false;
                     self.started = true;
                 }
-                Some("steer") => {
-                    let epoch = body.get("epoch").and_then(Value::as_u64).unwrap_or(0);
-                    self.epoch = self.epoch.max(epoch);
-                    if let Some(message) = body.pointer("/detail/message").and_then(Value::as_str) {
-                        self.steering.push((epoch, message.to_owned()));
-                        if let Some(text) = body.pointer("/detail/text").and_then(Value::as_str) {
-                            self.deferred.push((
-                                epoch,
-                                Steering {
-                                    id: message.to_owned(),
-                                    text: text.to_owned(),
-                                    actor: body
-                                        .pointer("/detail/actor")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned),
-                                    data: body
-                                        .pointer("/detail/data")
-                                        .cloned()
-                                        .unwrap_or(Value::Null),
-                                },
-                            ));
-                        }
-                    }
-                }
-                _ => {}
+                ControlAction::Steer => self.steer(control.epoch.unwrap_or(0), &control.detail),
+                ControlAction::Other(_) => {}
             },
-            MESSAGE => {
-                if let Some(agent) = entry.id.strip_prefix("return:") {
-                    let status = body
-                        .pointer("/message/content/result/status")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    self.returns.insert(agent.to_owned(), status.to_owned());
-                }
+            Fact::Returned(returned) => {
+                self.returns.insert(returned.handle, returned.status);
             }
             _ => {}
+        }
+    }
+
+    /// A steering request: its epoch, and the message it delivers, which
+    /// waits for the next agent when it carries its text.
+    fn steer(&mut self, epoch: u64, detail: &Value) {
+        self.epoch = self.epoch.max(epoch);
+        let field = |key: &str| detail.get(key).and_then(Value::as_str).map(str::to_owned);
+        let Some(message) = field("message") else {
+            return;
+        };
+        self.steering.push((epoch, message.clone()));
+        if let Some(text) = field("text") {
+            self.deferred.push((
+                epoch,
+                Steering {
+                    id: message,
+                    text,
+                    actor: field("actor"),
+                    data: detail.get("data").cloned().unwrap_or(Value::Null),
+                },
+            ));
         }
     }
 
@@ -1069,7 +1072,7 @@ fn landed(engine: &Engine, writes: &[Write<'_>], hold: Option<&mut Hold>) -> Res
     }
 }
 
-struct SteeringEffect {
+struct SteeringAppend {
     run: String,
     after: u64,
     agents: Vec<String>,
@@ -1077,7 +1080,7 @@ struct SteeringEffect {
     copy: NewEntry,
 }
 
-impl SteeringEffect {
+impl SteeringAppend {
     fn add_to<'a>(&'a self, writes: &mut Vec<Write<'a>>) {
         writes.push(Write {
             conversation: &self.run,
@@ -1223,14 +1226,16 @@ fn plan(engine: &Engine, ledger: &Ledger) -> Result<Step, Error> {
         let Some(status) = ledger.returns.get(handle) else {
             continue;
         };
-        if status != Lifecycle::Completed.as_str()
+        if *status != Some(Lifecycle::Completed)
             && ledger
                 .completed_attempt(&entered.phase, entered.attempt)
                 .is_none()
         {
             return fail(format!(
-                "phase {:?} attempt {} ended without a completion: its agent {agent} {status}",
-                entered.phase, entered.attempt
+                "phase {:?} attempt {} ended without a completion: its agent {agent} {}",
+                entered.phase,
+                entered.attempt,
+                status.map_or("", Lifecycle::as_str)
             ));
         }
     }
@@ -1632,12 +1637,9 @@ fn enter(
             let mut own = Vec::new();
             let mut children = Vec::new();
             if let Some(agent) = &reused {
-                own.push(entries::pending(&PendingBody {
-                    handle: agent_handle(&agent.id, term),
-                    kind: Kind::Agent.as_str().into(),
-                    call_id: String::new(),
-                    tool: String::new(),
+                own.push(entries::pending(&Awaiting {
                     detail: json!({"phase": name, "attempt": attempt}),
+                    ..Awaiting::new(agent_handle(&agent.id, term), Kind::Agent.as_str())
                 }));
             }
             for (index, spawn) in spawns.into_iter().enumerate() {
@@ -1652,12 +1654,9 @@ fn enter(
                     Ok(child) => child,
                     Err(denial) => return Ok(Err(denial.message)),
                 };
-                own.push(entries::pending(&PendingBody {
-                    handle: child.id.clone(),
-                    kind: Kind::Agent.as_str().into(),
-                    call_id: String::new(),
-                    tool: String::new(),
+                own.push(entries::pending(&Awaiting {
                     detail: json!({"phase": name, "attempt": attempt}),
+                    ..Awaiting::new(child.id.clone(), Kind::Agent.as_str())
                 }));
                 children.push(child);
             }
@@ -1802,12 +1801,12 @@ fn rebind(
     agent: &Conversation,
     spec: &AgentSpec,
     first: &[&Delivery],
-) -> Result<Effect, Error> {
+) -> Result<Append, Error> {
     let body = serde_json::to_value(spec)
         .map_err(|error| Error::Invalid(format!("unserializable spec: {error}")))?;
     let mut messages = Vec::new();
     for delivery in first {
-        messages.extend(Effect::delivery(&agent.id, delivery)?.entries);
+        messages.extend(Append::delivery(&agent.id, delivery)?.entries);
     }
     agents::rebind(engine, agent, body, messages)
 }
@@ -2082,7 +2081,7 @@ fn accept(
         Some(&agent.id),
     )];
     let mut elsewhere = None;
-    if let Some(back) = return_effect(engine, agent, Lifecycle::Completed, &checked.output)? {
+    if let Some(back) = return_append(engine, agent, Lifecycle::Completed, &checked.output)? {
         if back.conversation == ledger.id {
             own.extend(back.entries);
         } else {
@@ -2129,7 +2128,7 @@ struct Prepared {
     id: String,
     definition: String,
     entry: String,
-    creation: Effect,
+    creation: Append,
 }
 
 fn prepare_launch(
@@ -2219,12 +2218,9 @@ impl Engine {
         valid_id(&id)?;
         let prepared = prepare_launch(self, &caller, id, launch, None)?
             .map_err(|denial| Error::Invalid(denial.message))?;
-        let pending = entries::pending(&PendingBody {
-            handle: prepared.id.clone(),
-            kind: Kind::Workflow.as_str().into(),
-            call_id: String::new(),
-            tool: String::new(),
+        let pending = entries::pending(&Awaiting {
             detail: json!({"workflow": prepared.definition, "entry": prepared.entry}),
+            ..Awaiting::new(prepared.id.clone(), Kind::Workflow.as_str())
         });
         let writes = [
             Write {
@@ -2369,17 +2365,20 @@ impl Engine {
         let pending = self
             .log()
             .read(&Query::workspace(self.workspace()).kinds(&[PENDING]))?;
-        Ok(pending
-            .into_iter()
+        let mut jobs = Vec::new();
+        for entry in pending
+            .iter()
             .filter(|entry| tree.contains(&entry.conversation))
-            .filter(|entry| {
-                !matches!(
-                    entry.metadata.get("kind").map(String::as_str),
-                    Some("agent" | "workflow")
-                )
-            })
-            .filter_map(|entry| Some(entry.body.get("handle")?.as_str()?.to_owned()))
-            .collect())
+        {
+            // Children are the run's own; anything else is a host's job.
+            if let Some(Fact::Awaiting(awaiting)) = read::decode(entry)?
+                && ![Kind::Agent.as_str(), Kind::Workflow.as_str()]
+                    .contains(&awaiting.kind.as_str())
+            {
+                jobs.push(awaiting.handle);
+            }
+        }
+        Ok(jobs)
     }
 
     /// The run's events: every ledger entry after `after`, oldest first.
@@ -2472,10 +2471,10 @@ impl Engine {
             actor: delivery.actor.clone(),
             data,
         };
-        let root = Effect::delivery(conversation, &delivery)?;
+        let root = Append::delivery(conversation, &delivery)?;
         loop {
             let mut targets = BTreeSet::new();
-            let mut effects = Vec::new();
+            let mut appends = Vec::new();
             for (run, epoch) in runs {
                 let ledger = Ledger::load(self, run)?;
                 if !targets.insert(run)
@@ -2496,15 +2495,15 @@ impl Engine {
                         "workflow {run} is closed or its steering epoch changed"
                     )));
                 }
-                effects.push(self.steering_effect(&ledger, &steering)?);
+                appends.push(self.steering_append(&ledger, &steering)?);
             }
             let mut writes = vec![Write {
                 conversation,
                 after: None,
                 entries: &root.entries,
             }];
-            for effect in &effects {
-                effect.add_to(&mut writes);
+            for append in &appends {
+                append.add_to(&mut writes);
             }
             match self.log().append(self.workspace(), &writes) {
                 Ok(rows) => {
@@ -2538,20 +2537,20 @@ impl Engine {
             {
                 return Ok(*epoch);
             }
-            let effect = self.steering_effect(&ledger, &steering)?;
+            let append = self.steering_append(&ledger, &steering)?;
             let mut writes = Vec::new();
-            effect.add_to(&mut writes);
+            append.add_to(&mut writes);
             if landed(self, &writes, None)? {
                 return Ok(ledger.epoch + 1);
             }
         }
     }
 
-    fn steering_effect(
+    fn steering_append(
         &self,
         ledger: &Ledger,
         steering: &Steering,
-    ) -> Result<SteeringEffect, Error> {
+    ) -> Result<SteeringAppend, Error> {
         let run = ledger.id.as_str();
         let epoch = ledger.epoch + 1;
         let mut agents = Vec::new();
@@ -2581,7 +2580,7 @@ impl Engine {
             "steer",
             json!({"action": "steer", "epoch": epoch, "detail": detail}),
         );
-        Ok(SteeringEffect {
+        Ok(SteeringAppend {
             run: ledger.id.clone(),
             after: ledger.newest,
             agents,
@@ -2726,7 +2725,7 @@ impl Tool for LaunchTool {
         let text = format!("Workflow '{}' started.", prepared.definition);
         Ok(ToolOutcome::pending(text, pending)
             .with_result(result)
-            .with_effect(prepared.creation))
+            .with_append(prepared.creation))
     }
 }
 

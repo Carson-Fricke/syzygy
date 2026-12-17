@@ -17,7 +17,7 @@
 //! Engine control tools (spawning agents, launching workflows, completing,
 //! asking the operator, compacting) are [`Tool`]s too. They use the engine
 //! handle in the context, end the turn with a terminal outcome, and land
-//! their writes atomically with the call's result as [`Effect`]s. The host
+//! their writes atomically with the call's result as [`Append`]s. The host
 //! registers them under names it chooses.
 
 use std::{collections::BTreeSet, convert::Infallible, fmt, sync::Arc};
@@ -35,7 +35,7 @@ use syzygy_tool_dispatch::{
     first_document,
 };
 
-use crate::{Engine, Error, Kind, canonical_json, context::PARTS};
+use crate::{Engine, Error, Kind, canonical_json, entries::PARTS};
 
 const NOT_AN_OBJECT: &str = "tool arguments were not a JSON object, even after tolerant recovery of fenced or embedded JSON; send one raw JSON object";
 
@@ -297,9 +297,10 @@ pub struct ToolOutcome {
     /// What the call did, normalized, such as a file it changed or a
     /// command it ran. Each lands with the result as an `effect` entry
     /// beside the call; the model never reads them.
-    pub tool_effects: Vec<ToolEffect>,
-    /// Entries that land atomically with the call's result.
-    pub effects: Vec<Effect>,
+    pub effects: Vec<ToolEffect>,
+    /// Entries for other conversations that land atomically with the
+    /// call's result, such as a spawned child's creation.
+    pub appends: Vec<Append>,
 }
 
 impl ToolOutcome {
@@ -345,13 +346,14 @@ impl ToolOutcome {
     }
 
     /// Record something the call did.
-    pub fn with_tool_effect(mut self, effect: ToolEffect) -> Self {
-        self.tool_effects.push(effect);
+    pub fn with_effect(mut self, effect: ToolEffect) -> Self {
+        self.effects.push(effect);
         self
     }
 
-    pub fn with_effect(mut self, effect: Effect) -> Self {
-        self.effects.push(effect);
+    /// Land entries in another conversation with the call's result.
+    pub fn with_append(mut self, append: Append) -> Self {
+        self.appends.push(append);
         self
     }
 }
@@ -401,7 +403,7 @@ impl Pending {
 /// else, such as a child conversation's creation with the call that spawned
 /// it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Effect {
+pub struct Append {
     pub conversation: String,
     pub entries: Vec<NewEntry>,
 }
@@ -417,8 +419,8 @@ pub(crate) struct Execution {
     pub invalid: Option<String>,
     pub terminal: bool,
     pub pending: Option<Pending>,
-    pub tool_effects: Vec<ToolEffect>,
-    pub effects: Vec<Effect>,
+    pub effects: Vec<ToolEffect>,
+    pub appends: Vec<Append>,
     pub operation: Option<Operation>,
     pub arguments: Option<Map<String, Value>>,
     /// Why the handler stopped the turn, when it did: nothing is recorded.
@@ -454,8 +456,8 @@ impl Execution {
             invalid: None,
             terminal: false,
             pending: None,
-            tool_effects: Vec::new(),
             effects: Vec::new(),
+            appends: Vec::new(),
             operation: None,
             arguments: None,
             stop: None,
@@ -596,8 +598,8 @@ fn settle(outcome: ToolOutcome, operation: Operation, name: &str) -> Execution {
         execution.text = outcome.text;
         execution.parts = outcome.parts;
         execution.result = outcome.result;
-        execution.tool_effects = outcome.tool_effects;
         execution.effects = outcome.effects;
+        execution.appends = outcome.appends;
         return execution;
     }
     Execution {
@@ -609,8 +611,8 @@ fn settle(outcome: ToolOutcome, operation: Operation, name: &str) -> Execution {
         invalid: None,
         terminal: outcome.terminal,
         pending: outcome.pending,
-        tool_effects: outcome.tool_effects,
         effects: outcome.effects,
+        appends: outcome.appends,
         operation: None,
         arguments: None,
         stop: None,

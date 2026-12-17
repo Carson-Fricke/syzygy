@@ -9,6 +9,11 @@ supported per linked copy of the crate.
 ## Session and model API
 
 - `messages` exposes the shared immutable session values and transcript decoder.
+- `reads` converts the engine's typed reads for a binding that wraps the
+  engine: `event`, `transcript` and `status` turn them into dicts of plain
+  values, and `stored` turns each message they hold into a row whose
+  `message` is a `SessionMessage`. Effects, result parts and every other
+  field come through as the engine serializes them.
 - `provider_projection` projects a transcript for a direct request.
 - `NativeSessionAdapter` accepts an OpenRouter provider, a ChatGPT subscription
   provider, or a Python object implementing the streaming port. Call

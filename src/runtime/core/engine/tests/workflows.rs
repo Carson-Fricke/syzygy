@@ -1370,7 +1370,7 @@ fn a_phase_completion_fences_external_delivery_and_its_pending_returns() {
     let mut input = phase_input(&f, &run, "late");
     input
         .expected
-        .push(syzygy_runtime_engine::Expected::new("pilot", "job"));
+        .push(syzygy_runtime_engine::read::Awaiting::new("pilot", "job"));
     complete_before_claim(&log, &f, writer, kinds::MESSAGE);
     assert!(matches!(
         f.engine.deliver(&critic, input),
@@ -1389,7 +1389,7 @@ fn steering_between_scope_check_and_append_invalidates_the_whole_answer() {
     let mut start = phase_input(&f, &run, "start");
     start
         .expected
-        .push(syzygy_runtime_engine::Expected::new("pilot", "job"));
+        .push(syzygy_runtime_engine::read::Awaiting::new("pilot", "job"));
     assert!(f.engine.deliver(&writer, start.clone()).unwrap().new);
     assert!(!f.engine.deliver(&writer, start).unwrap().new);
     let mut answer = phase_input(&f, &run, "outcome");
