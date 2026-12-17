@@ -10,6 +10,7 @@
 //! Not offered yet: the code-mode runtime newer models use in place of
 //! these tools, web search, goals, user questions and tool search.
 
+mod edit;
 mod exec;
 
 use std::{path::Path, sync::Arc};
@@ -22,6 +23,7 @@ use runtime::{
 };
 use serde_json::{Map, Value, json};
 
+pub use edit::apply_patch;
 pub use exec::{Exec, approx_token_count, truncate};
 
 use crate::{
@@ -117,6 +119,30 @@ pub fn tools(setup: Setup) -> Result<ToolSet, Error> {
         exec::write_stdin_spec(),
         exec::tool(&exec, Exec::write_stdin),
     )?;
+    let (workspace, approve) = (setup.workspace.clone(), Arc::clone(&setup.approve));
+    let patch = move |_: &ToolContext, arguments: &Map<String, Value>| {
+        Ok(apply_patch(&workspace, approve.as_ref(), arguments))
+    };
+    if setup.custom_tools {
+        tools.add_freeform(
+            crate::patch::NAME,
+            crate::patch::FREEFORM_DESCRIPTION,
+            Some(edit::format()),
+            Operation::Write,
+            patch,
+        )?;
+    } else {
+        tools.add(
+            ToolSpec {
+                name: crate::patch::NAME.into(),
+                description: edit::FUNCTION_DESCRIPTION.into(),
+                parameters: edit::function_parameters(),
+                operation: Operation::Write,
+                strict: false,
+            },
+            patch,
+        )?;
+    }
     let workspace = setup.workspace.clone();
     tools.add(
         view_image_spec(),
@@ -134,6 +160,11 @@ fn view_image_spec() -> ToolSpec {
         parameters: json!({
             "type": "object",
             "properties": {
+                "detail": {
+                    "type": "string",
+                    "description": "Image detail level. Defaults to `high`; use `original` to preserve exact resolution.",
+                    "enum": ["high", "original"]
+                },
                 "path": {"type": "string", "description": "Local filesystem path to an image file."}
             },
             "required": ["path"],
@@ -169,7 +200,8 @@ fn image_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// `view_image`: the image at `path` for the model to see.
+/// `view_image`: the image at `path` for the model to see. Images go out
+/// as they are on disk, so either `detail` keeps their resolution.
 pub fn view_image(workspace: &Workspace, arguments: &Map<String, Value>) -> ToolOutcome {
     let path = arguments
         .get("path")

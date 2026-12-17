@@ -158,6 +158,7 @@ fn the_tools_are_codexs() {
         [
             json!("exec_command"),
             json!("write_stdin"),
+            json!("apply_patch"),
             json!("view_image")
         ]
     );
@@ -262,4 +263,52 @@ fn a_refused_command_does_not_run() {
         .unwrap();
     assert_eq!(outcome.text, "exec command rejected by user");
     assert!(!dir.path().join("ran.txt").exists());
+}
+
+/// `value` with Windows line endings made `\n`, as the Windows build of the
+/// Codex CLI sent some of its texts.
+fn unix(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(text.replace("\r\n", "\n")),
+        Value::Array(items) => Value::Array(items.into_iter().map(unix).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, unix(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// The tools go out as the Codex CLI sent them to gpt-5.5, but for the
+/// `login` wording Codex 0.179 changed after the capture.
+#[test]
+fn the_tools_go_out_as_the_codex_cli_sent_them() {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/codex_tools.json")).unwrap();
+    let dir = tempdir().unwrap();
+    let shell = Shell::PowerShell("powershell.exe".into());
+    let tools = codex::tools(setup(dir.path(), shell)).unwrap();
+    let ours: Vec<Value> = tools.advertised()[0]
+        .tools
+        .iter()
+        .map(|tool| serde_json::to_value(tool).unwrap())
+        .collect();
+    for captured in fixture["tools"].as_array().unwrap() {
+        let mut captured = unix(captured.clone());
+        let name = captured["name"].clone();
+        let ours = ours
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not offered"));
+        if name == "exec_command" {
+            captured["parameters"]["properties"]["login"]["description"] =
+                ours["parameters"]["properties"]["login"]["description"].clone();
+            if !cfg!(windows) {
+                // The Windows guidance and yield range are Windows'.
+                continue;
+            }
+        }
+        assert_eq!(ours, &captured, "{name}");
+    }
 }

@@ -2,11 +2,28 @@
 
 use std::iter::{once, repeat_n};
 
+use runtime::contracts::model::{ChangeKind, FileChange, ToolEffect};
+
 /// Unchanged lines shown around each change.
 const CONTEXT: usize = 3;
 /// The most cells of the table that finds the unchanged lines inside a
 /// change. A larger change shows all its old lines replaced by its new ones.
 const COMPARED: usize = 1 << 20;
+
+/// The change from `before` to `after` of the file at `path`, relative to
+/// the workspace, as the log records it beside the call.
+pub fn effect(path: &str, before: Option<&str>, after: Option<&str>) -> ToolEffect {
+    let kind = match (before, after) {
+        (None, _) => ChangeKind::Added,
+        (Some(_), None) => ChangeKind::Deleted,
+        (Some(_), Some(_)) => ChangeKind::Modified,
+    };
+    ToolEffect::FileChange(FileChange {
+        path: path.to_owned(),
+        kind,
+        diff: unified(path, before, after),
+    })
+}
 
 /// What a line of the diff does.
 #[derive(Clone, Copy, Debug, PartialEq)]
