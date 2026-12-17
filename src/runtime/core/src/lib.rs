@@ -3,8 +3,8 @@
 pub mod callbacks;
 pub mod workflows;
 
-#[cfg(feature = "claude-code")]
-pub use syzygy_adapter_claude_code as claude_code;
+#[cfg(feature = "anthropic")]
+pub use syzygy_adapter_anthropic_messages as anthropic;
 #[cfg(feature = "responses")]
 pub use syzygy_adapter_openai_responses as responses;
 #[cfg(feature = "openrouter")]

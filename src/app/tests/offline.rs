@@ -227,34 +227,37 @@ fn cli_lists_and_shows_a_cut_off_turn_without_credentials() {
 }
 
 #[test]
-fn claude_profile_checks_the_subscription_before_starting_or_resuming_work() {
+fn claude_profile_needs_an_api_key_before_starting_or_resuming_work() {
     let schema = Schema::new();
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
-    let without_claude = |args: &[&str]| {
+    let keyless = |args: &[&str]| {
         schema
             .command(&home)
-            .env("PATH", tmp.path())
+            .env_remove("ANTHROPIC_API_KEY")
             .current_dir(tmp.path())
             .args(args)
             .output()
             .unwrap()
     };
-    let start = without_claude(&[
+    let needs_key = |output: &std::process::Output| {
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("requires ANTHROPIC_API_KEY")
+    };
+    let start = keyless(&[
         "chat",
         "--provider",
-        "claude-code",
+        "claude",
         "--model",
-        "sonnet",
+        "claude-sonnet-5-5",
         "hi",
     ]);
-    assert!(!start.status.success());
-    assert!(String::from_utf8_lossy(&start.stderr).contains("install the Claude Code executable"));
+    assert!(needs_key(&start));
 
     let listing = reply("", Value::Null, "list", r#"{"path":"."}"#);
     let engine = schema.engine(listing, stopping("list"));
     assert!(engine.chats().unwrap().is_empty());
-    let binding = json!({"provider": "claude-code", "model": "sonnet",
+    let binding = json!({"provider": "claude", "model": "claude-sonnet-5-5",
         "workspace": tmp.path(), "connection": "other"});
     create(&engine, "claude-chat", binding);
     engine
@@ -263,10 +266,6 @@ fn claude_profile_checks_the_subscription_before_starting_or_resuming_work() {
     // The reply lands and its call starts, then the process stops mid-call.
     assert!(catch_unwind(AssertUnwindSafe(|| engine.turn("claude-chat"))).is_err());
     let recorded = entries(&engine, "claude-chat");
-    let resumed = without_claude(&["resume", "claude-chat"]);
-    assert!(!resumed.status.success());
-    assert!(
-        String::from_utf8_lossy(&resumed.stderr).contains("install the Claude Code executable")
-    );
+    assert!(needs_key(&keyless(&["resume", "claude-chat"])));
     assert_eq!(entries(&engine, "claude-chat"), recorded);
 }

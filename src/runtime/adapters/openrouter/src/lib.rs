@@ -3,11 +3,11 @@
 mod family;
 mod wire;
 
-use std::{collections::VecDeque, io::Read, net::IpAddr, sync::Arc, thread, time::Duration};
+use std::{collections::VecDeque, io::Read, sync::Arc, time::Duration};
 
 use reqwest::{Client, Url, header};
 use sha2::{Digest, Sha256};
-use syzygy_provider_http::{Response, SendError};
+use syzygy_provider_http::{Response, deliver, endpoint};
 use syzygy_provider_projection::{
     CompletionStream, SseDecoder, http_failure, http_failure_usage, is_event_stream, retry_after,
 };
@@ -16,14 +16,11 @@ use syzygy_runtime_contracts::model::{
     checked_stream,
 };
 
+pub use syzygy_provider_projection::ToolNames;
 use wire::Catalog;
 
 const PROVIDER: &str = "openrouter";
 const STREAM_LIMIT: usize = 32 * 1024 * 1024;
-/// Attempts for a request that never reached OpenRouter, and the pause before
-/// the second; each later pause doubles.
-const ATTEMPTS: u32 = 3;
-const BACKOFF: Duration = Duration::from_millis(250);
 /// Options the OpenRouter adapter can honor before a client is opened.
 pub const CAPABILITIES: Capabilities = Capabilities {
     custom_tools: false,
@@ -31,17 +28,6 @@ pub const CAPABILITIES: Capabilities = Capabilities {
     max_output_tokens: true,
     json_output: true,
 };
-
-/// How tool names appear on the wire, which has no namespaces.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ToolNames {
-    /// `namespace__name`, or a stable digest when that would be ambiguous or
-    /// longer than 64 characters.
-    #[default]
-    Namespaced,
-    /// The tool's own name. Names must then be unique across namespaces.
-    Flat,
-}
 
 /// Settings that stay the same for every request an `OpenRouter` sends.
 #[derive(Clone, Debug)]
@@ -113,44 +99,6 @@ pub fn request_body(
     wire::prepare(model, connection, settings, history, options).map(|(_, body)| body)
 }
 
-/// `{base_url}/chat/completions`. The key never crosses a network in clear text.
-fn endpoint(base_url: &str) -> Result<Url, ProviderError> {
-    let refused =
-        || ProviderError::invalid("OpenRouter needs an https base URL, or http on a loopback host");
-    let url = Url::parse(&format!(
-        "{}/chat/completions",
-        base_url.trim_end_matches('/')
-    ))
-    .map_err(|_| refused())?;
-    let host = url.host_str().unwrap_or_default();
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback());
-    match url.scheme() {
-        "https" => Ok(url),
-        "http" if loopback => Ok(url),
-        _ => Err(refused()),
-    }
-}
-
-/// A request that failed below HTTP. The transport's own text stays out of
-/// the message.
-fn transport_error(error: &reqwest::Error) -> ProviderError {
-    if error.is_builder() {
-        return ProviderError::invalid("could not build the OpenRouter request");
-    }
-    ProviderError::disconnected(if error.is_connect() {
-        "OpenRouter is unreachable"
-    } else if error.is_timeout() {
-        "OpenRouter did not respond in time"
-    } else {
-        "the connection to OpenRouter failed"
-    })
-}
-
 impl OpenRouter {
     pub fn new(api_key: &str, model: &str, settings: Settings) -> Result<Self, ProviderError> {
         if api_key.trim().is_empty() {
@@ -159,7 +107,7 @@ impl OpenRouter {
         if model.trim().is_empty() {
             return Err(ProviderError::invalid("OpenRouter needs a model"));
         }
-        let endpoint = endpoint(&settings.base_url)?;
+        let endpoint = endpoint(&settings.base_url, "chat/completions", "OpenRouter")?;
         let connection = match &settings.connection {
             Some(identity) if identity.trim().is_empty() => {
                 return Err(ProviderError::invalid(
@@ -192,9 +140,12 @@ impl OpenRouter {
                 headers.insert(header::HeaderName::from_static(name), value);
             }
         }
+        // Each response runs its own runtime, so a pooled connection would be
+        // driven by a runtime no later request runs: none is kept.
         let http = Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
             .connect_timeout(settings.connect_timeout)
             .timeout(settings.timeout)
             .build()
@@ -211,35 +162,11 @@ impl OpenRouter {
     /// Send a request body. Only a request known never to have reached
     /// OpenRouter is sent again.
     fn send(&self, body: &str, options: &RequestOptions) -> Result<Response, ProviderError> {
-        let send = || {
-            let request = self.http.post(self.endpoint.clone()).body(body.to_owned());
-            syzygy_provider_http::send(request, options.cancellation.as_ref())
-        };
-        let unsent =
-            |error: &SendError| matches!(error, SendError::Transport(error) if error.is_connect());
-        retrying(send, unsent, thread::sleep).map_err(|error| match error {
-            SendError::Transport(error) => transport_error(&error),
-            SendError::Local(error) => ProviderError::disconnected(error.to_string()),
-        })
-    }
-}
-
-/// Run `send` until it succeeds, fails in a way that may have reached the
-/// server, or has made `ATTEMPTS` attempts, pausing between attempts.
-fn retrying<T, E>(
-    mut send: impl FnMut() -> Result<T, E>,
-    unsent: impl Fn(&E) -> bool,
-    mut pause: impl FnMut(Duration),
-) -> Result<T, E> {
-    let mut attempt = 1;
-    loop {
-        match send() {
-            Err(error) if unsent(&error) && attempt < ATTEMPTS => {
-                pause(BACKOFF * 2u32.pow(attempt - 1));
-                attempt += 1;
-            }
-            outcome => return outcome,
-        }
+        deliver(
+            || self.http.post(self.endpoint.clone()).body(body.to_owned()),
+            options.cancellation.as_ref(),
+            "OpenRouter",
+        )
     }
 }
 

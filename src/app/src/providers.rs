@@ -3,7 +3,7 @@
 //! and tools.
 
 use runtime::{
-    claude_code::ClaudeCode,
+    anthropic::{Claude, Settings as ClaudeSettings},
     contracts::model::{Provider, ProviderError},
     openrouter::{OpenRouter, Settings as OpenRouterSettings},
     responses::{AccountStore, ChatGpt, ResponsesProvider, Settings},
@@ -19,7 +19,7 @@ type Open = fn(&str, &AccountStore) -> Result<Box<dyn Provider>, ProviderError>;
 
 const PROVIDERS: [(&str, Open); 3] = [
     ("chatgpt", chatgpt),
-    ("claude-code", claude_code),
+    ("claude", claude),
     ("openrouter", openrouter),
 ];
 
@@ -48,18 +48,28 @@ fn chatgpt(model: &str, accounts: &AccountStore) -> Result<Box<dyn Provider>, Pr
     Ok(Box::new(provider))
 }
 
-fn claude_code(model: &str, _: &AccountStore) -> Result<Box<dyn Provider>, ProviderError> {
-    Ok(Box::new(ClaudeCode::new(model)?))
+fn claude(model: &str, _: &AccountStore) -> Result<Box<dyn Provider>, ProviderError> {
+    let key = api_key("ANTHROPIC_API_KEY")?;
+    Ok(Box::new(Claude::new(
+        &key,
+        model,
+        ClaudeSettings::default(),
+    )?))
 }
 
 fn openrouter(model: &str, _: &AccountStore) -> Result<Box<dyn Provider>, ProviderError> {
-    let key = std::env::var("OPENROUTER_API_KEY")
-        .ok()
-        .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| ProviderError::auth("this agent profile requires OPENROUTER_API_KEY"))?;
+    let key = api_key("OPENROUTER_API_KEY")?;
     Ok(Box::new(OpenRouter::new(
         &key,
         model,
         OpenRouterSettings::default(),
     )?))
+}
+
+/// The API key in the environment variable `name`.
+fn api_key(name: &str) -> Result<String, ProviderError> {
+    std::env::var(name)
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| ProviderError::auth(format!("this agent profile requires {name}")))
 }

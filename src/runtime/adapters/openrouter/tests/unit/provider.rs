@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
-use std::net::TcpListener;
+use std::{net::TcpListener, thread};
 use syzygy_runtime_contracts::model::{
     ErrorKind, FunctionTool, ModelReply, OutputFormat, ReplayScope, Tool, ToolCall, ToolChoice,
     ToolInput, ToolNamespace, ToolOutput, ToolResult,
@@ -524,46 +524,6 @@ fn requests_outside_its_capabilities_are_refused_before_sending() {
     };
     // A request that was sent would have failed as unreachable instead.
     assert_eq!(error.kind, ErrorKind::Invalid);
-}
-
-#[test]
-fn only_requests_that_never_reached_openrouter_are_sent_again() {
-    let (mut attempts, mut pauses) = (0, Vec::new());
-    let refused: Result<(), &str> = retrying(
-        || {
-            attempts += 1;
-            Err("refused")
-        },
-        |_| true,
-        |pause| pauses.push(pause),
-    );
-    assert_eq!((refused, attempts), (Err("refused"), 3));
-    assert_eq!(
-        pauses,
-        [Duration::from_millis(250), Duration::from_millis(500)]
-    );
-
-    attempts = 0;
-    let reset: Result<(), &str> = retrying(
-        || {
-            attempts += 1;
-            Err("reset after sending")
-        },
-        |_| false,
-        |_| panic!("a request that may have arrived is not sent again"),
-    );
-    assert_eq!((reset, attempts), (Err("reset after sending"), 1));
-
-    attempts = 0;
-    let recovered = retrying(
-        || {
-            attempts += 1;
-            if attempts < 2 { Err("refused") } else { Ok(7) }
-        },
-        |_| true,
-        |_| {},
-    );
-    assert_eq!(recovered, Ok(7));
 }
 
 #[test]

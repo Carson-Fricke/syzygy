@@ -1,0 +1,38 @@
+//! Tool names on a wire that has no namespaces.
+
+use sha2::{Digest, Sha256};
+
+/// How tool names appear on a wire that has no namespaces.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ToolNames {
+    /// `namespace__name`, or a stable digest when that would be ambiguous or
+    /// longer than 64 characters.
+    #[default]
+    Namespaced,
+    /// The tool's own name. Names must then be unique across namespaces.
+    Flat,
+}
+
+impl ToolNames {
+    /// The name a tool goes by on the wire.
+    pub fn wire(self, namespace: &str, name: &str) -> String {
+        match self {
+            Self::Flat => name.to_owned(),
+            Self::Namespaced => {
+                // Readable when unambiguous; a stable digest when the joined
+                // name would be ambiguous or too long.
+                let readable = format!("{namespace}__{name}");
+                if readable.len() <= 64
+                    && !namespace.contains("__")
+                    && !name.contains("__")
+                    && !namespace.ends_with('_')
+                    && !name.starts_with('_')
+                {
+                    return readable;
+                }
+                let digest = format!("{:x}", Sha256::digest(format!("{namespace}/{name}")));
+                format!("tool_{}", &digest[..59])
+            }
+        }
+    }
+}

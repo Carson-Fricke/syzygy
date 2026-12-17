@@ -1,0 +1,713 @@
+use super::*;
+use serde_json::json;
+use std::{net::TcpListener, thread};
+use syzygy_runtime_contracts::{
+    OutputChannel, OutputDelta,
+    model::{
+        ErrorKind, FunctionTool, ModelReply, OutputFormat, ReplayScope, Tool, ToolCall, ToolChoice,
+        ToolInput, ToolNamespace, ToolOutput, ToolResult,
+    },
+};
+use tiny_http::{Header, Request, Server};
+
+const MODEL: &str = "claude-opus-5-5";
+
+/// The capture of Claude Code 2.1.333 talking to a mock Messages server,
+/// with its MCP tool name replaced by this adapter's wire name.
+fn fixture() -> Value {
+    let text = include_str!("../claude_code_wire.json")
+        .replace("mcp__research__read_trial", "research__read_trial");
+    serde_json::from_str(&text).unwrap()
+}
+
+fn research() -> Vec<ToolNamespace> {
+    vec![ToolNamespace {
+        name: "research".into(),
+        description: "Research".into(),
+        tools: vec![Tool::Function(FunctionTool {
+            name: "read_trial".into(),
+            description: "Read a trial result".into(),
+            parameters: json!({"type":"object","properties":{"trial":{"type":"string"}},
+                "required":["trial"],"additionalProperties":false}),
+            strict: true,
+        })],
+    }]
+}
+
+fn options() -> RequestOptions {
+    RequestOptions {
+        instructions: Some("Use the research tools for trial results.".into()),
+        tools: research(),
+        reasoning_effort: Some("medium".into()),
+        ..RequestOptions::default()
+    }
+}
+
+fn prepare(history: &[ModelItem], options: &RequestOptions) -> Result<Value, ProviderError> {
+    request_body(MODEL, "fixture", &Settings::default(), history, options)
+}
+
+fn catalog(connection: &str) -> Catalog {
+    let history = [ModelItem::User("Hi".into())];
+    let settings = Settings::default();
+    wire::prepare(MODEL, connection, &settings, &history, &options())
+        .unwrap()
+        .0
+}
+
+/// Read one response's events as the provider's stream does.
+fn read(
+    catalog: &Catalog,
+    events: &[Value],
+    mut output: impl FnMut(OutputDelta),
+) -> Result<ModelReply, ProviderError> {
+    let mut assembler = Assembler::default();
+    for event in events {
+        match assembler.push(event) {
+            Ok(Step::Nothing) => {}
+            Ok(Step::Delta(delta)) => output(delta),
+            Ok(Step::Message(message)) => return catalog.reply(message),
+            Err(error) => return Err(catalog.failure(error, assembler.partial())),
+        }
+    }
+    let ended = ProviderError::transient("the stream ended early");
+    Err(catalog.failure(ended, assembler.partial()))
+}
+
+/// The first captured reply, which calls `read_trial`, and its result.
+fn first_turn() -> (ModelReply, Vec<ToolResult>) {
+    let fixture = fixture();
+    let reply = read(
+        &catalog("fixture"),
+        fixture["streams"][0].as_array().unwrap(),
+        |_| {},
+    )
+    .unwrap();
+    let results = vec![ToolResult {
+        call_id: reply.calls[0].call_id.clone(),
+        output: ToolOutput::Text("{\"passed\":true}\n".into()),
+    }];
+    (reply, results)
+}
+
+fn opening() -> ModelItem {
+    ModelItem::User("Read the result for trial-7.".into())
+}
+
+#[test]
+fn requests_match_what_claude_code_sends() {
+    let fixture = fixture();
+    let captured = &fixture["requests"][1]["body"];
+    let (reply, results) = first_turn();
+    let history = [opening(), ModelItem::Assistant { reply, results }];
+    let body = prepare(&history, &options()).unwrap();
+    assert_eq!(body["messages"], captured["messages"]);
+    assert_eq!(body["tools"], captured["tools"]);
+    for field in ["model", "stream"] {
+        assert_eq!(body[field].is_null(), captured[field].is_null(), "{field}");
+    }
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["thinking"]["type"], captured["thinking"]["type"]);
+    assert_eq!(body["thinking"]["display"], captured["thinking"]["display"]);
+    assert_eq!(body["output_config"], captured["output_config"]);
+    assert_eq!(body["system"][0]["text"], captured["system"][0]);
+    // Claude Code's first request: the opening message alone.
+    let first = prepare(&[opening()], &options()).unwrap();
+    assert_eq!(
+        first["messages"],
+        fixture["requests"][0]["body"]["messages"]
+    );
+}
+
+#[test]
+fn every_request_is_cached_and_keeps_replayed_thinking_usable() {
+    let body = prepare(&[opening()], &options()).unwrap();
+    assert_eq!(body["cache_control"], json!({"type":"ephemeral"}));
+    assert_eq!(
+        body["system"][0]["cache_control"],
+        json!({"type":"ephemeral"})
+    );
+    assert_eq!(
+        body["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+        "drop_block"
+    );
+    assert_eq!(body["max_tokens"], DEFAULT_MAX_TOKENS);
+    for absent in ["temperature", "top_p", "top_k", "tool_choice"] {
+        assert!(body.get(absent).is_none(), "{absent}");
+    }
+    // Claude Code sends no `strict`: the engine checks arguments itself.
+    assert!(body["tools"][0].get("strict").is_none());
+}
+
+#[test]
+fn streams_read_as_claude_code_saw_them() {
+    let fixture = fixture();
+    let catalog = catalog("fixture");
+    let (mut text, mut reasoning) = (Vec::new(), Vec::new());
+    let mut replies = Vec::new();
+    for events in fixture["streams"].as_array().unwrap() {
+        let reply = read(&catalog, events.as_array().unwrap(), |delta| {
+            match delta.channel {
+                OutputChannel::Text => text.push(delta.text),
+                OutputChannel::Reasoning => reasoning.push(delta.text),
+            }
+        })
+        .unwrap();
+        replies.push(reply);
+    }
+    assert_eq!(reasoning.concat(), "Look up the trial.");
+    assert_eq!(json!(text), fixture["text_deltas"]);
+    let call = &replies[0].calls[0];
+    assert_eq!(
+        (call.namespace.as_deref(), call.name.as_str()),
+        (Some("research"), "read_trial")
+    );
+    assert_eq!(
+        call.input,
+        ToolInput::Function {
+            arguments: r#"{"trial":"trial-7"}"#.into()
+        }
+    );
+    let usage = replies[0].usage.as_deref().unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+        (Some(20), Some(8), Some(28))
+    );
+    assert_eq!(replies[0].replay["provider"], PROVIDER);
+    assert_eq!(replies[1].text, "Trial seven passed.");
+    assert!(replies[1].calls.is_empty());
+}
+
+#[test]
+fn developer_messages_after_the_start_are_reminders_after_tool_results() {
+    let (reply, results) = first_turn();
+    let history = [
+        ModelItem::Developer("Be brief.".into()),
+        opening(),
+        ModelItem::Assistant { reply, results },
+        ModelItem::Developer("The user is waiting.".into()),
+        ModelItem::User("  ".into()),
+    ];
+    let body = prepare(&history, &options()).unwrap();
+    let system: Vec<&str> = body["system"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        system,
+        ["Use the research tools for trial results.", "Be brief."]
+    );
+    let last = &body["messages"][2]["content"];
+    assert_eq!(last[0]["type"], "tool_result");
+    assert_eq!(
+        last[1],
+        json!({"type":"text","text":"<system-reminder>\nThe user is waiting.\n</system-reminder>"})
+    );
+    assert_eq!(last.as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn replies_without_native_evidence_carry_their_text_and_calls() {
+    let written = ModelReply {
+        id: "checkpoint:1".into(),
+        text: "Summary so far.".into(),
+        calls: vec![ToolCall {
+            call_id: "host_call".into(),
+            namespace: Some("research".into()),
+            name: "read_trial".into(),
+            input: ToolInput::Function {
+                arguments: r#"{"trial":"trial-8"}"#.into(),
+            },
+        }],
+        usage: None,
+        replay: Value::Null,
+    };
+    let results = vec![ToolResult {
+        call_id: "host_call".into(),
+        output: ToolOutput::Text(String::new()),
+    }];
+    let history = [ModelItem::Assistant {
+        reply: written,
+        results,
+    }];
+    let body = prepare(&history, &options()).unwrap();
+    assert_eq!(
+        body["messages"],
+        json!([
+            {"role":"assistant","content":[
+                {"type":"text","text":"Summary so far."},
+                {"type":"tool_use","id":"host_call","name":"research__read_trial",
+                    "input":{"trial":"trial-8"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"host_call"}]}
+        ])
+    );
+}
+
+#[test]
+fn replay_must_belong_to_this_key_model_and_reply() {
+    let (reply, results) = first_turn();
+    let replayed = |reply: ModelReply, model: &str, connection: &str| {
+        let history = [
+            opening(),
+            ModelItem::Assistant {
+                reply,
+                results: results.clone(),
+            },
+        ];
+        request_body(
+            model,
+            connection,
+            &Settings::default(),
+            &history,
+            &options(),
+        )
+    };
+    assert!(replayed(reply.clone(), MODEL, "fixture").is_ok());
+    let other_key = replayed(reply.clone(), MODEL, "other").unwrap_err();
+    assert_eq!(other_key.kind, ErrorKind::Auth);
+    let other_model = replayed(reply.clone(), "claude-sonnet-5-5", "fixture").unwrap_err();
+    assert_eq!(other_model.kind, ErrorKind::Invalid);
+    let mut edited = reply.clone();
+    edited.text = "Something else".into();
+    assert_eq!(
+        replayed(edited, MODEL, "fixture").unwrap_err().kind,
+        ErrorKind::Invalid
+    );
+    let mut moved = reply;
+    moved.calls[0].input = ToolInput::Function {
+        arguments: r#"{"trial":"trial-9"}"#.into(),
+    };
+    assert_eq!(
+        replayed(moved, MODEL, "fixture").unwrap_err().kind,
+        ErrorKind::Invalid
+    );
+}
+
+#[test]
+fn only_a_user_message_or_tool_results_can_be_answered() {
+    let (reply, _) = first_turn();
+    let answered = ModelReply {
+        calls: Vec::new(),
+        ..reply
+    };
+    let error = prepare(&[], &options()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    let ends_with_reply = [
+        opening(),
+        ModelItem::Assistant {
+            reply: ModelReply {
+                replay: Value::Null,
+                text: "Done.".into(),
+                ..answered
+            },
+            results: Vec::new(),
+        },
+    ];
+    assert_eq!(
+        prepare(&ends_with_reply, &options()).unwrap_err().kind,
+        ErrorKind::Invalid
+    );
+}
+
+#[test]
+fn request_options_reach_the_wire() {
+    let history = [opening()];
+    let with = |change: &dyn Fn(&mut RequestOptions)| {
+        let mut options = options();
+        change(&mut options);
+        prepare(&history, &options)
+    };
+    let none = with(&|options| options.tool_choice = ToolChoice::None).unwrap();
+    assert_eq!(none["tool_choice"], json!({"type":"none"}));
+    let required = with(&|options| options.tool_choice = ToolChoice::Required).unwrap();
+    assert_eq!(required["tool_choice"], json!({"type":"any"}));
+    let toolless = with(&|options| {
+        options.tools.clear();
+        options.tool_choice = ToolChoice::Required;
+    });
+    assert_eq!(toolless.unwrap_err().kind, ErrorKind::Invalid);
+    let quiet = with(&|options| {
+        options.tools.clear();
+        options.tool_choice = ToolChoice::None;
+    })
+    .unwrap();
+    assert!(quiet.get("tool_choice").is_none() && quiet.get("tools").is_none());
+    let limited = with(&|options| options.max_output_tokens = Some(900)).unwrap();
+    assert_eq!(limited["max_tokens"], 900);
+    let schema = json!({"type":"object","properties":{"ok":{"type":"boolean"}},
+        "required":["ok"],"additionalProperties":false});
+    let shaped = with(&|options| {
+        options.output_format = Some(OutputFormat::JsonSchema {
+            name: "verdict".into(),
+            description: None,
+            schema: schema.clone(),
+            strict: Some(true),
+        });
+    })
+    .unwrap();
+    assert_eq!(
+        shaped["output_config"],
+        json!({"effort":"medium","format":{"type":"json_schema","schema":schema}})
+    );
+    let any_object = with(&|options| options.output_format = Some(OutputFormat::JsonObject));
+    assert_eq!(any_object.unwrap_err().kind, ErrorKind::Invalid);
+    let custom = with(&|options| {
+        options.tools[0].tools.push(Tool::Custom {
+            name: "patch".into(),
+            description: "Apply a patch".into(),
+            format: None,
+        });
+    });
+    assert_eq!(custom.unwrap_err().kind, ErrorKind::Invalid);
+}
+
+#[test]
+fn limits_refusals_and_broken_streams_keep_evidence_and_usage() {
+    let catalog = catalog("fixture");
+    let start = json!({"type":"message_start","message":{"id":"msg_cut","type":"message",
+        "role":"assistant","model":MODEL,"content":[],"stop_reason":null,
+        "usage":{"input_tokens":8,"cache_read_input_tokens":3,"output_tokens":1}}});
+    let call = [
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use",
+            "id":"toolu_cut","name":"research__read_trial","input":{}}}),
+        json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"input_json_delta","partial_json":"{}"}}),
+        json!({"type":"content_block_stop","index":0}),
+    ];
+    let stopped = |reason: &str| {
+        let mut events = vec![start.clone()];
+        events.extend(call.iter().cloned());
+        events.push(json!({"type":"message_delta","delta":{"stop_reason":reason,
+            "stop_details":{"category":"cyber"}},"usage":{"output_tokens":5}}));
+        events.push(json!({"type":"message_stop"}));
+        read(&catalog, &events, |_| {}).unwrap_err()
+    };
+    for (reason, kind) in [
+        ("max_tokens", ErrorKind::Truncated),
+        ("model_context_window_exceeded", ErrorKind::Truncated),
+        ("refusal", ErrorKind::Filtered),
+        ("pause_turn", ErrorKind::Rejected),
+        ("end_turn", ErrorKind::Invalid),
+    ] {
+        let error = stopped(reason);
+        assert_eq!(error.kind, kind, "{reason}");
+        let usage = error.usage.unwrap();
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.cached_input_tokens,
+                usage.output_tokens
+            ),
+            (Some(11), Some(3), Some(5))
+        );
+        assert_eq!(error.evidence["message"]["stop_reason"], reason);
+        assert_eq!(error.evidence["provider"], PROVIDER);
+    }
+    assert!(stopped("refusal").message.contains("cyber"));
+
+    // A limit reported before the stream broke off still names the limit.
+    let mut events = vec![start.clone()];
+    events.extend(call.iter().cloned());
+    events.push(json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}));
+    let cut = read(&catalog, &events, |_| {}).unwrap_err();
+    assert_eq!(cut.kind, ErrorKind::Truncated);
+
+    let mut events = vec![start.clone()];
+    events.push(call[0].clone());
+    events.push(json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}));
+    let overloaded = read(&catalog, &events, |_| {}).unwrap_err();
+    assert!(overloaded.is_transient());
+    assert!(overloaded.message.contains("overloaded_error"));
+    assert_eq!(
+        overloaded.evidence["message"]["content"][0]["id"],
+        "toolu_cut"
+    );
+
+    let broken = read(&catalog, &[start.clone(), call[1].clone()], |_| {}).unwrap_err();
+    assert_eq!(broken.kind, ErrorKind::Invalid);
+    let unknown = [
+        start,
+        json!({"type":"future_event"}),
+        json!({"type":"ping"}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+        json!({"type":"message_stop"}),
+    ];
+    assert_eq!(read(&catalog, &unknown, |_| {}).unwrap().text, "Hi");
+}
+
+#[test]
+fn calls_to_tools_the_request_did_not_offer_keep_the_models_name() {
+    let events = [
+        json!({"type":"message_start","message":{"id":"msg_x","role":"assistant","content":[]}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use",
+            "id":"toolu_x","name":"shell","input":{}}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+        json!({"type":"message_stop"}),
+    ];
+    let reply = read(&catalog("fixture"), &events, |_| {}).unwrap();
+    assert_eq!(
+        (
+            reply.calls[0].namespace.as_deref(),
+            reply.calls[0].name.as_str()
+        ),
+        (None, "shell")
+    );
+    assert_eq!(
+        reply.calls[0].input,
+        ToolInput::Function {
+            arguments: "{}".into()
+        }
+    );
+}
+
+#[test]
+fn keys_bind_replay_unless_the_host_names_an_identity() {
+    let fixed = || Settings {
+        connection: Some("host-conversations".into()),
+        ..Settings::default()
+    };
+    let first = Claude::new("first-key", MODEL, fixed()).unwrap();
+    let rotated = Claude::new("rotated-key", MODEL, fixed()).unwrap();
+    assert_eq!(first.connection(), "host-conversations");
+    assert_eq!(rotated.connection(), first.connection());
+    let keyed = Claude::new("first-key", MODEL, Settings::default()).unwrap();
+    assert_eq!(keyed.connection(), connection("first-key"));
+    assert_ne!(connection("first-key"), connection("rotated-key"));
+    let empty = Settings {
+        connection: Some(" ".into()),
+        ..Settings::default()
+    };
+    let refused = Claude::new("first-key", MODEL, empty).map(|_| ());
+    assert_eq!(refused.unwrap_err().kind, ErrorKind::Invalid);
+    let keyless = Claude::new(" ", MODEL, Settings::default()).map(|_| ());
+    assert_eq!(keyless.unwrap_err().kind, ErrorKind::Auth);
+    let clear = Settings {
+        base_url: "http://api.anthropic.com/v1".into(),
+        ..Settings::default()
+    };
+    let refused = Claude::new("key", MODEL, clear).map(|_| ());
+    assert_eq!(refused.unwrap_err().kind, ErrorKind::Invalid);
+}
+
+// The loopback server below stands in for the Messages API.
+
+fn server() -> (Server, Claude) {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let settings = Settings {
+        base_url: format!("http://{}/v1", server.server_addr()),
+        ..Settings::default()
+    };
+    let claude = Claude::new("fixture-key", MODEL, settings).unwrap();
+    (server, claude)
+}
+
+fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
+    request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv(name))
+        .map(|header| header.value.as_str())
+}
+
+fn receive(server: &Server) -> (Request, Value) {
+    let mut request = server
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("a request");
+    let body = serde_json::from_reader(request.as_reader()).unwrap();
+    (request, body)
+}
+
+fn respond(request: Request, status: u16, headers: &[(&str, &str)], body: String) {
+    let mut response = tiny_http::Response::from_string(body).with_status_code(status);
+    for (name, value) in headers {
+        response = response.with_header(Header::from_bytes(*name, *value).unwrap());
+    }
+    request.respond(response).unwrap();
+}
+
+fn events(events: &[Value]) -> String {
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+fn complete(claude: &Claude, history: &[ModelItem]) -> Result<ModelReply, ProviderError> {
+    for frame in claude.stream(history, &options())? {
+        if let Frame::Completed(reply) = frame? {
+            return Ok(reply);
+        }
+    }
+    Err(ProviderError::transient("the stream ended without a reply"))
+}
+
+#[test]
+fn requests_reach_the_messages_api_as_syzygy() {
+    let (server, claude) = server();
+    let fixture = fixture();
+    let stream = events(fixture["streams"][0].as_array().unwrap());
+    let worker = thread::spawn(move || {
+        let (request, body) = receive(&server);
+        assert_eq!(request.url(), "/v1/messages");
+        assert_eq!(header(&request, "x-api-key"), Some("fixture-key"));
+        assert_eq!(header(&request, "anthropic-version"), Some(VERSION));
+        assert_eq!(header(&request, "anthropic-beta"), Some(BETAS));
+        assert!(
+            header(&request, "user-agent")
+                .unwrap()
+                .starts_with("Syzygy/")
+        );
+        assert_eq!(header(&request, "authorization"), None);
+        assert_eq!(header(&request, "x-app"), None);
+        assert_eq!(body["model"], MODEL);
+        respond(
+            request,
+            200,
+            &[("Content-Type", "text/event-stream")],
+            stream,
+        );
+    });
+    let history = [opening()];
+    let reply = complete(&claude, &history).unwrap();
+    assert_eq!(reply.calls[0].call_id, "toolu_fixture");
+    assert_eq!(reply.replay["connection"], connection("fixture-key"));
+    assert_eq!(
+        claude.audit(&history, &options()).unwrap(),
+        prepare_for(&claude, &history)
+    );
+    worker.join().unwrap();
+}
+
+fn prepare_for(claude: &Claude, history: &[ModelItem]) -> Value {
+    request_body(
+        MODEL,
+        claude.connection(),
+        &Settings::default(),
+        history,
+        &options(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn refusals_keep_anthropics_reason_and_retry_advice() {
+    let (server, claude) = server();
+    // Each refusal: its status, one header, and Anthropic's error type.
+    let answers = [
+        (529, ("retry-after", "7"), "overloaded_error"),
+        (400, ("x-note", ""), "invalid_request_error"),
+        (401, ("x-note", ""), "authentication_error"),
+        (402, ("x-note", ""), "billing_error"),
+        (500, ("x-should-retry", "false"), "api_error"),
+        (409, ("x-should-retry", "true"), "conflict_error"),
+        (404, ("request-id", "req_9"), "not_found_error"),
+    ];
+    let worker = thread::spawn(move || {
+        for (status, header, kind) in answers {
+            let body = json!({"type":"error","error":{"type":kind,"message":"Details"}});
+            let (request, _) = receive(&server);
+            respond(request, status, &[header], body.to_string());
+        }
+    });
+    let history = [opening()];
+    let failure = || complete(&claude, &history).unwrap_err();
+    let overloaded = failure();
+    assert_eq!(overloaded.retry_after(), Some(Duration::from_secs(7)));
+    assert_eq!(overloaded.status, Some(529));
+    assert!(overloaded.message.contains("overloaded_error"));
+    assert_eq!(failure().kind, ErrorKind::Rejected);
+    assert_eq!(failure().kind, ErrorKind::Auth);
+    let billing = failure();
+    assert_eq!((billing.kind, billing.status), (ErrorKind::Auth, Some(402)));
+    let advised = failure();
+    assert_eq!(
+        (advised.kind, advised.status),
+        (ErrorKind::Rejected, Some(500))
+    );
+    assert!(failure().is_transient());
+    assert!(failure().message.ends_with("[request req_9]"));
+    worker.join().unwrap();
+}
+
+#[test]
+fn unreachable_servers_are_transient_and_unnamed_transport_text_stays_out() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = format!("http://{}/v1", listener.local_addr().unwrap());
+    drop(listener);
+    let settings = Settings {
+        base_url: closed,
+        connect_timeout: Duration::from_millis(200),
+        ..Settings::default()
+    };
+    let claude = Claude::new("fixture-key", MODEL, settings).unwrap();
+    let error = complete(&claude, &[opening()]).unwrap_err();
+    assert!(error.is_transient() && error.disconnected);
+    assert_eq!(error.message, "Anthropic is unreachable");
+}
+
+#[test]
+fn a_stream_that_stops_early_is_transient_with_what_arrived() {
+    let (server, claude) = server();
+    let start = json!({"type":"message_start","message":{"id":"msg_short","role":"assistant",
+        "content":[],"usage":{"input_tokens":4,"output_tokens":1}}});
+    let text = [
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Par"}}),
+    ];
+    let mut body = events(&[start]);
+    body.push_str(&events(&text));
+    let worker = thread::spawn(move || {
+        let (request, _) = receive(&server);
+        respond(request, 200, &[("Content-Type", "text/event-stream")], body);
+        let (request, _) = receive(&server);
+        respond(
+            request,
+            200,
+            &[("Content-Type", "application/json")],
+            "{}".into(),
+        );
+    });
+    let history = [opening()];
+    let mut frames = claude.stream(&history, &options()).unwrap();
+    let delta = frames.next().unwrap().unwrap();
+    assert_eq!(
+        delta,
+        Frame::Delta(OutputDelta {
+            channel: OutputChannel::Text,
+            text: "Par".into()
+        })
+    );
+    let error = frames.next().unwrap().unwrap_err();
+    assert!(error.is_transient());
+    assert_eq!(error.evidence["message"]["content"][0]["text"], "Par");
+    assert_eq!(error.usage.unwrap().input_tokens, Some(4));
+    assert!(frames.next().is_none());
+    // A second request while the first is still held opens its own
+    // connection: the first one's runtime is not running.
+    let error = claude.stream(&history, &options()).err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    worker.join().unwrap();
+}
+
+#[test]
+fn replay_scopes_name_this_adapter() {
+    let scope = ReplayScope {
+        provider: PROVIDER,
+        model: MODEL,
+        connection: "fixture",
+    };
+    let (reply, _) = first_turn();
+    assert!(scope.open(&reply.replay).is_ok());
+}

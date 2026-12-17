@@ -3,7 +3,7 @@ members = [
     "src/agent",
     "src/app",
     "src/bindings/python",
-    "src/runtime/adapters/claude-code",
+    "src/runtime/adapters/anthropic-messages",
     "src/runtime/adapters/openai-responses",
     "src/runtime/adapters/openrouter",
     "src/runtime/adapters/postgres",
@@ -32,7 +32,7 @@ runtime = { path = "src/runtime/core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-syzygy-adapter-claude-code = { path = "src/runtime/adapters/claude-code" }
+syzygy-adapter-anthropic-messages = { path = "src/runtime/adapters/anthropic-messages" }
 syzygy-adapter-openai-responses = { path = "src/runtime/adapters/openai-responses" }
 syzygy-adapter-openrouter = { path = "src/runtime/adapters/openrouter" }
 syzygy-adapter-postgres = { path = "src/runtime/adapters/postgres" }

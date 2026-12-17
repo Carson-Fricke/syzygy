@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use syzygy_provider_projection::{
     REASONING_DETAILS, SCALAR_REASONING_FIELDS, StreamCompletion, token_usage,
 };
@@ -23,30 +22,6 @@ pub(crate) struct Catalog {
     naming: ToolNames,
     family: Family,
     names: HashMap<String, (String, String)>,
-}
-
-impl ToolNames {
-    /// The name a tool goes by on the wire, where there are no namespaces.
-    fn wire(self, namespace: &str, name: &str) -> String {
-        match self {
-            Self::Flat => name.to_owned(),
-            Self::Namespaced => {
-                // Readable when unambiguous; a stable digest when the joined
-                // name would be ambiguous or too long.
-                let readable = format!("{namespace}__{name}");
-                if readable.len() <= 64
-                    && !namespace.contains("__")
-                    && !name.contains("__")
-                    && !namespace.ends_with('_')
-                    && !name.starts_with('_')
-                {
-                    return readable;
-                }
-                let digest = format!("{:x}", Sha256::digest(format!("{namespace}/{name}")));
-                format!("tool_{}", &digest[..59])
-            }
-        }
-    }
 }
 
 /// The exact request body for a response to `history`, and the catalogue that

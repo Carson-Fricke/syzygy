@@ -50,9 +50,9 @@ fn explicit_selections_and_existing_catalogs_never_trigger_model_discovery() {
     fs::write(&catalog, "malformed").unwrap();
     let error = resolve(&[]).unwrap_err();
     assert!(error.to_string().contains("invalid agent catalog"));
-    let ad_hoc = resolve(&["--provider", "claude-code", "--model", "sonnet"]).unwrap();
-    assert_eq!(ad_hoc.provider, "claude-code");
-    assert_eq!(ad_hoc.model, "sonnet");
+    let ad_hoc = resolve(&["--provider", "claude", "--model", "claude-sonnet-5-5"]).unwrap();
+    assert_eq!(ad_hoc.provider, "claude");
+    assert_eq!(ad_hoc.model, "claude-sonnet-5-5");
 
     fs::write(
         &catalog,

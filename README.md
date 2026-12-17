@@ -1,8 +1,8 @@
 # Syzygy
 
 Syzygy is a Rust coding harness and an embeddable agent runtime. The terminal
-app keeps chats in PostgreSQL and supports ChatGPT and Claude Code subscriptions
-as well as OpenRouter profiles. FCA embeds the same runtime and supplies its
+app keeps chats in PostgreSQL and supports ChatGPT subscriptions as well as
+Anthropic and OpenRouter API keys. FCA embeds the same runtime and supplies its
 application persistence.
 
 ## Start the database
@@ -42,7 +42,7 @@ after a code change or moving the checkout.
 For a first chat without an agent catalog, sign in with `syzygy login`.
 Both `ui` and `chat` then use the first model listed by `syzygy models`.
 Use `--agent NAME` to select a configured agent, or pass an ad hoc model such
-as `--provider claude-code --model sonnet`. To open a specific conversation,
+as `--provider claude --model claude-opus-5-5`. To open a specific conversation,
 pass `--chat ID`. To install the desktop command, run
 `cargo install --locked --path src/app --features desktop`.
 
@@ -105,35 +105,33 @@ chat. Workspace reads are available automatically. Edits show an exact
 replacement preview. Edits and commands require approval in an interactive
 terminal. Approved commands run with the current OS user's permissions.
 
-To use a Claude subscription, install Claude Code on your `PATH`, sign in with
-your Claude account, and start a chat.
+To use Claude, set `ANTHROPIC_API_KEY` to an API key from the
+[Claude Console](https://platform.claude.com) and start a chat.
 
 ```text
-claude auth login
-syzygy chat --provider claude-code --model sonnet --workspace .
+syzygy chat --provider claude --model claude-opus-5-5 --workspace .
 ```
 
-Claude Code manages the login and sends the model requests. Check the active
-account with `claude auth status`. The [adapter documentation](src/runtime/adapters/claude-code/README.md)
-includes the reproducible HTTP wire comparison.
+Syzygy calls the Messages API directly. The key belongs to the chat: resume it
+with the same key. The [adapter documentation](src/runtime/adapters/anthropic-messages/README.md)
+describes the requests and the comparison with Claude Code's.
 
 The default data directory is `~/.syzygy`. Set `SYZYGY_HOME` to use another
 private directory. It contains the optional agent catalog and a separately locked
 ChatGPT account grant; chats live in the database. Windows protects the grant with current-user DPAPI. Unix uses
 an owner-only directory and file. `syzygy logout` forgets the ChatGPT grant.
-Use `claude auth logout` to sign out of Claude Code.
 
 ## Configure agents
 
 Save agent descriptions in `SYZYGY_HOME/agents.json` or pass
 `--config PATH`. In this example the primary agent uses a ChatGPT subscription
-and the research agent uses OpenRouter. The coding agent uses Claude Code.
+and the research agent uses OpenRouter. The coding agent uses Claude.
 
 ```json
 {
   "profiles": {
     "plan": {"provider": "chatgpt", "model": "gpt-5.4", "reasoning_effort": "medium"},
-    "claude": {"provider": "claude-code", "model": "sonnet"},
+    "claude": {"provider": "claude", "model": "claude-opus-5-5", "reasoning_effort": "high"},
     "router": {"provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash"}
   },
   "agents": {
@@ -191,8 +189,8 @@ process cut off. Hosts supply a `Log` and an engine `Host` with each
 conversation's model and `ToolSet`, then run turns with a `Worker` or their
 own loop. The app drives its chats' turns while a terminal or window has them
 open.
-Features `responses`, `claude-code`, and `openrouter` expose their provider crates
-through `runtime::responses`, `runtime::claude_code`, and `runtime::openrouter`.
+Features `responses`, `anthropic`, and `openrouter` expose their provider crates
+through `runtime::responses`, `runtime::anthropic`, and `runtime::openrouter`.
 The `postgres` feature exposes `runtime::postgres::PostgresLog`, the log in
 PostgreSQL.
 `runtime::storage::MemoryLog` keeps a log in memory for tests and short-lived

@@ -5616,7 +5616,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "syzygy-adapter-claude-code",
+ "syzygy-adapter-anthropic-messages",
  "syzygy-adapter-openai-responses",
  "syzygy-adapter-openrouter",
  "syzygy-adapter-postgres",
@@ -6748,16 +6748,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "syzygy-adapter-claude-code"
+name = "syzygy-adapter-anthropic-messages"
 version = "0.1.0"
 dependencies = [
+ "reqwest",
  "serde_json",
  "sha2 0.10.9",
+ "syzygy-provider-http",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
- "tempfile",
  "tiny_http",
- "uuid",
 ]
 
 [[package]]
@@ -6842,6 +6842,7 @@ version = "0.1.0"
 dependencies = [
  "httpdate",
  "serde_json",
+ "sha2 0.10.9",
  "syzygy-runtime-contracts",
 ]
 

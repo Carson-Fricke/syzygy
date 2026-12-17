@@ -17,7 +17,7 @@ gpui = { version = "0.2.2", optional = true }
 gpui-component = { version = "=0.5.1", optional = true }
 gpui-component-assets = { version = "=0.5.1", optional = true }
 markdown = { version = "1", optional = true }
-runtime = { workspace = true, features = ["claude-code", "responses", "postgres", "openrouter"] }
+runtime = { workspace = true, features = ["anthropic", "responses", "postgres", "openrouter"] }
 serde.workspace = true
 serde_json.workspace = true
 syzygy-agent.workspace = true
