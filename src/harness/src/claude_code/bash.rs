@@ -1,0 +1,194 @@
+//! Claude Code's Bash tool on the harness's process runner: a command run
+//! to completion, or detached with its output in a file and a notice when
+//! it ends. Result texts follow what Claude Code sends back.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use runtime::{
+    contracts::session::{MessageContent, MessageDirection, SessionMessage},
+    engine::{Delivery, ToolContext, ToolFailure, ToolOutcome, sources},
+};
+use serde_json::{Map, Value};
+
+use crate::{
+    Approval, Approve, Workspace,
+    process::{self, Ended, Owner, Processes, Ran, Shell},
+    workspace::plain,
+};
+
+const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+const MAX_TIMEOUT_MS: u64 = 600_000;
+const DEFAULT_BACKGROUND_TIMEOUT_MS: u64 = 600_000;
+const MAX_BACKGROUND_TIMEOUT_MS: u64 = 7_200_000;
+/// The most output the model reads from one stream.
+const OUTPUT_LIMIT: usize = 30_000;
+
+#[derive(Clone)]
+pub(super) struct Bash {
+    pub workspace: Workspace,
+    /// Where detached commands write their output.
+    pub tasks: PathBuf,
+    pub processes: Processes,
+    pub approve: Arc<dyn Approve>,
+}
+
+fn failed(message: impl Into<String>) -> ToolOutcome {
+    ToolOutcome::failed(ToolFailure::new("Bash", message))
+}
+
+fn timeout(arguments: &Map<String, Value>, default: u64, max: u64) -> Duration {
+    let requested = arguments
+        .get("timeout")
+        .and_then(Value::as_f64)
+        .filter(|ms| *ms > 0.0)
+        .map_or(default, |ms| ms as u64);
+    Duration::from_millis(requested.min(max))
+}
+
+/// What the model reads of a finished command: its output, and when it
+/// failed, why.
+fn result(ran: &Ran, limit: Duration) -> ToolOutcome {
+    let output: Vec<&str> = [ran.stdout.trim_end(), ran.stderr.trim_end()]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect();
+    let output = output.join("\n");
+    let outcome = if ran.timed_out {
+        let mut text = format!("Command timed out after {}", seconds(limit));
+        if !output.is_empty() {
+            text = format!("{output}\n{text}");
+        }
+        failed(text)
+    } else {
+        match ran.code {
+            Some(0) if output.is_empty() => ToolOutcome::ok("(Bash completed with no output)"),
+            Some(0) => ToolOutcome::ok(output),
+            Some(code) if output.is_empty() => failed(format!("Exit code {code}")),
+            Some(code) => failed(format!("Exit code {code}\n{output}")),
+            None => failed(format!(
+                "The command was stopped before it exited\n{output}"
+            )),
+        }
+    };
+    outcome.with_effect(ran.effect())
+}
+
+fn seconds(duration: Duration) -> String {
+    let total = duration.as_secs();
+    match (total / 60, total % 60) {
+        (0, seconds) => format!("{seconds}s"),
+        (minutes, 0) => format!("{minutes}m"),
+        (minutes, seconds) => format!("{minutes}m {seconds}s"),
+    }
+}
+
+/// The notice that wakes the conversation when a detached command ends.
+fn notice(ended: &Ended, call: &str, output: &Path, description: &str) -> String {
+    let (status, summary) = match (ended.timed_out, ended.code) {
+        (true, _) => ("killed", "was stopped at its time limit".to_owned()),
+        (false, Some(0)) => ("completed", "completed (exit code 0)".to_owned()),
+        (false, Some(code)) => ("failed", format!("failed with exit code {code}")),
+        (false, None) => ("failed", "was stopped before it exited".to_owned()),
+    };
+    format!(
+        "A background task ended. This notice comes from the harness, not from the user.\n\n<task-notification>\n<task-id>{}</task-id>\n<tool-use-id>{call}</tool-use-id>\n<output-file>{}</output-file>\n<status>{status}</status>\n<summary>Background command \"{description}\" {summary}</summary>\n</task-notification>",
+        ended.id,
+        output.display()
+    )
+}
+
+fn deliver(owner: &Owner, id: &str, text: String) {
+    let message =
+        MessageContent::new(text, sources::TOOL, None, None, Vec::new()).and_then(|content| {
+            SessionMessage::new(
+                format!("task-notification-{id}"),
+                MessageDirection::Instruction,
+                Arc::new(content),
+                0,
+            )
+        });
+    if let Ok(message) = message {
+        // A conversation removed meanwhile has no one left to tell.
+        let _ = owner
+            .engine
+            .deliver(&owner.conversation, Delivery::new(message, sources::TOOL));
+    }
+}
+
+impl Bash {
+    pub(super) fn call(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> ToolOutcome {
+        let command = arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if command.trim().is_empty() {
+            return failed("<tool_use_error>The command is empty.</tool_use_error>");
+        }
+        let shell = match Shell::bash() {
+            Ok(shell) => shell,
+            Err(error) => return failed(error.to_string()),
+        };
+        let cwd = plain(self.workspace.root());
+        match self.approve.approve(Approval::Command {
+            directory: &cwd,
+            command,
+        }) {
+            Ok(true) => {}
+            Ok(false) => return failed("The user declined this command, so it did not run."),
+            Err(error) => return failed(format!("The command could not be approved: {error}")),
+        }
+        let argv = shell.argv(command, false);
+        let background = arguments
+            .get("run_in_background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !background {
+            let limit = timeout(arguments, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
+            return match process::run(&argv, &cwd, limit, OUTPUT_LIMIT) {
+                Ok(ran) => result(&ran, limit),
+                Err(error) => failed(error.to_string()),
+            };
+        }
+        let limit = timeout(
+            arguments,
+            DEFAULT_BACKGROUND_TIMEOUT_MS,
+            MAX_BACKGROUND_TIMEOUT_MS,
+        );
+        let id = process::random_id(9, b"0123456789abcdefghijklmnopqrstuvwxyz");
+        if let Err(error) = std::fs::create_dir_all(&self.tasks) {
+            return failed(format!("The output directory could not be made: {error}"));
+        }
+        let output = plain(&self.tasks).join(format!("{id}.output"));
+        let owner = Owner {
+            engine: context.engine.clone(),
+            conversation: context.conversation.clone(),
+        };
+        let description = arguments
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or(command)
+            .to_owned();
+        let (notify, call, file) = (owner.clone(), context.call_id.clone(), output.clone());
+        let started =
+            self.processes
+                .background(owner, &id, (&argv, &cwd), &output, limit, move |ended| {
+                    let text = notice(&ended, &call, &file, &description);
+                    deliver(&notify, &ended.id, text);
+                });
+        match started {
+            Ok(()) => ToolOutcome::ok(format!(
+                "Command running in background with ID: {id}. Output is being written to: {}. You will be notified when it completes. To check interim output, use Read on that file path.",
+                output.display()
+            )),
+            Err(error) => failed(error.to_string()),
+        }
+    }
+}
