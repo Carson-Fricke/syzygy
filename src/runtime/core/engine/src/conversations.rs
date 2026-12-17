@@ -533,8 +533,8 @@ impl Engine {
         }
         let mut files = BTreeSet::new();
         for id in &tree {
-            let messages = Query::conversation(self.workspace(), id).kinds(&[MESSAGE]);
-            for entry in self.log().read(&messages)? {
+            let entries = Query::conversation(self.workspace(), id);
+            for entry in self.log().read(&entries)? {
                 files.extend(
                     entry
                         .metadata

@@ -56,6 +56,7 @@ pub use conversations::{
     Action, Chat, Control, DELETIONS, Deleted, Delivered, Delivery, NewConversation, Window,
 };
 pub use entries::{StoredEffect, StoredMessage, ids, kinds, sources};
+pub use files::FILE_KEY;
 pub use host::{Denial, Host, HostError, Interruption, Model};
 pub use jobs::{Job, JobEnd, JobStart, JobState, Tracked};
 pub use state::Activity;

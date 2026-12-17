@@ -11,11 +11,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use syzygy_runtime_contracts::model::{FileReader, FileRef, Files, Part, ProviderError, Uploaded};
 use syzygy_runtime_storage::{FileStore, Query, Upload, file_hash};
 
-use crate::{Engine, Error, kinds::MESSAGE};
+use crate::{Engine, Error};
 
 /// The metadata key prefix that marks an entry referring to a file: one key
-/// per file, `file:<sha256>`.
-pub(crate) const FILE_KEY: &str = "file:";
+/// per file, `file:<sha256>`, valued `1`. A file is kept while any entry in
+/// its workspace carries its key: messages and results that carry the file,
+/// and a host's own entries that hold it, such as an upload's record.
+pub const FILE_KEY: &str = "file:";
 
 impl Engine {
     /// The same engine with a file store, which file parts refer to.
@@ -97,9 +99,9 @@ impl Engine {
         })))
     }
 
-    /// Forget each of these stored files that no message in the workspace
-    /// refers to, such as a host's upload that was rejected or never sent.
-    /// Files a message still refers to stay.
+    /// Forget each of these stored files that no entry in the workspace
+    /// refers to, such as a file a host stored and never recorded. Files an
+    /// entry still refers to stay.
     pub fn forget_files<'a>(&self, files: impl IntoIterator<Item = &'a str>) -> Result<(), Error> {
         let Some(store) = &self.0.files else {
             return Ok(());
@@ -108,10 +110,7 @@ impl Engine {
         for sha256 in files {
             let key = format!("{FILE_KEY}{sha256}");
             let pairs = [(key.as_str(), "1")];
-            let query = Query::workspace(self.workspace())
-                .kinds(&[MESSAGE])
-                .metadata(&pairs)
-                .limit(1);
+            let query = Query::workspace(self.workspace()).metadata(&pairs).limit(1);
             if self.log().read(&query)?.is_empty() {
                 unused.push(sha256);
             }

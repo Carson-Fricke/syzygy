@@ -1,7 +1,6 @@
 //! Files beside the log: a host stores a file and sends it, a tool's image
 //! is stored instead of kept inline, a model request reads both through the
-//! engine's store, and removing the last conversation that refers to a file
-//! forgets it.
+//! engine's store, and a file goes once no entry refers to it.
 
 mod support;
 
@@ -11,8 +10,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use support::{PIXEL, fixture};
 use syzygy_runtime_contracts::model::{FileRef, ModelItem, Part, Uploaded};
-use syzygy_runtime_engine::{Ended, Error};
-use syzygy_runtime_storage::{FileStore, Log, MemoryFiles, MemoryLog, file_hash};
+use syzygy_runtime_engine::{Ended, Error, FILE_KEY};
+use syzygy_runtime_storage::{FileStore, Log, MemoryFiles, MemoryLog, NewEntry, Write, file_hash};
 
 fn memory() -> Arc<dyn Log> {
     Arc::new(MemoryLog::default())
@@ -157,33 +156,51 @@ fn removing_a_conversation_forgets_the_files_nothing_else_refers_to() {
 }
 
 #[test]
-fn a_host_forgets_the_files_it_stored_but_never_sent() {
+fn any_entry_that_carries_a_files_key_keeps_it() {
     let files = Arc::new(MemoryFiles::default());
-    let mut f = fixture(memory());
+    let log = memory();
+    let mut f = fixture(log.clone());
     f.engine = f.engine.clone().with_files(files);
-    f.chat("chat");
+    f.chat("first");
+    f.chat("second");
     let sent = f.engine.store_file(PDF, "application/pdf", None).unwrap();
-    let rejected = f
-        .engine
-        .store_file(b"not this", "text/plain", None)
-        .unwrap();
+    let held = f.engine.store_file(b"held", "text/plain", None).unwrap();
+    let stray = f.engine.store_file(b"stray", "text/plain", None).unwrap();
     f.engine
         .send_parts(
-            "chat",
+            "first",
             "a",
             "Read it.",
             vec![Part::File(sent.clone())],
             Value::Null,
         )
         .unwrap();
+    // A host's records in another chat hold the same file and one of its own.
+    let key = |file: &FileRef| format!("{FILE_KEY}{}", file.sha256);
+    let records = [
+        NewEntry::new("upload-1", "host.upload", json!({})).with(key(&sent), "1"),
+        NewEntry::new("upload-2", "host.upload", json!({})).with(key(&held), "1"),
+    ];
+    let write = Write {
+        conversation: "second",
+        after: None,
+        entries: &records,
+    };
+    log.append("tests", &[write]).unwrap();
+
     f.engine
-        .forget_files([sent.sha256.as_str(), rejected.sha256.as_str()])
+        .forget_files([&sent, &held, &stray].map(|file| file.sha256.as_str()))
         .unwrap();
-    assert!(f.engine.file(&rejected.sha256).unwrap().is_none());
+    assert!(f.engine.file(&stray.sha256).unwrap().is_none());
+    assert!(f.engine.file(&held.sha256).unwrap().is_some());
+    f.engine.delete("first").unwrap();
     assert!(
         f.engine.file(&sent.sha256).unwrap().is_some(),
-        "a message still refers to it"
+        "the second chat's record still holds it"
     );
+    f.engine.delete("second").unwrap();
+    assert!(f.engine.file(&sent.sha256).unwrap().is_none());
+    assert!(f.engine.file(&held.sha256).unwrap().is_none());
 }
 
 #[test]

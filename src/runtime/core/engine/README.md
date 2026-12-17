@@ -296,12 +296,14 @@ engine a `FileStore` beside the log. A host keeps uploads and scanning to
 itself; once a file is ready it stores the bytes with `Engine::store_file`
 and sends the returned reference with `Engine::send_parts`. Images and
 documents a tool returns are stored the same way, so the log keeps
-references, never bytes; without a store they stay inline. Each message
-entry that refers to a file carries a `file:<sha256>` metadata key, and
-removing a tree forgets each file it referred to once no entry left in the
-workspace does. A removal interrupted before that leaves its files stored.
-`Engine::forget_files` forgets files a host stored but no message refers
-to, such as an upload its scan rejected.
+references, never bytes; without a store they stay inline. An entry that
+refers to a file carries its `FILE_KEY` metadata key, `file:<sha256>`:
+messages and results that carry it do, and a host's own entries can, to keep
+a file it holds, such as an upload not yet sent. A file is kept while any
+entry in its workspace carries its key: removing a tree forgets each file
+its entries referred to once no entry left in the workspace does, and
+`Engine::forget_files` forgets files a host stored but never recorded. A
+removal interrupted before that leaves its files stored.
 
 Each model request gets `RequestOptions::files`, through which its provider
 reads the bytes and remembers the id its own file store gave a file it
