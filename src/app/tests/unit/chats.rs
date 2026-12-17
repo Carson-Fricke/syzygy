@@ -7,6 +7,7 @@ use runtime::{
     },
     engine::{Action, Control},
 };
+use serde_json::{Value, json};
 use std::{
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -62,7 +63,7 @@ fn a_run_streams_output_runs_tools_and_gives_the_agent_plain_text() {
     let binding = support::binding(&root);
     chats.create("chat", &binding).unwrap();
     let script = Arc::new(Script::default());
-    script.reply("r1", "Looking.", &[("c1", "list", r#"{"path":"."}"#)]);
+    script.reply("r1", "Looking.", &[("c1", "Glob", r#"{"pattern":"*"}"#)]);
     script.reply("r2", "There is one file.", &[]);
     let seen = Arc::new(Seen::default());
     let run = support::run(&binding, &script, &seen, false);
@@ -72,21 +73,42 @@ fn a_run_streams_output_runs_tools_and_gives_the_agent_plain_text() {
     let requests = script.requests();
     assert_eq!(requests.len(), 2);
     let (first, options) = &requests[0];
-    assert_eq!(first, &[ModelItem::user("What is here?")]);
+    // The chat opens with Claude Code's environment block, then the prompt.
+    let [ModelItem::Developer(environment), prompt] = first.as_slice() else {
+        panic!("{first:?}");
+    };
+    assert!(environment.starts_with("# Environment\n"), "{environment}");
+    assert_eq!(prompt, &ModelItem::user("What is here?"));
     assert_eq!(
         options.instructions.as_deref(),
-        Some(syzygy_agent::INSTRUCTIONS)
+        Some(syzygy_agent::Harness::ClaudeCode.instructions())
     );
-    assert_eq!(options.tools, syzygy_agent::advertised());
-    let ModelItem::Assistant { reply, results } = &requests[1].0[1] else {
+    let names: Vec<_> = options.tools[0]
+        .tools
+        .iter()
+        .map(|tool| serde_json::to_value(tool).unwrap()["name"].clone())
+        .collect();
+    assert!(options.tools[0].top_level());
+    assert_eq!(
+        names,
+        [
+            json!("Bash"),
+            json!("Read"),
+            json!("Write"),
+            json!("Edit"),
+            json!("Glob"),
+            json!("Grep")
+        ]
+    );
+    let ModelItem::Assistant { reply, results } = &requests[1].0[2] else {
         panic!("the call and its result were not grouped");
     };
-    assert_eq!(reply.calls[0].namespace.as_deref(), Some("workspace"));
+    assert_eq!(reply.calls[0].namespace, None);
     assert_eq!(
         results,
         &[ToolResult {
             call_id: "c1".into(),
-            output: ToolOutput::text(r#"{"entries":["notes.md"],"truncated":false}"#),
+            output: ToolOutput::text("notes.md"),
         }]
     );
     assert_eq!(seen.text(), "Looking.There is one file.");
@@ -131,7 +153,8 @@ fn operator_input_steers_the_running_turn() {
 
     let requests = script.requests();
     assert_eq!(requests.len(), 2);
-    let seen_second = texts(&requests[1].0);
+    // After the harness's environment block.
+    let seen_second = texts(&requests[1].0[1..]);
     assert_eq!(seen_second.len(), 3, "{seen_second:?}");
     assert_eq!(seen_second[0], "First question");
     assert!(seen_second[1].ends_with("Partial answer:\nPartial answer"));
@@ -281,7 +304,7 @@ fn the_step_limit_pauses_the_run() {
         script.then(vec![Step::Complete(support::reply(
             &format!("r{n}"),
             "",
-            &[(&id, "list", r#"{"path":"."}"#)],
+            &[(&id, "Glob", r#"{"pattern":"*"}"#)],
         ))]);
     }
     let seen = Arc::new(Seen::default());
@@ -318,16 +341,13 @@ fn the_agent_reads_a_tool_result_as_what_the_tool_reported() {
     let failed = result(
         json!({"ok": false, "failure": {"message": "file changed", "certainty": "observed_failure"}}),
     );
-    assert_eq!(
-        serde_json::from_str::<Value>(&tool_output(&failed)).unwrap(),
-        json!({"error": "file changed"})
-    );
+    assert_eq!(tool_output(&failed), "file changed");
     let unknown = result(
         json!({"ok": false, "failure": {"message": "cut off", "certainty": "unknown_outcome"}}),
     );
     assert_eq!(
-        serde_json::from_str::<Value>(&tool_output(&unknown)).unwrap(),
-        json!({"error": "cut off", "certainty": "unknown_outcome"})
+        tool_output(&unknown),
+        format!("cut off{}", crate::chats::UNKNOWN_OUTCOME)
     );
     let operator = MessageContent::new("Hello", "operator", None, None, Vec::new()).unwrap();
     let message = SessionMessage::new(

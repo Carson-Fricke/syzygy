@@ -13,7 +13,7 @@ use runtime::{
     contracts::{OutputChannel, OutputDelta},
     engine::read::{Event, Fact},
 };
-use syzygy_agent::workspace::Approval;
+use syzygy_agent::Approval;
 use uuid::Uuid;
 
 use super::{
@@ -80,7 +80,7 @@ impl Terminal {
             move |delta| output.output(delta),
             move |action: Approval<'_>| approve.approve(action),
             move |event: &Event| observe.observe(event),
-        ))
+        )?)
     }
 }
 

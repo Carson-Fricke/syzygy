@@ -12,30 +12,34 @@
 use std::{
     collections::HashMap,
     error::Error as StdError,
-    sync::{Arc, Mutex, PoisonError},
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 
 use runtime::{
     contracts::{
-        OutputDelta,
+        MessageDirection, OutputDelta,
         model::{Provider, RequestOptions},
         session::{MessageContent, SessionMessage, ToolRequest},
     },
     engine::{
-        Activity, Conversation, Ended, Engine, Error, Host, HostError, Model, Settings, ToolSet,
-        Turned, Window,
+        Activity, Conversation, Delivery, Ended, Engine, Error, Host, HostError, Model, Settings,
+        ToolSet, Turned, Window,
         read::{Event, Failure, Notice, NoticeKind, Status, failures},
     },
     storage::{Appended, Entry, FileStore, Hold, Log, LogError, Metadata, Query, Watch, Write},
 };
-use serde_json::{Value, json};
-use syzygy_agent::workspace::Approve;
+use serde_json::Value;
+use syzygy_agent::{Approve, Chat, Processes};
 
 use crate::Binding;
 
 /// The log workspace that holds the app's chats.
 pub(crate) const WORKSPACE: &str = "syzygy";
+
+/// The source of the harness context a chat opens with.
+const CONTEXT: &str = "harness";
 
 /// Model requests one run makes before it pauses for the operator.
 const STEP_LIMIT: usize = 32;
@@ -64,6 +68,17 @@ pub(crate) fn blocked_message(reason: &str) -> String {
     )
 }
 
+/// The processes this app runs past their calls, shared by its chats.
+fn processes() -> &'static Processes {
+    static PROCESSES: OnceLock<Processes> = OnceLock::new();
+    PROCESSES.get_or_init(Processes::default)
+}
+
+/// Where detached commands write their output.
+fn tasks() -> PathBuf {
+    std::env::temp_dir().join("syzygy").join("tasks")
+}
+
 /// What a chat's turns run with while this process drives it.
 pub(crate) struct Run {
     provider: Arc<dyn Provider>,
@@ -75,24 +90,32 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    /// A run with the chat's opened `provider`, sending streamed output to
-    /// `output`, asking `approve` before each edit and command, and showing
-    /// `observe` every event this process lands in the chat.
+    /// A run with the chat's opened `provider` and its harness's tools,
+    /// sending streamed output to `output`, asking `approve` before each
+    /// edit and command, and showing `observe` every event this process
+    /// lands in the chat.
     pub(crate) fn new(
         binding: &Binding,
         provider: Arc<dyn Provider>,
         output: impl Fn(OutputDelta) + Send + Sync + 'static,
         approve: impl Approve + 'static,
         observe: impl Fn(&Event) + Send + Sync + 'static,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, Error> {
+        let tools = binding.harness().tools(Chat {
+            workspace: binding.workspace.clone(),
+            tasks: tasks(),
+            processes: processes().clone(),
+            approve: Arc::new(approve),
+            custom_tools: provider.capabilities().custom_tools,
+        })?;
+        Ok(Self {
             provider,
             profile: binding.profile(),
             options: binding.options(),
-            tools: Arc::new(syzygy_agent::tools(binding.workspace.clone(), approve)),
+            tools: Arc::new(tools),
             output: Box::new(output),
             observe: Box::new(observe),
-        }
+        })
     }
 }
 
@@ -187,8 +210,9 @@ pub(crate) fn render(message: &SessionMessage) -> String {
     }
 }
 
-/// What a tool reported: its whole output, or `{"error": ...}`, with the
-/// certainty when its effects are unknown.
+/// What a tool reported, as the harness's own tools send it: its whole
+/// output, or its failure's message, with a warning when the failure may
+/// have left effects behind.
 pub(crate) fn tool_output(content: &MessageContent) -> String {
     let field = |key: &str| content.result().and_then(|result| result.get(key));
     if field("ok") == Some(&Value::Bool(true)) {
@@ -198,13 +222,16 @@ pub(crate) fn tool_output(content: &MessageContent) -> String {
     let failure = field("failure");
     let detail = |key: &str| failure.and_then(|failure| failure.get(key));
     let message = detail("message").and_then(Value::as_str);
-    let mut error = json!({"error": message.unwrap_or(content.text())});
-    if let Some(certainty) = detail("certainty").filter(|certainty| *certainty == "unknown_outcome")
-    {
-        error["certainty"] = certainty.clone();
+    let mut error = message.unwrap_or(content.text()).to_owned();
+    if detail("certainty").is_some_and(|certainty| certainty == "unknown_outcome") {
+        error.push_str(UNKNOWN_OUTCOME);
     }
-    error.to_string()
+    error
 }
+
+/// The warning after a failure whose effects are unknown.
+pub(crate) const UNKNOWN_OUTCOME: &str =
+    "\n(The call may have taken effect before it failed: check before trying it again.)";
 
 /// An automatic retry a runtime notice announces.
 pub(crate) struct Retry {
@@ -338,6 +365,9 @@ impl Chats {
             ..Settings::default()
         };
         let engine = Engine::new(log, WORKSPACE, host, settings)?.with_files(files);
+        // Commands a stopped or crashed app left running have no one to
+        // record how they end.
+        Processes::sweep(&engine)?;
         Ok(Self { engine, runs })
     }
 
@@ -348,13 +378,29 @@ impl Chats {
         &self.engine
     }
 
-    /// Save a new chat bound to `binding`.
+    /// Save a new chat bound to `binding`, opening with its harness's
+    /// context: where the agent works and what it may do.
     pub(crate) fn create(&self, chat: &str, binding: &Binding) -> Result<(), Box<dyn StdError>> {
         let Value::Object(mut attributes) = serde_json::to_value(binding)? else {
             return Err("a binding is a JSON object".into());
         };
         attributes.retain(|_, value| !value.is_null());
         self.engine.create_chat(chat, Metadata::new(), attributes)?;
+        let context = binding
+            .harness()
+            .context(&binding.workspace, &binding.model);
+        for (n, text) in context.into_iter().enumerate() {
+            let content = MessageContent::new(text, CONTEXT, None, None, Vec::new())?;
+            let message = SessionMessage::new(
+                format!("context:{n}"),
+                MessageDirection::Instruction,
+                Arc::new(content),
+                0,
+            )?;
+            let mut delivery = Delivery::new(message, CONTEXT);
+            delivery.wake = false;
+            self.engine.deliver(chat, delivery)?;
+        }
         Ok(())
     }
 
@@ -376,11 +422,12 @@ impl Chats {
             .collect()
     }
 
-    /// The chat's first message from the operator.
+    /// The chat's first message from the operator, after the harness
+    /// context it opens with.
     #[cfg(any(feature = "desktop", test))]
     pub(crate) fn opening(&self, chat: &str) -> Result<Option<String>, Error> {
         let first = Window {
-            limit: Some(1),
+            limit: Some(8),
             ..Window::default()
         };
         Ok(self

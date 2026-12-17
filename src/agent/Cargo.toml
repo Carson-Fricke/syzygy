@@ -5,7 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+iana-time-zone = "0.1"
 runtime.workspace = true
-serde_json.workspace = true
 syzygy-harness.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 tempfile = "3"

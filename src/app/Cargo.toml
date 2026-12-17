@@ -21,6 +21,7 @@ runtime = { workspace = true, features = ["anthropic", "responses", "postgres", 
 serde.workspace = true
 serde_json.workspace = true
 syzygy-agent.workspace = true
+syzygy-harness.workspace = true
 tiktoken-rs = { version = "0.12.1", optional = true }
 uuid = { version = "1", features = ["v4"] }
 

@@ -6788,6 +6788,7 @@ dependencies = [
  "serde",
  "serde_json",
  "syzygy-agent",
+ "syzygy-harness",
  "tempfile",
  "tiktoken-rs",
  "uuid",
@@ -6861,6 +6862,8 @@ dependencies = [
 name = "syzygy-agent"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "iana-time-zone",
  "runtime",
  "serde_json",
  "syzygy-harness",

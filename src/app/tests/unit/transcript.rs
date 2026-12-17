@@ -61,7 +61,7 @@ fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
     f.script.reply(
         "r1",
         "Reading the entry point.",
-        &[("c1", "read", r#"{"path":"main.rs","start_line":1}"#)],
+        &[("c1", "Read", r#"{"file_path":"main.rs"}"#)],
     );
     f.script.reply("r2", "The entry point is empty.", &[]);
     assert_eq!(f.drive("first", "Read main.rs"), Finish::Done);
@@ -82,12 +82,12 @@ fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
         labels(turn),
         [
             "Assistant",
-            "Requested workspace.read · c1",
+            "Requested Read · c1",
             "Started c1",
             "Result · c1"
         ]
     );
-    assert_eq!(turn.work[1].text, r#"{"path":"main.rs","start_line":1}"#);
+    assert_eq!(turn.work[1].text, r#"{"file_path":"main.rs"}"#);
     assert!(turn.work[3].text.contains("fn main() {}"));
     transcript.streaming().unwrap().partial = "The entry".into();
     for event in &events[last..] {

@@ -14,7 +14,7 @@ use std::{
     io,
     sync::{Arc, mpsc},
 };
-use syzygy_agent::workspace::Approval;
+use syzygy_agent::Approval;
 
 pub(super) enum Update {
     /// The new chat was saved with this model.
@@ -90,7 +90,7 @@ impl Request {
                     let _ = observer.send_blocking(Update::Changed);
                 }
             },
-        );
+        )?;
         Ok(self.chats.drive(&self.chat, run, self.prompt)?)
     }
 }

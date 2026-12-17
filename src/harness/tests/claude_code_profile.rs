@@ -245,12 +245,12 @@ fn the_environment_block_names_the_session() {
         git: true,
         platform: "win32",
         os: "Windows 11",
-        model: Some(("Opus 5.5", "claude-opus-5-5")),
+        model: Some("claude-opus-5-5"),
         date: "2026-12-17",
     });
     assert!(text.starts_with("# Environment\n"));
     assert!(text.contains(r" - Working directory: C:\work"));
     assert!(text.contains(" - Shell: bash"));
-    assert!(text.ends_with("You are Opus 5.5, model id claude-opus-5-5."));
+    assert!(text.ends_with("You are running as the model claude-opus-5-5."));
     assert!(claude_code::INSTRUCTIONS.starts_with("You are a coding agent."));
 }

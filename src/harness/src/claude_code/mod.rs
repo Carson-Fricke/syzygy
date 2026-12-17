@@ -53,8 +53,8 @@ pub struct Environment<'a> {
     pub platform: &'a str,
     /// The operating system and its version.
     pub os: &'a str,
-    /// The model's name and id, such as `Opus 5.5` and `claude-opus-5-5`.
-    pub model: Option<(&'a str, &'a str)>,
+    /// The model's id, such as `claude-opus-5-5`.
+    pub model: Option<&'a str>,
     /// Today, as `YYYY-MM-DD`.
     pub date: &'a str,
 }
@@ -69,8 +69,8 @@ pub fn environment(environment: &Environment<'_>) -> String {
         environment.os,
         environment.date,
     );
-    if let Some((name, id)) = environment.model {
-        text.push_str(&format!("\n\nYou are {name}, model id {id}."));
+    if let Some(model) = environment.model {
+        text.push_str(&format!("\n\nYou are running as the model {model}."));
     }
     text
 }

@@ -19,7 +19,7 @@ use runtime::{
     storage::{MemoryFiles, MemoryLog},
 };
 use serde_json::Value;
-use syzygy_agent::workspace::Approval;
+use syzygy_agent::Approval;
 
 use crate::{
     Binding,
@@ -145,7 +145,8 @@ impl Provider for Script {
     }
 }
 
-/// A completed reply whose calls go to the workspace tools.
+/// A completed reply whose calls go to top-level tools, as the harnesses
+/// offer theirs.
 pub(crate) fn reply(id: &str, text: &str, calls: &[(&str, &str, &str)]) -> ModelReply {
     ModelReply {
         id: id.to_owned(),
@@ -154,7 +155,7 @@ pub(crate) fn reply(id: &str, text: &str, calls: &[(&str, &str, &str)]) -> Model
             .iter()
             .map(|(call_id, name, arguments)| ToolCall {
                 call_id: (*call_id).to_owned(),
-                namespace: Some("workspace".into()),
+                namespace: None,
                 name: (*name).to_owned(),
                 input: ToolInput::Function {
                     arguments: (*arguments).to_owned(),
@@ -174,11 +175,12 @@ pub(crate) fn chats() -> Chats {
     .unwrap()
 }
 
-/// A chat bound to the scripted model in `workspace`.
+/// A chat bound to the scripted model in `workspace`. Its name makes it a
+/// Claude model, so it works in Claude Code's harness.
 pub(crate) fn binding(workspace: &Path) -> Binding {
     Binding {
         provider: "script".into(),
-        model: "scripted".into(),
+        model: "claude-scripted".into(),
         workspace: workspace.to_owned(),
         connection: "test-connection".into(),
         reasoning_effort: None,
@@ -222,4 +224,5 @@ pub(crate) fn run(binding: &Binding, script: &Arc<Script>, seen: &Arc<Seen>, all
         move |_: Approval<'_>| Ok(allow),
         move |event: &Event| lock(&observe.events).push(event.clone()),
     )
+    .unwrap()
 }

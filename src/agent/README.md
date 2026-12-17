@@ -1,17 +1,19 @@
 # Coding agent
 
 The agent the Syzygy app runs. The runtime defines no agents or tools of its
-own, so this crate supplies both for the app.
+own; the [harness crate](../harness/) holds the first-party harnesses, and this
+crate picks one for each chat's model.
 
-- `src/lib.rs` holds the agent's instructions and its tools, as the
-  conversation engine's `ToolSet` for a chat's workspace.
-- `src/workspace.rs` lists, reads and edits files and runs commands inside the
-  chat's workspace. The engine checks each call's arguments against the tool's
-  schema before it runs. The host approves each edit and command, and a
-  failure that may have left an effect behind is reported with an unknown
-  outcome, so the model checks before trying again. Each edit that changes a
-  file reports the change with its unified diff, and each command that ran
-  reports its arguments, exit code and output, also when it was stopped at a
-  limit; the log keeps them beside the call.
-- `src/diff.rs` writes those diffs: three lines of context, and the fewest
-  removed and added lines for a change of up to about a million line pairs.
+- `Harness::for_model` gives Claude models Claude Code's harness (including
+  `anthropic/` models on OpenRouter) and every other model Codex's.
+- `Harness::instructions` is the system prompt, or Codex's first developer
+  message.
+- `Harness::context` is what a new chat opens with before its first prompt.
+  For Claude Code, that is the environment block. For Codex, it is the
+  permissions message and the environment context. The app delivers them as
+  instructions, so they reach the model after the system prompt.
+- `Harness::tools` builds the chat's tools at the top level, under the
+  harness's own names. The host approves each edit and command. A provider
+  without free-form tools gets Codex's `apply_patch` as a function that takes
+  the patch as `input`.
+- `Harness::advertised` gives the tools as a model is offered them.

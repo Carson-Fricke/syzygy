@@ -35,7 +35,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use syzygy_agent::workspace::Approval;
+use syzygy_agent::{Approval, Harness};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -125,34 +125,40 @@ struct Binding {
     agent: Option<String>,
 }
 
-/// What every request from the app's coding agent carries besides its tools.
-fn agent_options(reasoning_effort: Option<&str>) -> RequestOptions {
+/// What every request from the app's coding agent carries besides its
+/// tools: its harness's instructions.
+fn agent_options(harness: Harness, reasoning_effort: Option<&str>) -> RequestOptions {
     RequestOptions {
-        instructions: Some(syzygy_agent::INSTRUCTIONS.into()),
+        instructions: Some(harness.instructions().into()),
         reasoning_effort: reasoning_effort.map(str::to_owned),
         ..RequestOptions::default()
     }
 }
 
-/// Open a provider that can serve every request the agent makes.
+/// Open a provider that can serve every request the agent makes. The
+/// harness's tools take the forms the provider supports.
 fn open_provider(
     profile: &Profile<'_>,
     reasoning_effort: Option<&str>,
     accounts: &AccountStore,
 ) -> Result<Arc<dyn Provider>> {
     let provider = providers::open(profile, accounts)?;
-    let options = RequestOptions {
-        tools: syzygy_agent::advertised(),
-        ..agent_options(reasoning_effort)
-    };
-    provider.capabilities().check(&options)?;
+    let harness = Harness::for_model(profile.provider, profile.model);
+    provider
+        .capabilities()
+        .check(&agent_options(harness, reasoning_effort))?;
     Ok(provider.into())
 }
 
 impl Binding {
+    /// The harness the chat's agent works in, chosen by its model.
+    fn harness(&self) -> Harness {
+        Harness::for_model(&self.provider, &self.model)
+    }
+
     /// What every request in this chat carries besides its tools.
     fn options(&self) -> RequestOptions {
-        agent_options(self.reasoning_effort.as_deref())
+        agent_options(self.harness(), self.reasoning_effort.as_deref())
     }
 
     /// The name the engine files this chat's replies under, so their native
@@ -412,23 +418,31 @@ fn approval_preview(action: Approval<'_>) -> String {
     match action {
         Approval::Edit {
             path,
-            before,
+            before: None,
             after,
         } => format!(
-            "Edit {}\nRemove {}\nInsert {}",
+            "Create {}\n{}",
             path.display(),
-            serde_json::json!(before),
-            serde_json::json!(after),
+            serde_json::json!(after.unwrap_or_default()),
         ),
-        Approval::Command {
-            directory,
-            program,
-            args,
+        Approval::Edit {
+            path,
+            before: Some(_),
+            after: None,
+        } => format!("Delete {}", path.display()),
+        Approval::Edit {
+            path,
+            before: Some(before),
+            after: Some(after),
         } => format!(
-            "Run in {} with your OS permissions\n{} {}",
+            "Edit {}\n{}",
+            path.display(),
+            syzygy_harness::diff::unified(&path.display().to_string(), Some(before), Some(after)),
+        ),
+        Approval::Command { directory, command } => format!(
+            "Run in {} with your OS permissions\n{}",
             directory.display(),
-            serde_json::json!(program),
-            serde_json::json!(args),
+            command,
         ),
     }
 }

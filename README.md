@@ -158,8 +158,10 @@ trying again. Send a message to continue the chat.
 
 ## Embed the runtime
 
-The terminal app lives in `src/app/`. The coding agent it runs, with its
-workspace tools, lives in [`src/agent/`](src/agent/). The
+The terminal app lives in `src/app/`. The coding agent it runs lives in
+[`src/agent/`](src/agent/). It works in the harness its model was made for:
+Claude Code's tools and context for Claude models, Codex's for the rest. Both
+harnesses are in [`src/harness/`](src/harness/). The
 [runtime](src/runtime/core/) exposes the shared execution APIs and defines no
 agents or tools of its own. Its core groups the model contracts, agent
 configuration, turn engine, and workflow policies. Concrete model providers and
