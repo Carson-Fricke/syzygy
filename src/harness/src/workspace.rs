@@ -108,3 +108,16 @@ fn canonical_prefix(path: &Path) -> PathBuf {
         }
     }
 }
+
+/// `path` as people and programs write it: on Windows without the `\\?\`
+/// prefix canonical paths carry, which shells and models do not expect.
+pub fn plain(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(local) if local.as_bytes().get(1) == Some(&b':') => PathBuf::from(local),
+        _ => path.to_path_buf(),
+    }
+}

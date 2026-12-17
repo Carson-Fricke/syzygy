@@ -118,9 +118,9 @@ fn a_background_command_is_a_job_its_runner_holds() {
         .background(
             owner(&engine),
             "task1",
-            &bash("sleep 1; echo done"),
-            dir.path(),
+            (&bash("sleep 1; echo done"), dir.path()),
             &output,
+            Duration::from_secs(60),
             move |end| sender.send(end).unwrap(),
         )
         .unwrap();
@@ -133,7 +133,10 @@ fn a_background_command_is_a_job_its_runner_holds() {
     assert!(Processes::sweep(&engine).unwrap().is_empty());
 
     let end = ended.recv_timeout(Duration::from_secs(30)).unwrap();
-    assert_eq!((end.id.as_str(), end.code), ("task1", Some(0)));
+    assert_eq!(
+        (end.id.as_str(), end.code, end.timed_out),
+        ("task1", Some(0), false)
+    );
     assert_eq!(fs::read_to_string(&output).unwrap(), "done\n");
     let finished = engine.job("task1").unwrap().unwrap();
     assert_eq!(finished.state, JobState::Succeeded);
@@ -241,4 +244,24 @@ fn a_session_runs_past_its_call_and_takes_input() {
         engine.jobs(Some("chat")).unwrap()[0].state,
         JobState::Succeeded
     );
+}
+
+#[test]
+fn a_background_command_past_its_limit_is_stopped() {
+    let engine = engine();
+    let dir = tempdir().unwrap();
+    let (sender, ended) = mpsc::channel();
+    Processes::default()
+        .background(
+            owner(&engine),
+            "slow",
+            (&bash("echo started; sleep 30"), dir.path()),
+            &dir.path().join("slow.output"),
+            Duration::from_millis(500),
+            move |end| sender.send(end).unwrap(),
+        )
+        .unwrap();
+    let end = ended.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!((end.code, end.timed_out), (None, true));
+    assert_eq!(engine.job("slow").unwrap().unwrap().state, JobState::Failed);
 }

@@ -346,7 +346,10 @@ pub struct Owner {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ended {
     pub id: String,
+    /// The exit code; none when it was stopped first.
     pub code: Option<i32>,
+    /// It ran past its limit and was stopped.
+    pub timed_out: bool,
     pub elapsed: Duration,
 }
 
@@ -388,9 +391,9 @@ pub struct Processes {
     live: Arc<Mutex<HashMap<String, Arc<Live>>>>,
 }
 
-/// A fresh id: `digits` decimal digits, or lowercase letters and digits.
+/// A fresh id of `length` characters drawn from `alphabet`.
 pub fn random_id(length: usize, alphabet: &[u8]) -> String {
-    let mut seed = RandomState::new().hash_one((Instant::now(), thread::current().id()));
+    let mut seed = random_number();
     (0..length)
         .map(|_| {
             seed = seed
@@ -399,6 +402,10 @@ pub fn random_id(length: usize, alphabet: &[u8]) -> String {
             alphabet[(seed >> 33) as usize % alphabet.len()] as char
         })
         .collect()
+}
+
+fn random_number() -> u64 {
+    RandomState::new().hash_one((Instant::now(), thread::current().id()))
 }
 
 /// The hold that makes this host the runner of job `id`.
@@ -442,15 +449,16 @@ fn finish_job(owner: &Owner, id: &str, code: Option<i32>, elapsed: Duration) {
 
 impl Processes {
     /// Start `argv` in `cwd` in the background with both streams written
-    /// to `output`, as job `id` of `owner`'s conversation. When it ends the
-    /// job records how, and `ended` hears of it.
+    /// to `output`, as job `id` of `owner`'s conversation, and stop it if it
+    /// runs past `limit`. When it ends the job records how, and `ended`
+    /// hears of it.
     pub fn background(
         &self,
         owner: Owner,
         id: &str,
-        argv: &[String],
-        cwd: &Path,
+        (argv, cwd): (&[String], &Path),
         output: &Path,
+        limit: Duration,
         ended: impl FnOnce(Ended) + Send + 'static,
     ) -> Result<(), Error> {
         let file = File::create(output).map_err(|error| Error::Invalid(error.to_string()))?;
@@ -482,13 +490,30 @@ impl Processes {
         }
         let id = id.to_owned();
         thread::spawn(move || {
-            let code = child.wait().ok().and_then(|status| status.code());
+            let deadline = started + limit;
+            let (code, timed_out) = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break (status.code(), false),
+                    Ok(None) if Instant::now() >= deadline => {
+                        stop(&mut child);
+                        let _ = child.wait();
+                        break (None, true);
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(50)),
+                    Err(_) => break (None, false),
+                }
+            };
             let elapsed = started.elapsed();
             if held.alive() {
                 finish_job(&owner, &id, code, elapsed);
             }
             drop(held);
-            ended(Ended { id, code, elapsed });
+            ended(Ended {
+                id,
+                code,
+                timed_out,
+                elapsed,
+            });
         });
         Ok(())
     }
@@ -537,7 +562,8 @@ impl Processes {
             return Ok((None, polled));
         }
         let id = loop {
-            let id = random_id(5, b"123456789");
+            // Numbers, as Codex gives its sessions.
+            let id = (1_000 + random_number() % 99_000).to_string();
             let mut sessions = lock(&self.live);
             if !sessions.contains_key(&id) {
                 sessions.insert(id.clone(), Arc::clone(&live));

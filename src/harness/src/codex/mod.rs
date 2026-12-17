@@ -1,0 +1,203 @@
+//! Codex's harness for OpenAI models: its instructions, the context it
+//! sends before the first prompt, and its native tools, as the Codex CLI
+//! offers them to gpt-5.5.
+//!
+//! The instructions, permission texts and tool descriptions are vendored
+//! from openai/codex at `rust-v0.179.0` under the Apache License 2.0; see
+//! `third_party/codex` at the repository root. The environment context
+//! follows the layout the Codex CLI sent on the wire when captured.
+//!
+//! Not offered yet: the code-mode runtime newer models use in place of
+//! these tools, web search, goals, user questions and tool search.
+
+mod exec;
+
+use std::{path::Path, sync::Arc};
+
+use base64::Engine as _;
+use runtime::{
+    contracts::model::Part,
+    engine::{Error, ToolContext, ToolFailure, ToolOutcome, ToolSet, ToolSpec},
+    tools::Operation,
+};
+use serde_json::{Map, Value, json};
+
+pub use exec::{Exec, approx_token_count, truncate};
+
+use crate::{
+    Approve, Workspace,
+    process::{Processes, Shell},
+    workspace::plain,
+};
+
+/// The Codex release the vendored texts come from.
+pub const VERSION: &str = "rust-v0.179.0";
+
+/// gpt-5.5's instructions, sent as the first developer message.
+pub const INSTRUCTIONS: &str = include_str!("vendor/gpt-5.5.md");
+
+/// How many tokens of a command's output the model reads, at most.
+pub const TRUNCATION_TOKENS: usize = 10_000;
+
+const DANGER_FULL_ACCESS: &str = include_str!("vendor/permissions/danger_full_access.md");
+const UNLESS_TRUSTED: &str = include_str!("vendor/permissions/unless_trusted.md");
+const NEVER_FULL_ACCESS: &str = include_str!("vendor/permissions/never_full_access.md");
+
+/// Whether a person approves commands before they run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Approvals {
+    /// Each command and patch waits for the user's approval.
+    Ask,
+    /// Everything runs without asking.
+    Never,
+}
+
+/// The permissions message, sent as a developer message after the
+/// instructions. Commands run unsandboxed with the network on.
+pub fn permissions(approvals: Approvals) -> String {
+    let mut text = DANGER_FULL_ACCESS.replace("{{ network_access }}", "enabled");
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(match approvals {
+        Approvals::Ask => UNLESS_TRUSTED,
+        Approvals::Never => NEVER_FULL_ACCESS,
+    });
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    format!("<permissions instructions>\n{text}</permissions instructions>")
+}
+
+/// Where the session runs, as the context message tells the model.
+#[derive(Clone, Debug)]
+pub struct Environment<'a> {
+    pub cwd: &'a Path,
+    /// The shell's name, such as `powershell`, `pwsh`, `bash` or `zsh`.
+    pub shell: &'a str,
+    /// Today, as `YYYY-MM-DD`.
+    pub date: &'a str,
+    /// An IANA time zone, such as `America/Los_Angeles`.
+    pub timezone: &'a str,
+}
+
+/// The environment context, sent as a user message before the first
+/// prompt.
+pub fn environment_context(environment: &Environment<'_>) -> String {
+    let cwd = environment.cwd.display();
+    format!(
+        "<environment_context>\n  <cwd>{cwd}</cwd>\n  <shell>{}</shell>\n  <current_date>{}</current_date>\n  <timezone>{}</timezone>\n  <filesystem><workspace_roots><root>{cwd}</root></workspace_roots><permission_profile type=\"disabled\"><file_system type=\"unrestricted\" /></permission_profile></filesystem>\n</environment_context>",
+        environment.shell, environment.date, environment.timezone
+    )
+}
+
+/// The tools' shared setup.
+#[derive(Clone)]
+pub struct Setup {
+    pub workspace: Workspace,
+    /// The user's shell, as [`Shell::user`] finds it.
+    pub shell: Shell,
+    /// The host's running processes, shared by every conversation.
+    pub processes: Processes,
+    pub approve: Arc<dyn Approve>,
+    /// Whether the provider takes free-form tools. Codex's `apply_patch`
+    /// is one; elsewhere it takes the patch as a JSON argument.
+    pub custom_tools: bool,
+}
+
+/// Codex's tools, offered at the top level by their own names.
+pub fn tools(setup: Setup) -> Result<ToolSet, Error> {
+    let exec = Exec::new(&setup);
+    let mut tools = ToolSet::top_level();
+    tools.add(
+        exec::exec_command_spec(&setup.shell),
+        exec::tool(&exec, Exec::exec_command),
+    )?;
+    tools.add(
+        exec::write_stdin_spec(),
+        exec::tool(&exec, Exec::write_stdin),
+    )?;
+    let workspace = setup.workspace.clone();
+    tools.add(
+        view_image_spec(),
+        move |_: &ToolContext, arguments: &Map<String, Value>| {
+            Ok(view_image(&workspace, arguments))
+        },
+    )?;
+    Ok(tools)
+}
+
+fn view_image_spec() -> ToolSpec {
+    ToolSpec {
+        name: "view_image".into(),
+        description: "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Local filesystem path to an image file."}
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }),
+        operation: Operation::Read,
+        strict: false,
+    }
+}
+
+/// The image's media type, from its leading bytes.
+fn image_type(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// `view_image`: the image at `path` for the model to see.
+pub fn view_image(workspace: &Workspace, arguments: &Map<String, Value>) -> ToolOutcome {
+    let path = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let failed = |message: String| ToolOutcome::failed(ToolFailure::new("view_image", message));
+    let resolved = match workspace.resolve(path) {
+        Ok(resolved) => resolved,
+        Err(error) => return failed(format!("unable to locate image at `{path}`: {error}")),
+    };
+    let resolved = plain(&resolved);
+    let bytes = match std::fs::read(&resolved) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return failed(format!(
+                "unable to locate image at `{}`: {error}",
+                resolved.display()
+            ));
+        }
+    };
+    let Some(media_type) = image_type(&bytes) else {
+        return failed(format!(
+            "unable to process image at `{}`: unsupported image format",
+            resolved.display()
+        ));
+    };
+    ToolOutcome::ok("").with_part(Part::Image {
+        media_type: media_type.into(),
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}

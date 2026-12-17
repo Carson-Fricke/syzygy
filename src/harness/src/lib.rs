@@ -9,6 +9,7 @@
 //! prompt and context blocks. Agents choose a profile per model.
 
 pub mod approve;
+pub mod codex;
 pub mod diff;
 pub mod files;
 pub mod patch;

@@ -1,0 +1,385 @@
+//! `exec_command` and `write_stdin`: Codex's unified exec, run on the
+//! harness's process runner. Wording, limits and output format follow
+//! codex-rs 0.179 (`core/src/tools/handlers/shell_spec.rs`,
+//! `core/src/unified_exec`, `utils/output-truncation`).
+
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use runtime::{
+    engine::{Tool, ToolContext, ToolError, ToolFailure, ToolOutcome, ToolSpec},
+    tools::Operation,
+};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    Approval, Approve, Workspace,
+    process::{self, Owner, Polled, Processes, Shell},
+    workspace::plain,
+};
+
+const MIN_YIELD_TIME_MS: u64 = 250;
+const WINDOWS_INITIAL_EXEC_YIELD_TIME_FLOOR_MS: u64 = 10_000;
+const MIN_EMPTY_YIELD_TIME_MS: u64 = 5_000;
+const MAX_YIELD_TIME_MS: u64 = 30_000;
+const MAX_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 300_000;
+const DEFAULT_EXEC_YIELD_TIME_MS: u64 = 10_000;
+const DEFAULT_WRITE_STDIN_YIELD_TIME_MS: u64 = 250;
+const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
+const OUTPUT_MAX_BYTES: usize = 1024 * 1024;
+const APPROX_BYTES_PER_TOKEN: usize = 4;
+
+/// `exec_command` and `write_stdin` over one workspace, shell, approver
+/// and set of running processes.
+#[derive(Clone)]
+pub struct Exec {
+    workspace: Workspace,
+    shell: Shell,
+    processes: Processes,
+    approve: Arc<dyn Approve>,
+    /// The model's own output budget, in tokens.
+    truncation: usize,
+}
+
+fn max_output_tokens_schema() -> Value {
+    json!({
+        "type": "number",
+        "description": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."
+    })
+}
+
+pub(super) fn exec_command_spec(shell: &Shell) -> ToolSpec {
+    let windows = cfg!(windows);
+    let yield_time = if windows {
+        "Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. For ordinary commands, omit this parameter to use the 10000 ms default. Effective range on Windows is 10000-30000 ms."
+    } else {
+        "Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms."
+    };
+    let login = if matches!(shell, Shell::PowerShell(_)) {
+        "Login-shell startup. In PowerShell, false skips profiles. Keep them enabled for profile-defined commands, even unattended. Omit to inherit."
+    } else {
+        "Request login-shell startup. Omit to inherit."
+    };
+    let mut description =
+        "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
+            .to_owned();
+    if windows {
+        description.push_str("\n\n");
+        description.push_str(WINDOWS_SHELL_GUIDANCE);
+    }
+    ToolSpec {
+        name: "exec_command".into(),
+        description,
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "cmd": {"type": "string", "description": "Shell command to execute."},
+                "justification": {
+                    "type": "string",
+                    "description": "User-facing approval question for `require_escalated`; omit otherwise."
+                },
+                "login": {"type": "boolean", "description": login},
+                "max_output_tokens": max_output_tokens_schema(),
+                "prefix_rule": {
+                    "type": "array",
+                    "description": "Reusable approval prefix for `cmd`, only with `sandbox_permissions: \"require_escalated\"`; for example [\"git\", \"pull\"].",
+                    "items": {"type": "string"}
+                },
+                "sandbox_permissions": {
+                    "type": "string",
+                    "description": "Per-command sandbox override. Defaults to `use_default`; use `require_escalated` for unsandboxed execution.",
+                    "enum": ["use_default", "require_escalated"]
+                },
+                "shell": {
+                    "type": "string",
+                    "description": "Shell binary to launch. Defaults to the user's default shell."
+                },
+                "tty": {
+                    "type": "boolean",
+                    "description": "True allocates a PTY for the command; false or omitted uses plain pipes."
+                },
+                "workdir": {
+                    "type": "string",
+                    "description": "Working directory for the command. Defaults to the turn cwd."
+                },
+                "yield_time_ms": {"type": "number", "description": yield_time}
+            },
+            "required": ["cmd"],
+            "additionalProperties": false
+        }),
+        operation: Operation::Execute,
+        strict: false,
+    }
+}
+
+pub(super) fn write_stdin_spec() -> ToolSpec {
+    ToolSpec {
+        name: "write_stdin".into(),
+        description:
+            "Writes characters to an existing unified exec session and returns recent output."
+                .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "chars": {
+                    "type": "string",
+                    "description": "Bytes to write to stdin. Defaults to empty, which polls without writing."
+                },
+                "max_output_tokens": max_output_tokens_schema(),
+                "session_id": {
+                    "type": "number",
+                    "description": "Identifier of the running unified exec session."
+                },
+                "yield_time_ms": {
+                    "type": "number",
+                    "description": "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default."
+                }
+            },
+            "required": ["session_id"],
+            "additionalProperties": false
+        }),
+        operation: Operation::Execute,
+        strict: false,
+    }
+}
+
+const WINDOWS_SHELL_GUIDANCE: &str = r#"Windows safety rules:
+- Do not compose destructive filesystem commands across shells. Do not enumerate paths in PowerShell and then pass them to `cmd /c`, batch builtins, or another shell for deletion or moving. Use one shell end-to-end, prefer native PowerShell cmdlets such as `Remove-Item` / `Move-Item` with `-LiteralPath`, and avoid string-built shell commands for file operations.
+- Before any recursive delete or move on Windows, verify the resolved absolute target paths stay within the intended workspace or explicitly named target directory. Never issue a recursive delete or move against a computed path if the final target has not been checked.
+- When using `Start-Process` to launch a background helper or service, pass `-WindowStyle Hidden` unless the user explicitly asked for a visible interactive window. Use visible windows only for interactive tools the user needs to see or control."#;
+
+fn string<'a>(arguments: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    arguments.get(key).and_then(Value::as_str)
+}
+
+fn number(arguments: &Map<String, Value>, key: &str) -> Option<u64> {
+    arguments.get(key).and_then(|value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64))
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+    })
+}
+
+fn clamp_yield_time(yield_time_ms: u64) -> u64 {
+    let floored = if cfg!(windows) {
+        yield_time_ms.max(WINDOWS_INITIAL_EXEC_YIELD_TIME_FLOOR_MS)
+    } else {
+        yield_time_ms
+    };
+    floored.clamp(MIN_YIELD_TIME_MS, MAX_YIELD_TIME_MS)
+}
+
+/// The shell a model names, kept when it is the session's own kind.
+fn requested_shell(session: &Shell, requested: Option<&str>) -> Shell {
+    let Some(requested) = requested.filter(|text| !text.trim().is_empty()) else {
+        return session.clone();
+    };
+    let path = PathBuf::from(requested);
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let powershell = matches!(stem.as_str(), "powershell" | "pwsh");
+    match session {
+        Shell::PowerShell(_) if powershell => session.clone(),
+        Shell::Posix(_) if !powershell && stem != "cmd" => session.clone(),
+        _ if powershell => Shell::PowerShell(path),
+        _ => Shell::Posix(path),
+    }
+}
+
+/// Approximate tokens: one per four bytes, rounded up.
+pub fn approx_token_count(text: &str) -> usize {
+    text.len().div_ceil(APPROX_BYTES_PER_TOKEN)
+}
+
+/// `text` cut to `tokens` from its middle, with Codex's markers.
+pub fn truncate(text: &str, tokens: usize) -> String {
+    let max_bytes = tokens.saturating_mul(APPROX_BYTES_PER_TOKEN);
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let header = format!(
+        "Warning: truncated output (original token count: {})\nTotal output lines: {}\n\n",
+        approx_token_count(text),
+        text.lines().count()
+    );
+    let left = max_bytes / 2;
+    let right = max_bytes - left;
+    let start = text.floor_char_boundary(left);
+    let end = text.ceil_char_boundary(text.len() - right);
+    let removed = (text.len() - max_bytes).div_ceil(APPROX_BYTES_PER_TOKEN);
+    format!(
+        "{header}{}…{removed} tokens truncated…{}",
+        &text[..start],
+        &text[end..]
+    )
+}
+
+fn chunk_id() -> String {
+    process::random_id(6, b"0123456789abcdef")
+}
+
+/// The result text: Codex's header, then the output.
+fn render(polled: &Polled, session: Option<&str>, wall: Duration, tokens: usize) -> String {
+    let mut sections = vec![
+        format!("Chunk ID: {}", chunk_id()),
+        format!("Wall time: {:.4} seconds", wall.as_secs_f64()),
+    ];
+    if let Some(code) = polled.code.filter(|_| !polled.running) {
+        sections.push(format!("Process exited with code {code}"));
+    }
+    if let Some(session) = session.filter(|_| polled.running) {
+        sections.push(format!("Process running with session ID {session}"));
+    }
+    sections.push(format!(
+        "Original token count: {}",
+        approx_token_count(&polled.output)
+    ));
+    sections.push("Output:".into());
+    format!(
+        "{}\n{}",
+        sections.join("\n"),
+        truncate(&polled.output, tokens)
+    )
+}
+
+impl Exec {
+    pub fn new(setup: &super::Setup) -> Self {
+        Self {
+            workspace: setup.workspace.clone(),
+            shell: setup.shell.clone(),
+            processes: setup.processes.clone(),
+            approve: Arc::clone(&setup.approve),
+            truncation: super::TRUNCATION_TOKENS,
+        }
+    }
+
+    fn tokens(&self, arguments: &Map<String, Value>) -> usize {
+        let requested = number(arguments, "max_output_tokens")
+            .map_or(DEFAULT_MAX_OUTPUT_TOKENS, |tokens| tokens as usize);
+        requested.min(self.truncation)
+    }
+
+    /// Run a command, and keep it as a session if it outlives its wait.
+    pub fn exec_command(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<ToolOutcome, ToolError> {
+        let started = Instant::now();
+        let cmd = string(arguments, "cmd").unwrap_or_default();
+        if cmd.trim().is_empty() {
+            return Ok(failed("exec_command failed: `cmd` is empty"));
+        }
+        let cwd = match string(arguments, "workdir").filter(|dir| !dir.trim().is_empty()) {
+            Some(workdir) => match self.workspace.resolve(workdir) {
+                Ok(cwd) => plain(&cwd),
+                Err(error) => return Ok(failed(format!("exec_command failed: {error}"))),
+            },
+            None => plain(self.workspace.root()),
+        };
+        let shell = requested_shell(&self.shell, string(arguments, "shell"));
+        let login = arguments
+            .get("login")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let argv = shell.argv(cmd, login);
+        let approved = self
+            .approve
+            .approve(Approval::Command {
+                directory: &cwd,
+                command: cmd,
+            })
+            .map_err(|error| ToolError::new(error.to_string()))?;
+        if !approved {
+            return Ok(failed("exec command rejected by user"));
+        }
+        let yield_time = clamp_yield_time(
+            number(arguments, "yield_time_ms").unwrap_or(DEFAULT_EXEC_YIELD_TIME_MS),
+        );
+        let owner = Owner {
+            engine: context.engine.clone(),
+            conversation: context.conversation.clone(),
+        };
+        let (session, polled) = match self.processes.exec(
+            &owner,
+            &argv,
+            &cwd,
+            Duration::from_millis(yield_time),
+            OUTPUT_MAX_BYTES,
+        ) {
+            Ok(ran) => ran,
+            Err(error) => return Ok(failed(format!("exec_command failed: {error}"))),
+        };
+        let text = render(
+            &polled,
+            session.as_deref(),
+            started.elapsed(),
+            self.tokens(arguments),
+        );
+        Ok(with_run(ToolOutcome::ok(text), &polled))
+    }
+
+    /// Write to a session and read what it printed since.
+    pub fn write_stdin(
+        &self,
+        _context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<ToolOutcome, ToolError> {
+        let started = Instant::now();
+        let Some(session) = number(arguments, "session_id") else {
+            return Ok(failed(
+                "failed to parse function arguments: missing field `session_id`",
+            ));
+        };
+        let session = session.to_string();
+        let chars = string(arguments, "chars").unwrap_or_default();
+        let requested = number(arguments, "yield_time_ms")
+            .unwrap_or(DEFAULT_WRITE_STDIN_YIELD_TIME_MS)
+            .max(MIN_YIELD_TIME_MS);
+        let yield_time = if chars.is_empty() {
+            requested.clamp(MIN_EMPTY_YIELD_TIME_MS, MAX_BACKGROUND_TERMINAL_TIMEOUT_MS)
+        } else {
+            requested.min(MAX_YIELD_TIME_MS)
+        };
+        let until = started + Duration::from_millis(yield_time);
+        let polled = match self.processes.poll(&session, chars, until) {
+            Ok(polled) => polled,
+            Err(error) => return Ok(failed(format!("write_stdin failed: {error}"))),
+        };
+        let text = render(
+            &polled,
+            Some(&session),
+            started.elapsed(),
+            self.tokens(arguments),
+        );
+        Ok(with_run(ToolOutcome::ok(text), &polled))
+    }
+}
+
+/// A finished run's record for the log.
+fn with_run(outcome: ToolOutcome, polled: &Polled) -> ToolOutcome {
+    match &polled.ran {
+        Some(ran) => outcome.with_effect(ran.effect()),
+        None => outcome,
+    }
+}
+
+fn failed(message: impl Into<String>) -> ToolOutcome {
+    ToolOutcome::failed(ToolFailure::new("exec", message))
+}
+
+/// One of [`Exec`]'s tools.
+pub(super) type Call =
+    fn(&Exec, &ToolContext, &Map<String, Value>) -> Result<ToolOutcome, ToolError>;
+
+/// A tool that runs `call` on a shared [`Exec`].
+pub(super) fn tool(exec: &Exec, call: Call) -> impl Tool + 'static {
+    let exec = exec.clone();
+    move |context: &ToolContext, arguments: &Map<String, Value>| call(&exec, context, arguments)
+}
