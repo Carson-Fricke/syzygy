@@ -1,0 +1,19 @@
+//! Harnesses: the native tools, prompts and context of the first-party
+//! coding harnesses (Claude Code, Codex), so a model works in Syzygy as it
+//! does in its own harness.
+//!
+//! The runtime holds no tools or prompts; this crate does, outside it. It
+//! has one implementation per capability (files, search, patches,
+//! processes) and a profile per harness that offers those capabilities
+//! under that harness's tool names, schemas and result formats, with its
+//! prompt and context blocks. Agents choose a profile per model.
+
+pub mod approve;
+pub mod diff;
+pub mod files;
+pub mod patch;
+pub mod search;
+pub mod workspace;
+
+pub use approve::{Approval, Approve};
+pub use workspace::Workspace;

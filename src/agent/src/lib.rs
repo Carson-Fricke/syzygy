@@ -1,7 +1,6 @@
 //! The coding agent the Syzygy app runs: how it is instructed and the tools it
 //! can call. The runtime has no agents or tools of its own.
 
-mod diff;
 pub mod workspace;
 
 use std::path::PathBuf;

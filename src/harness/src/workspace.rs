@@ -1,0 +1,110 @@
+//! The directory a chat's tools work in, and the paths a model names in it.
+
+use std::{
+    io,
+    path::{Component, Path, PathBuf},
+};
+
+/// A chat's workspace: a canonical directory. File tools reach only paths
+/// inside it; commands start in it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Workspace {
+    root: PathBuf,
+}
+
+impl Workspace {
+    /// The workspace at `root`, which must be an existing directory.
+    pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
+        let root = root.as_ref().canonicalize()?;
+        if !root.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "a workspace is a directory",
+            ));
+        }
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The path a model named, absolute or relative to the root, as a path
+    /// inside the workspace. `..` is resolved by its text, and the nearest
+    /// existing ancestor must also be inside once links are followed, so
+    /// neither escapes the workspace. The path itself need not exist.
+    pub fn resolve(&self, path: &str) -> io::Result<PathBuf> {
+        if path.trim().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "an empty path"));
+        }
+        let named = Path::new(path);
+        let joined = if named.is_absolute() {
+            named.to_path_buf()
+        } else {
+            self.root.join(named)
+        };
+        let mut lexical = PathBuf::new();
+        for part in joined.components() {
+            match part {
+                Component::ParentDir => {
+                    lexical.pop();
+                }
+                Component::CurDir => {}
+                other => lexical.push(other),
+            }
+        }
+        let outside = || {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{path} is outside the workspace {}", self.root.display()),
+            )
+        };
+        let lexical = canonical_prefix(&lexical);
+        if !lexical.starts_with(&self.root) {
+            return Err(outside());
+        }
+        let mut existing = lexical.as_path();
+        while !existing.exists() {
+            existing = existing.parent().ok_or_else(outside)?;
+        }
+        if !existing.canonicalize()?.starts_with(&self.root) {
+            return Err(outside());
+        }
+        Ok(lexical)
+    }
+
+    /// A path inside the workspace as the log names it: relative to the
+    /// root, with `/` between its parts.
+    pub fn relative(&self, path: &Path) -> String {
+        let parts: Vec<_> = path
+            .strip_prefix(&self.root)
+            .unwrap_or(path)
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect();
+        parts.join("/")
+    }
+}
+
+/// `path` with its longest existing prefix in canonical form, so it
+/// compares with the canonical root (on Windows, the `\\?\` form).
+fn canonical_prefix(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            let mut full = canonical;
+            for part in rest.iter().rev() {
+                full.push(part);
+            }
+            return full;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}

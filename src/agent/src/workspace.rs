@@ -21,7 +21,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-use crate::diff;
+use syzygy_harness::diff;
 
 const FILE_LIMIT: usize = 1024 * 1024;
 const OUTPUT_LIMIT: usize = 32 * 1024;

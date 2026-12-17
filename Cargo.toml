@@ -3,6 +3,7 @@ members = [
     "src/agent",
     "src/app",
     "src/bindings/python",
+    "src/harness",
     "src/runtime/adapters/anthropic-messages",
     "src/runtime/adapters/openai-responses",
     "src/runtime/adapters/openrouter",
@@ -38,6 +39,7 @@ syzygy-adapter-openrouter = { path = "src/runtime/adapters/openrouter" }
 syzygy-adapter-postgres = { path = "src/runtime/adapters/postgres" }
 syzygy-agent = { path = "src/agent" }
 syzygy-agent-config = { path = "src/runtime/core/config" }
+syzygy-harness = { path = "src/harness" }
 syzygy-provider-http = { path = "src/runtime/adapters/shared/http" }
 syzygy-provider-projection = { path = "src/runtime/adapters/shared/projection" }
 syzygy-runtime-contracts = { path = "src/runtime/core/contracts" }

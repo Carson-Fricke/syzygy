@@ -20,7 +20,7 @@ enum Line {
 /// the workspace. `None` is a file that does not exist: the side of a
 /// created or deleted file is `/dev/null`. Lines keep their own endings,
 /// and a last line without one is marked as git marks it.
-pub(crate) fn unified(path: &str, old: Option<&str>, new: Option<&str>) -> String {
+pub fn unified(path: &str, old: Option<&str>, new: Option<&str>) -> String {
     let side = |text: Option<&str>, prefix: &str| match text {
         Some(_) => format!("{prefix}/{path}"),
         None => "/dev/null".to_owned(),

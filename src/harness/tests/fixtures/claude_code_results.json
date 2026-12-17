@@ -1,0 +1,306 @@
+{
+ "version": "2.1.347 (Claude Code)",
+ "capture": "tests/capture_results.py",
+ "root": "{root}",
+ "calls": [
+  {
+   "tool": "Read",
+   "arguments": {
+    "file_path": "{root}/notes.txt"
+   },
+   "result": {
+    "id": "toolu_01",
+    "is_error": false,
+    "content": "1\talpha\n2\tbeta\n3\tgamma\n4\tdelta\n5\talpha again\n6\t"
+   }
+  },
+  {
+   "tool": "Read",
+   "arguments": {
+    "file_path": "{root}/notes.txt",
+    "offset": 2,
+    "limit": 2
+   },
+   "result": {
+    "id": "toolu_02",
+    "is_error": false,
+    "content": "2\tbeta\n3\tgamma"
+   }
+  },
+  {
+   "tool": "Read",
+   "arguments": {
+    "file_path": "{root}/missing.txt"
+   },
+   "result": {
+    "id": "toolu_03",
+    "is_error": true,
+    "content": "File does not exist. Note: your current working directory is {root}."
+   }
+  },
+  {
+   "tool": "Read",
+   "arguments": {
+    "file_path": "{root}/src"
+   },
+   "result": {
+    "id": "toolu_04",
+    "is_error": true,
+    "content": "EISDIR: illegal operation on a directory, read '{root}\\src'"
+   }
+  },
+  {
+   "tool": "Edit",
+   "arguments": {
+    "file_path": "{root}/notes.txt",
+    "old_string": "beta",
+    "new_string": "BETA"
+   },
+   "result": {
+    "id": "toolu_05",
+    "is_error": false,
+    "content": "The file {root}/notes.txt has been updated successfully."
+   }
+  },
+  {
+   "tool": "Edit",
+   "arguments": {
+    "file_path": "{root}/notes.txt",
+    "old_string": "zzz",
+    "new_string": "y"
+   },
+   "result": {
+    "id": "toolu_06",
+    "is_error": true,
+    "content": "<tool_use_error>String to replace not found in file.\nString: zzz</tool_use_error>"
+   }
+  },
+  {
+   "tool": "Edit",
+   "arguments": {
+    "file_path": "{root}/notes.txt",
+    "old_string": "alpha",
+    "new_string": "A"
+   },
+   "result": {
+    "id": "toolu_07",
+    "is_error": true,
+    "content": "<tool_use_error>Found 2 matches of the string to replace, but replace_all is false. To replace all occurrences, set replace_all to true. To replace only one occurrence, please provide more context to uniquely identify the instance.\nString: alpha</tool_use_error>"
+   }
+  },
+  {
+   "tool": "Edit",
+   "arguments": {
+    "file_path": "{root}/notes.txt",
+    "old_string": "alpha",
+    "new_string": "A",
+    "replace_all": true
+   },
+   "result": {
+    "id": "toolu_08",
+    "is_error": false,
+    "content": "The file {root}/notes.txt has been updated. All occurrences were successfully replaced."
+   }
+  },
+  {
+   "tool": "Edit",
+   "arguments": {
+    "file_path": "{root}/other.txt",
+    "old_string": "untouched",
+    "new_string": "touched"
+   },
+   "result": {
+    "id": "toolu_09",
+    "is_error": false,
+    "content": "The file {root}/other.txt has been updated successfully."
+   }
+  },
+  {
+   "tool": "Write",
+   "arguments": {
+    "file_path": "{root}/new.txt",
+    "content": "hello\nworld\n"
+   },
+   "result": {
+    "id": "toolu_10",
+    "is_error": false,
+    "content": "File created successfully at: {root}/new.txt (file state is current in your context — no need to Read it back)"
+   }
+  },
+  {
+   "tool": "Write",
+   "arguments": {
+    "file_path": "{root}/other.txt",
+    "content": "replaced\n"
+   },
+   "result": {
+    "id": "toolu_11",
+    "is_error": false,
+    "content": "The file {root}/other.txt has been updated successfully. (file state is current in your context — no need to Read it back)"
+   }
+  },
+  {
+   "tool": "Read",
+   "arguments": {
+    "file_path": "{root}/other.txt"
+   },
+   "result": {
+    "id": "toolu_12",
+    "is_error": false,
+    "content": "1\treplaced\n2\t"
+   }
+  },
+  {
+   "tool": "Write",
+   "arguments": {
+    "file_path": "{root}/other.txt",
+    "content": "replaced\n"
+   },
+   "result": {
+    "id": "toolu_13",
+    "is_error": false,
+    "content": "The file {root}/other.txt has been updated successfully. (file state is current in your context — no need to Read it back)"
+   }
+  },
+  {
+   "tool": "Glob",
+   "arguments": {
+    "pattern": "**/*.txt"
+   },
+   "result": {
+    "id": "toolu_14",
+    "is_error": false,
+    "content": "remove.txt\nnotes.txt\nnew.txt\nother.txt"
+   }
+  },
+  {
+   "tool": "Glob",
+   "arguments": {
+    "pattern": "*.nothing"
+   },
+   "result": {
+    "id": "toolu_15",
+    "is_error": false,
+    "content": "No files found"
+   }
+  },
+  {
+   "tool": "Grep",
+   "arguments": {
+    "pattern": "alpha"
+   },
+   "result": {
+    "id": "toolu_16",
+    "is_error": false,
+    "content": "Found 1 file\nsrc\\app.py"
+   }
+  },
+  {
+   "tool": "Grep",
+   "arguments": {
+    "pattern": "a",
+    "output_mode": "content",
+    "-n": true,
+    "path": "{root}/notes.txt"
+   },
+   "result": {
+    "id": "toolu_17",
+    "is_error": false,
+    "content": "3:gamma\n4:delta\n5:A again"
+   }
+  },
+  {
+   "tool": "Grep",
+   "arguments": {
+    "pattern": "a",
+    "output_mode": "count"
+   },
+   "result": {
+    "id": "toolu_18",
+    "is_error": false,
+    "content": "notes.txt:3\nother.txt:1\nsrc\\app.py:2\n\nFound 6 total occurrences across 3 files."
+   }
+  },
+  {
+   "tool": "Grep",
+   "arguments": {
+    "pattern": "gamma",
+    "output_mode": "content",
+    "-C": 1
+   },
+   "result": {
+    "id": "toolu_19",
+    "is_error": false,
+    "content": "notes.txt-2-BETA\nnotes.txt:3:gamma\nnotes.txt-4-delta"
+   }
+  },
+  {
+   "tool": "Grep",
+   "arguments": {
+    "pattern": "nomatch"
+   },
+   "result": {
+    "id": "toolu_20",
+    "is_error": false,
+    "content": "No files found"
+   }
+  },
+  {
+   "tool": "Bash",
+   "arguments": {
+    "command": "echo hi",
+    "description": "Say hi"
+   },
+   "result": {
+    "id": "toolu_21",
+    "is_error": false,
+    "content": "hi"
+   }
+  },
+  {
+   "tool": "Bash",
+   "arguments": {
+    "command": "echo out; echo err 1>&2; exit 3",
+    "description": "Fail"
+   },
+   "result": {
+    "id": "toolu_22",
+    "is_error": true,
+    "content": "Exit code 3\nout\nerr"
+   }
+  },
+  {
+   "tool": "Bash",
+   "arguments": {
+    "command": "sleep 1; echo done",
+    "description": "Wait",
+    "run_in_background": true
+   },
+   "result": {
+    "id": "toolu_23",
+    "is_error": false,
+    "content": "Command running in background with ID: bdhw35h8x. Output is being written to: {tasks}\\bdhw35h8x.output. You will be notified when it completes. To check interim output, use Read on that file path."
+   }
+  },
+  {
+   "tool": "Read",
+   "arguments": {
+    "file_path": "{root}/pic.png"
+   },
+   "result": {
+    "id": "toolu_24",
+    "is_error": false,
+    "content": [
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+       "media_type": "image/png"
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

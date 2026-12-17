@@ -1,0 +1,122 @@
+{
+ "version": "codex-cli 0.167.0-alpha.3.2",
+ "capture": "tests/capture_results.py",
+ "root": "{root}",
+ "calls": [
+  {
+   "tool": "exec_command",
+   "arguments": {
+    "cmd": "echo hi"
+   },
+   "result": {
+    "id": "call_01",
+    "type": "function_call_output",
+    "output": "Chunk ID: a81683\nWall time: 0.7909 seconds\nProcess exited with code 0\nOriginal token count: 1\nOutput:\nhi\r\n"
+   }
+  },
+  {
+   "tool": "exec_command",
+   "arguments": {
+    "cmd": "Write-Output out; exit 3"
+   },
+   "result": {
+    "id": "call_02",
+    "type": "function_call_output",
+    "output": "Chunk ID: 946e9a\nWall time: 0.4276 seconds\nProcess exited with code 3\nOriginal token count: 2\nOutput:\nout\r\n"
+   }
+  },
+  {
+   "tool": "exec_command",
+   "arguments": {
+    "cmd": "Write-Output early; Start-Sleep -Seconds 12; Write-Output late",
+    "yield_time_ms": 1000
+   },
+   "result": {
+    "id": "call_03",
+    "type": "function_call_output",
+    "output": "Chunk ID: f8f815\nWall time: 10.0122 seconds\nProcess running with session ID 5740\nOriginal token count: 2\nOutput:\nearly\r\n"
+   }
+  },
+  {
+   "tool": "write_stdin",
+   "arguments": {
+    "session_id": "{session}",
+    "chars": "",
+    "yield_time_ms": 30000
+   },
+   "result": {
+    "id": "call_04",
+    "type": "function_call_output",
+    "output": "Chunk ID: c3b590\nWall time: 2.3630 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nlate\r\n"
+   }
+  },
+  {
+   "tool": "write_stdin",
+   "arguments": {
+    "session_id": "{session}",
+    "chars": "",
+    "yield_time_ms": 1000
+   },
+   "result": {
+    "id": "call_05",
+    "type": "function_call_output",
+    "output": "write_stdin failed: Unknown process id 5740"
+   }
+  },
+  {
+   "tool": "apply_patch",
+   "arguments": "*** Begin Patch\n*** Add File: added.txt\n+one\n+two\n*** Update File: notes.txt\n@@\n alpha\n-beta\n+BETA\n gamma\n*** Delete File: remove.txt\n*** End Patch",
+   "result": {
+    "id": "call_06",
+    "type": "custom_tool_call_output",
+    "output": "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nA added.txt\nM notes.txt\nD remove.txt\n"
+   }
+  },
+  {
+   "tool": "apply_patch",
+   "arguments": "*** Begin Patch\n*** Update File: missing.txt\n@@\n-x\n+y\n*** End Patch",
+   "result": {
+    "id": "call_07",
+    "type": "custom_tool_call_output",
+    "output": "apply_patch verification failed: Failed to read file to update {root}\\missing.txt: The system cannot find the file specified. (os error 2)"
+   }
+  },
+  {
+   "tool": "apply_patch",
+   "arguments": "*** Begin Patch\n*** Update File: notes.txt\n@@\n-nothing like this\n+y\n*** End Patch",
+   "result": {
+    "id": "call_08",
+    "type": "custom_tool_call_output",
+    "output": "apply_patch verification failed: Failed to find expected lines in {root}\\notes.txt:\nnothing like this"
+   }
+  },
+  {
+   "tool": "view_image",
+   "arguments": {
+    "path": "pic.png"
+   },
+   "result": {
+    "id": "call_09",
+    "type": "function_call_output",
+    "output": [
+     {
+      "type": "input_image",
+      "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "detail": "high"
+     }
+    ]
+   }
+  },
+  {
+   "tool": "view_image",
+   "arguments": {
+    "path": "missing.png"
+   },
+   "result": {
+    "id": "call_10",
+    "type": "function_call_output",
+    "output": "unable to locate image at `{root}\\missing.png`: The system cannot find the file specified. (os error 2)"
+   }
+  }
+ ]
+}
