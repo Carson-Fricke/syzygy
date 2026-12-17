@@ -746,7 +746,7 @@ impl Ledger {
                         completion,
                         attempt_id,
                     }),
-                    PhaseStep::Other { .. } => {}
+                    PhaseStep::Asked { .. } | PhaseStep::Other { .. } => {}
                 }
             }
             Fact::Finished(finished) => self.finished = Some(finished.record()),

@@ -1161,6 +1161,15 @@ pub enum PhaseStep {
         source: Option<String>,
     },
     Invoked,
+    /// One of the attempt's agents asked the operator a question and waits
+    /// for the answer.
+    Asked {
+        agent: String,
+        /// Whether it is the phase's root agent.
+        executor: bool,
+        question: String,
+        reason: Option<String>,
+    },
     Completed {
         route: String,
         output: Value,
@@ -1190,6 +1199,14 @@ impl PhaseEvent {
                 source: string(field("source")),
             },
             "invoked" => PhaseStep::Invoked,
+            "asked" => PhaseStep::Asked {
+                agent: string(field("agent")).unwrap_or_default(),
+                executor: field("executor")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_default(),
+                question: string(field("question")).unwrap_or_default(),
+                reason: string(field("reason")),
+            },
             "completed" => PhaseStep::Completed {
                 route: string(field("route")).unwrap_or_default(),
                 output: field("output").cloned().unwrap_or(Value::Null),

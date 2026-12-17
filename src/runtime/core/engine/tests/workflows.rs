@@ -20,6 +20,7 @@ use syzygy_runtime_engine::{
     Action, ActivePhase, Activity, AgentMessage, AgentSpec, Binding, CompletionMode, Control,
     Definition, Ended, Error, InputKind, Kind, Launch, Lifecycle, Phase, PhaseKind, RunState,
     Steering, TurnOutcome, Turned, Window, Worker, WorkerOptions, kinds,
+    read::{Fact, PhaseEvent, PhaseStep},
 };
 use syzygy_runtime_storage::{Log, MemoryLog, NewEntry, Write};
 
@@ -375,6 +376,60 @@ fn a_deterministic_phase_cut_off_by_a_crash_blocks_and_never_runs_again() {
     assert_eq!(outcome.ended, Ended::Completed);
     assert_eq!(*lock(&f.extension.executed), ["check", "check"]);
     assert_eq!(f.engine.run(&run).unwrap().state, RunState::Completed);
+}
+
+#[test]
+fn a_phase_agents_question_reaches_its_runs_ledger() {
+    let f = fixture(memory());
+    let (run, writer) = drafting(&f);
+    f.script.then(vec![Step::Complete(reply(
+        "r1",
+        "Asking first.",
+        &[(
+            "c1",
+            "ask",
+            r#"{"message": "Which logs?", "reason": "scope"}"#,
+        )],
+    ))]);
+    assert_eq!(f.turn(&writer).ended, Ended::NeedsInput);
+    let asked: Vec<_> = f
+        .engine
+        .events(&run, Window::default())
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.fact {
+            Fact::Phase(PhaseEvent {
+                phase,
+                step:
+                    PhaseStep::Asked {
+                        agent,
+                        executor,
+                        question,
+                        reason,
+                    },
+                ..
+            }) => Some((phase, agent, executor, question, reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        asked,
+        [(
+            "draft".to_owned(),
+            writer.clone(),
+            true,
+            "Which logs?".to_owned(),
+            Some("scope".to_owned())
+        )]
+    );
+    // The run keeps waiting on the same attempt.
+    let view = f.engine.run(&run).unwrap();
+    let active: Vec<&str> = view
+        .active
+        .iter()
+        .map(|phase| phase.phase.as_str())
+        .collect();
+    assert_eq!(active, ["draft"]);
 }
 
 #[test]

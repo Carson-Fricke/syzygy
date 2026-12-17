@@ -1675,16 +1675,51 @@ impl Tool for AskTool {
             "subAgentId".into(),
             context.agent.clone().map_or(Value::Null, Value::from),
         );
-        result.insert("question".into(), question.into());
-        result.insert("reason".into(), reason.into());
+        result.insert("question".into(), question.clone().into());
+        result.insert("reason".into(), reason.clone().into());
         let asked = Append {
             conversation: context.conversation.clone(),
             entries: vec![status],
         };
-        Ok(ToolOutcome::ok(PAUSED)
+        let mut outcome = ToolOutcome::ok(PAUSED)
             .terminal()
             .with_result(result)
-            .with_append(asked))
+            .with_append(asked);
+        // A run hears that one of its agents waits for the operator.
+        let caller = context
+            .engine
+            .conversation(&context.conversation)
+            .map_err(tool_error)?;
+        if let Some(binding) = AgentSpec::of(&caller).and_then(|spec| spec.workflow) {
+            let mut body = Map::new();
+            body.insert("event".into(), "asked".into());
+            body.insert("phase".into(), binding.phase.clone().into());
+            body.insert("attempt".into(), binding.attempt.into());
+            if !binding.attempt_id.is_empty() {
+                body.insert("attempt_id".into(), binding.attempt_id.into());
+            }
+            body.insert("agent".into(), context.conversation.clone().into());
+            body.insert("executor".into(), binding.executor.into());
+            body.insert("question".into(), question.into());
+            if !reason.is_empty() {
+                body.insert("reason".into(), reason.into());
+            }
+            let entry = NewEntry::new(
+                format!(
+                    "phase:{}:{}:asked:{}",
+                    binding.phase, binding.attempt, context.call_id
+                ),
+                PHASE,
+                Value::Object(body),
+            )
+            .with("event", "asked")
+            .with("phase", &binding.phase);
+            outcome = outcome.with_append(Append {
+                conversation: binding.run,
+                entries: vec![entry],
+            });
+        }
+        Ok(outcome)
     }
 }
 

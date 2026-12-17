@@ -177,7 +177,9 @@ under names and descriptions it chooses: `SpawnTool`, `CompleteTool`,
   is a failure the agent repairs. A phase root agent or one-shot agent that
   ends in prose gets a repair continuation; other explicit agents stay open.
 - Asking the operator records the question as the call's terminal result and
-  a `needs_input` status, unless asynchronous returns are pending. Operator
+  a `needs_input` status, unless asynchronous returns are pending. An agent
+  that serves a workflow phase also records an `asked` phase step in its
+  run's ledger, so the run's events show which agent waits. Operator
   input through `Engine::send`, `deliver` or `answer` reaches a live
   conversation agent or a one-shot agent waiting for an answer.
   `Host::accepts_input` can restrict this further. A workflow takes steering.
