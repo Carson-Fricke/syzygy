@@ -12,6 +12,7 @@ pub mod approve;
 pub mod diff;
 pub mod files;
 pub mod patch;
+pub mod process;
 pub mod search;
 pub mod workspace;
 
