@@ -2280,7 +2280,7 @@ impl Engine {
                 .iter()
                 .map(|(_, message)| message.clone())
                 .collect(),
-            jobs: self.jobs(id)?,
+            jobs: self.awaited_jobs(id)?,
             input: launch.input.clone(),
             outcome: ledger.finished.clone(),
             cursor: ledger.newest,
@@ -2360,7 +2360,7 @@ impl Engine {
     }
 
     /// Handles of the jobs the run's conversations await.
-    fn jobs(&self, run: &str) -> Result<Vec<String>, Error> {
+    fn awaited_jobs(&self, run: &str) -> Result<Vec<String>, Error> {
         let tree: BTreeSet<String> = self.tree(run)?.into_iter().collect();
         let pending = self
             .log()

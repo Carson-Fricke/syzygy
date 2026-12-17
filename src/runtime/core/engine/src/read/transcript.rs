@@ -308,6 +308,10 @@ impl Transcript {
             | Fact::Attributes(_)
             | Fact::Phase(_)
             | Fact::Finished(_)
+            | Fact::JobSubmitted(_)
+            | Fact::JobStarted(_)
+            | Fact::JobFinished(_)
+            | Fact::Deleted(_)
             | Fact::Other(_) => None,
         };
         match turn.and_then(|index| self.turns.get_mut(index)) {

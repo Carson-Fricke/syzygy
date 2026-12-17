@@ -9,7 +9,7 @@ use pyo3::{
     types::{PyDict, PyList},
 };
 use runtime::engine::{
-    StoredMessage,
+    Deleted, StoredMessage, Tracked,
     read::{Event, Fact, Status, Transcript},
 };
 use serde_json::Value;
@@ -87,6 +87,19 @@ pub fn transcript<'py>(py: Python<'py>, transcript: &Transcript) -> PyResult<Bou
         }
     }
     Ok(row)
+}
+
+/// A job as a dict: its `conversation`, the submitted `job` (`id`, `kind`,
+/// `detail`), its `state`, and its `start` and newest `end` when it has
+/// them.
+pub fn job<'py>(py: Python<'py>, tracked: &Tracked) -> PyResult<Bound<'py, PyDict>> {
+    plain(py, serde_json::to_value(tracked))
+}
+
+/// A deleted conversation tree's record as a dict: its root's `id`, `kind`,
+/// `metadata` and, for a chat, its last `attributes`.
+pub fn deleted<'py>(py: Python<'py>, record: &Deleted) -> PyResult<Bound<'py, PyDict>> {
+    plain(py, serde_json::to_value(record))
 }
 
 fn events<'py>(py: Python<'py>, events: &[Event]) -> PyResult<Bound<'py, PyList>> {

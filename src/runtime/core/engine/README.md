@@ -253,10 +253,37 @@ FCA's framework plugs in: `validate_launch`, `state`, `seed`, `participants`,
   position's attempt id, history, source and inputs) and `Engine::run_events`
   its ledger, each entry's position its cursor.
 
-Deleting a tree cancels it first. `Engine::delete` returns a conflict if a
-turn is busy or the tree changes. Once all holds are acquired and live,
-deletion proceeds from descendants to root so an interrupted removal can
-resume from the same root.
+## Jobs
+
+A job is work a conversation hands off and hears back from later, such as a
+study a workflow run submits to an outside service or a command left running
+in the background. `Engine::submit` records it in the conversation that owns
+it (a `job` entry: id, kind and the host's detail); `Engine::start_job` and
+`Engine::finish_job` record its start and its end (`job.started`,
+`job.finished`, which answers the submission). A job id is unique in its
+workspace: submitting the same job again joins the first, and other work under
+its id is refused. A success is final; a failed job can end again when the
+real outcome arrives later, and its newest end stands. `Engine::job` and
+`Engine::jobs` fold the entries into a `Tracked` job (state, start, newest
+end), and the typed reads show each step as `job_submitted`, `job_started` or
+`job_finished`. The engine knows nothing of what a job does, and ending a job
+delivers nothing: a conversation that waits for it awaits its id as a return,
+which the host answers.
+
+## Deleting conversations
+
+`Engine::mark_deleted` records that a tree is deleted and cancels its work:
+from then on its root reads as deleted (`Engine::chat` does not find it,
+`Engine::chats` leaves it out) and its id cannot be used again. The record
+(`Deleted`: the root's id, kind, metadata and a chat's last attributes) lives
+in the workspace's `syzygy:deleted` conversation and outlives the tree;
+`Engine::deleted` and `Engine::deletions` read it. The entries stay until
+`Engine::delete` removes them, so a host can first clean up what it keeps
+outside the log. `Engine::delete` marks the tree deleted if it is not yet,
+then removes it; it returns a conflict if a turn is busy or the tree changes,
+and deleting a tree already removed does nothing. Once all holds are acquired
+and live, removal proceeds from descendants to root so an interrupted removal
+can resume from the same root.
 
 ## Files
 
@@ -274,7 +301,9 @@ resume from the same root.
   and turns; `src/turn.rs` ends each turn through the agent completion hook.
 - `src/admission.rs` checks input and active phase membership, and captures
   the log positions to check again when delivery or work is committed.
-- `src/conversations.rs` creates, reads, controls and deletes conversations.
+- `src/conversations.rs` creates, reads, controls and deletes conversations,
+  and keeps deletion records.
+- `src/jobs.rs` submits, starts, ends and reads jobs.
 - `src/agents.rs` spawns, completes, asks, cancels, messages and views
   sub-agents, and holds the control tools.
 - `src/workflows.rs` holds definitions, launches, the driver, controls and

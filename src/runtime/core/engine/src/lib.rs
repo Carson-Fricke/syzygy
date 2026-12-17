@@ -32,6 +32,7 @@ mod context;
 mod conversations;
 mod entries;
 mod host;
+mod jobs;
 mod model;
 pub mod read;
 mod state;
@@ -50,9 +51,12 @@ pub use compaction::{
     select_evidence,
 };
 pub use context::{canonical_json, render};
-pub use conversations::{Action, Chat, Control, Delivered, Delivery, NewConversation, Window};
+pub use conversations::{
+    Action, Chat, Control, DELETIONS, Deleted, Delivered, Delivery, NewConversation, Window,
+};
 pub use entries::{StoredEffect, StoredMessage, ids, kinds, sources};
 pub use host::{Denial, Host, HostError, Interruption, Model};
+pub use jobs::{Job, JobEnd, JobStart, JobState, Tracked};
 pub use state::Activity;
 pub use syzygy_tool_dispatch::{Certainty, Operation};
 pub use tools::{

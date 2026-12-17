@@ -57,6 +57,10 @@ fn name(fact: &Fact) -> &'static str {
         Fact::Acknowledged(_) => "acknowledged",
         Fact::Phase(_) => "phase",
         Fact::Finished(_) => "finished",
+        Fact::JobSubmitted(_) => "job_submitted",
+        Fact::JobStarted(_) => "job_started",
+        Fact::JobFinished(_) => "job_finished",
+        Fact::Deleted(_) => "deleted",
         Fact::Other(_) => "other",
     }
 }

@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection,
@@ -141,6 +142,27 @@ pub struct Chat {
     pub attributes: Map<String, Value>,
 }
 
+/// The conversation that keeps a workspace's deletion records.
+pub const DELETIONS: &str = "syzygy:deleted";
+
+/// A conversation tree a host deleted, as its root last stood. It outlives
+/// the tree, so the root's id reads as deleted and is never used again.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Deleted {
+    pub id: String,
+    /// The root's kind: `chat`, `agent` or `workflow`.
+    pub kind: String,
+    pub metadata: Metadata,
+    /// A chat's attributes as they last stood.
+    #[serde(default)]
+    pub attributes: Map<String, Value>,
+}
+
+fn deletion(entry: &Entry) -> Result<Deleted, Error> {
+    serde_json::from_value(entry.body.clone())
+        .map_err(|error| Error::Invalid(format!("unreadable entry {:?}: {error}", entry.id)))
+}
+
 /// A window of a conversation's entries.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Window<'a> {
@@ -233,6 +255,9 @@ impl Engine {
                 "a conversation id is nonblank text without surrounding space".into(),
             ));
         }
+        if self.deleted(id)?.is_some() {
+            return Err(Error::Conflict(format!("conversation {id:?} was deleted")));
+        }
         let second = match (new.kind, &new.parent, &new.spec) {
             (Kind::Chat, None, None) => None,
             (Kind::Agent, Some(_), Some(spec)) => Some(NewEntry::new(SPEC, SPEC, spec.clone())),
@@ -288,7 +313,16 @@ impl Engine {
         Ok(())
     }
 
+    /// A chat as it stands. A deleted chat is not found; `deleted` has its
+    /// record.
     pub fn chat(&self, chat: &str) -> Result<Chat, Error> {
+        if self.deleted(chat)?.is_some() {
+            return Err(Error::NotFound(format!("chat {chat:?} was deleted")));
+        }
+        self.chat_as_it_stands(chat)
+    }
+
+    fn chat_as_it_stands(&self, chat: &str) -> Result<Chat, Error> {
         let conversation = self.conversation(chat)?;
         if conversation.kind != Kind::Chat {
             return Err(Error::NotFound(format!("chat {chat:?}")));
@@ -305,14 +339,20 @@ impl Engine {
         })
     }
 
-    /// Every chat in the workspace, oldest first.
+    /// Every chat in the workspace that is not deleted, oldest first.
     pub fn chats(&self) -> Result<Vec<Chat>, Error> {
         let workspace = Query::workspace(self.workspace());
-        let created = self.log().read(
+        let deleted: Vec<String> = self
+            .deletions()?
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        let mut created = self.log().read(
             &workspace
                 .kinds(&[CONVERSATION])
                 .metadata(&[("kind", "chat")]),
         )?;
+        created.retain(|entry| !deleted.contains(&entry.conversation));
         let mut updates: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
         for update in self.log().read(&workspace.kinds(&[CHAT]))? {
             updates
@@ -394,10 +434,83 @@ impl Engine {
         Ok(order.into_iter().map(str::to_owned).collect())
     }
 
-    /// Cancel the tree, then remove it under all its turn holds. A busy
-    /// tree stays intact for the caller to retry once the turns have stopped.
+    /// Mark a conversation tree deleted and cancel its work. From then on its
+    /// root reads as deleted: `chat` does not find it, `chats` leaves it out,
+    /// and its id cannot be used again. Its entries stay until [`delete`]
+    /// removes them, so a host can still read what it must clean up outside
+    /// the log. Marking it again returns the first record.
+    ///
+    /// [`delete`]: Engine::delete
+    pub fn mark_deleted(&self, conversation: &str) -> Result<Deleted, Error> {
+        if let Some(record) = self.deleted(conversation)? {
+            return Ok(record);
+        }
+        let root = self.conversation(conversation)?;
+        let attributes = match root.kind {
+            Kind::Chat => self.chat_as_it_stands(conversation)?.attributes,
+            _ => Map::new(),
+        };
+        let record = Deleted {
+            id: root.id,
+            kind: root.kind.as_str().into(),
+            metadata: root.metadata,
+            attributes,
+        };
+        let here = Query::conversation(self.workspace(), DELETIONS);
+        let mut entries = Vec::new();
+        if self.log().read(&here.limit(1))?.is_empty() {
+            entries.push(NewEntry::conversation(None, Metadata::new()));
+        }
+        entries.push(
+            NewEntry::new(format!("deleted:{conversation}"), DELETED, json!(record))
+                .with("deleted", conversation),
+        );
+        self.log().append(
+            self.workspace(),
+            &[Write {
+                conversation: DELETIONS,
+                after: None,
+                entries: &entries,
+            }],
+        )?;
+        for id in self.tree(conversation)? {
+            self.control(&id, Control::new(Action::Cancel).with_id("delete"))?;
+        }
+        Ok(record)
+    }
+
+    /// The record a deleted conversation tree left, by its root's id.
+    pub fn deleted(&self, conversation: &str) -> Result<Option<Deleted>, Error> {
+        let found = self.log().read(
+            &Query::conversation(self.workspace(), DELETIONS)
+                .kinds(&[DELETED])
+                .metadata(&[("deleted", conversation)]),
+        )?;
+        found.first().map(deletion).transpose()
+    }
+
+    /// Every deletion record in the workspace, oldest first.
+    pub fn deletions(&self) -> Result<Vec<Deleted>, Error> {
+        self.log()
+            .read(&Query::conversation(self.workspace(), DELETIONS).kinds(&[DELETED]))?
+            .iter()
+            .map(deletion)
+            .collect()
+    }
+
+    /// Mark the tree deleted, then remove it under all its turn holds. A
+    /// busy tree stays intact for the caller to retry once the turns have
+    /// stopped; its record stays either way, and deleting a tree already
+    /// removed does nothing.
     pub fn delete(&self, conversation: &str) -> Result<(), Error> {
+        if self.deleted(conversation)?.is_some()
+            && matches!(self.conversation(conversation), Err(Error::NotFound(_)))
+        {
+            return Ok(());
+        }
+        self.mark_deleted(conversation)?;
         let tree = self.tree(conversation)?;
+        // A retry cancels what a turn created after the first cancel.
         for id in &tree {
             self.control(id, Control::new(Action::Cancel).with_id("delete"))?;
         }

@@ -83,6 +83,12 @@ pub mod kinds {
     pub const FINISHED: &str = "finished";
     /// Input a host marked consumed without a model request.
     pub const ACKNOWLEDGED: &str = "acknowledged";
+    /// A job handed off, its start and its end.
+    pub const JOB: &str = "job";
+    pub const JOB_STARTED: &str = "job.started";
+    pub const JOB_FINISHED: &str = "job.finished";
+    /// A deleted conversation tree's record, which outlives the tree.
+    pub const DELETED: &str = "deleted";
 }
 
 /// Message sources, recorded in each message entry's `source` metadata.

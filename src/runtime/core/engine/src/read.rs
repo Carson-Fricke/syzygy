@@ -31,7 +31,8 @@ pub use follow::Follow;
 pub use transcript::{Call, Cause, Request, Retry, Return, Transcript, Turn, TurnEnd};
 
 use crate::{
-    Certainty, Checkpoint, Engine, Error, Kind, Lifecycle, Operation, Window,
+    Certainty, Checkpoint, Deleted, Engine, Error, Job, JobEnd, JobStart, Kind, Lifecycle,
+    Operation, Window,
     entries::{StoredEffect, StoredMessage, ids, kinds::*, sources},
     time,
 };
@@ -140,6 +141,15 @@ pub enum Fact {
     Phase(PhaseEvent),
     /// A workflow run's outcome.
     Finished(Finished),
+    /// A job was handed off.
+    JobSubmitted(Job),
+    JobStarted(JobStart),
+    /// A job ended. A failed job can end again; the newest end stands.
+    JobFinished(JobEnd),
+    /// A conversation tree was deleted: its record in [`DELETIONS`].
+    ///
+    /// [`DELETIONS`]: crate::DELETIONS
+    Deleted(Deleted),
     /// An entry the engine did not write, or cannot read.
     #[serde(serialize_with = "raw")]
     Other(Entry),
@@ -1269,6 +1279,10 @@ fn lenient(entry: &Entry) -> Option<Fact> {
         ACKNOWLEDGED => Fact::Acknowledged(body.get("through")?.as_u64()?),
         PHASE => Fact::Phase(PhaseEvent::read(body)?),
         FINISHED => Fact::Finished(Finished::read(body)?),
+        JOB => Fact::JobSubmitted(serde_json::from_value(body.clone()).ok()?),
+        JOB_STARTED => Fact::JobStarted(serde_json::from_value(body.clone()).ok()?),
+        JOB_FINISHED => Fact::JobFinished(serde_json::from_value(body.clone()).ok()?),
+        DELETED => Fact::Deleted(serde_json::from_value(body.clone()).ok()?),
         _ => return None,
     })
 }
