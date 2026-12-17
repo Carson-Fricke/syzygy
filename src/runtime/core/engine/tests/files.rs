@@ -157,6 +157,36 @@ fn removing_a_conversation_forgets_the_files_nothing_else_refers_to() {
 }
 
 #[test]
+fn a_host_forgets_the_files_it_stored_but_never_sent() {
+    let files = Arc::new(MemoryFiles::default());
+    let mut f = fixture(memory());
+    f.engine = f.engine.clone().with_files(files);
+    f.chat("chat");
+    let sent = f.engine.store_file(PDF, "application/pdf", None).unwrap();
+    let rejected = f
+        .engine
+        .store_file(b"not this", "text/plain", None)
+        .unwrap();
+    f.engine
+        .send_parts(
+            "chat",
+            "a",
+            "Read it.",
+            vec![Part::File(sent.clone())],
+            Value::Null,
+        )
+        .unwrap();
+    f.engine
+        .forget_files([sent.sha256.as_str(), rejected.sha256.as_str()])
+        .unwrap();
+    assert!(f.engine.file(&rejected.sha256).unwrap().is_none());
+    assert!(
+        f.engine.file(&sent.sha256).unwrap().is_some(),
+        "a message still refers to it"
+    );
+}
+
+#[test]
 fn without_a_file_store_tool_images_stay_inline() {
     let f = fixture(memory());
     f.chat("chat");

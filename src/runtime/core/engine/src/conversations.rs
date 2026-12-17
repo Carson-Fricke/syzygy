@@ -549,7 +549,7 @@ impl Engine {
         let ids: Vec<&str> = tree.iter().rev().map(String::as_str).collect();
         self.log().remove(self.workspace(), &ids)?;
         // Files the tree referred to go once nothing else refers to them.
-        self.forget_files(&files)
+        self.forget_files(files.iter().map(String::as_str))
     }
 
     /// Operator input. Sending the same id and text again joins the first.

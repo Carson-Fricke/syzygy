@@ -5,7 +5,7 @@
 //! parts refer to through the engine's store, and remembers the ids a
 //! provider gave the files it uploaded.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use syzygy_runtime_contracts::model::{FileReader, FileRef, Files, Part, ProviderError, Uploaded};
@@ -97,14 +97,15 @@ impl Engine {
         })))
     }
 
-    /// Forget the stored files that `removed` entries referred to and no
-    /// entry left in the workspace still refers to.
-    pub(crate) fn forget_files(&self, removed: &BTreeSet<String>) -> Result<(), Error> {
+    /// Forget each of these stored files that no message in the workspace
+    /// refers to, such as a host's upload that was rejected or never sent.
+    /// Files a message still refers to stay.
+    pub fn forget_files<'a>(&self, files: impl IntoIterator<Item = &'a str>) -> Result<(), Error> {
         let Some(store) = &self.0.files else {
             return Ok(());
         };
         let mut unused = Vec::new();
-        for sha256 in removed {
+        for sha256 in files {
             let key = format!("{FILE_KEY}{sha256}");
             let pairs = [(key.as_str(), "1")];
             let query = Query::workspace(self.workspace())
@@ -112,7 +113,7 @@ impl Engine {
                 .metadata(&pairs)
                 .limit(1);
             if self.log().read(&query)?.is_empty() {
-                unused.push(sha256.as_str());
+                unused.push(sha256);
             }
         }
         store.remove(self.workspace(), &unused)?;

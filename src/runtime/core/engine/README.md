@@ -300,6 +300,8 @@ references, never bytes; without a store they stay inline. Each message
 entry that refers to a file carries a `file:<sha256>` metadata key, and
 removing a tree forgets each file it referred to once no entry left in the
 workspace does. A removal interrupted before that leaves its files stored.
+`Engine::forget_files` forgets files a host stored but no message refers
+to, such as an upload its scan rejected.
 
 Each model request gets `RequestOptions::files`, through which its provider
 reads the bytes and remembers the id its own file store gave a file it
