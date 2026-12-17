@@ -8,8 +8,10 @@ use gpui_component::{
     plot::shape::{Arc, ArcData},
     tooltip::Tooltip,
 };
-use runtime::engine::StoredMessage;
-use serde_json::Value;
+use runtime::engine::{
+    StoredMessage,
+    read::{RequestEnd, RequestStart},
+};
 use std::sync::LazyLock;
 
 #[cfg(test)]
@@ -54,19 +56,19 @@ impl Usage {
         [BASE[0], BASE[1], self.messages, self.calls, self.results]
     }
 
-    pub fn begin(&mut self, body: &Value) {
-        // A reply is logged before model.end, but wasn't part of that input.
-        self.pending = body["invocation"]
-            .as_str()
-            .filter(|_| body["purpose"].is_null())
-            .map(|id| (id.to_owned(), self.counts()));
+    pub fn begin(&mut self, start: &RequestStart) {
+        // A reply is logged before its request ends, but wasn't part of
+        // that input. Summary and evidence requests read other input.
+        self.pending = start
+            .own()
+            .then(|| (start.invocation.clone(), self.counts()));
     }
 
-    pub fn finish(&mut self, body: &Value) {
+    pub fn finish(&mut self, end: &RequestEnd) {
         if let Some((id, before)) = &self.pending
-            && body["invocation"].as_str() == Some(id)
+            && end.invocation == *id
         {
-            if let Some(input) = body["usage"]["input_tokens"].as_u64() {
+            if let Some(input) = end.usage.and_then(|usage| usage.input_tokens) {
                 self.measured = Some((*before, input as usize));
             }
             self.pending = None;

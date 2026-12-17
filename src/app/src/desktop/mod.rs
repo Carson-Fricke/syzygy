@@ -108,8 +108,8 @@ impl Chat {
     /// While no run is going, also look whether one could continue the chat.
     fn refresh(&mut self, chats: &Chats) -> Result<()> {
         let untitled = self.transcript.turns.is_empty();
-        for entry in chats.entries(&self.id, self.transcript.position)? {
-            self.transcript.apply(&entry);
+        for event in chats.events(&self.id, self.transcript.position)? {
+            self.transcript.apply(&event);
         }
         if self.parent.is_some() {
             self.profile = chats

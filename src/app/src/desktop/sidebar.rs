@@ -10,7 +10,10 @@ use gpui_component::{
     menu::{DropdownMenu, PopupMenuItem},
 };
 use runtime::{
-    engine::Kind,
+    engine::{
+        Kind,
+        read::{Event, Fact},
+    },
     storage::{CONVERSATION, Query},
 };
 use std::{
@@ -131,22 +134,21 @@ pub(super) fn sync_children(store: &Chats, chats: &mut Vec<Chat>) -> Result<()> 
         .enumerate()
         .map(|(i, c)| (c.id.clone(), i))
         .collect();
-    for entry in engine
+    let created = engine
         .log()
-        .read(&Query::workspace(engine.workspace()).kinds(&[CONVERSATION]))?
-    {
-        let Some(&parent) = entry.parent().and_then(|id| known.get(id)) else {
+        .read(&Query::workspace(engine.workspace()).kinds(&[CONVERSATION]))?;
+    for event in created.into_iter().map(Event::read) {
+        let Fact::Created(created) = &event.fact else {
             continue;
         };
-        let id = entry.conversation;
+        let Some(&parent) = created.parent.as_ref().and_then(|id| known.get(id)) else {
+            continue;
+        };
+        let id = event.conversation;
         if known.contains_key(&id) {
             continue;
         }
-        if entry
-            .metadata
-            .get("kind")
-            .is_some_and(|kind| kind == Kind::Workflow.as_str())
-        {
+        if created.kind == Kind::Workflow {
             known.insert(id, parent);
             continue;
         }

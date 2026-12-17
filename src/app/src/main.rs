@@ -21,10 +21,12 @@ use providers::Profile;
 use runtime::{
     config::{AgentCatalog, ModelProfile},
     contracts::model::{Provider, RequestOptions},
-    engine::{StoredMessage, kinds, sources},
+    engine::{
+        read::{ControlAction, Event, Fact},
+        sources,
+    },
     postgres::PostgresLog,
     responses::{AccountStore, ChatGpt, Model},
-    storage::Entry,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -256,60 +258,50 @@ fn entry(cli: Cli) -> Result<()> {
 
 fn show(chats: &Chats, chat: &str) -> Result<()> {
     chats.binding(chat)?;
-    for entry in chats.entries(chat, 0)? {
-        show_entry(&entry)?;
+    for event in chats.events(chat, 0)? {
+        show_event(&event)?;
     }
     Ok(())
 }
 
-/// Print one recorded entry: a message, a call that started, or a stop.
-fn show_entry(entry: &Entry) -> Result<()> {
-    match entry.kind.as_str() {
-        kinds::CALL => {
-            let call = entry.body["call_id"].as_str().unwrap_or_default();
-            println!("Started {}", printable(call));
-        }
-        kinds::CONTROL
-            if entry
-                .metadata
-                .get("action")
-                .is_some_and(|action| action == "stop") =>
-        {
-            println!("Stopped.");
-        }
-        kinds::MESSAGE => {
-            let message = StoredMessage::read(entry)?;
-            let content = message.message.content();
-            let text = printable(content.text());
-            if message.outgoing() {
-                let label = match (message.interrupted(), message.result("stopped")) {
-                    (false, _) => "Assistant",
-                    (true, Some(serde_json::Value::Bool(true))) => "Assistant (stopped)",
-                    (true, _) => "Assistant (interrupted)",
-                };
-                if !text.trim().is_empty() {
-                    println!("{label}: {text}");
-                }
-                for request in content.requests() {
-                    println!(
-                        "Requested {} ({})",
-                        printable(request.name()),
-                        printable(request.id())
-                    );
-                }
-            } else if let Some(answers) = content.correlation() {
+/// Print one recorded event: a message, a call that started, or a stop.
+fn show_event(event: &Event) -> Result<()> {
+    match &event.fact {
+        Fact::CallStarted(call) => println!("Started {}", printable(&call.call_id)),
+        Fact::Control(control) if control.action == ControlAction::Stop => println!("Stopped."),
+        Fact::Reply(reply) => {
+            let label = match (reply.interrupted, reply.stopped) {
+                (false, _) => "Assistant",
+                (true, true) => "Assistant (stopped)",
+                (true, false) => "Assistant (interrupted)",
+            };
+            let text = printable(reply.text());
+            if !text.trim().is_empty() {
+                println!("{label}: {text}");
+            }
+            for call in &reply.calls {
                 println!(
-                    "Result {}: {}",
-                    printable(&answers.request_id),
-                    serde_json::to_string(&tool_output(content))?
+                    "Requested {} ({})",
+                    printable(&call.name),
+                    printable(&call.id)
                 );
-            } else if message.source == sources::OPERATOR {
-                println!("You: {text}");
-            } else {
-                println!("Notice: {text}");
             }
         }
-        _ => {}
+        Fact::CallResult(result) => println!(
+            "Result {}: {}",
+            printable(&result.call_id),
+            serde_json::to_string(&tool_output(result.message.message.content()))?
+        ),
+        fact => {
+            if let Some(message) = fact.message() {
+                let text = printable(message.message.content().text());
+                if message.source == sources::OPERATOR {
+                    println!("You: {text}");
+                } else {
+                    println!("Notice: {text}");
+                }
+            }
+        }
     }
     Ok(())
 }

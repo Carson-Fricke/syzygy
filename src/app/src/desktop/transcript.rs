@@ -1,12 +1,7 @@
-//! A chat's turns as the window shows them, rebuilt from the chat's log.
+//! A chat's turns as the window shows them, from the engine's fold of the
+//! chat's log.
 
-use std::collections::HashMap;
-
-use runtime::{
-    engine::{StoredMessage, ids, kinds, sources},
-    storage::Entry,
-};
-use serde_json::Value;
+use runtime::engine::read::{self, Cause, Event, Fact, failures};
 
 use super::super::chats::{retrying, tool_output};
 
@@ -18,18 +13,12 @@ pub(super) struct Transcript {
     pub position: u64,
     /// What an automatic retry waits for, while one does.
     pub retry: Option<String>,
-    /// The turn the newest model request answers. Streamed output and
-    /// notices about the request belong to it.
-    streaming: Option<usize>,
-    /// The turn each reply belongs to, by message id.
-    replies: HashMap<String, usize>,
+    read: read::Transcript,
 }
 
 pub(super) struct Turn {
     pub id: String,
     pub prompt: String,
-    /// Where the operator's message landed in the log.
-    input: u64,
     pub work: Vec<Work>,
     pub summary: Option<String>,
     /// Why the turn ended without a completed reply.
@@ -46,107 +35,44 @@ pub(super) struct Work {
 }
 
 impl Turn {
+    /// Show how the turn ended. The work folds away when it first ends; a
+    /// later fact about an ended turn, such as the partial reply a stop
+    /// sealed, only updates what it shows.
     fn finish(&mut self, summary: String, ending: Option<&'static str>) {
         self.partial.clear();
         self.thinking.clear();
+        if self.summary.is_none() {
+            self.expanded = false;
+        }
         self.summary = Some(summary);
         self.ending = ending;
-        self.expanded = false;
-    }
-
-    fn unfinished(&self) -> bool {
-        self.summary.is_none()
     }
 }
 
 impl Transcript {
-    /// Apply the chat's next log entry. A reply without calls is the
-    /// completion boundary, including when a provider finishes without text;
-    /// a stop or an interruption also ends a turn. Streamed fragments are
+    /// Apply the chat's next event. The engine's fold decides which turn it
+    /// belongs to and when a turn ends: with a reply that asks for nothing,
+    /// including when a provider finishes without text, or with a stop, a
+    /// steering, a block or an interruption. Streamed fragments are
     /// provisional.
-    pub fn apply(&mut self, entry: &Entry) {
-        if entry.position <= self.position {
+    pub fn apply(&mut self, event: &Event) {
+        if event.position <= self.position {
             return;
         }
-        self.position = entry.position;
-        match entry.kind.as_str() {
-            kinds::MESSAGE => {
-                if let Ok(message) = StoredMessage::read(entry) {
-                    self.usage.message(&message);
-                    self.message(&message);
-                }
-            }
-            kinds::MODEL => {
-                self.usage.begin(&entry.body);
-                self.streaming = self.answering(entry.position);
-                self.retry = None;
-            }
-            kinds::MODEL_END => self.usage.finish(&entry.body),
-            kinds::CALL => {
-                let reply = entry.body["message"].as_str().unwrap_or_default();
-                let call = entry.body["call_id"].as_str().unwrap_or_default();
-                if let Some(turn) = self.turn_of(reply) {
-                    turn.work.push(Work {
-                        label: format!("Started {call}"),
-                        text: String::new(),
-                        technical: true,
-                    });
-                }
-            }
-            kinds::CONTROL
-                if entry
-                    .metadata
-                    .get("action")
-                    .is_some_and(|action| action == "stop") =>
-            {
-                self.retry = None;
-                if let Some(turn) = self.turns.last_mut().filter(|turn| turn.unfinished()) {
-                    turn.finish(String::new(), Some("Stopped"));
-                }
-            }
+        self.position = event.position;
+        if let Some(message) = event.fact.message() {
+            self.usage.message(message);
+        }
+        match &event.fact {
+            Fact::RequestStarted(start) => self.usage.begin(start),
+            Fact::RequestEnded(end) => self.usage.finish(end),
             _ => {}
         }
-    }
-
-    /// The turn that streamed output from the running request belongs to.
-    pub fn streaming(&mut self) -> Option<&mut Turn> {
-        let index = self.streaming.or(self.turns.len().checked_sub(1))?;
-        self.turns.get_mut(index)
-    }
-
-    /// The turn a model request whose `model` entry is at `position`
-    /// answers: the newest whose input it covered.
-    fn answering(&self, position: u64) -> Option<usize> {
-        self.turns.iter().rposition(|turn| turn.input < position)
-    }
-
-    fn turn_of(&mut self, reply: &str) -> Option<&mut Turn> {
-        let index = *self.replies.get(reply)?;
-        self.turns.get_mut(index)
-    }
-
-    fn message(&mut self, message: &StoredMessage) {
-        let content = message.message.content();
-        if message.outgoing() {
-            self.reply(message);
-            return;
-        }
-        if let Some(answers) = content.correlation() {
-            let work = Work {
-                label: format!("Result · {}", answers.request_id),
-                text: tool_output(content),
-                technical: true,
-            };
-            if let Some(turn) = self.turn_of(&answers.request_message_id) {
-                turn.work.push(work);
-            }
-            return;
-        }
-        if matches!(message.source.as_str(), sources::OPERATOR | sources::PARENT) {
+        let touched = self.read.apply(event.clone());
+        for opened in &self.read.turns[self.turns.len()..] {
             self.turns.push(Turn {
-                id: message.id().to_owned(),
-                prompt: content.text().to_owned(),
-                input: message.position(),
+                id: opened.input.id().to_owned(),
+                prompt: opened.input.message.content().text().to_owned(),
                 work: Vec::new(),
                 summary: None,
                 ending: None,
@@ -154,104 +80,125 @@ impl Transcript {
                 partial: String::new(),
                 thinking: String::new(),
             });
-            return;
         }
-        // A notice from the runtime about the running request.
-        if let Some(retry) = retrying(message) {
-            let wait = if retry.later {
-                "Continuing automatically"
-            } else {
-                "Retrying"
-            };
-            self.retry = Some(format!("{}. {wait} in {}s…", retry.reason, retry.seconds));
+        if self.read.retry.is_none() {
+            self.retry = None;
         }
-        let Some(turn) = self.streaming() else {
-            return;
-        };
-        // When no partial reply preceded it, the notice closes the turn.
-        if message
-            .result("failure")
-            .is_some_and(|failure| failure["kind"] == "provider_filtered")
-            && turn.unfinished()
-        {
-            turn.finish(String::new(), Some("Filtered"));
-        } else if message.id().starts_with(ids::INTERRUPTED) && turn.unfinished() {
-            turn.finish(String::new(), Some("Interrupted"));
+        if let Some(index) = touched {
+            self.work(index, &event.fact);
         }
-        turn.work.push(Work {
-            label: "Notice".into(),
-            text: content.text().to_owned(),
-            technical: false,
-        });
+        self.settle(touched);
     }
 
-    fn reply(&mut self, message: &StoredMessage) {
-        let invocation = message
-            .result("invocation")
-            .and_then(Value::as_str)
-            .and_then(ids::invocation_position)
-            .unwrap_or(message.position());
-        let Some(index) = self.answering(invocation) else {
-            return;
-        };
-        self.replies.insert(message.id().to_owned(), index);
-        let content = message.message.content();
-        let text = content.text().to_owned();
+    /// The turn that streamed output from the running request belongs to.
+    pub fn streaming(&mut self) -> Option<&mut Turn> {
+        let index = self.read.current()?;
+        self.turns.get_mut(index)
+    }
+
+    /// What `fact` adds to the work turn `index` shows.
+    fn work(&mut self, index: usize, fact: &Fact) {
         let turn = &mut self.turns[index];
-        if message.interrupted() {
-            match message
-                .result("failure")
-                .filter(|failure| !failure.is_null())
-            {
-                Some(failure) if failure["kind"] == "provider_filtered" => {
-                    turn.finish(text, Some("Filtered"));
+        let technical = |label: String, text: String| Work {
+            label,
+            text,
+            technical: true,
+        };
+        match fact {
+            Fact::Reply(reply) if reply.interrupted => {
+                // A failed request is retried, so what it streamed is
+                // superseded. Other cut-off replies end their turn.
+                let Some(failure) = &reply.failure else {
+                    return;
+                };
+                if [failures::FILTERED, failures::INTERRUPTED].contains(&failure.kind.as_str()) {
+                    return;
                 }
-                // The request is retried, so what it streamed is superseded.
-                Some(failure) if failure["kind"] != "execution_interrupted" => {
-                    if failure["kind"] == "provider_truncated" {
-                        turn.work.push(Work {
-                            label: "Partial answer (output limit)".into(),
-                            text,
-                            technical: false,
-                        });
-                    }
-                    turn.partial.clear();
-                    turn.thinking.clear();
+                if failure.kind == failures::TRUNCATED {
+                    turn.work.push(Work {
+                        label: "Partial answer (output limit)".into(),
+                        text: reply.text().to_owned(),
+                        technical: false,
+                    });
                 }
-                // A stopped process cut it off.
-                Some(_) => turn.finish(text, Some("Interrupted")),
-                // Stopped, or steered by newer input: what streamed stays.
-                None => turn.finish(text, Some("Stopped")),
+                turn.partial.clear();
+                turn.thinking.clear();
             }
-            return;
-        }
-        if content.requests().is_empty() {
-            turn.finish(text, None);
-            return;
-        }
-        turn.partial.clear();
-        turn.thinking.clear();
-        if !text.is_empty() {
-            turn.work.push(Work {
-                label: "Assistant".into(),
-                text,
+            Fact::Reply(reply) if !reply.calls.is_empty() => {
+                turn.partial.clear();
+                turn.thinking.clear();
+                if !reply.text().is_empty() {
+                    turn.work.push(Work {
+                        label: "Assistant".into(),
+                        text: reply.text().to_owned(),
+                        technical: false,
+                    });
+                }
+                for call in &reply.calls {
+                    turn.work.push(technical(
+                        format!("Requested {} · {}", call.qualified(), call.id),
+                        call.arguments.clone(),
+                    ));
+                }
+            }
+            Fact::CallStarted(start) => {
+                turn.work.push(technical(
+                    format!("Started {}", start.call_id),
+                    String::new(),
+                ));
+            }
+            Fact::CallResult(result) => turn.work.push(technical(
+                format!("Result · {}", result.call_id),
+                tool_output(result.message.message.content()),
+            )),
+            Fact::Returned(returned) => turn.work.push(Work {
+                label: "Notice".into(),
+                text: returned.message.message.content().text().to_owned(),
                 technical: false,
-            });
+            }),
+            Fact::Notice(notice) => {
+                if let Some(retry) = retrying(notice) {
+                    let wait = if retry.later {
+                        "Continuing automatically"
+                    } else {
+                        "Retrying"
+                    };
+                    self.retry = Some(format!("{}. {wait} in {}s…", retry.reason, retry.seconds));
+                }
+                turn.work.push(Work {
+                    label: "Notice".into(),
+                    text: notice.text().to_owned(),
+                    technical: false,
+                });
+            }
+            _ => {}
         }
-        let shapes = message.result("calls").and_then(Value::as_array);
-        for (position, request) in content.requests().iter().enumerate() {
-            let namespace = shapes
-                .and_then(|shapes| shapes.get(position))
-                .and_then(|shape| shape["namespace"].as_str());
-            let name = match namespace {
-                Some(namespace) => format!("{namespace}.{}", request.name()),
-                None => request.name().to_owned(),
+    }
+
+    /// Show how turns ended: every turn still showing as open, and the turn
+    /// the newest event touched.
+    fn settle(&mut self, touched: Option<usize>) {
+        for (index, (turn, read)) in self.turns.iter_mut().zip(&self.read.turns).enumerate() {
+            let Some(end) = read.end else {
+                continue;
             };
-            turn.work.push(Work {
-                label: format!("Requested {name} · {}", request.id()),
-                text: request.arguments().to_owned(),
-                technical: true,
-            });
+            if turn.summary.is_some() && touched != Some(index) {
+                continue;
+            }
+            let answer = || read.answer().map(|reply| reply.text().to_owned());
+            let (summary, ending) = match end.cause {
+                Cause::Replied => (answer(), None),
+                Cause::Stopped | Cause::Steered => (answer(), Some("Stopped")),
+                Cause::Interrupted => (answer(), Some("Interrupted")),
+                Cause::Filtered => (answer(), Some("Filtered")),
+                Cause::Blocked => (answer(), Some("Blocked")),
+                Cause::Cancelled => (answer(), Some("Cancelled")),
+                Cause::Terminal | Cause::Completed => (None, Some("Completed")),
+                Cause::Failed => (None, Some("Failed")),
+                Cause::Joined => (None, Some("Answered with the next message")),
+                Cause::Acknowledged => (None, Some("Acknowledged")),
+            };
+            turn.finish(summary.unwrap_or_default(), ending);
         }
     }
 }

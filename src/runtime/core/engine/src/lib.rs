@@ -33,6 +33,7 @@ mod conversations;
 mod entries;
 mod host;
 mod model;
+pub mod read;
 mod state;
 mod tools;
 mod turn;

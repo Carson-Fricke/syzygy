@@ -7,6 +7,7 @@ use runtime::{
     contracts::model::ProviderError,
     engine::{Action, Control},
 };
+use serde_json::Value;
 use std::{
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -45,8 +46,8 @@ impl Fixture {
         self.chats.drive("chat", run, input).unwrap()
     }
 
-    fn entries(&self) -> Vec<Entry> {
-        self.chats.entries("chat", 0).unwrap()
+    fn events(&self) -> Vec<Event> {
+        self.chats.events("chat", 0).unwrap()
     }
 }
 
@@ -64,15 +65,15 @@ fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
     );
     f.script.reply("r2", "The entry point is empty.", &[]);
     assert_eq!(f.drive("first", "Read main.rs"), Finish::Done);
-    let entries = f.entries();
-    let last = entries
+    let events = f.events();
+    let last = events
         .iter()
-        .rposition(|entry| entry.kind == kinds::MESSAGE)
+        .rposition(|event| event.fact.message().is_some())
         .unwrap();
 
     let mut transcript = Transcript::default();
-    for entry in &entries[..last] {
-        transcript.apply(entry);
+    for event in &events[..last] {
+        transcript.apply(event);
     }
     let turn = &transcript.turns[0];
     assert!(turn.expanded);
@@ -89,13 +90,13 @@ fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
     assert_eq!(turn.work[1].text, r#"{"path":"main.rs","start_line":1}"#);
     assert!(turn.work[3].text.contains("fn main() {}"));
     transcript.streaming().unwrap().partial = "The entry".into();
-    for entry in &entries[last..] {
-        transcript.apply(entry);
+    for event in &events[last..] {
+        transcript.apply(event);
     }
     let counts = transcript.usage.breakdown(0);
     assert!(counts[2] > 0 && counts[3] > 0 && counts[4] > 0);
-    for entry in &entries {
-        transcript.apply(entry);
+    for event in &events {
+        transcript.apply(event);
     }
     assert_eq!(transcript.usage.breakdown(0), counts);
     let turn = &mut transcript.turns[0];
@@ -106,13 +107,13 @@ fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
     turn.expanded = true;
 
     // A refresh or a later turn must preserve manual disclosure.
-    for entry in &entries {
-        transcript.apply(entry);
+    for event in &events {
+        transcript.apply(event);
     }
     f.script.reply("r3", "Nothing else.", &[]);
     assert_eq!(f.drive("second", "What next?"), Finish::Done);
-    for entry in f.chats.entries("chat", transcript.position).unwrap() {
-        transcript.apply(&entry);
+    for event in f.chats.events("chat", transcript.position).unwrap() {
+        transcript.apply(&event);
     }
     assert!(transcript.turns[0].expanded);
     assert_eq!(
@@ -121,8 +122,8 @@ fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
     );
 
     let mut reopened = Transcript::default();
-    for entry in f.entries() {
-        reopened.apply(&entry);
+    for event in f.events() {
+        reopened.apply(&event);
     }
     assert!(!reopened.turns[0].expanded);
     assert_eq!(reopened.turns[0].work.len(), 4);
@@ -152,8 +153,8 @@ fn a_stopped_turn_folds_to_its_streamed_text() {
     };
     gate.reached();
     let mut transcript = Transcript::default();
-    for entry in f.entries() {
-        transcript.apply(&entry);
+    for event in f.events() {
+        transcript.apply(&event);
     }
     let turn = transcript.streaming().unwrap();
     turn.partial = "It starts".into();
@@ -164,8 +165,8 @@ fn a_stopped_turn_folds_to_its_streamed_text() {
         .unwrap();
     gate.open();
     assert_eq!(driving.join().unwrap().unwrap(), Finish::Done);
-    for entry in f.chats.entries("chat", transcript.position).unwrap() {
-        transcript.apply(&entry);
+    for event in f.chats.events("chat", transcript.position).unwrap() {
+        transcript.apply(&event);
     }
     let turn = &transcript.turns[0];
     assert_eq!(turn.ending, Some("Stopped"));
@@ -203,17 +204,17 @@ fn steering_ends_the_running_turn_and_the_reply_answers_the_new_one() {
         .unwrap();
     // Snapshot the live turn, then release the provider before replaying it.
     // Cold tokenizer initialization can outlast the engine's steering poll.
-    let streaming = f.entries();
+    let streaming = f.events();
     gate.open();
     let mut transcript = Transcript::default();
-    for entry in streaming {
-        transcript.apply(&entry);
+    for event in streaming {
+        transcript.apply(&event);
     }
     // Output still streaming belongs to the request the first turn started.
     assert_eq!(transcript.streaming().unwrap().id, "first");
     assert_eq!(driving.join().unwrap().unwrap(), Finish::Done);
-    for entry in f.chats.entries("chat", transcript.position).unwrap() {
-        transcript.apply(&entry);
+    for event in f.chats.events("chat", transcript.position).unwrap() {
+        transcript.apply(&event);
     }
     let [first, second] = &transcript.turns[..] else {
         panic!("expected two turns");
@@ -244,8 +245,8 @@ fn filtered_turns_are_closed_with_or_without_partial_text() {
         assert!(matches!(f.drive(id, "Question"), Finish::Blocked(_)));
     }
     let mut transcript = Transcript::default();
-    for entry in f.entries() {
-        transcript.apply(&entry);
+    for event in f.events() {
+        transcript.apply(&event);
     }
     assert!(transcript.retry.is_none());
     assert_eq!(transcript.turns.len(), 2);
@@ -265,8 +266,8 @@ fn a_truncated_turn_keeps_the_fragment_separate_from_the_final_answer() {
     f.script.reply("r2", "Done.", &[]);
     assert_eq!(f.drive("first", "Question"), Finish::Done);
     let mut transcript = Transcript::default();
-    for entry in f.entries() {
-        transcript.apply(&entry);
+    for event in f.events() {
+        transcript.apply(&event);
     }
     let turn = &transcript.turns[0];
     assert!(transcript.retry.is_none());
@@ -285,8 +286,8 @@ fn a_turn_a_stopped_process_cut_off_ends_as_interrupted() {
     let run = support::run(&f.binding, &f.script, &seen, false);
     assert_eq!(f.chats.drive("chat", run, None).unwrap(), Finish::Done);
     let mut transcript = Transcript::default();
-    for entry in f.entries() {
-        transcript.apply(&entry);
+    for event in f.events() {
+        transcript.apply(&event);
     }
     let turn = &transcript.turns[0];
     assert_eq!(turn.ending, Some("Interrupted"));

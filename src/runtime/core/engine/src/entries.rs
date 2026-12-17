@@ -206,7 +206,7 @@ pub(crate) fn hold_key(workspace: &str, conversation: &str) -> String {
 }
 
 /// A message as the log holds it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StoredMessage {
     /// The message at its log position.
     pub message: SessionMessage,

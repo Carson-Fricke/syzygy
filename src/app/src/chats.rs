@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     error::Error as StdError,
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 
 use runtime::{
@@ -23,8 +23,9 @@ use runtime::{
         session::{MessageContent, SessionMessage, ToolRequest},
     },
     engine::{
-        Activity, Conversation, Ended, Engine, Error, Host, HostError, Model, Settings,
-        StoredMessage, ToolSet, Turned, Window, kinds, sources,
+        Activity, Conversation, Ended, Engine, Error, Host, HostError, Model, Settings, ToolSet,
+        Turned, Window,
+        read::{Event, Failure, Notice, NoticeKind, Status, failures},
     },
     storage::{Appended, Entry, Hold, Log, LogError, Metadata, Query, Watch, Write},
 };
@@ -70,19 +71,19 @@ pub(crate) struct Run {
     options: RequestOptions,
     tools: Arc<ToolSet>,
     output: Box<dyn Fn(OutputDelta) + Send + Sync>,
-    observe: Box<dyn Fn(&Entry) + Send + Sync>,
+    observe: Box<dyn Fn(&Event) + Send + Sync>,
 }
 
 impl Run {
     /// A run with the chat's opened `provider`, sending streamed output to
     /// `output`, asking `approve` before each edit and command, and showing
-    /// `observe` every entry this process lands in the chat.
+    /// `observe` every event this process lands in the chat.
     pub(crate) fn new(
         binding: &Binding,
         provider: Arc<dyn Provider>,
         output: impl Fn(OutputDelta) + Send + Sync + 'static,
         approve: impl Approve + 'static,
-        observe: impl Fn(&Entry) + Send + Sync + 'static,
+        observe: impl Fn(&Event) + Send + Sync + 'static,
     ) -> Self {
         Self {
             provider,
@@ -214,43 +215,40 @@ pub(crate) struct Retry {
     pub later: bool,
 }
 
-/// The retry `message` announces, if it is a runtime notice of one that runs
-/// without the operator.
-pub(crate) fn retrying(message: &StoredMessage) -> Option<Retry> {
-    if message.source != sources::RUNTIME {
-        return None;
-    }
-    let result = message.message.content().result()?;
-    let reason = |failure: &Value| {
-        failure["message"]
-            .as_str()
-            .unwrap_or("the model request failed")
-            .to_owned()
-    };
-    if let Some(recovery) = result.get("providerRecovery") {
-        return Some(Retry {
-            reason: reason(&recovery["failure"]),
-            seconds: recovery["delaySeconds"].as_f64()?.ceil(),
-            later: false,
-        });
-    }
-    let continuation = result.get("continuation")?;
-    let failure = result.get("failure")?;
-    if failure["recoverable"] != true {
-        return None;
-    }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let seconds = continuation["resume_at"].as_f64()? - now.as_secs_f64();
-    Some(Retry {
-        reason: reason(failure),
-        seconds: seconds.max(0.0).ceil(),
-        later: true,
-    })
+/// What a failure says went wrong.
+fn reason(failure: Option<&Failure>) -> &str {
+    failure
+        .map(|failure| failure.message.as_str())
+        .filter(|message| !message.is_empty())
+        .unwrap_or("the model request failed")
 }
 
-/// The log, showing each running chat the entries this process lands in it.
+/// The retry `notice` announces, if it is one that runs without the
+/// operator.
+pub(crate) fn retrying(notice: &Notice) -> Option<Retry> {
+    match &notice.kind {
+        NoticeKind::Recovery { delay, failure, .. } => Some(Retry {
+            reason: reason(failure.as_ref()).to_owned(),
+            seconds: delay.as_secs_f64().ceil(),
+            later: false,
+        }),
+        NoticeKind::Continuation {
+            at,
+            failure: Some(failure),
+            ..
+        } if failure.recoverable => {
+            let left = at.duration_since(SystemTime::now()).unwrap_or_default();
+            Some(Retry {
+                reason: reason(Some(failure)).to_owned(),
+                seconds: left.as_secs_f64().ceil(),
+                later: true,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The log, showing each running chat the events this process lands in it.
 struct Observed {
     log: Arc<dyn Log>,
     runs: Arc<Runs>,
@@ -266,7 +264,7 @@ impl Observed {
         });
         for ((conversation, entry), landed) in entries.zip(appended) {
             if let Some(run) = self.runs.get(conversation) {
-                (run.observe)(&Entry {
+                (run.observe)(&Event::read(Entry {
                     workspace: workspace.to_owned(),
                     conversation: conversation.to_owned(),
                     position: landed.position,
@@ -275,7 +273,7 @@ impl Observed {
                     answers: entry.answers.clone(),
                     metadata: entry.metadata.clone(),
                     body: entry.body.clone(),
-                });
+                }));
             }
         }
     }
@@ -388,16 +386,16 @@ impl Chats {
             .engine
             .messages(chat, first)?
             .into_iter()
-            .find(|message| message.source == sources::OPERATOR)
+            .find(|message| message.source == runtime::engine::sources::OPERATOR)
             .map(|message| message.message.content().text().to_owned()))
     }
 
-    /// Every entry after `position`, oldest first.
-    pub(crate) fn entries(&self, chat: &str, position: u64) -> Result<Vec<Entry>, Error> {
-        let mut entries = Vec::new();
+    /// Every event after `position`, oldest first.
+    pub(crate) fn events(&self, chat: &str, position: u64) -> Result<Vec<Event>, Error> {
+        let mut events = Vec::new();
         let mut after = position;
         loop {
-            let page = self.engine.entries(
+            let page = self.engine.events(
                 chat,
                 Window {
                     after: Some(after),
@@ -406,10 +404,10 @@ impl Chats {
                 },
             )?;
             let full = page.len() == 256;
-            after = page.last().map_or(after, |entry| entry.position);
-            entries.extend(page);
+            after = page.last().map_or(after, |event| event.position);
+            events.extend(page);
             if !full {
-                return Ok(entries);
+                return Ok(events);
             }
         }
     }
@@ -483,27 +481,22 @@ impl Chats {
     /// The failure the chat's newest status records, and whether automatic
     /// retry may fix it.
     fn failure(&self, chat: &str) -> Result<(String, bool), Error> {
-        let newest = Window {
-            kinds: &[kinds::STATUS],
-            newest_first: true,
-            limit: Some(1),
-            ..Window::default()
+        let failure = match self.engine.status(chat)? {
+            Some(Status::Retry { failure, .. } | Status::Blocked { failure, .. }) => failure,
+            _ => None,
         };
-        let status = self.engine.entries(chat, newest)?;
-        let failure = status
-            .first()
-            .map_or(&Value::Null, |entry| &entry.body["failure"]);
-        let message = failure["message"]
-            .as_str()
-            .unwrap_or("the model request failed");
-        let reason = match (failure["kind"].as_str(), failure["status"].as_u64()) {
-            (Some("provider_filtered"), _) => {
+        let message = reason(failure.as_ref());
+        let reason = match &failure {
+            Some(failure) if failure.kind == failures::FILTERED => {
                 format!("The provider filtered the response. {message}")
             }
-            (_, Some(status)) => format!("{message} (HTTP {status})"),
-            (_, None) => message.to_owned(),
+            Some(Failure {
+                status: Some(status),
+                ..
+            }) => format!("{message} (HTTP {status})"),
+            _ => message.to_owned(),
         };
-        Ok((reason, failure["recoverable"] == true))
+        Ok((reason, failure.is_some_and(|failure| failure.recoverable)))
     }
 
     /// Wait while the chat waits for a scheduled continuation. Anything that

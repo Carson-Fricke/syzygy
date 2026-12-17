@@ -11,8 +11,7 @@ use std::{
 
 use runtime::{
     contracts::{OutputChannel, OutputDelta},
-    engine::{StoredMessage, kinds},
-    storage::Entry,
+    engine::read::{Event, Fact},
 };
 use syzygy_agent::workspace::Approval;
 use uuid::Uuid;
@@ -45,11 +44,11 @@ impl Terminal {
     }
 
     /// Say when a failed model request is retried.
-    fn observe(&self, entry: &Entry) {
-        if entry.kind != kinds::MESSAGE {
+    fn observe(&self, event: &Event) {
+        let Fact::Notice(notice) = &event.fact else {
             return;
-        }
-        let Some(retry) = StoredMessage::read(entry).ok().as_ref().and_then(retrying) else {
+        };
+        let Some(retry) = retrying(notice) else {
             return;
         };
         self.end_line();
@@ -80,7 +79,7 @@ impl Terminal {
             provider,
             move |delta| output.output(delta),
             move |action: Approval<'_>| approve.approve(action),
-            move |entry: &Entry| observe.observe(entry),
+            move |event: &Event| observe.observe(event),
         ))
     }
 }

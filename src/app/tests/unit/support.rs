@@ -15,7 +15,8 @@ use runtime::{
             RequestOptions, ToolCall, ToolInput,
         },
     },
-    storage::{Entry, MemoryLog},
+    engine::read::Event,
+    storage::MemoryLog,
 };
 use serde_json::Value;
 use syzygy_agent::workspace::Approval;
@@ -185,7 +186,7 @@ pub(crate) fn binding(workspace: &Path) -> Binding {
 #[derive(Default)]
 pub(crate) struct Seen {
     output: Mutex<Vec<OutputDelta>>,
-    entries: Mutex<Vec<Entry>>,
+    events: Mutex<Vec<Event>>,
 }
 
 impl Seen {
@@ -198,11 +199,11 @@ impl Seen {
             .collect()
     }
 
-    /// The ids of the entries this process landed, in order.
+    /// The ids of the events this process landed, in order.
     pub(crate) fn ids(&self) -> Vec<String> {
-        lock(&self.entries)
+        lock(&self.events)
             .iter()
-            .map(|entry| entry.id.clone())
+            .map(|event| event.id.clone())
             .collect()
     }
 }
@@ -215,6 +216,6 @@ pub(crate) fn run(binding: &Binding, script: &Arc<Script>, seen: &Arc<Seen>, all
         Arc::clone(script) as Arc<dyn Provider>,
         move |delta| lock(&output.output).push(delta),
         move |_: Approval<'_>| Ok(allow),
-        move |entry: &Entry| lock(&observe.entries).push(entry.clone()),
+        move |event: &Event| lock(&observe.events).push(event.clone()),
     )
 }

@@ -18,6 +18,7 @@ mod provider_projection;
 mod provider_reasoning;
 mod provider_syzygy;
 mod providers;
+pub mod reads;
 mod record_method;
 
 use pyo3::{

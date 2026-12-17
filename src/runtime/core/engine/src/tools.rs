@@ -461,7 +461,7 @@ pub(crate) fn certainty(certainty: Certainty) -> &'static str {
     }
 }
 
-fn operation_name(operation: Operation) -> &'static str {
+pub(crate) fn operation_name(operation: Operation) -> &'static str {
     match operation {
         Operation::Read => "read",
         Operation::Write => "write",

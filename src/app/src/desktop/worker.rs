@@ -6,7 +6,10 @@ use super::super::{
     chats::{Chats, Finish, Run},
 };
 use async_channel::Sender;
-use runtime::{contracts::OutputDelta, engine::kinds, storage::Entry};
+use runtime::{
+    contracts::OutputDelta,
+    engine::read::{Event, Fact},
+};
 use std::{
     io,
     sync::{Arc, mpsc},
@@ -82,8 +85,8 @@ impl Request {
             },
             // Streamed fragments reach the window as output; the rest is read
             // back from the log in order.
-            move |entry: &Entry| {
-                if entry.kind != kinds::OUTPUT {
+            move |event: &Event| {
+                if !matches!(event.fact, Fact::Output(_)) {
                     let _ = observer.send_blocking(Update::Changed);
                 }
             },
