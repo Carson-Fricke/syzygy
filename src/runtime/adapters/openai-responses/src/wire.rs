@@ -179,18 +179,20 @@ fn text_message(role: &str, text: &str) -> Value {
 }
 
 fn encode(model: &str, input: Vec<Value>, options: &RequestOptions, settings: &Settings) -> Value {
-    let tools: Vec<_> = options
-        .tools
-        .iter()
-        .map(|namespace| {
-            json!({
+    // Top-level tools go by their own names; others in their namespace.
+    let mut tools = Vec::new();
+    for namespace in &options.tools {
+        if namespace.top_level() {
+            tools.extend(namespace.tools.iter().map(|tool| json!(tool)));
+        } else {
+            tools.push(json!({
                 "type": "namespace",
                 "name": namespace.name,
                 "description": namespace.description,
                 "tools": namespace.tools,
-            })
-        })
-        .collect();
+            }));
+        }
+    }
     let mut request = json!({
         "model": model,
         "input": input,

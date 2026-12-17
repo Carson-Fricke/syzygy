@@ -560,3 +560,45 @@ fn user_input_carries_images_pdfs_and_text_documents_inline() {
         "a request without the host's files names a stored file instead"
     );
 }
+
+/// Top-level tools go on the wire by their own names, as Codex sends its
+/// native tools, and a free-form tool keeps its grammar.
+#[test]
+fn top_level_tools_go_by_their_own_names() {
+    let grammar = json!({"type": "grammar", "syntax": "lark", "definition": "start: /.+/"});
+    let options = RequestOptions {
+        tools: vec![ToolNamespace {
+            name: String::new(),
+            description: String::new(),
+            tools: vec![
+                Tool::Function(FunctionTool {
+                    name: "exec_command".into(),
+                    description: "Run a command.".into(),
+                    parameters: json!({"type": "object", "properties": {"cmd": {"type": "string"}}}),
+                    strict: false,
+                }),
+                Tool::Custom {
+                    name: "apply_patch".into(),
+                    description: "Edit files.".into(),
+                    format: Some(grammar.clone()),
+                },
+            ],
+        }],
+        ..RequestOptions::default()
+    };
+    let history = [ModelItem::user("Patch it.")];
+    let request =
+        PreparedRequest::from_history("gpt-5.5", "scope", &history, &options, &research_settings())
+            .unwrap();
+    let body: Value = serde_json::from_str(&request.body).unwrap();
+    assert_eq!(
+        body["tools"],
+        json!([
+            {"type": "function", "name": "exec_command", "description": "Run a command.",
+             "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+             "strict": false},
+            {"type": "custom", "name": "apply_patch", "description": "Edit files.",
+             "format": grammar},
+        ])
+    );
+}

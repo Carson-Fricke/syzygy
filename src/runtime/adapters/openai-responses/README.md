@@ -53,6 +53,10 @@ cargo run -p syzygy-adapter-openai-responses --example chatgpt -- <account-direc
 Open the sign-in URL printed by the example and authorize ChatGPT plan usage.
 The model list depends on the account. [OpenAI sign-in and plan usage](https://developers.openai.com/siwc/token-sharing-open-source)
 
+Tools go in their namespace as a `namespace` tool, except top-level tools, the
+unnamed namespace's, which go by their own names as Codex sends its native
+tools; a free-form tool keeps its format, such as a Lark grammar.
+
 ## Wire verification
 
 `tests/capture_codex.py` starts the pinned Codex App Server with a loopback

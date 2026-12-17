@@ -14,8 +14,12 @@ pub enum ToolNames {
 }
 
 impl ToolNames {
-    /// The name a tool goes by on the wire.
+    /// The name a tool goes by on the wire. A top-level tool, one in the
+    /// unnamed namespace, keeps its own name.
     pub fn wire(self, namespace: &str, name: &str) -> String {
+        if namespace.is_empty() {
+            return name.to_owned();
+        }
         match self {
             Self::Flat => name.to_owned(),
             Self::Namespaced => {

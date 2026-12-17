@@ -49,10 +49,13 @@ and either keeps the native message and usage as evidence. A refused request
 keeps Anthropic's error type, message and request id, and follows its
 `x-should-retry` advice. Normalized input tokens include cache reads and
 writes. A call to a tool the request did not offer keeps the model's name and
-no namespace, so the host can tell the model.
+no namespace, so the host can tell the model. Top-level tools, the unnamed
+namespace's, go by their own names, as Claude Code's native tools do.
 
 Replies can be held to a JSON schema through `output_config.format`, but not to
-any JSON object. Free-form custom tools are refused before sending.
+any JSON object. Free-form custom tools are refused before sending; a
+free-form call another model made replays as `{"input": <its text>}`, the
+argument such a tool takes when offered as a function.
 `ToolChoice::Required` becomes `{"type": "any"}`, which the newest models
 refuse; they take `Auto` with a prompt instead.
 

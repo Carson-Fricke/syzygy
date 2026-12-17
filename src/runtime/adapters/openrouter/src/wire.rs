@@ -222,8 +222,11 @@ impl Catalog {
         let mut outputs = Vec::new();
         let mut attached = Vec::new();
         for (call, result) in settled_calls(reply, results)? {
-            let ToolInput::Function { arguments } = &call.input else {
-                return Err(ProviderError::invalid("unsupported OpenRouter tool input"));
+            // Another model's free-form input reads as the one string a
+            // free-form tool takes when offered as a function.
+            let arguments = match &call.input {
+                ToolInput::Function { arguments } => arguments.clone(),
+                ToolInput::Custom { input } => json!({ "input": input }).to_string(),
             };
             // A call the model made to a tool it was not offered keeps the
             // name the model used.
@@ -363,7 +366,10 @@ impl Catalog {
             let function = &call["function"];
             let wire = field(function, "name")?;
             let (namespace, name) = match self.names.get(&wire) {
-                Some((namespace, name)) => (Some(namespace.clone()), name.clone()),
+                Some((namespace, name)) => (
+                    Some(namespace.clone()).filter(|n| !n.is_empty()),
+                    name.clone(),
+                ),
                 None => (None, wire),
             };
             calls.push(ToolCall {

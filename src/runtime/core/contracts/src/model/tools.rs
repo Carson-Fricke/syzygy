@@ -24,6 +24,8 @@ pub struct FunctionTool {
     pub strict: bool,
 }
 
+/// Tools offered under one name. An unnamed namespace holds top-level
+/// tools, offered by their own names as a provider's native tools are.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ToolNamespace {
     pub name: String,
@@ -39,10 +41,17 @@ pub fn valid_tool_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
+impl ToolNamespace {
+    /// Whether these tools go by their own names, outside any namespace.
+    pub fn top_level(&self) -> bool {
+        self.name.is_empty()
+    }
+}
+
 pub fn validate_tools(tools: &[ToolNamespace]) -> Result<(), &'static str> {
     let mut namespaces = HashSet::new();
     for namespace in tools {
-        if !valid_tool_name(&namespace.name)
+        if !(namespace.top_level() || valid_tool_name(&namespace.name))
             || namespace.tools.is_empty()
             || !namespaces.insert(&namespace.name)
         {

@@ -124,11 +124,23 @@ pub struct ToolSpec {
 }
 
 struct Handler {
-    definition: FunctionTool,
+    definition: Advertised,
     tool: Arc<dyn Tool>,
 }
 
-/// The tools one conversation may call, in one namespace the host names.
+/// The arguments schema a free-form tool's handler is checked against: the
+/// model's text as `input`.
+fn freeform_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"input": {"type": "string"}},
+        "required": ["input"],
+        "additionalProperties": false,
+    })
+}
+
+/// The tools one conversation may call, in one namespace the host names,
+/// or at the top level, where each tool goes by its own name.
 pub struct ToolSet {
     namespace: String,
     description: String,
@@ -140,6 +152,11 @@ pub struct ToolSet {
 impl ToolSet {
     pub fn new(namespace: impl Into<String>, description: impl Into<String>) -> Self {
         Self::with_policy(namespace, description, None)
+    }
+
+    /// Tools offered by their own names, as a provider's native tools are.
+    pub fn top_level() -> Self {
+        Self::new("", "")
     }
 
     /// A set that offers and runs only the `allowed` tools.
@@ -190,30 +207,76 @@ impl ToolSet {
     }
 
     pub fn add(&mut self, spec: ToolSpec, tool: impl Tool + 'static) -> Result<(), Error> {
-        if !valid_tool_name(&spec.name) {
-            return Err(Error::Invalid(format!("invalid tool name {:?}", spec.name)));
+        let definition = Advertised::Function(FunctionTool {
+            name: spec.name.clone(),
+            description: spec.description,
+            parameters: spec.parameters.clone(),
+            strict: spec.strict,
+        });
+        self.register(
+            &spec.name,
+            &spec.parameters,
+            spec.operation,
+            definition,
+            tool,
+        )
+    }
+
+    /// Add a free-form tool: the model writes its input as plain text, held
+    /// to `format` (such as a grammar) where the provider supports it. The
+    /// handler reads the text as the argument `input`. A provider without
+    /// free-form tools refuses the request, so a host offers such a model a
+    /// function tool instead.
+    pub fn add_freeform(
+        &mut self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        format: Option<Value>,
+        operation: Operation,
+        tool: impl Tool + 'static,
+    ) -> Result<(), Error> {
+        let name = name.into();
+        let definition = Advertised::Custom {
+            name: name.clone(),
+            description: description.into(),
+            format,
+        };
+        self.register(&name, &freeform_schema(), operation, definition, tool)
+    }
+
+    fn register(
+        &mut self,
+        name: &str,
+        parameters: &Value,
+        operation: Operation,
+        definition: Advertised,
+        tool: impl Tool + 'static,
+    ) -> Result<(), Error> {
+        if !valid_tool_name(name) {
+            return Err(Error::Invalid(format!("invalid tool name {name:?}")));
         }
-        let schema = ArgumentSchema::cached(&spec.parameters)
+        let schema = ArgumentSchema::cached(parameters)
             .map_err(|error| Error::Invalid(error.to_string()))?;
         let handler = Handler {
-            definition: FunctionTool {
-                name: spec.name.clone(),
-                description: spec.description,
-                parameters: spec.parameters,
-                strict: spec.strict,
-            },
+            definition,
             tool: Arc::new(tool),
         };
         let registered = Registered {
             schema,
-            operation: spec.operation,
+            operation,
             handler,
         };
-        if self.catalog.insert(spec.name.clone(), registered) {
+        if self.catalog.insert(name.to_owned(), registered) {
             Ok(())
         } else {
-            Err(Error::Invalid(format!("duplicate tool {:?}", spec.name)))
+            Err(Error::Invalid(format!("duplicate tool {name:?}")))
         }
+    }
+
+    fn freeform(&self, name: &str) -> bool {
+        self.catalog
+            .get(name)
+            .is_some_and(|tool| matches!(tool.handler.definition, Advertised::Custom { .. }))
     }
 
     /// The tools the model is offered: those the policy permits.
@@ -221,7 +284,7 @@ impl ToolSet {
         let tools: Vec<Advertised> = self
             .catalog
             .advertised()
-            .map(|tool| Advertised::Function(tool.handler.definition.clone()))
+            .map(|tool| tool.handler.definition.clone())
             .collect();
         if tools.is_empty() {
             return Vec::new();
@@ -521,11 +584,28 @@ pub(crate) fn arguments(raw: &str) -> Option<Map<String, Value>> {
     }
 }
 
+/// A free-form tool's arguments: the model's text as `input`. A model
+/// offered the tool as a function sends that object itself.
+fn freeform_arguments(raw: &str) -> Map<String, Value> {
+    if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(raw)
+        && object.len() == 1
+        && object.get("input").is_some_and(Value::is_string)
+    {
+        return object;
+    }
+    Map::from_iter([("input".to_owned(), Value::String(raw.to_owned()))])
+}
+
 /// Run one call: recover its arguments, check them, run the handler and
 /// settle what it reports.
 pub(crate) fn execute(tools: &ToolSet, request: &ToolRequest, context: &ToolContext) -> Execution {
     let name = request.name();
-    let Some(arguments) = arguments(request.arguments()) else {
+    let recovered = if tools.freeform(name) {
+        Some(freeform_arguments(request.arguments()))
+    } else {
+        arguments(request.arguments())
+    };
+    let Some(arguments) = recovered else {
         return Execution::failure(
             "tool",
             NOT_AN_OBJECT.into(),

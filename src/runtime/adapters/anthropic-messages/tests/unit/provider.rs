@@ -1028,3 +1028,93 @@ fn a_file_that_cannot_be_uploaded_goes_inline() {
     worker.join().unwrap();
     assert!(kept.uploaded(claude.connection(), &chart).is_none());
 }
+
+/// Top-level tools go by their own names, as Claude Code's do, and their
+/// calls come back with no namespace.
+#[test]
+fn top_level_tools_keep_their_own_names() {
+    let native = RequestOptions {
+        tools: vec![ToolNamespace {
+            name: String::new(),
+            description: String::new(),
+            tools: vec![Tool::Function(FunctionTool {
+                name: "Read".into(),
+                description: "Read a file.".into(),
+                parameters: json!({"type":"object","properties":{"file_path":{"type":"string"}}}),
+                strict: false,
+            })],
+        }],
+        ..RequestOptions::default()
+    };
+    let history = [ModelItem::user("Read a.txt")];
+    let body = prepare(&history, &native).unwrap();
+    assert_eq!(body["tools"][0]["name"], "Read");
+    let sources = wire::Sources {
+        files: None,
+        connection: "fixture",
+        until: 0,
+        audit: true,
+    };
+    let catalog = wire::prepare(
+        MODEL,
+        "fixture",
+        &Settings::default(),
+        &history,
+        &native,
+        &sources,
+    )
+    .unwrap()
+    .0;
+    let events = [
+        json!({"type":"message_start","message":{"id":"msg_x","role":"assistant","content":[]}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use",
+            "id":"toolu_x","name":"Read","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta",
+            "partial_json":"{\"file_path\":\"a.txt\"}"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+        json!({"type":"message_stop"}),
+    ];
+    let reply = read(&catalog, &events, |_| {}).unwrap();
+    assert_eq!(
+        (
+            reply.calls[0].namespace.as_deref(),
+            reply.calls[0].name.as_str()
+        ),
+        (None, "Read")
+    );
+}
+
+/// Another model's free-form call replays as the one string a free-form
+/// tool takes when it is offered as a function.
+#[test]
+fn another_models_free_form_call_replays_as_its_input() {
+    let patch = "*** Begin Patch\n*** End Patch";
+    let reply = ModelReply {
+        id: "resp_1".into(),
+        text: String::new(),
+        calls: vec![ToolCall {
+            call_id: "call_1".into(),
+            namespace: None,
+            name: "apply_patch".into(),
+            input: ToolInput::Custom {
+                input: patch.into(),
+            },
+        }],
+        usage: None,
+        replay: Value::Null,
+    };
+    let results = vec![ToolResult {
+        call_id: "call_1".into(),
+        output: ToolOutput::text("Done!"),
+    }];
+    let history = [
+        ModelItem::user("Patch it."),
+        ModelItem::Assistant { reply, results },
+    ];
+    let body = prepare(&history, &RequestOptions::default()).unwrap();
+    assert_eq!(
+        body["messages"][1]["content"][0],
+        json!({"type":"tool_use","id":"call_1","name":"apply_patch","input":{"input":patch}})
+    );
+}

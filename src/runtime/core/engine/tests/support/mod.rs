@@ -218,9 +218,18 @@ pub struct Script {
     closed: Arc<AtomicUsize>,
     /// For each request, how many earlier streams were dropped by then.
     closed_before: Mutex<Vec<usize>>,
+    capabilities: Capabilities,
 }
 
 impl Script {
+    /// A provider with these features, such as free-form tools.
+    pub fn with_capabilities(capabilities: Capabilities) -> Self {
+        Self {
+            capabilities,
+            ..Self::default()
+        }
+    }
+
     pub fn then(&self, steps: Vec<Step>) {
         lock(&self.responses).push_back(steps);
     }
@@ -261,7 +270,7 @@ impl Provider for Script {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
+        self.capabilities
     }
 
     fn stream(

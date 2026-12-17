@@ -11,7 +11,13 @@ each conversation's model (`contracts::model::Provider`, a profile name and
 request options with its instructions) and its `ToolSet`, and may render
 incoming messages its own way and watch replies stream live through
 `Host::output`. Tool names, descriptions, prompts and roles all come from
-the host, each tool choosing whether its schema is strict; the engine's own
+the host, each tool choosing whether its schema is strict. A `ToolSet` offers
+its tools in the host's namespace, or at the top level
+(`ToolSet::top_level`), where each goes by its own name as a provider's
+native tools do. A free-form tool (`ToolSet::add_freeform`) takes the model's
+text as its input, held to a format such as a grammar where the provider
+supports one; its handler reads the text as the argument `input`, also when a
+model offered the tool as a function sends `{"input": ...}`. The engine's own
 notices are mechanism text, worded as FCA words them. Hosts read what the
 log means through the typed reads (see below); `Engine::entries` reads raw
 entries by window and kind for export and debugging, and `ids` names them:

@@ -224,7 +224,7 @@ fn decode(
             Some("tool_use") => {
                 let wire = field(block, "name")?;
                 let (namespace, name) = match tool(wire) {
-                    Some((namespace, name)) => (Some(namespace), name),
+                    Some((namespace, name)) => (Some(namespace).filter(|n| !n.is_empty()), name),
                     None => (None, wire.to_owned()),
                 };
                 if !block["input"].is_object() {
@@ -439,13 +439,15 @@ impl Catalog {
             content.push(json!({"type":"text","text":reply.text}));
         }
         for call in &reply.calls {
-            let ToolInput::Function { arguments } = &call.input else {
-                return Err(invalid("Claude takes only JSON tool input"));
+            // Another model's free-form input reads as the one string a
+            // free-form tool takes when offered as a function.
+            let input = match &call.input {
+                ToolInput::Function { arguments } => serde_json::from_str::<Value>(arguments)
+                    .ok()
+                    .filter(Value::is_object)
+                    .ok_or_else(|| invalid("a tool call's arguments must be a JSON object"))?,
+                ToolInput::Custom { input } => json!({ "input": input }),
             };
-            let input = serde_json::from_str::<Value>(arguments)
-                .ok()
-                .filter(Value::is_object)
-                .ok_or_else(|| invalid("a tool call's arguments must be a JSON object"))?;
             // A call to a tool the model was not offered keeps its name.
             let name = match &call.namespace {
                 Some(namespace) => self.naming.wire(namespace, &call.name),

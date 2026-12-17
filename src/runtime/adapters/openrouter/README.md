@@ -16,7 +16,9 @@ is its JSON text, an image or document is `[attached below]`, and a failed
 call says so in its text. The images and documents of a reply's results then
 follow its tool messages in one user message.
 Truncated streams and incomplete function calls cannot authorize tools.
-Free-form custom tools require a provider that supports them.
+Free-form custom tools require a provider that supports them; a free-form
+call another model made replays as `{"input": <its text>}`. Top-level tools,
+the unnamed namespace's, go by their own names.
 
 Only a normal finish can produce a completed reply. The adapter reports a
 length limit as `ErrorKind::Truncated` and a content filter as
