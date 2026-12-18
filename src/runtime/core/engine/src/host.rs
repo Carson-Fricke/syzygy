@@ -10,7 +10,7 @@ use syzygy_runtime_contracts::{
     session::{SessionMessage, ToolRequest},
 };
 
-use crate::{AgentSpec, Compaction, Conversation, Definition, EvidenceRanker, ToolSet};
+use crate::{AgentBinding, Compaction, Conversation, Definition, EvidenceRanker, ToolSet};
 
 pub type HostError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -149,7 +149,11 @@ pub trait Host: Send + Sync {
     /// Adjust or refuse an agent that `caller` asks to spawn, before the
     /// engine checks its limits: a role policy, tool allowances, budget
     /// ceilings. The default allows it as asked.
-    fn authorize_spawn(&self, caller: &Conversation, spec: &mut AgentSpec) -> Result<(), Denial> {
+    fn authorize_spawn(
+        &self,
+        caller: &Conversation,
+        spec: &mut AgentBinding,
+    ) -> Result<(), Denial> {
         let _ = (caller, spec);
         Ok(())
     }

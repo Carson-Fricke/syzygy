@@ -1104,7 +1104,7 @@ impl Turn<'_> {
         // caller here races its terminal return and wrongly advises it to
         // resume the failed phase. Rejections still need a supervisor.
         if !client_rejection
-            && crate::AgentSpec::of(&self.conversation)
+            && crate::AgentBinding::of(&self.conversation)
                 .and_then(|spec| spec.workflow)
                 .is_some_and(|binding| binding.executor)
         {
@@ -1115,7 +1115,7 @@ impl Turn<'_> {
             .conversation
             .spec
             .as_ref()
-            .and_then(|spec| spec.get("role"))
+            .and_then(|spec| spec.pointer("/agent/spec/name"))
             .and_then(Value::as_str)
             .unwrap_or(self.conversation.kind.as_str());
         let text = format!(

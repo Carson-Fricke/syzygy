@@ -117,6 +117,7 @@ pub fn register(module: &Bound<'_, PyModule>, config: Binding) -> PyResult<()> {
     }
     module.add_function(wrap_pyfunction!(provider_metadata, module)?)?;
     module.add_function(wrap_pyfunction!(provider_status_is_transient, module)?)?;
+    module.add_class::<configuration::Specification>()?;
     module.add_class::<configuration::Configuration>()?;
     messages::register(module)?;
     module.add_class::<contracts::PyOutputDelta>()?;

@@ -152,7 +152,7 @@ impl Plain {
                 support: Support {
                     reasoning,
                     provider_tools: vec![],
-                    freeform_tools: false,
+                    freeform_tools: model.provider.capabilities().custom_tools,
                     provider_typed_tools: vec![],
                     media: vec![],
                     prompt: Placement::Instructions,
@@ -164,24 +164,36 @@ impl Plain {
         let mut names = vec![];
         for tool in tools.registered() {
             let name = tool.declaration.name().to_string();
+            if matches!(tool.declaration, Declaration::Freeform { .. }) {
+                if !model.provider.capabilities().custom_tools {
+                    return Err("pre-bound freeform tools require native provider support".into());
+                }
+                let capability = match tool.operation {
+                    syzygy_runtime_engine::Operation::Write => Capability::WriteFiles,
+                    syzygy_runtime_engine::Operation::Execute => Capability::Shell,
+                    _ => return Err("unsupported freeform operation".into()),
+                };
+                registry.system.entry(capability).or_default().push(tool);
+                continue;
+            }
             names.push(name.clone());
             if registry.tools.insert(name.clone(), tool).is_some() {
                 return Err(format!("duplicate application tool {name}").into());
             }
         }
-        let relation = syzygy_runtime_engine::AgentSpec::of(conversation);
+        let relation = syzygy_runtime_engine::AgentBinding::of(conversation);
         let config = Arc::new(AgentSpec {
             name: relation
                 .as_ref()
-                .map_or_else(|| conversation.id.clone(), |r| r.role.clone()),
+                .map_or_else(|| conversation.id.clone(), |r| r.agent.spec().name.clone()),
             description: String::new(),
             input: relation
                 .as_ref()
-                .map_or(InputKind::Conversation, |r| r.input),
+                .map_or(InputKind::Conversation, |r| r.agent.spec().input),
             completion: None,
             contract: relation
                 .as_ref()
-                .map(|r| r.contract.clone())
+                .map(|r| r.agent.spec().contract.clone())
                 .unwrap_or_default(),
             instructions: Instructions::Own(model.options.instructions.clone().unwrap_or_default()),
             model: ModelSetting::Fixed {
@@ -200,14 +212,14 @@ impl Plain {
             },
             permissions: PermissionMode::ReadOnly.into(),
             compaction: Compaction::None.into(),
-            capabilities: CapabilitySet::default().into(),
+            capabilities: CapabilitySet::new(registry.system.keys().copied()).into(),
             application_tools: ToolSelection::new(names).into(),
             skills: SkillSelection::default().into(),
             delegates: vec![].into(),
             delegation_budget: 0.into(),
             hooks: vec![],
             metadata: relation
-                .map(|r| r.data)
+                .map(|r| r.agent.spec().metadata.clone())
                 .unwrap_or_else(|| serde_json::json!({})),
         })
         .default_config();

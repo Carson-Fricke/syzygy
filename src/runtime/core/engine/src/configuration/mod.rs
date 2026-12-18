@@ -234,9 +234,10 @@ pub enum PermissionMode {
 
 /// How an agent is configured. Reusable across chats, phases and
 /// delegation. Every change returns a new, validated config.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AgentConfig {
     spec: Arc<AgentSpec>,
+    #[serde(skip)]
     spec_hash: SpecHash,
     selections: ParameterSelections, // only explicit overrides
 }

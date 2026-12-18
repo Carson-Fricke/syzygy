@@ -62,15 +62,50 @@ fn definition(mut v: Value) -> PyResult<AgentSpec> {
     serde_json::from_value(v).map_err(invalid_input)
 }
 
+#[pyclass(name = "AgentSpec", frozen)]
+pub struct Specification(Arc<AgentSpec>);
+
+#[pymethods]
+impl Specification {
+    #[new]
+    fn new(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let spec = Arc::new(definition(to_value(value)?)?);
+        spec.default_config().validate().map_err(invalid_input)?;
+        Ok(Self(spec))
+    }
+    fn default_config(&self) -> Configuration {
+        Configuration(self.0.default_config())
+    }
+}
+
+/// Accept an immutable config, its author definition, or a definition mapping.
+pub fn agent_config(value: &Bound<'_, PyAny>) -> PyResult<core::AgentConfig> {
+    if let Ok(v) = value.cast::<Configuration>() {
+        return Ok(v.get().0.clone());
+    }
+    if let Ok(v) = value.cast::<Specification>() {
+        return Ok(v.get().0.default_config());
+    }
+    Ok(Specification::new(value)?.0.default_config())
+}
+
 #[pyclass(name = "AgentConfig", frozen)]
 pub struct Configuration(pub core::AgentConfig);
 #[pymethods]
 impl Configuration {
     #[new]
     fn new(spec: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let config = Arc::new(definition(to_value(spec)?)?).default_config();
-        config.validate().map_err(invalid_input)?;
-        Ok(Self(config))
+        agent_config(spec).map(Self)
+    }
+    #[staticmethod]
+    fn from_binding(binding: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let assignment: runtime::engine::AgentBinding =
+            serde_json::from_value(to_value(binding)?).map_err(invalid_input)?;
+        Ok(Self(assignment.agent))
+    }
+    #[getter]
+    fn tool_allowance(&self) -> Option<Vec<String>> {
+        self.0.tool_allowance()
     }
     #[getter]
     fn spec_hash(&self) -> &str {

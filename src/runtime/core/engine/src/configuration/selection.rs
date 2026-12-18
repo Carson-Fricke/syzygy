@@ -265,6 +265,13 @@ impl AgentConfig {
             .value(self.selected().provider.as_ref())
             .clone())
     }
+    pub fn application_tools(&self) -> &[String] {
+        &self
+            .spec
+            .application_tools
+            .value(self.selections.application_tools.as_ref())
+            .0
+    }
     pub fn delegates(&self) -> &[AgentRef] {
         self.spec
             .delegates
@@ -498,5 +505,34 @@ impl AgentConfig {
                 .view(Field::DelegationBudget, s.delegation_budget.as_ref()),
         );
         views
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Stored {
+            spec: Arc<AgentSpec>,
+            selections: ParameterSelections,
+        }
+        let Stored { spec, selections } = Stored::deserialize(d)?;
+        let mut config = spec.default_config();
+        config.selections = selections;
+        config.validate().map_err(serde::de::Error::custom)?;
+        Ok(config)
+    }
+}
+impl AgentConfig {
+    pub fn tool_allowance(&self) -> Option<Vec<String>> {
+        let tools = self.application_tools();
+        if matches!(self.spec.application_tools, Setting::Parameter { .. })
+            && self.selections.application_tools.is_none()
+            && tools.is_empty()
+        {
+            None
+        } else {
+            Some(tools.to_vec())
+        }
     }
 }

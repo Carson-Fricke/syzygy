@@ -16,7 +16,7 @@ use syzygy_runtime_contracts::{
     session::{MessageContent, SessionMessage},
 };
 use syzygy_runtime_engine::{
-    Activity, AgentMessage, AgentSpec, CompletionMode, Ended, Error, InputKind, Kind, Launch,
+    Activity, AgentBinding, AgentMessage, CompletionMode, Ended, Error, InputKind, Kind, Launch,
     Lifecycle, Spawn, Worker, WorkerOptions,
 };
 use syzygy_runtime_storage::{Log, MemoryLog, NewEntry, Write};
@@ -25,7 +25,7 @@ fn memory() -> Arc<dyn Log> {
     Arc::new(MemoryLog::default())
 }
 
-fn spawn(f: &Fixture, caller: &str, id: &str, spec: AgentSpec) -> Result<String, Error> {
+fn spawn(f: &Fixture, caller: &str, id: &str, spec: AgentBinding) -> Result<String, Error> {
     let spawned = f.engine.spawn(
         caller,
         Spawn {
@@ -81,11 +81,11 @@ fn spawning_answers_at_once_and_the_child_starts_with_its_assignment() {
         (conversation.kind, conversation.parent.as_deref()),
         (Kind::Agent, Some("chat"))
     );
-    let spec = AgentSpec::of(&conversation).unwrap();
-    assert_eq!(spec.role, "researcher");
-    assert_eq!(spec.input, InputKind::OneShot);
-    assert_eq!(spec.completion, Some(CompletionMode::Text));
-    assert_eq!(spec.tools, Some(vec!["echo".to_owned()]));
+    let spec = AgentBinding::of(&conversation).unwrap();
+    assert_eq!(spec.agent.spec().name, "researcher");
+    assert_eq!(spec.agent.spec().input, InputKind::OneShot);
+    assert_eq!(spec.agent.spec().completion, Some(CompletionMode::Text));
+    assert_eq!(spec.agent.tool_allowance(), Some(vec!["echo".to_owned()]));
     assert_eq!(spec.returns_to.as_deref(), Some("chat"));
     assert_eq!(spec.call.as_deref(), Some("c1"));
     assert_eq!(
@@ -248,9 +248,10 @@ fn a_host_spawn_from_a_tool_of_the_running_turn_keeps_the_turn_going() {
 fn explicit_completion_is_validated_and_a_prose_ending_is_repaired() {
     let f = fixture(memory());
     f.chat("chat");
-    let mut spec = one_shot("auditor", 0);
+    let mut spec = AgentBinding::task("auditor", InputKind::OneShot);
     spec.completion = Some(CompletionMode::Explicit);
     spec.contract = json!({"type": "object", "properties": {"answer": {"type": "integer"}}});
+    let spec = AgentBinding::bind(Arc::new(spec).default_config());
     let auditor = spawn(&f, "chat", "auditor", spec).unwrap();
 
     f.script.reply("r1", "I think it is 42.", &[]);
@@ -317,8 +318,9 @@ fn explicit_completion_is_validated_and_a_prose_ending_is_repaired() {
     assert_eq!(f.answers("chat", &back), Some(format!("pending:{auditor}")));
 
     // A conversation agent that answers in prose stays open.
-    let mut spec = AgentSpec::new("partner", InputKind::Conversation);
+    let mut spec = AgentBinding::task("partner", InputKind::Conversation);
     spec.contract = json!({"type": "object"});
+    let spec = AgentBinding::bind(Arc::new(spec).default_config());
     let partner = spawn(&f, "chat", "partner", spec).unwrap();
     f.script.reply("r4", "Happy to help.", &[]);
     assert_eq!(f.turn(&partner).ended, Ended::Idle);
@@ -460,7 +462,7 @@ fn operator_questions_pause_an_agent_whose_input_policy_admits_the_answer() {
         &f,
         "chat",
         "partner",
-        AgentSpec::new("partner", InputKind::Conversation),
+        AgentBinding::new("partner", InputKind::Conversation),
     )
     .unwrap();
     f.engine
@@ -627,10 +629,22 @@ fn agents_message_each_other_within_their_declared_routes() {
 fn the_tree_view_shows_every_agent_and_run_with_its_spec_and_status() {
     let f = fixture(memory());
     f.chat("chat");
-    let mut lead = AgentSpec::new("lead", InputKind::Conversation);
-    lead.tools = Some(vec!["echo".into()]);
-    lead.budget = 5;
-    lead.profile = Some("deep".into());
+    use syzygy_runtime_engine::configuration::{
+        HarnessPick, ModelConfig, ModelSetting, ProviderPick, ToolSelection,
+    };
+    let mut lead = AgentBinding::task("lead", InputKind::Conversation);
+    lead.application_tools = ToolSelection::new(["echo".into()]).into();
+    lead.delegation_budget = 5.into();
+    lead.model = ModelSetting::Fixed {
+        model: "deep".into(),
+        config: ModelConfig {
+            provider: ProviderPick::HostPreferred.into(),
+            harness: HarnessPick::Plain.into(),
+            provider_tools: vec![].into(),
+            reasoning: String::new().into(),
+        },
+    };
+    let lead = AgentBinding::bind(Arc::new(lead).default_config());
     let lead = spawn(&f, "chat", "lead", lead).unwrap();
     let helper = spawn(&f, &lead, "helper", one_shot("helper", 2)).unwrap();
     let run = f
@@ -735,7 +749,10 @@ fn a_spawn_under_an_ended_agents_id_binds_it_again_for_a_new_term() {
         )
         .unwrap();
     assert!(again.new);
-    assert_eq!(f.entry("helper", "spec:2")["role"], "helper");
+    assert_eq!(
+        f.entry("helper", "spec:2")["agent"]["spec"]["name"],
+        "helper"
+    );
     assert_eq!(f.engine.conversation("helper").unwrap().term, 2);
     assert!(!f.engine.agent("helper").unwrap().status.terminal());
     assert!(
@@ -809,7 +826,7 @@ fn an_agent_cannot_take_an_answer_authorized_for_its_previous_term() {
     let log = Arc::new(support::InterruptedLog::default());
     let f = fixture(log.clone());
     f.chat("chat");
-    let spec = AgentSpec::new("helper", InputKind::Conversation);
+    let spec = AgentBinding::new("helper", InputKind::Conversation);
     let id = spawn(&f, "chat", "helper", spec.clone()).unwrap();
     let other = f.restarted();
     log.before_append("message", Some("stale"), move || {

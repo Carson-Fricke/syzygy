@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use syzygy_runtime_storage::{LogError, NewEntry, Query, Write};
 
 use crate::{
-    AgentSpec, Binding, Conversation, Delivered, Delivery, Engine, Error, InputKind, Kind,
+    AgentBinding, Binding, Conversation, Delivered, Delivery, Engine, Error, InputKind, Kind,
     Lifecycle, RunState, agents, sources, workflows::Ledger,
 };
 
@@ -133,7 +133,7 @@ impl Admission {
                 rejected()
             });
         }
-        let spec = AgentSpec::of(&target).unwrap_or_default();
+        let spec = AgentBinding::of(&target).ok_or_else(rejected)?;
         let status = agents::lifecycle(engine, &target)?;
         if let Some(scope) = phase {
             let binding = spec.workflow.as_ref().ok_or_else(expired)?;
@@ -186,7 +186,7 @@ impl Admission {
         &mut self,
         engine: &Engine,
         target: &Conversation,
-        spec: &AgentSpec,
+        spec: &AgentBinding,
         status: Lifecycle,
     ) -> Result<bool, Error> {
         if !operator_allowed(engine, target, spec, status) {
@@ -209,7 +209,7 @@ impl Admission {
         &mut self,
         engine: &Engine,
         target: &Conversation,
-        spec: &AgentSpec,
+        spec: &AgentBinding,
         binding: &Binding,
     ) -> Result<Ledger, Error> {
         let ledger = Ledger::load(engine, &binding.run).map_err(missing)?;
@@ -231,7 +231,7 @@ impl Admission {
         if !binding.executor {
             self.observe(engine, owner).map_err(missing)?;
             let executor = engine.conversation(owner).map_err(missing)?;
-            let root = AgentSpec::of(&executor)
+            let root = AgentBinding::of(&executor)
                 .and_then(|s| s.workflow)
                 .ok_or_else(expired)?;
             if !root.executor
@@ -251,11 +251,11 @@ impl Admission {
 fn operator_allowed(
     engine: &Engine,
     target: &Conversation,
-    spec: &AgentSpec,
+    spec: &AgentBinding,
     status: Lifecycle,
 ) -> bool {
     !status.terminal()
-        && (spec.input == InputKind::Conversation || status == Lifecycle::NeedsInput)
+        && (spec.agent.spec().input == InputKind::Conversation || status == Lifecycle::NeedsInput)
         && engine.host().accepts_input(target, true)
 }
 

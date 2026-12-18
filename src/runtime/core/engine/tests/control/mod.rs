@@ -15,11 +15,11 @@ use std::{
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::model::{ModelItem, Provider, RequestOptions};
 use syzygy_runtime_engine::{
-    AgentPhase, AgentSpec, AskTool, Clock, CompleteTool, Conversation, Definition, Delivery,
-    Denial, Engine, Extension, Host, HostError, InputKind, LaunchTool, MessageTool, Model,
-    Operation, Outcome, Pending, Phase, PhaseCompleteTool, PhaseCompletion, PhaseInput, Seed,
-    Settings, Spawn, SpawnTool, Steering, ToolContext, ToolError, ToolOutcome, ToolSet, ToolSpec,
-    TurnOutcome, Turned, Window,
+    AgentBinding, AskTool, Clock, CompleteTool, Conversation, Definition, Delivery, Denial, Engine,
+    Extension, Host, HostError, InputKind, LaunchTool, MessageTool, Model, Operation, Outcome,
+    Pending, Phase, PhaseCompleteTool, PhaseCompletion, PhaseInput, Seed, Settings, Spawn,
+    SpawnTool, Steering, ToolContext, ToolError, ToolOutcome, ToolSet, ToolSpec, TurnOutcome,
+    Turned, Window,
 };
 use syzygy_runtime_storage::{Log, Metadata};
 
@@ -64,7 +64,7 @@ impl Extension for TestExtension {
             return Ok(Vec::new());
         }
         let writer = format!("{}:draft:{}", phase.run, phase.attempt);
-        let mut spec = AgentSpec::new("critic", InputKind::Conversation);
+        let mut spec = AgentBinding::new("critic", InputKind::Conversation);
         spec.message_targets = vec![writer.clone()];
         Ok(vec![Spawn {
             id: Some(format!("{writer}:critic")),
@@ -145,20 +145,51 @@ impl Extension for TestExtension {
 /// The review workflow: a writer drafts, a check decides, an editor revises
 /// until the check accepts.
 pub fn review(extension: Arc<TestExtension>, version: &str) -> Definition {
-    let writer = AgentPhase {
-        input: InputKind::OneShot,
-        role: "writer".into(),
-        prompt: "Draft the note.".into(),
-        contract: json!({"type": "object", "properties": {"text": {"type": "string"}}}),
-        ..AgentPhase::default()
+    let phase = |name: &str, input, assignment: &str, tools: Vec<String>, contract| {
+        use syzygy_runtime_engine::configuration::*;
+        let agent = Arc::new(AgentSpec {
+            name: name.into(),
+            input,
+            completion: Some(CompletionMode::Explicit),
+            contract,
+            description: String::new(),
+            instructions: Instructions::Own(String::new()),
+            model: ModelSetting::Any {
+                default: "test-profile".into(),
+                requires: Requirements::default(),
+                overrides: Default::default(),
+            },
+            permissions: PermissionMode::ReadOnly.into(),
+            compaction: Compaction::None.into(),
+            capabilities: CapabilitySet::default().into(),
+            application_tools: ToolSelection::new(tools).into(),
+            skills: SkillSelection::default().into(),
+            delegates: vec![].into(),
+            delegation_budget: 0.into(),
+            hooks: vec![],
+            metadata: Value::Null,
+        })
+        .default_config();
+        AgentPhase {
+            agent,
+            assignment: assignment.into(),
+            reuse: ReusePolicy::Fresh,
+        }
     };
-    let editor = AgentPhase {
-        input: InputKind::Conversation,
-        role: "editor".into(),
-        prompt: "Revise the draft.".into(),
-        tools: Some(vec!["echo".into()]),
-        ..AgentPhase::default()
-    };
+    let writer = phase(
+        "writer",
+        InputKind::OneShot,
+        "Draft the note.",
+        vec!["submit".into(), "echo".into()],
+        json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+    );
+    let editor = phase(
+        "editor",
+        InputKind::Conversation,
+        "Revise the draft.",
+        vec!["echo".into()],
+        Value::Null,
+    );
     Definition::new(
         "review",
         version,
@@ -188,10 +219,10 @@ pub struct ControlHost {
 
 impl ControlHost {
     fn tool_set(&self, conversation: &Conversation) -> ToolSet {
-        let spec = AgentSpec::of(conversation);
+        let spec = AgentBinding::of(conversation);
         let allowed = spec
             .as_ref()
-            .and_then(|spec| spec.tools.clone())
+            .and_then(|spec| spec.agent.tool_allowance())
             .map(|tools| {
                 let mut allowed: BTreeSet<String> = tools.into_iter().collect();
                 allowed.extend(CONTROL.iter().map(|&name| name.to_owned()));
@@ -252,7 +283,7 @@ impl ControlHost {
                         &context.conversation,
                         Spawn {
                             id: Some(format!("helper-{}", context.call_id)),
-                            spec: AgentSpec::new("helper", InputKind::OneShot),
+                            spec: AgentBinding::new("helper", InputKind::OneShot),
                             assignment: assignment("Help with the task."),
                         },
                     )
@@ -271,7 +302,7 @@ impl ControlHost {
             AskTool,
         )
         .unwrap();
-        let contract = spec.as_ref().map(|spec| &spec.contract);
+        let contract = spec.as_ref().map(|spec| &spec.agent.spec().contract);
         set.add(
             tool(
                 "complete",
@@ -342,11 +373,11 @@ impl Host for ControlHost {
         Ok(Arc::new(self.tool_set(conversation)))
     }
 
-    fn authorize_spawn(&self, _: &Conversation, spec: &mut AgentSpec) -> Result<(), Denial> {
-        if lock(&self.refused).as_deref() == Some(spec.role.as_str()) {
+    fn authorize_spawn(&self, _: &Conversation, spec: &mut AgentBinding) -> Result<(), Denial> {
+        if lock(&self.refused).as_deref() == Some(spec.agent.spec().name.as_str()) {
             return Err(Denial::new(
                 "unknown_role",
-                format!("unknown sub-agent role: {:?}", spec.role),
+                format!("unknown sub-agent role: {:?}", spec.agent.spec().name),
             ));
         }
         Ok(())
@@ -528,10 +559,10 @@ pub fn texts_of(history: &[ModelItem]) -> Vec<String> {
 }
 
 /// A one-shot agent spec with a budget.
-pub fn one_shot(role: &str, budget: u64) -> AgentSpec {
-    let mut spec = AgentSpec::new(role, InputKind::OneShot);
-    spec.budget = budget;
-    spec
+pub fn one_shot(role: &str, budget: u64) -> AgentBinding {
+    let mut spec = AgentBinding::task(role, InputKind::OneShot);
+    spec.delegation_budget = budget.into();
+    AgentBinding::bind(Arc::new(spec).default_config())
 }
 
 pub fn assignment(text: &str) -> Delivery {

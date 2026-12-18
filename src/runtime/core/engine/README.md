@@ -158,11 +158,10 @@ an invocation is the position of its `model` entry, and its reply is
 
 ## Sub-agents
 
-A sub-agent is a child conversation. Its `spec` (`AgentSpec`) holds its role,
-input kind (`conversation` or `one_shot`), completion mode (`text` or
-`explicit`) and contract, allowed tools, model profile, delegated budget, the
-conversation it `returns_to`, the call that spawned it and, for a phase
-agent, its workflow binding. The host registers the engine's control tools
+Each child conversation has an `AgentBinding`. Its immutable `AgentConfig`
+holds the definition and explicit choices. Return addresses, call identity,
+workflow attempts, owners and message targets belong to the binding. A phase
+supplies one config, an assignment and a reuse policy. The host registers the engine's control tools
 under names and descriptions it chooses: `SpawnTool`, `CompleteTool`,
 `AskTool`, `MessageTool`; each offers its argument schema.
 

@@ -46,8 +46,8 @@ use syzygy_workflow_graph::{
 pub use syzygy_workflow_graph::Outcome;
 
 use crate::{
-    AgentSpec, Append, Binding, CompletionMode, Conversation, Delivery, Denial, Engine, Error,
-    InputKind, Kind, Pending, Spawn, Tool, ToolContext, ToolError, ToolOutcome,
+    AgentBinding, Append, Binding, Conversation, Delivery, Denial, Engine, Error, Kind, Pending,
+    Spawn, Tool, ToolContext, ToolError, ToolOutcome,
     admission::Admission,
     agents::{
         self, COMPLETED, Lifecycle, ancestors, check_limits, children, completion_argument,
@@ -87,24 +87,7 @@ pub enum PhaseKind {
     Terminal(Outcome),
 }
 
-/// What an agent phase's root agent is.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AgentPhase {
-    pub input: InputKind,
-    pub role: String,
-    /// The root agent's assignment, unless the extension seeds one.
-    pub prompt: String,
-    pub tools: Option<Vec<String>>,
-    pub profile: Option<String>,
-    /// The completion contract, such as a JSON schema, that the completion
-    /// tool advertises.
-    pub contract: Value,
-    pub budget: u64,
-    /// Whether a revisit of the phase binds the root agent of its earlier
-    /// attempt again, continuing that conversation, instead of spawning a
-    /// new one.
-    pub reuse: bool,
-}
+pub use crate::configuration::AgentPhase;
 
 impl Phase {
     pub fn agent(name: impl Into<String>, agent: AgentPhase) -> Self {
@@ -1207,7 +1190,7 @@ fn plan(engine: &Engine, ledger: &Ledger) -> Result<Step, Error> {
         return ended(Ended::Idle);
     }
     for child in children(engine, &ledger.id)? {
-        let Some(binding) = AgentSpec::of(&child).and_then(|spec| spec.workflow) else {
+        let Some(binding) = AgentBinding::of(&child).and_then(|spec| spec.workflow) else {
             continue;
         };
         let over = binding.run == ledger.id
@@ -1327,7 +1310,7 @@ pub(crate) enum Dispatch {
 
 pub(crate) fn dispatch(engine: &Engine, agent: &Conversation) -> Result<Dispatch, Error> {
     let mut admission = Admission::default();
-    let Some(spec) = AgentSpec::of(agent) else {
+    let Some(spec) = AgentBinding::of(agent) else {
         return Ok(Dispatch::Ready(admission));
     };
     let Some(binding) = &spec.workflow else {
@@ -1376,7 +1359,7 @@ impl Engine {
             // A revisit replaces the original spec and its attempt binding.
             let agent = self.conversation(conversation)?;
             if next == Schedule::Idle
-                && AgentSpec::of(&agent).is_some_and(|spec| ending(&spec, &state).is_some())
+                && AgentBinding::of(&agent).is_some_and(|spec| ending(&spec, &state).is_some())
             {
                 next = Schedule::Model;
             }
@@ -1544,6 +1527,7 @@ fn enter(
     );
     match &phase.kind {
         PhaseKind::Agent(agent) => {
+            agent.agent.validate()?;
             let reused = reusable(engine, ledger, name, agent)?;
             let root = reused.as_ref().map_or_else(
                 || format!("{}:{name}:{attempt}", run.id),
@@ -1558,24 +1542,15 @@ fn enter(
                 epoch: ledger.epoch,
                 attempt_id: position.attempt_id.clone(),
             };
-            let spec = AgentSpec {
-                role: agent.role.clone(),
-                input: agent.input,
-                completion: Some(CompletionMode::Explicit),
-                contract: agent.contract.clone(),
-                tools: agent.tools.clone(),
-                profile: agent.profile.clone(),
-                budget: agent.budget,
-                returns_to: Some(run.id.clone()),
-                workflow: Some(binding(true)),
-                ..AgentSpec::default()
-            };
+            let mut spec = AgentBinding::bind(agent.agent.clone());
+            spec.returns_to = Some(run.id.clone());
+            spec.workflow = Some(binding(true));
             let seed = match definition.extension.seed(&input) {
-                Ok(seed) => seed.unwrap_or_else(|| Seed::new(agent.prompt.clone())),
+                Ok(seed) => seed.unwrap_or_else(|| Seed::new(agent.assignment.clone())),
                 Err(reason) => {
                     ensure_held(hold)?;
                     if reused.is_none() {
-                        refused(engine, run, &root, spec, &agent.prompt, &reason, hold)?;
+                        refused(engine, run, &root, spec, &agent.assignment, &reason, hold)?;
                     }
                     return Ok(Err(reason));
                 }
@@ -1615,9 +1590,12 @@ fn enter(
                 Ok(participants) => participants,
                 Err(reason) => return Ok(Err(reason)),
             };
-            let Some(total) = participants.iter().try_fold(agent.budget, |sum, child| {
-                sum.checked_add(child.spec.budget)
-            }) else {
+            let Some(total) = participants
+                .iter()
+                .try_fold(agent.agent.delegation_budget(), |sum, child| {
+                    sum.checked_add(child.spec.agent.delegation_budget())
+                })
+            else {
                 return Ok(Err("phase children exceed the delegated budget".into()));
             };
             if let Some(denial) =
@@ -1731,7 +1709,7 @@ fn refused(
     engine: &Engine,
     run: &Conversation,
     root: &str,
-    spec: AgentSpec,
+    spec: AgentBinding,
     prompt: &str,
     reason: &str,
     hold: &mut Hold,
@@ -1773,7 +1751,7 @@ fn reusable(
     phase: &str,
     agent: &AgentPhase,
 ) -> Result<Option<Conversation>, Error> {
-    if !agent.reuse {
+    if agent.reuse == crate::configuration::ReusePolicy::Fresh {
         return Ok(None);
     }
     let Some(previous) = ledger
@@ -1799,7 +1777,7 @@ fn reusable(
 fn rebind(
     engine: &Engine,
     agent: &Conversation,
-    spec: &AgentSpec,
+    spec: &AgentBinding,
     first: &[&Delivery],
 ) -> Result<Append, Error> {
     let body = serde_json::to_value(spec)
@@ -2555,7 +2533,7 @@ impl Engine {
         let epoch = ledger.epoch + 1;
         let mut agents = Vec::new();
         for child in children(self, run)? {
-            let Some(binding) = AgentSpec::of(&child).and_then(|spec| spec.workflow) else {
+            let Some(binding) = AgentBinding::of(&child).and_then(|spec| spec.workflow) else {
                 continue;
             };
             let open = binding.run == run
@@ -2607,7 +2585,7 @@ impl Engine {
         epoch: Option<u64>,
     ) -> Result<Result<Map<String, Value>, String>, Error> {
         let agent = self.conversation(agent)?;
-        let Some(binding) = AgentSpec::of(&agent)
+        let Some(binding) = AgentBinding::of(&agent)
             .and_then(|spec| spec.workflow)
             .filter(|binding| binding.executor)
         else {
@@ -2753,7 +2731,7 @@ impl Tool for PhaseCompleteTool {
         let agent = engine
             .conversation(&context.conversation)
             .map_err(tool_error)?;
-        let executor = AgentSpec::of(&agent)
+        let executor = AgentBinding::of(&agent)
             .and_then(|spec| spec.workflow)
             .is_some_and(|binding| binding.executor);
         if !executor {
