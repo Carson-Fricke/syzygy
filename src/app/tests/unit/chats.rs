@@ -86,7 +86,7 @@ fn a_run_streams_output_runs_tools_and_gives_the_agent_plain_text() {
             .instructions
             .as_deref()
             .unwrap()
-            .starts_with("You are a coding agent.")
+            .starts_with(include_str!("../../../harness/src/claude_code/prompt.md"))
     );
     let names: Vec<_> = options.tools[0]
         .tools

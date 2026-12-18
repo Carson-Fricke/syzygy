@@ -195,7 +195,7 @@ fn discovery_and_coding_share_the_compiler_and_do_not_leak_metadata() {
         claude.blocks[0]
             .block
             .text
-            .starts_with("You are a coding agent.")
+            .starts_with(include_str!("../../harness/src/claude_code/prompt.md"))
     );
     assert_eq!(claude.blocks[1].block.role, Role::UserNote);
     assert!(

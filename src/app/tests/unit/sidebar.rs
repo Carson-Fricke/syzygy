@@ -83,7 +83,15 @@ fn agents_start_collapsed_and_show_their_assignment_on_selection() {
         .create("root", &support::binding(home.path()))
         .unwrap();
     for (id, parent) in [("helper", "root"), ("nested", "helper")] {
-        let mut child = NewConversation::child(id, Kind::Agent, parent, json!({"role":id}));
+        let mut child = NewConversation::child(
+            id,
+            Kind::Agent,
+            parent,
+            json!(runtime::engine::AgentBinding::new(
+                id,
+                runtime::engine::InputKind::Conversation
+            )),
+        );
         let content =
             MessageContent::new("Review this", sources::PARENT, None, None, vec![]).unwrap();
         child.messages.push(Delivery::new(
