@@ -152,14 +152,7 @@ pub(super) fn sync_children(store: &Chats, chats: &mut Vec<Chat>) -> Result<()> 
             known.insert(id, parent);
             continue;
         }
-        let child = engine.conversation(&id)?;
-        let title = child
-            .spec
-            .as_ref()
-            .and_then(|s| s["role"].as_str())
-            .filter(|role| !role.is_empty())
-            .unwrap_or("Subagent")
-            .to_owned();
+        let title = engine.agent(&id)?.role;
         let index = chats.len();
         known.insert(id.clone(), index);
         chats[parent].children.push(index);
