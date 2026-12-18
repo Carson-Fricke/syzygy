@@ -115,7 +115,8 @@ impl Turn<'_> {
                 Err(failure) => return self.interrupted(state, failure),
             };
             let prepared = current.prepare(&resources)?;
-            let mut snapshot = prepared.snapshot;
+            let typed_tools = prepared.typed_tools();
+            let snapshot = prepared.snapshot;
             let resolved = &snapshot.resolved;
             let binding = &resolved.binding;
             let profile =
@@ -136,11 +137,11 @@ impl Turn<'_> {
                 self.try_claim(&entry)?;
                 return Ok(Next::Continue);
             }
-            let mut blocks = std::mem::take(&mut snapshot.blocks);
+            let mut blocks = prepared.blocks;
             let mut options = RequestOptions {
                 reasoning_effort: resolved.reasoning.clone(),
                 provider_tools: resolved.provider_tools.clone(),
-                typed_tools: snapshot.typed_tools(),
+                typed_tools,
                 provider_model: Some(Arc::new(snapshot.provider_model.clone())),
                 context_management: snapshot.needs.context_management
                     && snapshot.provider_model.support.context_management,
@@ -175,15 +176,34 @@ impl Turn<'_> {
                 Ok(model) => model,
                 Err(failure) => return self.interrupted(state, failure),
             };
-            let definition = registration.config.clone();
-            let (model, snapshot, handlers) = registration.prepare(&tools)?;
+            let previous = state
+                .runs
+                .iter()
+                .rev()
+                .find_map(|run| run.start.assignment.as_deref())
+                .filter(|s| s.term == self.conversation.term);
+            let current = if registration.facts.is_some() && previous.is_some() {
+                Some(engine.configuration_at(&self.conversation.id, through)?)
+            } else {
+                None
+            };
+            let definition = current
+                .as_ref()
+                .map_or_else(|| registration.config.clone(), |c| c.config.clone());
+            let crate::configuration::ApplicationRequest {
+                model,
+                snapshot,
+                handlers,
+                blocks,
+                delta,
+            } = registration.prepare(&tools, current.as_ref(), self.conversation.term, through)?;
             (
                 handlers,
                 model,
-                vec![],
+                blocks,
                 None,
                 Some(Box::new(snapshot)),
-                Some(definition),
+                Some((definition, delta)),
             )
         };
         let binding = model.provider.binding(&model.profile);
@@ -215,14 +235,20 @@ impl Turn<'_> {
         )? {
             return Ok(next);
         }
-        if let (Some(definition), Some(snapshot)) = (definition, assignment.as_deref()) {
+        if let (Some((definition, delta)), Some(snapshot)) = (definition, assignment.as_deref()) {
             let previous = state
                 .runs
                 .iter()
                 .rev()
-                .find_map(|run| run.start.assignment.as_deref());
-            self.journal =
-                Some(engine.journal_assignment(through + 1, &definition, snapshot, previous)?);
+                .find_map(|run| run.start.assignment.as_deref())
+                .filter(|s| s.term == snapshot.term);
+            self.journal = Some(engine.journal_assignment(
+                through + 1,
+                &definition,
+                snapshot,
+                previous,
+                delta,
+            )?);
         }
         let start = RequestStart {
             assignment,

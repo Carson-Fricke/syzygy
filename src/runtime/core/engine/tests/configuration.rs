@@ -348,6 +348,57 @@ fn selection_is_immutable_and_rejections_leave_the_log_unchanged() {
     );
 }
 #[test]
+fn context_changes_are_not_new_resolutions_or_persisted_renderings() {
+    let r = Arc::new(registry());
+    let script = Arc::new(support::Script::default());
+    let engine = engine(&r, &script);
+    let a = Authority {
+        actor: "operator",
+        registries: &r,
+        policy: &Policy,
+    };
+    engine
+        .create_configured("chat", &config(), facts(), &a)
+        .unwrap();
+    for id in ["one", "two"] {
+        script.reply(id, "ok", &[]);
+        engine.send("chat", id, "hello", Value::Null).unwrap();
+        engine.turn("chat").unwrap();
+        let c = engine.configuration_at("chat", u64::MAX).unwrap();
+        let mut next = c.facts;
+        next.workspace = id.into();
+        engine.record_facts("chat", c.position, next).unwrap();
+    }
+    let resolutions = engine
+        .entries(
+            "chat",
+            Window {
+                kinds: &[RESOLVED],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(resolutions.len(), 1);
+    assert_eq!(script.requests().len(), 2);
+    assert_ne!(script.requests()[0], script.requests()[1]);
+    for row in engine
+        .entries(
+            "chat",
+            Window {
+                kinds: &[CREATED, RESOLVED],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    {
+        let body = row.body.to_string();
+        for forbidden in ["\"blocks\":", "\"tools\":", "\"schema\":", "\"own\""] {
+            assert!(!body.contains(forbidden), "{body}");
+        }
+    }
+}
+
+#[test]
 fn switch_replays_ordinary_pairs_and_restores_native_only_at_origin() {
     let r = Arc::new(registry());
     let script = Arc::new(support::Script::default());

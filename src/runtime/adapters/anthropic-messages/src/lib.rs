@@ -44,7 +44,7 @@ const VERSION: &str = "2026-10-21";
 /// Progress updates between tool calls come back as readable thinking, and
 /// a thinking block whose conversation changed is dropped instead of failing
 /// the request.
-const BETAS: &str = "thinking-display-updates-2026-08-18,thinking-binding-controls-2026-08-01";
+const BETAS: &str = "context-management-2025-06-27,thinking-display-updates-2026-08-18,thinking-binding-controls-2026-08-01";
 const CLIENT_NAME: &str = concat!("Syzygy/", env!("CARGO_PKG_VERSION"));
 const STREAM_LIMIT: usize = 64 * 1024 * 1024;
 /// The longest reply a request allows when it sets no limit.

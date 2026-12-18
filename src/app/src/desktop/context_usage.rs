@@ -47,8 +47,9 @@ impl Usage {
 
     pub fn resolve(&mut self, snapshot: &Resolution) {
         self.base = [
-            snapshot.blocks.iter().map(|b| tokens(&b.block.text)).sum(),
-            tokens(&serde_json::to_string(&snapshot.tools).expect("tool declarations")),
+            // Estimate static overhead until the first measured input is available.
+            snapshot.prompt_bytes.div_ceil(4),
+            snapshot.declaration_bytes.div_ceil(4),
         ];
         self.measured = None;
         self.pending = None;

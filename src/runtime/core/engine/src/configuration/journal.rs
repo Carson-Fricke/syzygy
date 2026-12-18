@@ -199,7 +199,8 @@ impl Engine {
             },
         )?;
         let position = entries.last().map_or(0, |e| e.position);
-        let mut entries = entries.into_iter();
+        let start = entries.iter().rposition(|e| e.kind == CREATED).unwrap_or(0);
+        let mut entries = entries.into_iter().skip(start);
         let creation: Creation = record(
             entries
                 .find(|e| e.kind == CREATED)
@@ -265,16 +266,9 @@ impl Engine {
                 RESOLVED => {
                     let resolution: Resolution = record(entry.body)?;
                     if let Some(old) = &last_request
-                        && (old.tools != resolution.tools
-                            || old.resolved.harness != resolution.resolved.harness)
+                        && let Some(notice) = old.notice(&resolution)
                     {
-                        events.push((
-                            entry.position,
-                            ContextEvent::Notice(Notice::ToolsChanged {
-                                from: old.resolved.harness.profile.clone(),
-                                to: resolution.resolved.harness.profile.clone(),
-                            }),
-                        ));
+                        events.push((entry.position, ContextEvent::Notice(notice)));
                     }
                     effective = resolution.clone();
                     last_request = Some(resolution);
@@ -386,17 +380,10 @@ impl Configuration {
             .check_actor(&resources.actor)
             .map_err(|s| Layer::Host.rejects(s))?;
         if let Some(previous) = &self.last_request
-            && (previous.tools != prepared.snapshot.tools
-                || previous.resolved.harness != prepared.snapshot.resolved.harness)
+            && let Some(notice) = previous.notice(&prepared.snapshot)
         {
             let mut events = self.events.clone();
-            events.push((
-                self.position + 1,
-                ContextEvent::Notice(Notice::ToolsChanged {
-                    from: previous.resolved.harness.profile.clone(),
-                    to: prepared.snapshot.resolved.harness.profile.clone(),
-                }),
-            ));
+            events.push((self.position + 1, ContextEvent::Notice(notice)));
             return compile(&events);
         }
         Ok(prepared)
@@ -609,6 +596,7 @@ impl Engine {
         config: &AgentConfig,
         snapshot: &AssignmentSnapshot,
         previous: Option<&AssignmentSnapshot>,
+        delta: Option<FactChange>,
     ) -> Result<Journal, Error> {
         let mut definitions = vec![];
         let mut entries = vec![];
@@ -647,6 +635,13 @@ impl Engine {
                 json!(creation),
             ));
         }
+        if let Some(delta) = delta {
+            entries.push(NewEntry::new(
+                format!("fact:{position}"),
+                FACT,
+                json!(delta),
+            ));
+        }
         if previous.is_none_or(|p| p.effective != snapshot.effective) {
             entries.push(NewEntry::new(
                 format!("{RESOLVED}:{position}"),
@@ -660,23 +655,56 @@ impl Engine {
         })
     }
 
+    /// Change a recorded application assignment against the live, actor-bound catalog.
+    pub fn change_assignment(
+        &self,
+        id: &str,
+        expected: u64,
+        candidate: &AgentConfig,
+        actor: &str,
+    ) -> Result<(), Error> {
+        let conversation = self.conversation(id)?;
+        let catalog = self.host().catalog(&conversation).map_err(Error::host)?;
+        let registration = self
+            .host()
+            .register(&conversation, &catalog)
+            .map_err(Error::host)?;
+        self.change_config(
+            id,
+            expected,
+            candidate,
+            &Authority {
+                actor,
+                registries: &registration.registry,
+                policy: registration.policy.as_ref(),
+            },
+        )
+    }
     /// Reconstruct the immutable definition used by an embedded assignment.
     pub fn assignment_config(&self, id: &str, through: u64) -> Result<AgentConfig, Error> {
-        let start = self
+        let mut history = self
             .entries(
                 id,
                 Window {
                     before: through.checked_add(1),
-                    kinds: &[CREATED],
+                    kinds: &[CREATED, CHANGED],
                     newest_first: true,
-                    limit: Some(1),
                     ..Default::default()
                 },
             )?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::NotFound(id.to_string()))?;
-        let creation: Creation = record(start.body)?;
+            .into_iter();
+        let mut selections = None;
+        let creation: Creation = loop {
+            let e = history
+                .next()
+                .ok_or_else(|| Error::NotFound(id.to_string()))?;
+            if e.kind == CREATED {
+                break record(e.body)?;
+            }
+            if selections.is_none() {
+                selections = Some(record::<Change>(e.body)?.selections);
+            }
+        };
         let hash = format!("spec:{}", creation.spec);
         let definition = self
             .log()
@@ -691,7 +719,7 @@ impl Engine {
         if config.spec_hash != creation.spec {
             return Err(Error::Invalid("spec content hash mismatch".into()));
         }
-        config.selections = creation.selections;
+        config.selections = selections.unwrap_or(creation.selections);
         config.validate()?;
         Ok(config)
     }

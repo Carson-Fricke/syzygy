@@ -1154,8 +1154,24 @@ impl Engine {
                 Agent::bind(config)
             }
         };
-        if conversation.kind == Kind::Agent && state.configured {
-            agent.config = self.configuration_at(id, u64::MAX)?.config;
+        if conversation.kind == Kind::Agent {
+            if state.configured {
+                agent.config = self.configuration_at(id, u64::MAX)?.config;
+            } else if state
+                .runs
+                .iter()
+                .rev()
+                .find_map(|r| r.start.assignment.as_ref())
+                .is_some_and(|a| a.term == conversation.term)
+            {
+                let config = self.assignment_config(id, u64::MAX)?;
+                if matches!(
+                    config.spec().model,
+                    crate::configuration::ModelSetting::Listed { .. }
+                ) {
+                    agent.config = config;
+                }
+            }
         }
         agent.id = id.clone();
         agent.status = lifecycle_of(&state);

@@ -47,7 +47,7 @@ fn registry(f: &Facts, model: &str, freeform: bool) -> Registries {
     );
     r
 }
-fn compile(r: &Registries, f: &Facts, config: &AgentConfig) -> Resolution {
+fn compile(r: &Registries, f: &Facts, config: &AgentConfig) -> Prepared {
     config
         .compile(
             r,
@@ -63,9 +63,8 @@ fn compile(r: &Registries, f: &Facts, config: &AgentConfig) -> Resolution {
             false,
         )
         .unwrap()
-        .snapshot
 }
-fn names(snapshot: &Resolution) -> Vec<&str> {
+fn names(snapshot: &Prepared) -> Vec<&str> {
     snapshot.tools.iter().map(Declaration::name).collect()
 }
 
@@ -86,8 +85,8 @@ fn model_families_and_explicit_choices_are_independent_of_the_endpoint() {
         let r = registry(&f, model, true);
         let config = coding(model.into(), None);
         let snapshot = compile(&r, &f, &config);
-        assert_eq!(snapshot.resolved.harness.profile, harness);
-        assert_eq!(snapshot.resolved.harness.variant, variant);
+        assert_eq!(snapshot.snapshot.resolved.harness.profile, harness);
+        assert_eq!(snapshot.snapshot.resolved.harness.variant, variant);
         let capture = match model {
             "gpt-5.5" => Some(include_str!(
                 "../../harness/tests/fixtures/codex-rust-v0.179.0/gpt-5.5.json"
@@ -114,7 +113,7 @@ fn model_families_and_explicit_choices_are_independent_of_the_endpoint() {
             );
         }
         let plain = compile(&r, &f, &config.with_harness(HarnessPick::Plain).unwrap());
-        assert_eq!(plain.resolved.harness.profile, "plain");
+        assert_eq!(plain.snapshot.resolved.harness.profile, "plain");
         assert!(
             plain
                 .blocks
@@ -140,8 +139,8 @@ fn model_families_and_explicit_choices_are_independent_of_the_endpoint() {
                 .unwrap()
                 .tools(
                     &variant.into(),
-                    &snapshot.resolved.capabilities,
-                    &snapshot.provider_model.support
+                    &snapshot.snapshot.resolved.capabilities,
+                    &snapshot.snapshot.provider_model.support
                 )
                 .is_empty()
         );
@@ -204,7 +203,7 @@ fn discovery_and_coding_share_the_compiler_and_do_not_leak_metadata() {
             .text
             .contains(" - Git repository: no")
     );
-    assert!(claude.needs.context_management);
+    assert!(claude.snapshot.needs.context_management);
     let mut spec = coding.spec().clone();
     spec.name = "discovery".into();
     spec.instructions = Instructions::Own("Discover evidence".into());
@@ -249,7 +248,7 @@ fn discovery_and_coding_share_the_compiler_and_do_not_leak_metadata() {
     );
     assert_eq!(discovery.blocks[0].block.text, "Discover evidence");
     assert!(
-        !serde_json::to_string(&discovery)
+        !serde_json::to_string(&(&discovery.snapshot, &discovery.blocks, &discovery.tools))
             .unwrap()
             .contains("private-id")
     );

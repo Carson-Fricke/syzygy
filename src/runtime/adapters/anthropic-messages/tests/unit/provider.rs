@@ -1120,6 +1120,37 @@ fn another_models_free_form_call_replays_as_its_input() {
 }
 
 #[test]
+fn context_edits_are_authorized_on_the_actual_http_request() {
+    let (server, claude) = server();
+    let stream = events(fixture()["streams"][0].as_array().unwrap());
+    let worker = thread::spawn(move || {
+        let (request, body) = receive(&server);
+        assert!(body["context_management"]["edits"].is_array());
+        assert!(
+            header(&request, "anthropic-beta")
+                .unwrap()
+                .split(',')
+                .any(|b| b.trim() == "context-management-2025-06-27")
+        );
+        respond(
+            request,
+            200,
+            &[("Content-Type", "text/event-stream")],
+            stream,
+        );
+    });
+    let mut request = options();
+    request.context_management = true;
+    let frames = claude.stream(&[opening()], &request).unwrap();
+    assert!(
+        frames
+            .into_iter()
+            .any(|f| matches!(f.unwrap(), Frame::Completed(_)))
+    );
+    worker.join().unwrap();
+}
+
+#[test]
 fn hosted_abilities_and_profile_context_are_explicit_wire_settings() {
     use syzygy_runtime_contracts::model::ProviderTool;
     let options = RequestOptions {

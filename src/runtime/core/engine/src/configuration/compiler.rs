@@ -18,10 +18,22 @@ pub struct Resolution {
     pub delegates: Vec<AgentRef>,
     pub delegation_budget: u64,
     pub delegate_versions: BTreeMap<AgentRef, String>,
+    pub tool_versions: Vec<(String, String)>,
+    pub prompt_version: String,
+    pub prompt_bytes: usize,
+    pub declaration_bytes: usize,
+}
+
+fn digest(value: &impl Serialize) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(crate::canonical_json(&json!(value)).as_bytes());
+    format!("{digest:x}")
+}
+
+/// Rendered material is local to this compilation, never a configuration record.
+pub struct Prepared {
     pub blocks: Vec<PositionedBlock>,
     pub tools: Vec<Declaration>,
-}
-pub struct Prepared {
     pub snapshot: Resolution,
     pub history: Vec<ModelItem>,
     pub handlers: Arc<ToolSet>,
@@ -37,7 +49,7 @@ pub enum ContextEvent {
     Notice(Notice),
 }
 
-impl Resolution {
+impl Prepared {
     pub(crate) fn typed_tools(&self) -> BTreeMap<String, String> {
         self.tools
             .iter()
@@ -192,6 +204,9 @@ impl AgentConfig {
                 },
             )
         }
+        let prompt_version = digest(&blocks);
+        let prompt_bytes = blocks.iter().map(|b| b.block.text.len()).sum();
+        let mut add = |position, block| blocks.push(PositionedBlock { position, block });
         for (position, event) in events {
             match event {
                 ContextEvent::Facts(change) => {
@@ -287,10 +302,17 @@ impl AgentConfig {
                 .iter()
                 .map(|id| (id.clone(), registry.delegates[id].version()))
                 .collect(),
-            blocks,
-            tools,
+            tool_versions: tools
+                .iter()
+                .map(|d| (d.name().to_string(), digest(d)))
+                .collect(),
+            prompt_version,
+            prompt_bytes,
+            declaration_bytes: serde_json::to_vec(&tools).expect("tool declarations").len(),
         };
         Ok(Prepared {
+            blocks,
+            tools,
             snapshot,
             history,
             handlers,
@@ -305,11 +327,13 @@ pub struct Registration {
     pub registry: Registries,
     pub policy: Arc<dyn HostPolicy>,
     pub actor: String,
-    pub model: crate::Model,
+    pub models: BTreeMap<ModelRef, crate::Model>,
+    pub facts: Option<Facts>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AssignmentSnapshot {
+    pub term: u64,
     pub spec: SpecHash,
     pub effective: Resolution,
     pub actor: String,
@@ -317,15 +341,65 @@ pub struct AssignmentSnapshot {
     pub description: String,
 }
 
+pub(crate) struct ApplicationRequest {
+    pub model: crate::Model,
+    pub snapshot: AssignmentSnapshot,
+    pub handlers: Arc<ToolSet>,
+    pub delta: Option<FactChange>,
+    pub blocks: Vec<PositionedBlock>,
+}
+
+impl Resolution {
+    pub(crate) fn notice(&self, next: &Self) -> Option<Notice> {
+        (self.tool_versions != next.tool_versions || self.resolved.harness != next.resolved.harness)
+            .then(|| Notice::ToolsChanged {
+                from: self.resolved.harness.profile.clone(),
+                to: next.resolved.harness.profile.clone(),
+            })
+    }
+}
+
 impl Registration {
     pub(crate) fn prepare(
-        self,
+        mut self,
         catalog: &ToolSet,
-    ) -> Result<(crate::Model, AssignmentSnapshot, Arc<ToolSet>), crate::Error> {
-        let mut model = self.model;
-        let prepared =
-            self.config
-                .compile(&self.registry, self.policy.as_ref(), &[], vec![], false)?;
+        current: Option<&Configuration>,
+        term: u64,
+        through: u64,
+    ) -> Result<ApplicationRequest, crate::Error> {
+        let config = current.map_or(&self.config, |c| &c.config);
+        let mut events = current.map(|c| c.events.clone()).unwrap_or_default();
+        // The initial workspace describes the whole assignment, including its opening message.
+        if let Some((position, ContextEvent::Facts(_))) = events.first_mut() {
+            *position = 1;
+        }
+        let delta = self.facts.and_then(|facts| {
+            let changed = facts.changes(current.map(|c| &c.facts));
+            (!changed.is_empty()).then_some(FactChange { facts, changed })
+        });
+        if let Some(change) = &delta {
+            events.push((
+                if current.is_none() { 1 } else { through + 2 },
+                ContextEvent::Facts(change.clone()),
+            ));
+        }
+        let compile = |events: &[_]| {
+            config.compile(&self.registry, self.policy.as_ref(), events, vec![], false)
+        };
+        let mut prepared = compile(&events)?;
+        if let Some(previous) = current.and_then(|c| c.last_request.as_ref())
+            && let Some(notice) = previous.notice(&prepared.snapshot)
+        {
+            events.push((
+                through + 2 + u64::from(delta.is_some()),
+                ContextEvent::Notice(notice),
+            ));
+            prepared = compile(&events)?;
+        }
+        let mut model = self
+            .models
+            .remove(&prepared.snapshot.resolved.model)
+            .ok_or_else(|| crate::Error::Invalid("missing selected model session".into()))?;
         self.policy
             .check_actor(&self.actor)
             .map_err(|s| Layer::Host.rejects(s))?;
@@ -337,31 +411,42 @@ impl Registration {
                 "unexpected application binding".into(),
             ));
         }
-        let blocks = prepared
-            .snapshot
+        let instructions = prepared
             .blocks
             .iter()
+            .filter(|b| b.position == 0)
             .map(|b| b.block.text.as_str())
             .collect::<Vec<_>>();
-        model.options.instructions = if blocks.is_empty() {
+        model.options.instructions = if instructions.is_empty() {
             None
         } else {
-            Some(blocks.join("\n\n"))
+            Some(instructions.join("\n\n"))
         };
         model.options.provider_model = Some(Arc::new(prepared.snapshot.provider_model.clone()));
         model.options.reasoning_effort = resolved.reasoning.clone();
         model.options.provider_tools = resolved.provider_tools.clone();
-        model.options.typed_tools = prepared.snapshot.typed_tools();
+        model.options.typed_tools = prepared.typed_tools();
         let (namespace, description) = catalog.identity();
         let snapshot = AssignmentSnapshot {
-            spec: self.config.spec_hash.clone(),
+            term,
+            spec: config.spec_hash.clone(),
             effective: prepared.snapshot,
             actor: self.actor,
             namespace,
             description,
         };
         let handlers = snapshot.bind(catalog).map_err(crate::Error::host)?;
-        Ok((model, snapshot, handlers))
+        Ok(ApplicationRequest {
+            model,
+            snapshot,
+            handlers,
+            delta,
+            blocks: prepared
+                .blocks
+                .into_iter()
+                .filter(|b| b.position > 0)
+                .collect(),
+        })
     }
 }
 impl AssignmentSnapshot {
@@ -376,13 +461,11 @@ impl AssignmentSnapshot {
             .registered()
             .map(|t| (t.declaration.name().to_owned(), t))
             .collect::<BTreeMap<_, _>>();
-        for declaration in &self.effective.tools {
+        for (name, version) in &self.effective.tool_versions {
             let tool = available
-                .remove(declaration.name())
-                .filter(|t| &t.declaration == declaration)
-                .ok_or_else(|| {
-                    format!("missing original declaration for {}", declaration.name())
-                })?;
+                .remove(name)
+                .filter(|t| &digest(&t.declaration) == version)
+                .ok_or_else(|| format!("missing original declaration for {name}"))?;
             tool.install(&self.effective.provider_model.support, &mut handlers)?;
         }
         Ok(Arc::new(handlers))
