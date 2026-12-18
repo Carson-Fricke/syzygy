@@ -232,7 +232,7 @@ impl Turn<'_> {
                 Dispatch::Closed => return self.finish(Ended::Cancelled),
                 _ => {}
             }
-            if matches!(schedule, Schedule::Calls | Schedule::Model) {
+            if schedule == Schedule::Calls {
                 self.now = false;
             }
             let next = match schedule {
@@ -397,6 +397,8 @@ impl Turn<'_> {
         if !self.try_claim(&entries::model_start(start))? {
             return Ok(false);
         }
+        // Boundary records do not spend a forced turn. Only an admitted request does.
+        self.now = false;
         self.outcome.requests += 1;
         self.seen.operator = false;
         Ok(true)
@@ -1009,6 +1011,7 @@ impl Turn<'_> {
     /// What the turn has read is covered, so only newer input resumes the
     /// conversation sooner.
     pub(crate) fn interrupted(&mut self, state: &State, failure: Value) -> Result<Next, Error> {
+        self.now = false;
         let schedule = self.continuation(state, None);
         self.continue_later(state, failure, schedule, state.newest, Vec::new())
     }

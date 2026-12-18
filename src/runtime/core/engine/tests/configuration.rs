@@ -348,6 +348,27 @@ fn selection_is_immutable_and_rejections_leave_the_log_unchanged() {
     );
 }
 #[test]
+fn forced_turn_survives_an_intervening_resolution_write() {
+    let r = Arc::new(registry());
+    let script = Arc::new(support::Script::default());
+    let engine = engine(&r, &script);
+    let a = Authority {
+        actor: "operator",
+        registries: &r,
+        policy: &Policy,
+    };
+    engine
+        .create_configured("chat", &config(), facts(), &a)
+        .unwrap();
+    script.reply("forced", "ok", &[]);
+    let Turned::Ran(outcome) = engine.turn_now("chat").unwrap() else {
+        panic!("busy")
+    };
+    assert_eq!(outcome.requests, 1);
+    assert_eq!(script.requests().len(), 1);
+}
+
+#[test]
 fn context_changes_are_not_new_resolutions_or_persisted_renderings() {
     let r = Arc::new(registry());
     let script = Arc::new(support::Script::default());
