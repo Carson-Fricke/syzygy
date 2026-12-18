@@ -15,7 +15,7 @@ use std::{
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::model::{ModelItem, Provider, RequestOptions};
 use syzygy_runtime_engine::{
-    AgentBinding, AskTool, Clock, CompleteTool, Conversation, Definition, Delivery, Denial, Engine,
+    Agent, AskTool, Clock, CompleteTool, Conversation, Definition, Delivery, Denial, Engine,
     Extension, Host, HostError, InputKind, LaunchTool, MessageTool, Model, Operation, Outcome,
     Pending, Phase, PhaseCompleteTool, PhaseCompletion, PhaseInput, Seed, Settings, Spawn,
     SpawnTool, Steering, ToolContext, ToolError, ToolOutcome, ToolSet, ToolSpec, TurnOutcome,
@@ -64,7 +64,7 @@ impl Extension for TestExtension {
             return Ok(Vec::new());
         }
         let writer = format!("{}:draft:{}", phase.run, phase.attempt);
-        let mut spec = AgentBinding::new("critic", InputKind::Conversation);
+        let mut spec = Agent::new("critic", InputKind::Conversation);
         spec.message_targets = vec![writer.clone()];
         Ok(vec![Spawn {
             id: Some(format!("{writer}:critic")),
@@ -219,10 +219,10 @@ pub struct ControlHost {
 
 impl ControlHost {
     fn tool_set(&self, conversation: &Conversation) -> ToolSet {
-        let spec = AgentBinding::of(conversation);
+        let spec = Agent::assignment(conversation);
         let allowed = spec
             .as_ref()
-            .and_then(|spec| spec.agent.tool_allowance())
+            .and_then(|spec| spec.config.tool_allowance())
             .map(|tools| {
                 let mut allowed: BTreeSet<String> = tools.into_iter().collect();
                 allowed.extend(CONTROL.iter().map(|&name| name.to_owned()));
@@ -283,7 +283,7 @@ impl ControlHost {
                         &context.conversation,
                         Spawn {
                             id: Some(format!("helper-{}", context.call_id)),
-                            spec: AgentBinding::new("helper", InputKind::OneShot),
+                            spec: Agent::new("helper", InputKind::OneShot),
                             assignment: assignment("Help with the task."),
                         },
                     )
@@ -302,7 +302,7 @@ impl ControlHost {
             AskTool,
         )
         .unwrap();
-        let contract = spec.as_ref().map(|spec| &spec.agent.spec().contract);
+        let contract = spec.as_ref().map(|spec| &spec.config.spec().contract);
         set.add(
             tool(
                 "complete",
@@ -373,11 +373,11 @@ impl Host for ControlHost {
         Ok(Arc::new(self.tool_set(conversation)))
     }
 
-    fn authorize_spawn(&self, _: &Conversation, spec: &mut AgentBinding) -> Result<(), Denial> {
-        if lock(&self.refused).as_deref() == Some(spec.agent.spec().name.as_str()) {
+    fn authorize_spawn(&self, _: &Conversation, spec: &mut Agent) -> Result<(), Denial> {
+        if lock(&self.refused).as_deref() == Some(spec.config.spec().name.as_str()) {
             return Err(Denial::new(
                 "unknown_role",
-                format!("unknown sub-agent role: {:?}", spec.agent.spec().name),
+                format!("unknown sub-agent role: {:?}", spec.config.spec().name),
             ));
         }
         Ok(())
@@ -559,10 +559,10 @@ pub fn texts_of(history: &[ModelItem]) -> Vec<String> {
 }
 
 /// A one-shot agent spec with a budget.
-pub fn one_shot(role: &str, budget: u64) -> AgentBinding {
-    let mut spec = AgentBinding::task(role, InputKind::OneShot);
+pub fn one_shot(role: &str, budget: u64) -> Agent {
+    let mut spec = Agent::task(role, InputKind::OneShot);
     spec.delegation_budget = budget.into();
-    AgentBinding::bind(Arc::new(spec).default_config())
+    Agent::bind(Arc::new(spec).default_config())
 }
 
 pub fn assignment(text: &str) -> Delivery {

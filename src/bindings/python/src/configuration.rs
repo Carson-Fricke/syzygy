@@ -98,14 +98,25 @@ impl Configuration {
         agent_config(spec).map(Self)
     }
     #[staticmethod]
-    fn from_binding(binding: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let assignment: runtime::engine::AgentBinding =
+    fn from_assignment(binding: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let assignment: runtime::engine::Agent =
             serde_json::from_value(to_value(binding)?).map_err(invalid_input)?;
-        Ok(Self(assignment.agent))
+        Ok(Self(assignment.config))
     }
     #[getter]
     fn tool_allowance(&self) -> Option<Vec<String>> {
         self.0.tool_allowance()
+    }
+    #[getter]
+    fn delegation_budget(&self) -> u64 {
+        self.0.delegation_budget()
+    }
+    #[getter]
+    fn selected_model(&self) -> Option<String> {
+        match self.0.spec().model {
+            core::ModelSetting::Any { .. } => None,
+            _ => Some(self.0.model().clone()),
+        }
     }
     #[getter]
     fn spec_hash(&self) -> &str {

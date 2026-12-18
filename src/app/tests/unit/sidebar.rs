@@ -87,7 +87,7 @@ fn agents_start_collapsed_and_show_their_assignment_on_selection() {
             id,
             Kind::Agent,
             parent,
-            json!(runtime::engine::AgentBinding::new(
+            json!(runtime::engine::Agent::new(
                 id,
                 runtime::engine::InputKind::Conversation
             )),

@@ -395,9 +395,9 @@ fn a_blocked_agent_ends_its_turn_and_its_parent_hears_of_it() {
             "child",
             Kind::Agent,
             "chat",
-            json!(syzygy_runtime_engine::AgentBinding {
+            json!(syzygy_runtime_engine::Agent {
                 returns_to: Some("chat".into()),
-                ..syzygy_runtime_engine::AgentBinding::new(
+                ..syzygy_runtime_engine::Agent::new(
                     "researcher",
                     syzygy_runtime_engine::InputKind::Conversation
                 )
@@ -589,8 +589,8 @@ fn a_cancelled_agent_ends_every_open_turn() {
             "child",
             Kind::Agent,
             "chat",
-            json!(syzygy_runtime_engine::AgentBinding {
-                ..syzygy_runtime_engine::AgentBinding::new(
+            json!(syzygy_runtime_engine::Agent {
+                ..syzygy_runtime_engine::Agent::new(
                     "helper",
                     syzygy_runtime_engine::InputKind::Conversation
                 )

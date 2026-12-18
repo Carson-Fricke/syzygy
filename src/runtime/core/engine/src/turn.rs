@@ -1150,20 +1150,17 @@ impl Turn<'_> {
         // caller here races its terminal return and wrongly advises it to
         // resume the failed phase. Rejections still need a supervisor.
         if !client_rejection
-            && crate::AgentBinding::of(&self.conversation)
+            && crate::Agent::assignment(&self.conversation)
                 .and_then(|spec| spec.workflow)
                 .is_some_and(|binding| binding.executor)
         {
             return self.write(&own, &[]);
         }
         let child = &self.conversation.id;
-        let role = self
-            .conversation
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.pointer("/agent/spec/name"))
-            .and_then(Value::as_str)
-            .unwrap_or(self.conversation.kind.as_str());
+        let agent = crate::Agent::assignment(&self.conversation);
+        let role = agent.as_ref().map_or(self.conversation.kind.as_str(), |a| {
+            a.config.spec().name.as_str()
+        });
         let text = format!(
             "Child {role} ({child}) is blocked: {reported}. \
             It will not continue automatically. It resumes when it receives a new message, for example \

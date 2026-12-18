@@ -181,19 +181,19 @@ impl Plain {
                 return Err(format!("duplicate application tool {name}").into());
             }
         }
-        let relation = syzygy_runtime_engine::AgentBinding::of(conversation);
+        let relation = syzygy_runtime_engine::Agent::assignment(conversation);
         let config = Arc::new(AgentSpec {
             name: relation
                 .as_ref()
-                .map_or_else(|| conversation.id.clone(), |r| r.agent.spec().name.clone()),
+                .map_or_else(|| conversation.id.clone(), |r| r.config.spec().name.clone()),
             description: String::new(),
             input: relation
                 .as_ref()
-                .map_or(InputKind::Conversation, |r| r.agent.spec().input),
+                .map_or(InputKind::Conversation, |r| r.config.spec().input),
             completion: None,
             contract: relation
                 .as_ref()
-                .map(|r| r.agent.spec().contract.clone())
+                .map(|r| r.config.spec().contract.clone())
                 .unwrap_or_default(),
             instructions: Instructions::Own(model.options.instructions.clone().unwrap_or_default()),
             model: ModelSetting::Fixed {
@@ -219,7 +219,7 @@ impl Plain {
             delegation_budget: 0.into(),
             hooks: vec![],
             metadata: relation
-                .map(|r| r.agent.spec().metadata.clone())
+                .map(|r| r.config.spec().metadata.clone())
                 .unwrap_or_else(|| serde_json::json!({})),
         })
         .default_config();

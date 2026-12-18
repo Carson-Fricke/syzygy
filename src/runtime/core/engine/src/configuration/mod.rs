@@ -280,17 +280,31 @@ pub struct HarnessBinding {
 }
 
 /// Mutable execution state is independent of the reusable definition.
-#[derive(Clone, Debug, PartialEq)]
+/// Only the term assignment is serialized. Identity is the log's conversation
+/// key. Lifecycle and spending are folded from the ledger, never supplied by a caller.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Agent {
+    #[serde(skip)]
     pub id: AgentId,
     pub config: AgentConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returns_to: Option<AgentId>,
-    pub call: Option<CallId>, // the call that spawned it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<CallId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub message_targets: Vec<AgentId>,
-    pub budget_spent: u64, // the limit is in the config
+    #[serde(skip)]
+    pub budget_spent: u64,
+    #[serde(skip, default = "pending")]
     pub status: AgentStatus,
+}
+fn pending() -> AgentStatus {
+    AgentStatus::Pending
 }
 
 /// A phase names a configured agent instead of repeating its fields.

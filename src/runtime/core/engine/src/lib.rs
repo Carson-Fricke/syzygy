@@ -45,13 +45,14 @@ mod workflows;
 
 pub use admission::PhaseTarget;
 pub use agents::{
-    AgentBinding, AgentMessage, AgentNode, AskTool, Binding, CompleteTool, CompletionMode,
-    InputKind, Lifecycle, MessageTool, Spawn, SpawnTool, Spawned,
+    AgentMessage, AskTool, Binding, CompleteTool, CompletionMode, InputKind, Lifecycle,
+    MessageTool, Participant, Spawn, SpawnTool, Spawned, TreeEntry,
 };
 pub use compaction::{
     Checkpoint, Compaction, ContextPolicy, EvidenceRanker, estimate_tokens, retiring_prefix,
     select_evidence,
 };
+pub use configuration::Agent;
 pub use context::{canonical_json, render};
 pub use conversations::{
     Action, Chat, Control, DELETIONS, Deleted, Delivered, Delivery, NewConversation, Window,

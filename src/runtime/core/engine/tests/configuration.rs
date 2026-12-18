@@ -479,7 +479,15 @@ fn a_registered_delegate_gets_its_own_definition_assignment_and_budget() {
         "{:?}",
         engine.messages("chat", Window::default()).unwrap()
     );
-    let id = &children[0].id;
+    let id = children[0].id();
+    let parent = engine.agent("chat").unwrap();
+    assert_eq!(parent.id, "chat");
+    assert_eq!(parent.budget_spent, 1 + delegate.delegation_budget());
+    let child = engine.agent(id).unwrap();
+    assert_eq!(child.id, id);
+    assert_eq!(child.config, delegate);
+    assert_eq!(child.returns_to.as_deref(), Some("chat"));
+    assert_eq!(child.budget_spent, 0);
     let saved = engine.configuration_at(id, u64::MAX).unwrap();
     assert_eq!(saved.config, delegate);
     assert_eq!(saved.effective.resolved.model, "b");

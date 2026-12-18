@@ -505,12 +505,10 @@ impl Tool for DelegateTool {
             .get(role)
             .filter(|c| c.version() == *version)
             .ok_or_else(|| format!("missing delegate version for {role}"))?;
-        let spent = agents::children(engine, &caller.id)
+        let spent = engine
+            .agent(&caller.id)
             .map_err(agents::tool_error)?
-            .into_iter()
-            .filter_map(|c| crate::AgentBinding::of(&c))
-            .map(|s| s.agent.delegation_budget())
-            .fold(0u64, |n, b| n.saturating_add(b).saturating_add(1));
+            .budget_spent;
         if spent.saturating_add(delegate.delegation_budget()) >= original.delegation_budget {
             return Ok(fail("delegation budget exhausted"));
         }
@@ -542,10 +540,10 @@ impl Tool for DelegateTool {
             selections: delegate.selections.clone(),
             effective,
         };
-        let mut relations = crate::AgentBinding::bind(delegate.clone());
+        let mut relations = crate::Agent::bind(delegate.clone());
         relations.call = Some(ctx.call_id.clone());
         relations.returns_to = Some(caller.id.clone());
-        relations.workflow = crate::AgentBinding::of(&caller)
+        relations.workflow = crate::Agent::assignment(&caller)
             .and_then(|s| s.workflow)
             .map(|w| crate::Binding {
                 executor: false,
@@ -554,7 +552,7 @@ impl Tool for DelegateTool {
         if let Err(denial) = engine.host().authorize_spawn(&caller, &mut relations) {
             return Ok(fail(&denial.message));
         }
-        if relations.agent != *delegate
+        if relations.config != *delegate
             || relations.returns_to.as_deref() != Some(caller.id.as_str())
         {
             return Ok(fail("host changed the authorized delegation"));

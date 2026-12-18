@@ -164,9 +164,9 @@ an invocation is the position of its `model` entry, and its reply is
 
 ## Sub-agents
 
-Each child conversation has an `AgentBinding`. Its immutable `AgentConfig`
+Each root, phase or delegated conversation has an `Agent`. Its immutable `AgentConfig`
 holds the definition and explicit choices. Return addresses, call identity,
-workflow attempts, owners and message targets belong to the binding. A phase
+workflow attempts, owners and message targets belong to the agent. A phase
 supplies one config, an assignment and a reuse policy. The host registers the engine's control tools
 under names and descriptions it chooses: `SpawnTool`, `CompleteTool`,
 `AskTool`, `MessageTool`; each offers its argument schema.
@@ -209,8 +209,12 @@ under names and descriptions it chooses: `SpawnTool`, `CompleteTool`,
   participants, a current attempt and steering epoch.
 - `subtree_order` supplies the parent-first order for listing a tree. Deletion
   reverses this order so a partial deletion leaves descendants discoverable.
-- `Engine::agent` and `Engine::agents` are the tree view: role, kind,
-  status, parent, return target, run, phase, attempt, profile, tools, budget.
+- `Engine::agent` reconstructs identity, configuration, lifecycle, relationships
+  and delegation spending from the log. `Engine::tree_entry` and
+  `Engine::agents` add hierarchy information and input admission. Each
+  participant is an agent or a workflow ledger. For agents, read the display
+  name from `config.spec().name`, allowance from `config.tool_allowance()`
+  and limit from `config.delegation_budget()`.
   An agent is pending until a turn works on it, even one that could make no
   request yet.
 - `Engine::end_agent` ends an agent completed or failed for a host, telling

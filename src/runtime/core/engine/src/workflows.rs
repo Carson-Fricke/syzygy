@@ -46,8 +46,8 @@ use syzygy_workflow_graph::{
 pub use syzygy_workflow_graph::Outcome;
 
 use crate::{
-    AgentBinding, Append, Binding, Conversation, Delivery, Denial, Engine, Error, Kind, Pending,
-    Spawn, Tool, ToolContext, ToolError, ToolOutcome,
+    Agent, Append, Binding, Conversation, Delivery, Denial, Engine, Error, Kind, Pending, Spawn,
+    Tool, ToolContext, ToolError, ToolOutcome,
     admission::Admission,
     agents::{
         self, COMPLETED, Lifecycle, ancestors, check_limits, children, completion_argument,
@@ -1190,7 +1190,7 @@ fn plan(engine: &Engine, ledger: &Ledger) -> Result<Step, Error> {
         return ended(Ended::Idle);
     }
     for child in children(engine, &ledger.id)? {
-        let Some(binding) = AgentBinding::of(&child).and_then(|spec| spec.workflow) else {
+        let Some(binding) = Agent::assignment(&child).and_then(|spec| spec.workflow) else {
             continue;
         };
         let over = binding.run == ledger.id
@@ -1310,7 +1310,7 @@ pub(crate) enum Dispatch {
 
 pub(crate) fn dispatch(engine: &Engine, agent: &Conversation) -> Result<Dispatch, Error> {
     let mut admission = Admission::default();
-    let Some(spec) = AgentBinding::of(agent) else {
+    let Some(spec) = Agent::assignment(agent) else {
         return Ok(Dispatch::Ready(admission));
     };
     let Some(binding) = &spec.workflow else {
@@ -1359,7 +1359,7 @@ impl Engine {
             // A revisit replaces the original spec and its attempt binding.
             let agent = self.conversation(conversation)?;
             if next == Schedule::Idle
-                && AgentBinding::of(&agent).is_some_and(|spec| ending(&spec, &state).is_some())
+                && Agent::assignment(&agent).is_some_and(|spec| ending(&spec, &state).is_some())
             {
                 next = Schedule::Model;
             }
@@ -1542,7 +1542,7 @@ fn enter(
                 epoch: ledger.epoch,
                 attempt_id: position.attempt_id.clone(),
             };
-            let mut spec = AgentBinding::bind(agent.agent.clone());
+            let mut spec = Agent::bind(agent.agent.clone());
             spec.returns_to = Some(run.id.clone());
             spec.workflow = Some(binding(true));
             let seed = match definition.extension.seed(&input) {
@@ -1593,7 +1593,7 @@ fn enter(
             let Some(total) = participants
                 .iter()
                 .try_fold(agent.agent.delegation_budget(), |sum, child| {
-                    sum.checked_add(child.spec.agent.delegation_budget())
+                    sum.checked_add(child.spec.config.delegation_budget())
                 })
             else {
                 return Ok(Err("phase children exceed the delegated budget".into()));
@@ -1709,7 +1709,7 @@ fn refused(
     engine: &Engine,
     run: &Conversation,
     root: &str,
-    spec: AgentBinding,
+    spec: Agent,
     prompt: &str,
     reason: &str,
     hold: &mut Hold,
@@ -1777,7 +1777,7 @@ fn reusable(
 fn rebind(
     engine: &Engine,
     agent: &Conversation,
-    spec: &AgentBinding,
+    spec: &Agent,
     first: &[&Delivery],
 ) -> Result<Append, Error> {
     let body = serde_json::to_value(spec)
@@ -2533,7 +2533,7 @@ impl Engine {
         let epoch = ledger.epoch + 1;
         let mut agents = Vec::new();
         for child in children(self, run)? {
-            let Some(binding) = AgentBinding::of(&child).and_then(|spec| spec.workflow) else {
+            let Some(binding) = Agent::assignment(&child).and_then(|spec| spec.workflow) else {
                 continue;
             };
             let open = binding.run == run
@@ -2585,7 +2585,7 @@ impl Engine {
         epoch: Option<u64>,
     ) -> Result<Result<Map<String, Value>, String>, Error> {
         let agent = self.conversation(agent)?;
-        let Some(binding) = AgentBinding::of(&agent)
+        let Some(binding) = Agent::assignment(&agent)
             .and_then(|spec| spec.workflow)
             .filter(|binding| binding.executor)
         else {
@@ -2731,7 +2731,7 @@ impl Tool for PhaseCompleteTool {
         let agent = engine
             .conversation(&context.conversation)
             .map_err(tool_error)?;
-        let executor = AgentBinding::of(&agent)
+        let executor = Agent::assignment(&agent)
             .and_then(|spec| spec.workflow)
             .is_some_and(|binding| binding.executor);
         if !executor {

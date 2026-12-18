@@ -168,8 +168,8 @@ fn a_deleted_chat_keeps_its_record_and_its_id() {
             "child",
             Kind::Agent,
             "chat",
-            json!(syzygy_runtime_engine::AgentBinding {
-                ..syzygy_runtime_engine::AgentBinding::new(
+            json!(syzygy_runtime_engine::Agent {
+                ..syzygy_runtime_engine::Agent::new(
                     "helper",
                     syzygy_runtime_engine::InputKind::Conversation
                 )

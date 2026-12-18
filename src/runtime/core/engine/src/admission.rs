@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use syzygy_runtime_storage::{LogError, NewEntry, Query, Write};
 
 use crate::{
-    AgentBinding, Binding, Conversation, Delivered, Delivery, Engine, Error, InputKind, Kind,
-    Lifecycle, RunState, agents, sources, workflows::Ledger,
+    Agent, Binding, Conversation, Delivered, Delivery, Engine, Error, InputKind, Kind, Lifecycle,
+    RunState, agents, sources, workflows::Ledger,
 };
 
 /// Which phase and steering decision produced a message. A conversation ID
@@ -133,8 +133,8 @@ impl Admission {
                 rejected()
             });
         }
-        let spec = AgentBinding::of(&target).ok_or_else(rejected)?;
-        let status = agents::lifecycle(engine, &target)?;
+        let spec = engine.agent(&target.id).map_err(missing)?;
+        let status = spec.status;
         if let Some(scope) = phase {
             let binding = spec.workflow.as_ref().ok_or_else(expired)?;
             if status.terminal()
@@ -169,9 +169,9 @@ impl Admission {
             }
             let allowed = if phase.is_some() {
                 // The stricter producer scope was checked above.
-                operator_allowed(engine, &target, &spec, status)
+                operator_allowed(engine, &target, &spec)
             } else {
-                self.accepts(engine, &target, &spec, status)?
+                self.accepts(engine, &target, &spec)?
             };
             if !allowed {
                 return Err(rejected());
@@ -186,10 +186,9 @@ impl Admission {
         &mut self,
         engine: &Engine,
         target: &Conversation,
-        spec: &AgentBinding,
-        status: Lifecycle,
+        spec: &Agent,
     ) -> Result<bool, Error> {
-        if !operator_allowed(engine, target, spec, status) {
+        if !operator_allowed(engine, target, spec) {
             return Ok(false);
         }
         if let Some(binding) = &spec.workflow {
@@ -209,7 +208,7 @@ impl Admission {
         &mut self,
         engine: &Engine,
         target: &Conversation,
-        spec: &AgentBinding,
+        spec: &Agent,
         binding: &Binding,
     ) -> Result<Ledger, Error> {
         let ledger = Ledger::load(engine, &binding.run).map_err(missing)?;
@@ -231,7 +230,7 @@ impl Admission {
         if !binding.executor {
             self.observe(engine, owner).map_err(missing)?;
             let executor = engine.conversation(owner).map_err(missing)?;
-            let root = AgentBinding::of(&executor)
+            let root = Agent::assignment(&executor)
                 .and_then(|s| s.workflow)
                 .ok_or_else(expired)?;
             if !root.executor
@@ -248,14 +247,10 @@ impl Admission {
     }
 }
 
-fn operator_allowed(
-    engine: &Engine,
-    target: &Conversation,
-    spec: &AgentBinding,
-    status: Lifecycle,
-) -> bool {
-    !status.terminal()
-        && (spec.agent.spec().input == InputKind::Conversation || status == Lifecycle::NeedsInput)
+fn operator_allowed(engine: &Engine, target: &Conversation, spec: &Agent) -> bool {
+    !spec.status.terminal()
+        && (spec.config.spec().input == InputKind::Conversation
+            || spec.status == Lifecycle::NeedsInput)
         && engine.host().accepts_input(target, true)
 }
 

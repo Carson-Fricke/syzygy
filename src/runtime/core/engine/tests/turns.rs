@@ -792,9 +792,9 @@ fn a_client_error_blocks_until_new_input_and_tells_the_supervisor() {
             "child",
             Kind::Agent,
             "chat",
-            json!(syzygy_runtime_engine::AgentBinding {
+            json!(syzygy_runtime_engine::Agent {
                 returns_to: Some("chat".into()),
-                ..syzygy_runtime_engine::AgentBinding::new(
+                ..syzygy_runtime_engine::Agent::new(
                     "researcher",
                     syzygy_runtime_engine::InputKind::Conversation
                 )
@@ -920,8 +920,8 @@ fn continuations_tell_the_supervisor_at_the_first_attempt() {
             "child",
             Kind::Agent,
             "chat",
-            json!(syzygy_runtime_engine::AgentBinding {
-                ..syzygy_runtime_engine::AgentBinding::new(
+            json!(syzygy_runtime_engine::Agent {
+                ..syzygy_runtime_engine::Agent::new(
                     "builder",
                     syzygy_runtime_engine::InputKind::Conversation
                 )
@@ -1302,8 +1302,8 @@ fn chats_keep_their_newest_attributes_and_deletion_removes_the_tree() {
             "child",
             Kind::Agent,
             "chat",
-            json!(syzygy_runtime_engine::AgentBinding {
-                ..syzygy_runtime_engine::AgentBinding::new(
+            json!(syzygy_runtime_engine::Agent {
+                ..syzygy_runtime_engine::Agent::new(
                     "helper",
                     syzygy_runtime_engine::InputKind::Conversation
                 )
@@ -1794,8 +1794,8 @@ fn an_agent_a_turn_worked_on_is_running_even_before_its_first_request() {
             "child",
             Kind::Agent,
             "chat",
-            json!(syzygy_runtime_engine::AgentBinding {
-                ..syzygy_runtime_engine::AgentBinding::new(
+            json!(syzygy_runtime_engine::Agent {
+                ..syzygy_runtime_engine::Agent::new(
                     "builder",
                     syzygy_runtime_engine::InputKind::Conversation
                 )

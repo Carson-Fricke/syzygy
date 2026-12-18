@@ -16,7 +16,7 @@ use syzygy_runtime_contracts::{
     session::{MessageContent, SessionMessage},
 };
 use syzygy_runtime_engine::{
-    Activity, AgentBinding, AgentMessage, CompletionMode, Ended, Error, InputKind, Kind, Launch,
+    Activity, Agent, AgentMessage, CompletionMode, Ended, Error, InputKind, Kind, Launch,
     Lifecycle, Spawn, Worker, WorkerOptions,
 };
 use syzygy_runtime_storage::{Log, MemoryLog, NewEntry, Write};
@@ -25,7 +25,7 @@ fn memory() -> Arc<dyn Log> {
     Arc::new(MemoryLog::default())
 }
 
-fn spawn(f: &Fixture, caller: &str, id: &str, spec: AgentBinding) -> Result<String, Error> {
+fn spawn(f: &Fixture, caller: &str, id: &str, spec: Agent) -> Result<String, Error> {
     let spawned = f.engine.spawn(
         caller,
         Spawn {
@@ -81,11 +81,11 @@ fn spawning_answers_at_once_and_the_child_starts_with_its_assignment() {
         (conversation.kind, conversation.parent.as_deref()),
         (Kind::Agent, Some("chat"))
     );
-    let spec = AgentBinding::of(&conversation).unwrap();
-    assert_eq!(spec.agent.spec().name, "researcher");
-    assert_eq!(spec.agent.spec().input, InputKind::OneShot);
-    assert_eq!(spec.agent.spec().completion, Some(CompletionMode::Text));
-    assert_eq!(spec.agent.tool_allowance(), Some(vec!["echo".to_owned()]));
+    let spec = Agent::assignment(&conversation).unwrap();
+    assert_eq!(spec.config.spec().name, "researcher");
+    assert_eq!(spec.config.spec().input, InputKind::OneShot);
+    assert_eq!(spec.config.spec().completion, Some(CompletionMode::Text));
+    assert_eq!(spec.config.tool_allowance(), Some(vec!["echo".to_owned()]));
     assert_eq!(spec.returns_to.as_deref(), Some("chat"));
     assert_eq!(spec.call.as_deref(), Some("c1"));
     assert_eq!(
@@ -248,10 +248,10 @@ fn a_host_spawn_from_a_tool_of_the_running_turn_keeps_the_turn_going() {
 fn explicit_completion_is_validated_and_a_prose_ending_is_repaired() {
     let f = fixture(memory());
     f.chat("chat");
-    let mut spec = AgentBinding::task("auditor", InputKind::OneShot);
+    let mut spec = Agent::task("auditor", InputKind::OneShot);
     spec.completion = Some(CompletionMode::Explicit);
     spec.contract = json!({"type": "object", "properties": {"answer": {"type": "integer"}}});
-    let spec = AgentBinding::bind(Arc::new(spec).default_config());
+    let spec = Agent::bind(Arc::new(spec).default_config());
     let auditor = spawn(&f, "chat", "auditor", spec).unwrap();
 
     f.script.reply("r1", "I think it is 42.", &[]);
@@ -318,9 +318,9 @@ fn explicit_completion_is_validated_and_a_prose_ending_is_repaired() {
     assert_eq!(f.answers("chat", &back), Some(format!("pending:{auditor}")));
 
     // A conversation agent that answers in prose stays open.
-    let mut spec = AgentBinding::task("partner", InputKind::Conversation);
+    let mut spec = Agent::task("partner", InputKind::Conversation);
     spec.contract = json!({"type": "object"});
-    let spec = AgentBinding::bind(Arc::new(spec).default_config());
+    let spec = Agent::bind(Arc::new(spec).default_config());
     let partner = spawn(&f, "chat", "partner", spec).unwrap();
     f.script.reply("r4", "Happy to help.", &[]);
     assert_eq!(f.turn(&partner).ended, Ended::Idle);
@@ -430,7 +430,10 @@ fn operator_questions_pause_an_agent_whose_input_policy_admits_the_answer() {
     assert_eq!(f.entry(&analyst, "status:1")["state"], "needs_input");
     let node = f.engine.agent(&analyst).unwrap();
     assert_eq!(
-        (node.status, node.accepts_input),
+        (
+            node.status,
+            f.engine.tree_entry(&analyst).unwrap().accepts_input
+        ),
         (Lifecycle::NeedsInput, true)
     );
 
@@ -446,7 +449,10 @@ fn operator_questions_pause_an_agent_whose_input_policy_admits_the_answer() {
     );
     let node = f.engine.agent(&analyst).unwrap();
     assert_eq!(
-        (node.status, node.accepts_input),
+        (
+            node.status,
+            f.engine.tree_entry(&analyst).unwrap().accepts_input
+        ),
         (Lifecycle::Running, false)
     );
     assert!(
@@ -462,7 +468,7 @@ fn operator_questions_pause_an_agent_whose_input_policy_admits_the_answer() {
         &f,
         "chat",
         "partner",
-        AgentBinding::new("partner", InputKind::Conversation),
+        Agent::new("partner", InputKind::Conversation),
     )
     .unwrap();
     f.engine
@@ -632,7 +638,7 @@ fn the_tree_view_shows_every_agent_and_run_with_its_spec_and_status() {
     use syzygy_runtime_engine::configuration::{
         HarnessPick, ModelConfig, ModelSetting, ProviderPick, ToolSelection,
     };
-    let mut lead = AgentBinding::task("lead", InputKind::Conversation);
+    let mut lead = Agent::task("lead", InputKind::Conversation);
     lead.application_tools = ToolSelection::new(["echo".into()]).into();
     lead.delegation_budget = 5.into();
     lead.model = ModelSetting::Fixed {
@@ -644,7 +650,7 @@ fn the_tree_view_shows_every_agent_and_run_with_its_spec_and_status() {
             reasoning: String::new().into(),
         },
     };
-    let lead = AgentBinding::bind(Arc::new(lead).default_config());
+    let lead = Agent::bind(Arc::new(lead).default_config());
     let lead = spawn(&f, "chat", "lead", lead).unwrap();
     let helper = spawn(&f, &lead, "helper", one_shot("helper", 2)).unwrap();
     let run = f
@@ -654,21 +660,29 @@ fn the_tree_view_shows_every_agent_and_run_with_its_spec_and_status() {
         .id;
 
     let nodes = f.engine.agents("chat").unwrap();
-    let ids: Vec<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
+    let ids: Vec<&str> = nodes.iter().map(|node| node.id()).collect();
     assert_eq!(ids, [lead.as_str(), helper.as_str(), run.as_str()]);
     let node = &nodes[0];
-    assert_eq!(node.kind, Kind::Agent);
-    assert_eq!(node.role, "lead");
-    assert_eq!(node.input, Some(InputKind::Conversation));
-    assert_eq!(node.status, Lifecycle::Pending);
+    use syzygy_runtime_engine::Participant;
+    let Participant::Agent(agent) = &node.participant else {
+        panic!("expected agent")
+    };
+    assert_eq!(agent.config.spec().name, "lead");
+    assert_eq!(agent.config.spec().input, InputKind::Conversation);
+    assert_eq!(agent.status, Lifecycle::Pending);
     assert_eq!(node.parent.as_deref(), Some("chat"));
-    assert_eq!(node.returns_to.as_deref(), Some("chat"));
-    assert_eq!(node.tools, Some(vec!["echo".to_owned()]));
-    assert_eq!((node.budget, node.profile.as_deref()), (5, Some("deep")));
+    assert_eq!(agent.returns_to.as_deref(), Some("chat"));
+    assert_eq!(agent.config.tool_allowance(), Some(vec!["echo".to_owned()]));
+    assert_eq!(agent.config.delegation_budget(), 5);
+    assert_eq!(agent.config.model(), "deep");
+    assert!(agent.budget_spent > 0);
     assert!(node.accepts_input);
     assert_eq!(node.children, std::slice::from_ref(&helper));
+    let Participant::Agent(child) = &nodes[1].participant else {
+        panic!("expected child")
+    };
     assert_eq!(
-        nodes[1].tools,
+        child.config.tool_allowance(),
         Some(vec!["echo".to_owned()]),
         "a child's tools default to its caller's"
     );
@@ -676,16 +690,11 @@ fn the_tree_view_shows_every_agent_and_run_with_its_spec_and_status() {
         !nodes[1].accepts_input,
         "a one-shot agent waits for its question"
     );
-    let workflow = &nodes[2];
-    assert_eq!(
-        (
-            workflow.kind,
-            workflow.role.as_str(),
-            workflow.run.as_deref()
-        ),
-        (Kind::Workflow, "review", Some(run.as_str()))
-    );
-    assert_eq!(f.engine.agent(&lead).unwrap(), nodes[0]);
+    let Participant::Workflow { id, definition, .. } = &nodes[2].participant else {
+        panic!("expected workflow")
+    };
+    assert_eq!((definition.as_str(), id.as_str()), ("review", run.as_str()));
+    assert_eq!(&f.engine.agent(&lead).unwrap(), agent.as_ref());
     assert!(matches!(f.engine.agent("chat"), Err(Error::NotFound(_))));
     assert_eq!(
         f.engine.agents(&lead).unwrap().len(),
@@ -750,7 +759,7 @@ fn a_spawn_under_an_ended_agents_id_binds_it_again_for_a_new_term() {
         .unwrap();
     assert!(again.new);
     assert_eq!(
-        f.entry("helper", "spec:2")["agent"]["spec"]["name"],
+        f.entry("helper", "spec:2")["config"]["spec"]["name"],
         "helper"
     );
     assert_eq!(f.engine.conversation("helper").unwrap().term, 2);
@@ -808,7 +817,7 @@ fn concurrent_operator_answers_cannot_both_consume_a_single_question() {
     ));
     assert!(f.ids(&id).iter().any(|id| id == "first"));
     assert!(f.ids(&id).iter().all(|id| id != "second"));
-    assert!(!f.engine.agent(&id).unwrap().accepts_input);
+    assert!(!f.engine.tree_entry(&id).unwrap().accepts_input);
     assert!(
         !f.engine
             .send(&id, "first", "June", Value::Null)
@@ -826,7 +835,7 @@ fn an_agent_cannot_take_an_answer_authorized_for_its_previous_term() {
     let log = Arc::new(support::InterruptedLog::default());
     let f = fixture(log.clone());
     f.chat("chat");
-    let spec = AgentBinding::new("helper", InputKind::Conversation);
+    let spec = Agent::new("helper", InputKind::Conversation);
     let id = spawn(&f, "chat", "helper", spec.clone()).unwrap();
     let other = f.restarted();
     log.before_append("message", Some("stale"), move || {

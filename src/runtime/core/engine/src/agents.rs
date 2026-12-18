@@ -36,7 +36,7 @@ use syzygy_subagent_tree::subtree_order;
 use uuid::Uuid;
 
 use crate::{
-    Append, Certainty, Conversation, Delivery, Denial, Engine, Error, Kind, Pending, Tool,
+    Agent, Append, Certainty, Conversation, Delivery, Denial, Engine, Error, Kind, Pending, Tool,
     ToolContext, ToolError, ToolFailure, ToolOutcome,
     admission::Admission,
     canonical_json,
@@ -110,31 +110,13 @@ pub struct Binding {
     pub attempt_id: String,
 }
 
-/// Execution relationships and the immutable definition selected for this term.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentBinding {
-    pub agent: crate::configuration::AgentConfig,
-    /// Where its result goes; its parent when unset.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub returns_to: Option<String>,
-    /// The call that spawned it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow: Option<Binding>,
-    /// The agents it may message; the first is the default recipient.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub message_targets: Vec<String>,
-    /// For a phase participant, the phase's root agent it works beside.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
-}
-
-impl AgentBinding {
+impl Agent {
     pub fn bind(agent: crate::configuration::AgentConfig) -> Self {
         Self {
-            agent,
+            config: agent,
+            id: String::new(),
+            budget_spent: 0,
+            status: Lifecycle::Pending,
             returns_to: None,
             call: None,
             workflow: None,
@@ -176,12 +158,15 @@ impl AgentBinding {
     pub fn new(role: impl Into<String>, input: InputKind) -> Self {
         Self::bind(Arc::new(Self::task(role, input)).default_config())
     }
-    /// The spec of an agent conversation, when the engine can read one.
-    pub fn of(conversation: &Conversation) -> Option<Self> {
+    /// Decode the initial assignment for this term. Engine::agent folds live state.
+    pub fn assignment(conversation: &Conversation) -> Option<Self> {
         if conversation.kind != Kind::Agent {
             return None;
         }
-        serde_json::from_value(conversation.spec.clone()?).ok()
+        let mut agent: Self = serde_json::from_value(conversation.spec.clone()?).ok()?;
+        agent.id = conversation.id.clone();
+        agent.returns_to = agent.returns_to.or_else(|| conversation.parent.clone());
+        Some(agent)
     }
 }
 
@@ -232,32 +217,34 @@ impl Lifecycle {
     }
 }
 
-/// An agent or a workflow run in a chat's tree.
+/// A workflow is a container, never an agent with invented defaults.
 #[derive(Clone, Debug, PartialEq)]
-pub struct AgentNode {
-    pub id: String,
-    /// `Agent` or `Workflow`.
-    pub kind: Kind,
-    /// An agent's role, or a run's workflow definition.
-    pub role: String,
-    pub input: Option<InputKind>,
-    pub completion: Option<CompletionMode>,
-    pub status: Lifecycle,
+pub enum Participant {
+    Agent(Box<Agent>),
+    Workflow {
+        id: String,
+        definition: String,
+        status: Lifecycle,
+        budget: u64,
+    },
+}
+
+/// Hierarchy and read-time policy are separate from agent state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeEntry {
+    pub participant: Participant,
     pub parent: Option<String>,
-    pub returns_to: Option<String>,
-    /// The workflow run it serves, or the run itself.
-    pub run: Option<String>,
-    pub phase: Option<String>,
-    pub attempt: Option<u64>,
-    /// Whether it is a phase's root agent.
-    pub executor: bool,
-    pub profile: Option<String>,
-    /// Last request resolution, absent before the first binding.
-    pub effective: Option<crate::configuration::Resolved>,
-    pub tools: Option<Vec<String>>,
-    pub budget: u64,
-    pub accepts_input: bool,
     pub children: Vec<String>,
+    pub accepts_input: bool,
+    pub effective: Option<Box<crate::configuration::Resolved>>,
+}
+impl TreeEntry {
+    pub fn id(&self) -> &str {
+        match &self.participant {
+            Participant::Agent(a) => &a.id,
+            Participant::Workflow { id, .. } => id,
+        }
+    }
 }
 
 /// An agent to spawn.
@@ -265,7 +252,7 @@ pub struct AgentNode {
 pub struct Spawn {
     /// Its conversation id; the engine names one when unset.
     pub id: Option<String>,
-    pub spec: AgentBinding,
+    pub spec: Agent,
     /// Its first message, which starts its first turn.
     pub assignment: Delivery,
 }
@@ -486,9 +473,9 @@ pub(crate) fn return_with_delivery(
         }
         format!("Workflow {definition} ({}) ended: {status}.", child.id)
     } else {
-        let role = AgentBinding::of(child)
+        let role = Agent::assignment(child)
             .ok_or_else(|| Error::Invalid("missing child definition".into()))?
-            .agent
+            .config
             .spec()
             .name
             .clone();
@@ -553,7 +540,7 @@ pub(crate) fn children(engine: &Engine, parent: &str) -> Result<Vec<Conversation
 /// is unbounded.
 fn budget(conversation: &Conversation) -> Option<u64> {
     if conversation.kind == Kind::Agent {
-        return AgentBinding::of(conversation).map(|b| b.agent.delegation_budget());
+        return Agent::assignment(conversation).map(|b| b.config.delegation_budget());
     }
     let budget = conversation
         .spec
@@ -623,7 +610,7 @@ pub(crate) fn check_batch_limits(
 /// host offers it. None for a workflow run, whose definition names its
 /// phases' tools.
 fn allowance(engine: &Engine, caller: &Conversation) -> Result<Option<BTreeSet<String>>, Error> {
-    if let Some(tools) = AgentBinding::of(caller).and_then(|spec| spec.agent.tool_allowance()) {
+    if let Some(tools) = Agent::assignment(caller).and_then(|spec| spec.config.tool_allowance()) {
         return Ok(Some(tools.into_iter().collect()));
     }
     if caller.kind == Kind::Workflow {
@@ -644,17 +631,14 @@ fn allowance(engine: &Engine, caller: &Conversation) -> Result<Option<BTreeSet<S
 
 /// Narrow the requested tools to the allowance and return those dropped. A
 /// spec that names none gets the whole allowance.
-fn restrict(
-    spec: &mut AgentBinding,
-    allowance: Option<BTreeSet<String>>,
-) -> Result<Vec<String>, Error> {
+fn restrict(spec: &mut Agent, allowance: Option<BTreeSet<String>>) -> Result<Vec<String>, Error> {
     let Some(allowed) = allowance else {
         return Ok(vec![]);
     };
-    let requested = spec.agent.tool_allowance();
+    let requested = spec.config.tool_allowance();
     let Some(requested) = requested else {
-        spec.agent = spec
-            .agent
+        spec.config = spec
+            .config
             .with_tools(crate::configuration::ToolSelection::new(allowed))?;
         return Ok(vec![]);
     };
@@ -662,8 +646,8 @@ fn restrict(
         .into_iter()
         .partition(|name| allowed.contains(name));
     if !dropped.is_empty() {
-        spec.agent = spec
-            .agent
+        spec.config = spec
+            .config
             .with_tools(crate::configuration::ToolSelection::new(kept))?;
     }
     Ok(dropped)
@@ -725,7 +709,7 @@ pub(crate) fn prepare_spawn(
     engine: &Engine,
     caller: &Conversation,
     id: String,
-    mut spec: AgentBinding,
+    mut spec: Agent,
     first: &[&Delivery],
     authorize: bool,
 ) -> Result<Result<Child, Denial>, Error> {
@@ -736,12 +720,13 @@ pub(crate) fn prepare_spawn(
     if authorize && let Err(denial) = engine.host().authorize_spawn(caller, &mut spec) {
         return Ok(Err(denial));
     }
-    if spec.agent.spec().name.trim().is_empty() {
+    spec.id = id.clone();
+    if spec.config.spec().name.trim().is_empty() {
         return Ok(Err(Denial::new("role", "role must be non-empty text")));
     }
-    spec.agent.validate()?;
+    spec.config.validate()?;
     let dropped = restrict(&mut spec, allowance(engine, caller)?)?;
-    if let Some(denial) = check_limits(engine, caller, spec.agent.delegation_budget())? {
+    if let Some(denial) = check_limits(engine, caller, spec.config.delegation_budget())? {
         return Ok(Err(denial));
     }
     let returns_to = spec
@@ -763,7 +748,7 @@ pub(crate) fn prepare_spawn(
     );
     Ok(Ok(Child {
         id,
-        role: spec.agent.spec().name.clone(),
+        role: spec.config.spec().name.clone(),
         returns_to,
         creation,
         dropped,
@@ -898,7 +883,7 @@ fn message_route(
     let mut admission = Admission::default();
     admission.observe(engine, from)?;
     let sender = engine.conversation(from)?;
-    let Some(spec) = AgentBinding::of(&sender) else {
+    let Some(spec) = Agent::assignment(&sender) else {
         return Err(invalid("only an agent sends agent messages"));
     };
     if lifecycle(engine, &sender)?.terminal() {
@@ -923,10 +908,10 @@ fn message_route(
         Err(Error::NotFound(_)) => return Err(outside()),
         Err(error) => return Err(error),
     };
-    let Some(theirs) = AgentBinding::of(&recipient) else {
+    let Some(theirs) = Agent::assignment(&recipient) else {
         return Err(outside());
     };
-    let attempt = |spec: &AgentBinding| {
+    let attempt = |spec: &Agent| {
         let binding = spec.workflow.as_ref()?;
         Some(format!(
             "{}:{}:{}",
@@ -935,7 +920,7 @@ fn message_route(
     };
     // Phase participants talk only within their phase owner's group: the
     // owner and the participants that name it.
-    let group = |spec: &AgentBinding, id: &str| spec.owner.clone().unwrap_or_else(|| id.to_owned());
+    let group = |spec: &Agent, id: &str| spec.owner.clone().unwrap_or_else(|| id.to_owned());
     let grouped = spec.owner.is_some() || theirs.owner.is_some();
     if recipient.parent != sender.parent
         || attempt(&theirs) != attempt(&spec)
@@ -1147,12 +1132,39 @@ impl Engine {
         }
     }
 
-    /// One agent or workflow run as the tree shows it.
-    pub fn agent(&self, id: &str) -> Result<AgentNode, Error> {
+    /// Current root, delegated or phase agent, rebuilt without a host lookup.
+    pub fn agent(&self, id: &str) -> Result<Agent, Error> {
         let conversation = self.conversation(id)?;
-        if conversation.kind == Kind::Chat {
-            return Err(Error::NotFound(format!("agent {id:?}")));
+        self.live_agent(&conversation)
+    }
+
+    fn live_agent(&self, conversation: &Conversation) -> Result<Agent, Error> {
+        let id = &conversation.id;
+        let state = state::load(self, id)?;
+        let mut agent = match conversation.kind {
+            Kind::Workflow => return Err(Error::NotFound(format!("agent {id:?}"))),
+            Kind::Agent => Agent::assignment(conversation)
+                .ok_or_else(|| Error::Invalid("missing agent assignment".into()))?,
+            Kind::Chat => {
+                let config = if state.configured {
+                    self.configuration_at(id, u64::MAX)?.config
+                } else {
+                    self.assignment_config(id, u64::MAX)?
+                };
+                Agent::bind(config)
+            }
+        };
+        if conversation.kind == Kind::Agent && state.configured {
+            agent.config = self.configuration_at(id, u64::MAX)?.config;
         }
+        agent.id = id.clone();
+        agent.status = lifecycle_of(&state);
+        agent.budget_spent = spent(self, id)?;
+        Ok(agent)
+    }
+
+    pub fn tree_entry(&self, id: &str) -> Result<TreeEntry, Error> {
+        let conversation = self.conversation(id)?;
         let children = children(self, id)?
             .into_iter()
             .map(|child| child.id)
@@ -1162,7 +1174,7 @@ impl Engine {
 
     /// Every agent and workflow run under `root`, such as a chat, each
     /// parent before its children.
-    pub fn agents(&self, root: &str) -> Result<Vec<AgentNode>, Error> {
+    pub fn agents(&self, root: &str) -> Result<Vec<TreeEntry>, Error> {
         let created = self
             .log()
             .read(&Query::workspace(self.workspace()).kinds(&[CONVERSATION]))?;
@@ -1192,80 +1204,72 @@ impl Engine {
     }
 }
 
+/// Delegations permanently spend a slot plus the amount granted. The
+/// concurrent child limits separately count only outstanding reservations.
+fn spent(engine: &Engine, id: &str) -> Result<u64, Error> {
+    let mut total = 0u64;
+    for child in children(engine, id)? {
+        if child.kind == Kind::Agent {
+            let assignment = Agent::assignment(&child)
+                .ok_or_else(|| Error::Invalid("missing child assignment".into()))?;
+            total = total
+                .saturating_add(1)
+                .saturating_add(assignment.config.delegation_budget());
+        }
+    }
+    Ok(total)
+}
+
 fn node(
     engine: &Engine,
     conversation: &Conversation,
     children: Vec<String>,
-) -> Result<AgentNode, Error> {
-    let status = lifecycle(engine, conversation)?;
-    let raw = conversation.spec.clone().unwrap_or(Value::Null);
-    let text = |name: &str| raw.get(name).and_then(Value::as_str).map(str::to_owned);
+) -> Result<TreeEntry, Error> {
+    let parent = conversation.parent.clone();
     if conversation.kind == Kind::Workflow {
-        return Ok(AgentNode {
-            id: conversation.id.clone(),
-            kind: Kind::Workflow,
-            role: text("definition").unwrap_or_default(),
-            input: None,
-            completion: None,
-            status,
-            parent: conversation.parent.clone(),
-            returns_to: returns_to(conversation),
-            run: Some(conversation.id.clone()),
-            phase: None,
-            attempt: None,
-            executor: false,
-            profile: None,
-            effective: None,
-            tools: None,
-            budget: budget(conversation).unwrap_or(0),
-            accepts_input: false,
+        let status = lifecycle(engine, conversation)?;
+        let definition = conversation
+            .spec
+            .as_ref()
+            .and_then(|v| v["definition"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        return Ok(TreeEntry {
+            parent,
             children,
+            accepts_input: false,
+            effective: None,
+            participant: Participant::Workflow {
+                id: conversation.id.clone(),
+                definition,
+                status,
+                budget: budget(conversation).unwrap_or_default(),
+            },
         });
     }
-    let spec = AgentBinding::of(conversation)
-        .ok_or_else(|| Error::Invalid("missing agent binding".into()))?;
-    let binding = spec.workflow.as_ref();
-    Ok(AgentNode {
-        id: conversation.id.clone(),
-        kind: Kind::Agent,
-        role: spec.agent.spec().name.clone(),
-        input: Some(spec.agent.spec().input),
-        completion: spec.agent.spec().completion,
-        status,
-        parent: conversation.parent.clone(),
-        returns_to: returns_to(conversation),
-        run: binding.map(|binding| binding.run.clone()),
-        phase: binding.map(|binding| binding.phase.clone()),
-        attempt: binding.map(|binding| binding.attempt),
-        executor: binding.is_some_and(|binding| binding.executor),
-        effective: engine
-            .events(
-                &conversation.id,
-                crate::Window {
-                    kinds: &[crate::configuration::RESOLVED],
-                    newest_first: true,
-                    limit: Some(1),
-                    ..Default::default()
-                },
-            )?
-            .into_iter()
-            .find_map(|event| match event.fact {
-                crate::read::Fact::ConfigResolved(value) => Some(value.resolved),
-                _ => None,
-            }),
-        profile: match spec.agent.spec().model {
-            crate::configuration::ModelSetting::Any { .. } => None,
-            _ => Some(spec.agent.model().clone()),
-        },
-        tools: spec.agent.tool_allowance(),
-        budget: spec.agent.delegation_budget(),
-        accepts_input: crate::admission::Admission::default().accepts(
-            engine,
-            conversation,
-            &spec,
-            status,
-        )?,
+    let agent = engine.live_agent(conversation)?;
+    let accepts_input = Admission::default().accepts(engine, conversation, &agent)?;
+    let effective = engine
+        .events(
+            &conversation.id,
+            crate::Window {
+                kinds: &[crate::configuration::RESOLVED],
+                newest_first: true,
+                limit: Some(1),
+                ..Default::default()
+            },
+        )?
+        .into_iter()
+        .find_map(|event| match event.fact {
+            Fact::ConfigResolved(value) => Some(Box::new(value.resolved)),
+            _ => None,
+        });
+    Ok(TreeEntry {
+        parent,
         children,
+        accepts_input,
+        effective,
+        participant: Participant::Agent(Box::new(agent)),
     })
 }
 
@@ -1282,8 +1286,8 @@ pub(crate) enum Ending {
 /// completes, while an explicit-mode phase root agent or one-shot agent not
 /// yet asked about that reply gets a repair. Other explicit agents stay
 /// open, as FCA leaves them.
-pub(crate) fn ending(spec: &AgentBinding, state: &State) -> Option<Ending> {
-    let mode = spec.agent.spec().completion?;
+pub(crate) fn ending(spec: &Agent, state: &State) -> Option<Ending> {
+    let mode = spec.config.spec().completion?;
     if lifecycle_of(state).terminal()
         || state.outstanding()
         || state.pending_input().next().is_some()
@@ -1305,7 +1309,7 @@ pub(crate) fn ending(spec: &AgentBinding, state: &State) -> Option<Ending> {
         .is_some_and(|binding| binding.executor);
     match mode {
         CompletionMode::Text => Some(Ending::Complete(content.text().to_owned())),
-        CompletionMode::Explicit if executor || spec.agent.spec().input == InputKind::OneShot => {
+        CompletionMode::Explicit if executor || spec.config.spec().input == InputKind::OneShot => {
             let asked = state.statuses.last().is_some_and(|(_, status)| {
                 status
                     .failure()
@@ -1327,8 +1331,8 @@ impl Turn<'_> {
         if !matches!(ended, Ended::Idle | Ended::Completed) {
             return Ok(ended);
         }
-        let Some(spec) = AgentBinding::of(&self.conversation)
-            .filter(|spec| spec.agent.spec().completion.is_some())
+        let Some(spec) = Agent::assignment(&self.conversation)
+            .filter(|spec| spec.config.spec().completion.is_some())
         else {
             return Ok(ended);
         };
@@ -1546,7 +1550,7 @@ impl Tool for SpawnTool {
         let caller = engine
             .conversation(&context.conversation)
             .map_err(tool_error)?;
-        let mut definition = AgentBinding::task(role, input);
+        let mut definition = Agent::task(role, input);
         definition.delegation_budget = budget.into();
         let mut config = Arc::new(definition).default_config();
         if let Some(tools) = tools {
@@ -1554,11 +1558,11 @@ impl Tool for SpawnTool {
                 .with_tools(crate::configuration::ToolSelection::new(tools))
                 .map_err(|err| err.to_string())?;
         }
-        let mut spec = AgentBinding::bind(config);
+        let mut spec = Agent::bind(config);
         spec.call = Some(context.call_id.clone());
         // A helper of a phase agent serves the same attempt, though it does
         // not complete the phase.
-        spec.workflow = AgentBinding::of(&caller)
+        spec.workflow = Agent::assignment(&caller)
             .and_then(|spec| spec.workflow)
             .map(|binding| Binding {
                 executor: false,
@@ -1638,7 +1642,7 @@ impl Tool for CompleteTool {
         if agent.kind != Kind::Agent {
             return Ok(rejected("completion requires a sub-agent caller"));
         }
-        let spec = AgentBinding::of(&agent).ok_or("missing agent definition")?;
+        let spec = Agent::assignment(&agent).ok_or("missing agent definition")?;
         if spec
             .workflow
             .as_ref()
@@ -1740,7 +1744,7 @@ impl Tool for AskTool {
             .engine
             .conversation(&context.conversation)
             .map_err(tool_error)?;
-        if let Some(binding) = AgentBinding::of(&caller).and_then(|spec| spec.workflow) {
+        if let Some(binding) = Agent::assignment(&caller).and_then(|spec| spec.workflow) {
             let mut body = Map::new();
             body.insert("event".into(), "asked".into());
             body.insert("phase".into(), binding.phase.clone().into());

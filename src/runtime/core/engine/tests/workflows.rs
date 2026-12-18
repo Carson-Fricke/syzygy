@@ -17,7 +17,7 @@ use control::{Fixture, fixture, review};
 use serde_json::{Value, json};
 use support::{InterruptedLog, Step, lock, reply};
 use syzygy_runtime_engine::{
-    Action, ActivePhase, Activity, AgentBinding, AgentMessage, Binding, CompletionMode, Control,
+    Action, ActivePhase, Activity, Agent, AgentMessage, Binding, CompletionMode, Control,
     Definition, Ended, Error, InputKind, Kind, Launch, Lifecycle, Phase, PhaseKind, RunState,
     Steering, TurnOutcome, Turned, Window, Worker, WorkerOptions, kinds,
     read::{Fact, PhaseEvent, PhaseStep},
@@ -133,12 +133,12 @@ fn a_run_moves_through_agent_deterministic_and_terminal_phases_along_its_routes(
             format!("pending:{writer}")
         ]
     );
-    let spec = AgentBinding::of(&f.engine.conversation(&writer).unwrap()).unwrap();
+    let spec = Agent::assignment(&f.engine.conversation(&writer).unwrap()).unwrap();
     assert_eq!(
         (
-            spec.agent.spec().name.as_str(),
-            spec.agent.spec().input,
-            spec.agent.spec().completion
+            spec.config.spec().name.as_str(),
+            spec.config.spec().input,
+            spec.config.spec().completion
         ),
         ("writer", InputKind::OneShot, Some(CompletionMode::Explicit))
     );
@@ -522,7 +522,7 @@ fn steering_moves_the_epoch_and_reaches_the_active_phase_agents() {
     // Agents entered after a steering start at its epoch.
     assert_eq!(f.turn(&run).ended, Ended::Waiting);
     let editor = agent(&run, "revise", 1);
-    let spec = AgentBinding::of(&f.engine.conversation(&editor).unwrap()).unwrap();
+    let spec = Agent::assignment(&f.engine.conversation(&editor).unwrap()).unwrap();
     assert_eq!(spec.workflow.unwrap().epoch, 1);
     assert_eq!(
         f.engine
@@ -738,7 +738,7 @@ fn phase_participants_work_beside_the_root_agent_until_its_attempt_completes() {
     let entered = f.entry(&run, "phase:draft:1:entered");
     assert_eq!(entered["participants"], json!([critic]));
     assert!(f.ids(&run).contains(&format!("pending:{critic}")));
-    let spec = AgentBinding::of(&f.engine.conversation(&critic).unwrap()).unwrap();
+    let spec = Agent::assignment(&f.engine.conversation(&critic).unwrap()).unwrap();
     assert_eq!(spec.owner.as_deref(), Some(writer.as_str()));
     assert_eq!(spec.returns_to.as_deref(), Some(run.as_str()));
     assert_eq!(
@@ -754,7 +754,10 @@ fn phase_participants_work_beside_the_root_agent_until_its_attempt_completes() {
     );
     let node = f.engine.agent(&critic).unwrap();
     assert_eq!(
-        (node.phase.as_deref(), node.executor),
+        (
+            node.workflow.as_ref().map(|binding| binding.phase.as_str()),
+            node.workflow.as_ref().unwrap().executor
+        ),
         (Some("draft"), false)
     );
     let note = |text: &str| AgentMessage {
@@ -1298,7 +1301,7 @@ fn a_revisit_binds_the_phase_agent_again_and_continues_its_conversation() {
     );
     let conversation = f.engine.conversation(&editor).unwrap();
     assert_eq!(conversation.term, 2);
-    let binding = AgentBinding::of(&conversation).unwrap().workflow.unwrap();
+    let binding = Agent::assignment(&conversation).unwrap().workflow.unwrap();
     assert_eq!((binding.attempt, binding.executor), (2, true));
     assert_eq!(binding.attempt_id, view.frontier[0].attempt_id);
     assert_eq!(f.engine.agent(&editor).unwrap().status, Lifecycle::Running);
@@ -1353,7 +1356,10 @@ fn a_refused_seed_fails_the_attempts_agent_and_the_run() {
     let writer = agent(&run, "draft", 1);
     let node = f.engine.agent(&writer).unwrap();
     assert_eq!(
-        (node.status, node.phase.as_deref()),
+        (
+            node.status,
+            node.workflow.as_ref().map(|binding| binding.phase.as_str())
+        ),
         (Lifecycle::Failed, Some("draft"))
     );
     assert_eq!(
@@ -1437,7 +1443,7 @@ fn a_phase_completion_fences_external_delivery_and_its_pending_returns() {
     ));
     let ids = f.ids(&critic);
     assert!(!ids.iter().any(|id| id == "late" || id == "pending:pilot"));
-    assert!(!f.engine.agent(&critic).unwrap().accepts_input);
+    assert!(!f.engine.tree_entry(&critic).unwrap().accepts_input);
 }
 
 #[test]
