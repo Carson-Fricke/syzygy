@@ -252,6 +252,8 @@ pub struct AgentNode {
     /// Whether it is a phase's root agent.
     pub executor: bool,
     pub profile: Option<String>,
+    /// Last request resolution, absent before the first binding.
+    pub effective: Option<crate::configuration::Resolved>,
     pub tools: Option<Vec<String>>,
     pub budget: u64,
     pub accepts_input: bool,
@@ -1213,6 +1215,7 @@ fn node(
             attempt: None,
             executor: false,
             profile: None,
+            effective: None,
             tools: None,
             budget: budget(conversation).unwrap_or(0),
             accepts_input: false,
@@ -1235,6 +1238,21 @@ fn node(
         phase: binding.map(|binding| binding.phase.clone()),
         attempt: binding.map(|binding| binding.attempt),
         executor: binding.is_some_and(|binding| binding.executor),
+        effective: engine
+            .events(
+                &conversation.id,
+                crate::Window {
+                    kinds: &[crate::configuration::RESOLVED],
+                    newest_first: true,
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )?
+            .into_iter()
+            .find_map(|event| match event.fact {
+                crate::read::Fact::ConfigResolved(value) => Some(value.resolved),
+                _ => None,
+            }),
         profile: match spec.agent.spec().model {
             crate::configuration::ModelSetting::Any { .. } => None,
             _ => Some(spec.agent.model().clone()),

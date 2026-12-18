@@ -13,7 +13,6 @@ use syzygy_provider_projection::{
 };
 use syzygy_runtime_contracts::model::{
     Capabilities, Frame, FrameStream, ModelItem, Provider, ProviderError, RequestOptions,
-    checked_stream,
 };
 
 pub use syzygy_provider_projection::ToolNames;
@@ -240,17 +239,58 @@ impl ChatCompletions {
         }
         Ok(rows.into_values().collect())
     }
-    /// Send a request body. Only a request known never to have reached
-    /// OpenRouter is sent again.
-    fn send(&self, body: &str, options: &RequestOptions) -> Result<Response, ProviderError> {
-        deliver(
-            || self.http.post(self.endpoint.clone()).body(body.to_owned()),
-            options.cancellation.as_ref(),
-            match self.settings.dialect {
-                Dialect::DeepSeek => "DeepSeek",
-                Dialect::OpenRouter => "OpenRouter",
-            },
-        )
+}
+
+use syzygy_provider_http::exchange::{Body, Codec, KeyTransport, Prepared, exchange};
+use syzygy_runtime_contracts::model::ProviderModel;
+
+pub struct Completions<'a>(pub &'a Settings);
+impl Codec for Completions<'_> {
+    fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
+        let (catalog, body) = wire::prepare(
+            &model.id,
+            &request.binding.account,
+            self.0,
+            request.history,
+            request.options,
+        )?;
+        Ok(Body::new(request, body, move |response| {
+            let status = response.status();
+            if !status.is_success() {
+                let header = response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok());
+                let error = http_failure(
+                    status.as_u16(),
+                    retry_after(header),
+                    "OpenRouter refused the request",
+                );
+                let body: serde_json::Value =
+                    serde_json::from_reader(response.take(1024 * 1024)).unwrap_or_default();
+                return Err(http_failure_usage(error, &body["usage"]));
+            }
+            let media = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok());
+            if !media.is_some_and(is_event_stream) {
+                return Err(ProviderError::invalid(
+                    "OpenRouter response is not an SSE stream",
+                ));
+            }
+            let frames = Frames {
+                response,
+                catalog: Arc::new(catalog),
+                decoder: SseDecoder::default(),
+                completion: CompletionStream::default(),
+                pending: VecDeque::new(),
+                received: 0,
+                eof: false,
+                done: false,
+            };
+            Ok(Box::new(frames))
+        }))
     }
 }
 
@@ -284,50 +324,22 @@ impl Provider for ChatCompletions {
         history: &[ModelItem],
         options: &RequestOptions,
     ) -> Result<FrameStream, ProviderError> {
-        self.capabilities().check(options)?;
-        let (catalog, body) = wire::prepare(
-            &self.model,
-            &self.connection,
-            &self.settings,
+        let transport = KeyTransport {
+            client: &self.http,
+            endpoint: &self.endpoint,
+            label: match self.settings.dialect {
+                Dialect::DeepSeek => "DeepSeek",
+                Dialect::OpenRouter => "OpenRouter",
+            },
+            fingerprint: &self.connection,
+        };
+        exchange(
+            self,
+            &Completions(&self.settings),
+            &transport,
             history,
             options,
-        )?;
-        let response = self.send(&body, options)?;
-        let status = response.status();
-        if !status.is_success() {
-            let header = response
-                .headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok());
-            let error = http_failure(
-                status.as_u16(),
-                retry_after(header),
-                "OpenRouter refused the request",
-            );
-            let body: serde_json::Value =
-                serde_json::from_reader(response.take(1024 * 1024)).unwrap_or_default();
-            return Err(http_failure_usage(error, &body["usage"]));
-        }
-        let media = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok());
-        if !media.is_some_and(is_event_stream) {
-            return Err(ProviderError::invalid(
-                "OpenRouter response is not an SSE stream",
-            ));
-        }
-        let frames = Frames {
-            response,
-            catalog: Arc::new(catalog),
-            decoder: SseDecoder::default(),
-            completion: CompletionStream::default(),
-            pending: VecDeque::new(),
-            received: 0,
-            eof: false,
-            done: false,
-        };
-        Ok(checked_stream(history, frames))
+        )
     }
 }
 

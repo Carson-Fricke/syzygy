@@ -113,13 +113,14 @@ impl Desktop {
             .h(px(18.))
             .max_w(px(135.))
             .truncate();
-        if chat.busy || chat.options.is_none() {
+        if chat.busy || chat.parent.is_some() {
             return row()
                 .gap_1()
                 .child(icon(IconName::Bot, 15.).text_color(rgb(MUTED)))
                 .child(name)
                 .into_any_element();
         }
+        let saved = chat.options.is_none();
         let desktop = cx.weak_entity();
         let initial = self.options.clone();
         let home = self.accounts.directory().to_owned();
@@ -155,6 +156,58 @@ impl Desktop {
                     Err(error) => return menu.label(error.to_string()),
                     _ => {}
                 }
+                if saved {
+                    let mut settings = vec![];
+                    for (_, label, agent) in choices {
+                        let mut option = initial.clone();
+                        if agent.is_some() {
+                            option.agent = agent;
+                            option.model = None;
+                            option.provider = None;
+                        }
+                        if let Ok(selection) = option.profile(&home, || Ok(Vec::new())) {
+                            settings.push((
+                                label,
+                                crate::Change {
+                                    provider: Some(selection.provider),
+                                    model: Some(selection.model),
+                                    reasoning: selection.reasoning_effort,
+                                    ..Default::default()
+                                },
+                            ));
+                        }
+                    }
+                    for id in std::iter::once(String::from("default"))
+                        .chain(syzygy_harness::profiles::names())
+                    {
+                        settings.push((
+                            format!("Harness · {id}"),
+                            crate::Change {
+                                harness: Some(id),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    for mode in ["read-only", "ask", "accept-edits", "autonomous"] {
+                        settings.push((
+                            format!("Permissions · {mode}"),
+                            crate::Change {
+                                permissions: Some(mode.into()),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    for (label, change) in settings {
+                        let desktop = desktop.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                let _ = desktop.update(cx, |this, cx| {
+                                    this.configure(index, change.clone(), window, cx)
+                                });
+                            }));
+                    }
+                    return menu;
+                }
                 for (name, label, agent) in choices {
                     let desktop = desktop.clone();
                     let mut selection = initial.clone();
@@ -188,6 +241,52 @@ impl Desktop {
                 menu
             })
             .into_any_element()
+    }
+
+    fn configure(
+        &mut self,
+        index: usize,
+        change: crate::Change,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chat = &mut self.chats[index];
+        if self.active != index || chat.busy || chat.options.is_some() || chat.parent.is_some() {
+            return;
+        }
+        let id = chat.id.clone();
+        let accounts = self.accounts.clone();
+        let store = self.store.clone();
+        chat.busy = true;
+        chat.error = None;
+        let task = cx.background_executor().spawn(async move {
+            change
+                .apply(&store, &accounts, &id)
+                .and_then(|()| store.settings(&id).map_err(Into::into))
+                .map(|s| s.effective.resolved)
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                let chat = &mut this.chats[index];
+                chat.busy = false;
+                match result {
+                    Ok(r) => {
+                        chat.profile =
+                            format!("{} · {} · {:?}", r.model, r.harness.profile, r.permissions);
+                        chat.model = Some(r.model);
+                        if let Err(err) = chat.refresh(&this.store) {
+                            chat.error = Some(err.to_string());
+                        }
+                    }
+                    Err(err) => chat.error = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn approval(&self, preview: &str, cx: &mut Context<Self>) -> Div {

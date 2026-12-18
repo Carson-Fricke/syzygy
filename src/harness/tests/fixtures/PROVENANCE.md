@@ -25,3 +25,10 @@ placeholders. No response from a real provider was used. Vendor notices
 are under third_party. The DSH prompt, session text and schemas under
 src/dsh, Codex gpt-5.6 prompt and request_user_input under src/codex/vendor
 and Claude Agent declaration are taken from the corresponding request here.
+
+The separate DSH results capture used the same release and a fresh temporary
+workspace containing example.txt with two lines, alpha and bravo. The local
+Messages SSE server requested the seven operations in results.json in order,
+with workspace-write permissions. Only the tool inputs and text blocks were
+retained. The pwsh capture includes local constrained-language stderr. Its
+environment-specific diagnostics are separate from stdout.

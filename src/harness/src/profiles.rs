@@ -231,10 +231,10 @@ impl Local {
             approve: approve.clone(),
         })?;
         let xs = codex::tools(codex::Setup {
-            workspace,
+            workspace: workspace.clone(),
             processes: self.shell.clone(),
             permissions: f.permissions,
-            approve,
+            approve: approve.clone(),
             shell: process::Shell::user(),
             custom_tools: true,
         })?;
@@ -271,37 +271,36 @@ impl Local {
             serde_json::from_str(include_str!("dsh/tools.json")).expect("pinned DSH declarations");
         for spec in schemas {
             let name = spec["name"].as_str().unwrap().to_owned();
-            let origin = match name.as_str() {
-                "pwsh" => "exec_command",
-                "read_image" => "view_image",
-                n => n,
+            if name == "pwsh" {
+                let command = crate::dsh::PowerShell {
+                    workspace: workspace.clone(),
+                    tasks: self.tasks.clone(),
+                    approve: approve.clone(),
+                    shell: self.shell.clone(),
+                    permissions: f.permissions,
+                };
+                dsh.push(function(Shell, &spec, command));
+                continue;
+            }
+            let origin = if name == "read_image" {
+                "view_image"
+            } else {
+                &name
             };
             let shared = claude
                 .iter()
                 .chain(&codex)
                 .find(|t| t.declaration.name().eq_ignore_ascii_case(origin))
                 .expect("DSH implementation");
-            let handler = shared.handler.clone();
             dsh.push(function(
                 shared.capability,
                 &spec,
-                move |ctx: &ToolContext, args: &Map<String, Value>| {
-                    let mut a = args.clone();
-                    for (key, target) in [
-                        ("command", "cmd"),
-                        ("timeoutMs", "yield_time_ms"),
-                        ("file_path", "path"),
-                        ("include", "glob"),
-                    ] {
-                        if (key != "file_path" || name == "read_image")
-                            && let Some(value) = a.remove(key)
-                        {
-                            a.insert(target.into(), value);
-                        }
-                    }
-                    handler.call(ctx, &a)
+                crate::dsh::FileTool {
+                    workspace: workspace.clone(),
+                    name,
+                    handler: shared.handler.clone(),
                 },
-            ))
+            ));
         }
         let ask = serde_json::from_str(include_str!("codex/vendor/request_user_input.json"))
             .expect("pinned request_user_input");
@@ -371,4 +370,14 @@ impl Local {
         r.harnesses.register(Arc::new(Dsh(dsh)))?;
         Ok(())
     }
+}
+
+/// Profile names for a workspace picker. Constructing labels opens no provider.
+pub fn names() -> [String; 4] {
+    [
+        Claude(vec![]).id(),
+        Codex(vec![]).id(),
+        Dsh(vec![]).id(),
+        Plain.id(),
+    ]
 }

@@ -298,7 +298,7 @@ pub struct Registration {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AssignmentSnapshot {
-    pub spec: AgentSpec,
+    pub spec: SpecHash,
     pub effective: Resolution,
     pub actor: String,
     pub namespace: String,
@@ -336,11 +336,12 @@ impl Registration {
         } else {
             Some(blocks.join("\n\n"))
         };
+        model.options.provider_model = Some(Arc::new(prepared.snapshot.provider_model.clone()));
         model.options.reasoning_effort = resolved.reasoning.clone();
         model.options.provider_tools = resolved.provider_tools.clone();
         let (namespace, description) = catalog.identity();
         let snapshot = AssignmentSnapshot {
-            spec: self.config.spec().clone(),
+            spec: self.config.spec_hash.clone(),
             effective: prepared.snapshot,
             actor: self.actor,
             namespace,

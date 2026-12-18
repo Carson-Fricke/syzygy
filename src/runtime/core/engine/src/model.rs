@@ -108,7 +108,7 @@ impl Turn<'_> {
         let engine = self.engine;
         let host = engine.host();
         let through = state.newest;
-        let (tools, model, blocks, configuration, assignment) = if state.configured {
+        let (tools, model, blocks, configuration, assignment, definition) = if state.configured {
             let current = engine.configuration_at(&self.conversation.id, through)?;
             let resources = match answer(host.resources(&self.conversation, &current))? {
                 Ok(resources) => resources,
@@ -140,6 +140,7 @@ impl Turn<'_> {
             let mut options = RequestOptions {
                 reasoning_effort: resolved.reasoning.clone(),
                 provider_tools: resolved.provider_tools.clone(),
+                provider_model: Some(Arc::new(snapshot.provider_model.clone())),
                 context_management: snapshot.needs.context_management
                     && snapshot.provider_model.support.context_management,
                 ..Default::default()
@@ -160,6 +161,7 @@ impl Turn<'_> {
                 blocks,
                 Some(snapshot),
                 None,
+                None,
             )
         } else {
             // The tools come first: a catalog that cannot be read now holds the
@@ -172,8 +174,16 @@ impl Turn<'_> {
                 Ok(model) => model,
                 Err(failure) => return self.interrupted(state, failure),
             };
+            let definition = registration.config.clone();
             let (model, snapshot, handlers) = registration.prepare(&tools)?;
-            (handlers, model, vec![], None, Some(Box::new(snapshot)))
+            (
+                handlers,
+                model,
+                vec![],
+                None,
+                Some(Box::new(snapshot)),
+                Some(definition),
+            )
         };
         let binding = model.provider.binding(&model.profile);
         let origin = Origin(&binding);
@@ -203,6 +213,15 @@ impl Turn<'_> {
             configuration.as_ref(),
         )? {
             return Ok(next);
+        }
+        if let (Some(definition), Some(snapshot)) = (definition, assignment.as_deref()) {
+            let previous = state
+                .runs
+                .iter()
+                .rev()
+                .find_map(|run| run.start.assignment.as_deref());
+            self.journal =
+                Some(engine.journal_assignment(through + 1, &definition, snapshot, previous)?);
         }
         let start = RequestStart {
             assignment,

@@ -450,7 +450,10 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
             "output":"Not labeled.\n{\"flag\":7}"})
     );
     // A terminal provider event reusing a previous ID fails before callers receive a dispatchable reply.
-    let reused = checked_stream(&history, crate::stream::decode(events.as_bytes(), &next));
+    let reused = syzygy_runtime_contracts::model::checked_stream(
+        &history,
+        crate::stream::decode(events.as_bytes(), &next),
+    );
     assert_eq!(drain(reused).1.unwrap_err().kind, ErrorKind::Invalid);
 }
 

@@ -108,6 +108,14 @@ pub(crate) fn assemble_view(
         .messages
         .iter()
         .filter(|message| message.position() <= through)
+        // A job wakeup schedules a turn. The active profile renders the
+        // corresponding job end exactly once, including after a switch.
+        .filter(|m| {
+            !(state.configured
+                && m.source == crate::entries::sources::TOOL
+                && m.message.direction() == MessageDirection::Instruction
+                && m.data.get("job_wakeup").is_some())
+        })
         .filter(|message| checkpoint.is_none_or(|checkpoint| checkpoint.keeps(message, &order)))
         .collect();
     scope.sort_by_key(|message| order.key(message));

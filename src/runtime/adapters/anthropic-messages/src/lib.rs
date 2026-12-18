@@ -29,7 +29,7 @@ use syzygy_provider_projection::{
 };
 use syzygy_runtime_contracts::model::{
     Capabilities, ErrorKind, FileRef, Files, Frame, FrameStream, ModelItem, Part, Provider,
-    ProviderError, RequestOptions, Uploaded, checked_stream,
+    ProviderError, RequestOptions, Uploaded,
 };
 
 use stream::{Assembler, Step};
@@ -244,16 +244,6 @@ impl Claude {
         })
     }
 
-    /// Send a request body. Only a request known never to have reached
-    /// Anthropic is sent again.
-    fn send(&self, body: &str, options: &RequestOptions) -> Result<Response, ProviderError> {
-        deliver(
-            || self.http.post(self.endpoint.clone()).body(body.to_owned()),
-            options.cancellation.as_ref(),
-            LABEL,
-        )
-    }
-
     /// Upload each stored file the history refers to that has no upload
     /// lasting past `until`, and remember the upload. A file that fails to
     /// upload is sent inline.
@@ -328,6 +318,58 @@ impl Claude {
     }
 }
 
+use syzygy_provider_http::exchange::{Body, Codec, KeyTransport, Prepared, exchange};
+use syzygy_runtime_contracts::model::ProviderModel;
+
+pub struct Messages<'a> {
+    pub settings: &'a Settings,
+    pub until: u64,
+}
+impl Codec for Messages<'_> {
+    fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
+        let sources = Sources {
+            files: request.options.files.as_ref(),
+            connection: &request.binding.account,
+            until: self.until,
+            audit: false,
+        };
+        let (catalog, body) = wire::prepare(
+            &model.id,
+            &request.binding.account,
+            self.settings,
+            request.history,
+            request.options,
+            &sources,
+        )?;
+        Ok(Body::new(request, body.to_string(), move |response| {
+            let status = response.status();
+            if !status.is_success() {
+                return Err(refused(status.as_u16(), response));
+            }
+            let media = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok());
+            if !media.is_some_and(is_event_stream) {
+                return Err(ProviderError::invalid(
+                    "the Anthropic response is not an SSE stream",
+                ));
+            }
+            let frames = Frames {
+                response,
+                catalog,
+                decoder: SseDecoder::default(),
+                assembler: Assembler::default(),
+                pending: VecDeque::new(),
+                received: 0,
+                eof: false,
+                done: false,
+            };
+            Ok(Box::new(frames))
+        }))
+    }
+}
+
 impl Provider for Claude {
     fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
         use syzygy_runtime_contracts::model::WireKind;
@@ -358,45 +400,22 @@ impl Provider for Claude {
         self.capabilities().check(options)?;
         let until = until(&self.settings);
         self.upload_files(history, options, until);
-        let sources = Sources {
-            files: options.files.as_ref(),
-            connection: &self.connection,
-            until,
-            audit: false,
+        let transport = KeyTransport {
+            client: &self.http,
+            endpoint: &self.endpoint,
+            label: LABEL,
+            fingerprint: &self.connection,
         };
-        let (catalog, body) = wire::prepare(
-            &self.model,
-            &self.connection,
-            &self.settings,
+        exchange(
+            self,
+            &Messages {
+                settings: &self.settings,
+                until,
+            },
+            &transport,
             history,
             options,
-            &sources,
-        )?;
-        let response = self.send(&body.to_string(), options)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(refused(status.as_u16(), response));
-        }
-        let media = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok());
-        if !media.is_some_and(is_event_stream) {
-            return Err(ProviderError::invalid(
-                "the Anthropic response is not an SSE stream",
-            ));
-        }
-        let frames = Frames {
-            response,
-            catalog,
-            decoder: SseDecoder::default(),
-            assembler: Assembler::default(),
-            pending: VecDeque::new(),
-            received: 0,
-            eof: false,
-            done: false,
-        };
-        Ok(checked_stream(history, frames))
+        )
     }
 
     fn audit(&self, history: &[ModelItem], options: &RequestOptions) -> Option<Value> {

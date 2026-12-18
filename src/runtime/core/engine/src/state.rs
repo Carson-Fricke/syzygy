@@ -142,7 +142,7 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
             answered.insert(handle.to_owned());
         }
         match fact {
-            Fact::ConfigCreated(_) => state.configured = true,
+            Fact::ConfigCreated(c) => state.configured = !c.application,
             Fact::CallStarted(call) => state.claims.push(call),
             Fact::Awaiting(awaiting) => state.awaited.push(Awaited {
                 awaiting,

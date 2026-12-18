@@ -14,6 +14,8 @@ pub const FACT: &str = "fact";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Creation {
+    pub application: bool,
+    pub by: String,
     pub spec: SpecHash,
     selections: ParameterSelections,
     pub effective: Resolution,
@@ -94,6 +96,8 @@ impl Engine {
         let initial = change(&facts, None);
         let effective = authority.validate(config, &[(3, ContextEvent::Facts(initial.clone()))])?;
         let created = Creation {
+            application: false,
+            by: authority.actor.into(),
             spec: config.spec_hash.clone(),
             selections: config.selections.clone(),
             effective,
@@ -532,6 +536,8 @@ impl Tool for DelegateTool {
             .map_err(|e| e.to_string())?
             .snapshot;
         let created = Creation {
+            application: false,
+            by: resources.actor.clone(),
             spec: delegate.spec_hash.clone(),
             selections: delegate.selections.clone(),
             effective,
@@ -588,5 +594,107 @@ impl Tool for DelegateTool {
                     .clone(),
             )
             .with_append(child))
+    }
+}
+
+/// Application catalogs may depend on the current workflow assignment.
+/// Commit their definition and resolution under the same hold and parent
+/// admission checks as the request itself.
+pub(crate) struct Journal {
+    pub definitions: Vec<NewEntry>,
+    pub entries: Vec<NewEntry>,
+}
+impl Engine {
+    pub(crate) fn journal_assignment(
+        &self,
+        position: u64,
+        config: &AgentConfig,
+        snapshot: &AssignmentSnapshot,
+        previous: Option<&AssignmentSnapshot>,
+    ) -> Result<Journal, Error> {
+        let mut definitions = vec![];
+        let mut entries = vec![];
+        if previous.is_none_or(|p| p.spec != snapshot.spec) {
+            let start = NewEntry::conversation(
+                None,
+                Metadata::from([("kind".into(), "definitions".into())]),
+            );
+            let definition = NewEntry::new(
+                format!("spec:{}", snapshot.spec),
+                DEFINITION,
+                json!(config.spec),
+            );
+            let query = syzygy_runtime_storage::Query::conversation(self.workspace(), DEFINITIONS);
+            let ids = [start.id.as_str(), definition.id.as_str()];
+            let found = self.log().read(&query.ids(&ids))?;
+            for row in [start, definition] {
+                if let Some(existing) = found.iter().find(|entry| entry.id == row.id) {
+                    if !existing.matches(&row) {
+                        return Err(Error::Conflict("inconsistent spec ledger".into()));
+                    }
+                } else {
+                    definitions.push(row)
+                }
+            }
+            let creation = Creation {
+                by: snapshot.actor.clone(),
+                application: true,
+                spec: snapshot.spec.clone(),
+                selections: config.selections.clone(),
+                effective: snapshot.effective.clone(),
+            };
+            entries.push(NewEntry::new(
+                format!("{CREATED}:{position}"),
+                CREATED,
+                json!(creation),
+            ));
+        }
+        if previous.is_none_or(|p| p.effective != snapshot.effective) {
+            entries.push(NewEntry::new(
+                format!("{RESOLVED}:{position}"),
+                RESOLVED,
+                json!(snapshot.effective),
+            ));
+        }
+        Ok(Journal {
+            definitions,
+            entries,
+        })
+    }
+
+    /// Reconstruct the immutable definition used by an embedded assignment.
+    pub fn assignment_config(&self, id: &str, through: u64) -> Result<AgentConfig, Error> {
+        let start = self
+            .entries(
+                id,
+                Window {
+                    before: through.checked_add(1),
+                    kinds: &[CREATED],
+                    newest_first: true,
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::NotFound(id.to_string()))?;
+        let creation: Creation = record(start.body)?;
+        let hash = format!("spec:{}", creation.spec);
+        let definition = self
+            .log()
+            .read(
+                &syzygy_runtime_storage::Query::conversation(self.workspace(), DEFINITIONS)
+                    .ids(&[&hash]),
+            )?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::NotFound(hash.clone()))?;
+        let mut config = Arc::new(record::<AgentSpec>(definition.body)?).default_config();
+        if config.spec_hash != creation.spec {
+            return Err(Error::Invalid("spec content hash mismatch".into()));
+        }
+        config.selections = creation.selections;
+        config.validate()?;
+        Ok(config)
     }
 }

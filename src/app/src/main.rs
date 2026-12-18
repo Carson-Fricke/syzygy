@@ -263,62 +263,14 @@ fn entry(cli: Cli) -> Result<()> {
             permissions,
         } => {
             let chats = open_chats()?;
-            let saved = chats.settings(&chat)?;
-            let mut config = saved.config.clone();
-            let mut facts = saved.facts.clone();
-            if let Some(id) = model {
-                config = config.with_model(id)?
+            Change {
+                model,
+                provider,
+                reasoning,
+                harness,
+                permissions,
             }
-            if let Some(id) = provider {
-                config = config.with_provider(ProviderPick::Named(id))?
-            }
-            if let Some(value) = reasoning {
-                config = config.with_reasoning(value)?
-            }
-            if let Some(value) = harness {
-                config = config.with_harness(if value == "default" {
-                    HarnessPick::ModelDefault
-                } else {
-                    HarnessPick::Named(value)
-                })?
-            }
-            if let Some(mode) = permissions {
-                facts.permissions = permission_mode(Some(&mode));
-                config = config.with_permissions(facts.permissions)?
-            }
-            if config != saved.config {
-                let provider = match config.provider_pick()? {
-                    ProviderPick::HostPreferred => {
-                        saved.effective.resolved.binding.provider.clone()
-                    }
-                    ProviderPick::Named(id) => id,
-                };
-                let handle = providers::open(
-                    &Profile {
-                        provider: &provider,
-                        model: config.model(),
-                    },
-                    &accounts,
-                )?;
-                let fingerprint = handle.connection().to_owned();
-                if provider == saved.effective.resolved.binding.provider
-                    && fingerprint != saved.effective.resolved.binding.account
-                {
-                    return Err("account mismatch".into());
-                }
-                chats.change(
-                    &chat,
-                    saved.position,
-                    &Session {
-                        config,
-                        facts,
-                        account: Account {
-                            provider,
-                            fingerprint,
-                        },
-                    },
-                )?;
-            }
+            .apply(&chats, &accounts, &chat)?;
             let saved = chats.settings(&chat)?;
             println!(
                 "{}",
@@ -328,6 +280,82 @@ fn entry(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Change {
+    provider: Option<String>,
+    model: Option<String>,
+    reasoning: Option<String>,
+    harness: Option<String>,
+    permissions: Option<String>,
+}
+
+impl Change {
+    fn apply(self, chats: &Chats, accounts: &AccountStore, chat: &str) -> Result<()> {
+        let Self {
+            model,
+            provider,
+            reasoning,
+            harness,
+            permissions,
+        } = self;
+        let saved = chats.settings(chat)?;
+        let mut config = saved.config.clone();
+        let mut facts = saved.facts.clone();
+        if let Some(id) = model {
+            config = config.with_model(id)?
+        }
+        if let Some(id) = provider {
+            config = config.with_provider(ProviderPick::Named(id))?
+        }
+        if let Some(value) = reasoning {
+            config = config.with_reasoning(value)?
+        }
+        if let Some(value) = harness {
+            config = config.with_harness(if value == "default" {
+                HarnessPick::ModelDefault
+            } else {
+                HarnessPick::Named(value)
+            })?
+        }
+        if let Some(mode) = permissions {
+            facts.permissions = permission_mode(Some(&mode));
+            config = config.with_permissions(facts.permissions)?
+        }
+        if config != saved.config {
+            let provider = match config.provider_pick()? {
+                ProviderPick::HostPreferred => saved.effective.resolved.binding.provider.clone(),
+                ProviderPick::Named(id) => id,
+            };
+            let handle = providers::open(
+                &Profile {
+                    provider: &provider,
+                    model: config.model(),
+                },
+                accounts,
+            )?;
+            let fingerprint = handle.connection().to_owned();
+            if provider == saved.effective.resolved.binding.provider
+                && fingerprint != saved.effective.resolved.binding.account
+            {
+                return Err("account mismatch".into());
+            }
+            chats.change(
+                chat,
+                saved.position,
+                &Session {
+                    config,
+                    facts,
+                    account: Account {
+                        provider,
+                        fingerprint,
+                    },
+                },
+            )?;
+        }
+        Ok(())
     }
 }
 

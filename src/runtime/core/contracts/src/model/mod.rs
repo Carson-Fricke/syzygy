@@ -176,3 +176,43 @@ pub enum Dialect {
     OpenRouter,
     DeepSeek,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaKind {
+    Image,
+    Document,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Placement {
+    Instructions,
+    FirstMessage,
+}
+/// Credentials stay outside the log; the log keeps the fingerprint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Account {
+    pub provider: String,
+    pub fingerprint: String,
+}
+
+/// One model as one provider serves it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderModel {
+    pub model: String,
+    pub id: String,     // "anthropic/claude-opus-5-5" on OpenRouter
+    pub wire: WireKind, // chosen per model: Copilot differs by family
+    pub support: Support,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Support {
+    pub reasoning: Vec<String>,
+    pub provider_tools: Vec<ProviderToolKind>,
+    pub freeform_tools: bool,
+    pub provider_typed_tools: Vec<String>,
+    pub media: Vec<MediaKind>,
+    pub prompt: Placement,        // an instructions field or the first message
+    pub context_management: bool, // Claude Code's clear-thinking setting
+}

@@ -142,6 +142,7 @@ pub(crate) struct Turn<'e> {
     now: bool,
     /// The tools this turn's newest model request offered, by invocation:
     /// that request's calls run with them.
+    pub journal: Option<crate::configuration::Journal>,
     pub offered: Option<(String, Arc<ToolSet>)>,
 }
 
@@ -188,6 +189,7 @@ impl Engine {
             outcome: TurnOutcome::default(),
             scope: None,
             now,
+            journal: None,
             offered: None,
         };
         turn.run().map(Turned::Ran)
@@ -304,12 +306,32 @@ impl Turn<'_> {
     /// completion can race the claim without writing to this participant.
     /// Recheck the phase if the run or its executor moved first.
     pub(crate) fn try_claim(&mut self, entry: &NewEntry) -> Result<bool, Error> {
+        let mut journal = self.journal.take();
+        let mut batch = vec![];
+        if let Some(journal) = &journal
+            && !journal.entries.is_empty()
+        {
+            batch.push(entry.clone());
+            batch.extend(journal.entries.iter().cloned());
+        }
         while let Dispatch::Ready(admission) = &self.dispatch {
             let mut writes = vec![Write {
                 conversation: &self.conversation.id,
                 after: Some(self.newest),
                 entries: std::slice::from_ref(entry),
             }];
+            if !batch.is_empty() {
+                writes[0].entries = &batch;
+            }
+            if let Some(journal) = &journal
+                && !journal.definitions.is_empty()
+            {
+                writes.push(Write {
+                    conversation: crate::configuration::DEFINITIONS,
+                    after: None,
+                    entries: &journal.definitions,
+                });
+            }
             writes.extend(admission.checks());
             match self
                 .engine
@@ -319,15 +341,39 @@ impl Turn<'_> {
                 Ok(appended) => {
                     // A joined claim may belong to another worker, even if
                     // the append succeeded after reconciliation.
-                    let [claim] = appended.as_slice() else {
+                    let Some(claim) = appended.first() else {
                         return Err(Error::Lost);
                     };
                     if !claim.new {
                         return Err(Error::Lost);
                     }
                     self.alive()?;
-                    self.newest = claim.position;
+                    self.newest = claim.position + batch.len().saturating_sub(1) as u64;
                     return Ok(true);
+                }
+                Err(LogError::Reused) => {
+                    // Another conversation can publish shared definitions between
+                    // our lookup and claim. Retry only on provable progress.
+                    drop(writes);
+                    let Some(journal) = journal.as_mut().filter(|j| !j.definitions.is_empty())
+                    else {
+                        return Err(LogError::Reused.into());
+                    };
+                    let ids: Vec<_> = journal.definitions.iter().map(|d| d.id.as_str()).collect();
+                    let found = self.engine.log().read(
+                        &Query::conversation(
+                            self.engine.workspace(),
+                            crate::configuration::DEFINITIONS,
+                        )
+                        .ids(&ids),
+                    )?;
+                    let count = journal.definitions.len();
+                    journal
+                        .definitions
+                        .retain(|d| !found.iter().any(|entry| entry.matches(d)));
+                    if journal.definitions.len() == count {
+                        return Err(LogError::Reused.into());
+                    }
                 }
                 Err(LogError::Stale) => {
                     let changed = self.observe()? > 0;

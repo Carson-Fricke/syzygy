@@ -738,6 +738,7 @@ impl Turn<'_> {
         let capabilities = model.provider.capabilities();
         let options = RequestOptions {
             context_management: false,
+            provider_model: None,
             provider_tools: vec![],
             cancellation: None,
             instructions: Some(format!(

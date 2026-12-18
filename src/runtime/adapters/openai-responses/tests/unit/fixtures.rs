@@ -144,6 +144,13 @@ struct Recording {
 }
 
 impl Provider for Recording {
+    fn binding(&self, key: &str) -> syzygy_runtime_contracts::model::ProviderBinding {
+        self.inner.binding(key)
+    }
+    fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
+        self.inner.wire()
+    }
+
     fn connection(&self) -> &str {
         self.inner.connection()
     }

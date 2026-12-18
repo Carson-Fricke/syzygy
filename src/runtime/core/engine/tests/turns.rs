@@ -792,7 +792,13 @@ fn a_client_error_blocks_until_new_input_and_tells_the_supervisor() {
             "child",
             Kind::Agent,
             "chat",
-            json!({"role": "researcher", "returns_to": "chat"}),
+            json!(syzygy_runtime_engine::AgentBinding {
+                returns_to: Some("chat".into()),
+                ..syzygy_runtime_engine::AgentBinding::new(
+                    "researcher",
+                    syzygy_runtime_engine::InputKind::Conversation
+                )
+            }),
         )
     };
     assert!(f.engine.create(child).unwrap());
@@ -910,7 +916,17 @@ fn continuations_tell_the_supervisor_at_the_first_attempt() {
     f.chat("chat");
     let child = NewConversation {
         messages: vec![incoming("assignment", "Check the build.", "parent")],
-        ..NewConversation::child("child", Kind::Agent, "chat", json!({"role": "builder"}))
+        ..NewConversation::child(
+            "child",
+            Kind::Agent,
+            "chat",
+            json!(syzygy_runtime_engine::AgentBinding {
+                ..syzygy_runtime_engine::AgentBinding::new(
+                    "builder",
+                    syzygy_runtime_engine::InputKind::Conversation
+                )
+            }),
+        )
     };
     f.engine.create(child).unwrap();
     for _ in 0..4 {
@@ -1286,7 +1302,12 @@ fn chats_keep_their_newest_attributes_and_deletion_removes_the_tree() {
             "child",
             Kind::Agent,
             "chat",
-            json!({"role": "helper"}),
+            json!(syzygy_runtime_engine::AgentBinding {
+                ..syzygy_runtime_engine::AgentBinding::new(
+                    "helper",
+                    syzygy_runtime_engine::InputKind::Conversation
+                )
+            }),
         ))
         .unwrap();
     f.engine
@@ -1717,7 +1738,17 @@ fn a_tool_catalog_that_cannot_be_read_now_continues_later() {
     // The calls of a reply a host wrote ask for the tools: a batch the
     // catalog cannot supply waits, unclaimed, for its continuation.
     let request = session::ToolRequest::new("x1", "count", "{}").unwrap();
-    let content = MessageContent::new("Counting", "agent", None, None, vec![request]).unwrap();
+    let content = MessageContent::new(
+        "Counting",
+        "agent",
+        None,
+        Some(serde_json::Map::from_iter([(
+            "invocation".into(),
+            f.newest("chat", kinds::MODEL)["invocation"].clone(),
+        )])),
+        vec![request],
+    )
+    .unwrap();
     let written =
         SessionMessage::new("written", MessageDirection::Outgoing, Arc::new(content), 0).unwrap();
     let mut body = serde_json::to_value(&written).unwrap();
@@ -1759,7 +1790,17 @@ fn an_agent_a_turn_worked_on_is_running_even_before_its_first_request() {
     f.chat("chat");
     let child = NewConversation {
         messages: vec![incoming("assignment", "Check the build.", "parent")],
-        ..NewConversation::child("child", Kind::Agent, "chat", json!({"role": "builder"}))
+        ..NewConversation::child(
+            "child",
+            Kind::Agent,
+            "chat",
+            json!(syzygy_runtime_engine::AgentBinding {
+                ..syzygy_runtime_engine::AgentBinding::new(
+                    "builder",
+                    syzygy_runtime_engine::InputKind::Conversation
+                )
+            }),
+        )
     };
     f.engine.create(child).unwrap();
     let status = || f.engine.agent("child").unwrap().status;

@@ -858,6 +858,8 @@ pub fn plain_reply(log: Arc<dyn Log>) {
         [
             "input-1",
             "model:3",
+            "config.created:3",
+            "config.resolved:3",
             "output:3:1",
             "output:3:2",
             "output:3:3",

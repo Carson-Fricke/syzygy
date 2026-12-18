@@ -6,12 +6,18 @@ records to update and no leases. A conversation is a `chat`, an `agent` (a
 child that a call spawned, with a `spec` as its second entry) or a `workflow`
 (a child ledger, with a `launch` as its second entry).
 
-`Engine` holds the log, one workspace and the host's ports. The host supplies
-each conversation's model (`contracts::model::Provider`, a profile name and
-request options with its instructions) and its `ToolSet`, and may render
-incoming messages its own way and watch replies stream live through
-`Host::output`. Tool names, descriptions, prompts and roles all come from
-the host, each tool choosing whether its schema is strict. A `ToolSet` offers
+Each agent has a serializable `AgentSpec` and explicit `AgentConfig` selections.
+For configured conversations the host supplies `resources`. For embedded
+assignments it registers an account and the available application handlers
+through `register` and `catalog`. Both use the configuration compiler.
+The engine records definitions by hash, appends selection and resolution
+events, and admits the exact request under its workflow and conversation
+guards. `assignment_config` reads an embedded assignment. `configuration_at`
+folds a configured conversation through a position without provider access.
+A restarted call checks its originating declarations before using any
+handler. Live text goes to `Host::output`.
+
+A `ToolSet` offers
 its tools in the host's namespace, or at the top level
 (`ToolSet::top_level`), where each goes by its own name as a provider's
 native tools do. A free-form tool (`ToolSet::add_freeform`) takes the model's

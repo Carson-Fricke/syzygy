@@ -1,0 +1,91 @@
+[
+  {
+    "name": "read",
+    "input": {
+      "file_path": "example.txt"
+    },
+    "output": [
+      {
+        "type": "text",
+        "text": "<path><workspace>\\example.txt</path>\n<type>file</type>\n<content>\n1: alpha\n2: bravo\n\n(End of file - total 2 lines)\n</content>"
+      }
+    ]
+  },
+  {
+    "name": "glob",
+    "input": {
+      "pattern": "*.txt"
+    },
+    "output": [
+      {
+        "type": "text",
+        "text": "example.txt"
+      }
+    ]
+  },
+  {
+    "name": "grep",
+    "input": {
+      "pattern": "alpha",
+      "include": "*.txt"
+    },
+    "output": [
+      {
+        "type": "text",
+        "text": "Found 1 match\n\nexample.txt\nLine 1: alpha"
+      }
+    ]
+  },
+  {
+    "name": "write",
+    "input": {
+      "file_path": "second.txt",
+      "content": "one\ntwo\n"
+    },
+    "output": [
+      {
+        "type": "text",
+        "text": "<path><workspace>\\second.txt</path>\n<type>file</type>\n<content>\nCreated file\n</content>"
+      }
+    ]
+  },
+  {
+    "name": "edit",
+    "input": {
+      "file_path": "example.txt",
+      "old_string": "alpha",
+      "new_string": "beta"
+    },
+    "output": [
+      {
+        "type": "text",
+        "text": "The file <workspace>\\example.txt has been updated successfully."
+      }
+    ]
+  },
+  {
+    "name": "apply_patch",
+    "input": {
+      "input": "*** Begin Patch\n*** Add File: patch.txt\n+added\n*** End Patch"
+    },
+    "output": [
+      {
+        "type": "text",
+        "text": "Success. Updated the following files:\nA <workspace>\\patch.txt"
+      }
+    ]
+  },
+  {
+    "name": "pwsh",
+    "input": {
+      "command": "Write-Output 'local'",
+      "description": "print local"
+    },
+    "output": [
+      {
+        "type": "text",
+        "text": "local\r\n[stderr]\nInvalidOperation: Cannot create type. Only core types are supported in this language mode.\r\nInvalidOperation: Cannot create type. Only core types are supported in this language mode.\r\n"
+      }
+    ]
+  }
+]

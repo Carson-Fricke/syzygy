@@ -115,6 +115,7 @@ impl Routing {
         };
         let request = RequestOptions {
             context_management: false,
+            provider_model: None,
             provider_tools: vec![],
             cancellation: None,
             instructions: None,

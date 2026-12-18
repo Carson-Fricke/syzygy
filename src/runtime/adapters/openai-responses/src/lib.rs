@@ -14,7 +14,7 @@ use reqwest::{Url, blocking::Client, header};
 use serde::de::DeserializeOwned;
 use syzygy_provider_projection::{http_failure, http_failure_usage, is_event_stream, retry_after};
 use syzygy_runtime_contracts::model::{
-    Capabilities, FrameStream, ModelItem, Provider, ProviderError, checked_stream,
+    Capabilities, FrameStream, ModelItem, Provider, ProviderError,
 };
 
 pub use account::AccountStore;
@@ -68,6 +68,36 @@ impl ResponsesProvider {
     }
 }
 
+use syzygy_provider_http::exchange::{Body, Codec, EventStream, Prepared, Transport, exchange};
+use syzygy_runtime_contracts::model::{Account, ProviderModel};
+
+pub struct Responses<'a>(pub &'a Settings);
+impl Codec for Responses<'_> {
+    fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
+        let encoded = PreparedRequest::from_history(
+            &model.id,
+            &request.binding.account,
+            request.history,
+            request.options,
+            self.0,
+        )?;
+        Ok(Body::new(request, encoded.body.clone(), move |response| {
+            Ok(Box::new(ChatGpt::decode(response, encoded)?))
+        }))
+    }
+}
+impl Transport for ResponsesProvider {
+    fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError> {
+        body.deliver(account, |payload, cancellation| {
+            let session = self.accounts.session(&self.client).map_err(account_error)?;
+            if session.replay_scope() != self.connection || account.fingerprint != self.connection {
+                return Err(ProviderError::auth("the signed-in ChatGPT account changed"));
+            }
+            Ok(self.client.post(&session, payload, cancellation)?)
+        })
+    }
+}
+
 impl Provider for ResponsesProvider {
     fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
         use syzygy_runtime_contracts::model::WireKind;
@@ -95,23 +125,7 @@ impl Provider for ResponsesProvider {
         history: &[ModelItem],
         options: &RequestOptions,
     ) -> Result<FrameStream, ProviderError> {
-        self.capabilities().check(options)?;
-        let request = PreparedRequest::from_history(
-            &self.model,
-            &self.connection,
-            history,
-            options,
-            &self.settings,
-        )?;
-        let session = self.accounts.session(&self.client).map_err(account_error)?;
-        if session.replay_scope() != self.connection {
-            return Err(ProviderError::auth("the signed-in ChatGPT account changed"));
-        }
-        Ok(checked_stream(
-            history,
-            self.client
-                .stream(&session, request, options.cancellation.as_ref())?,
-        ))
+        exchange(self, &Responses(&self.settings), self, history, options)
     }
 }
 
@@ -287,14 +301,12 @@ impl ChatGpt {
             .collect())
     }
 
-    /// Send the prepared request and read its frames lazily. Dropping the
-    /// stream closes the HTTP response.
-    pub(crate) fn stream(
+    fn post(
         &self,
         session: &Session,
-        request: PreparedRequest,
+        payload: String,
         cancellation: Option<&syzygy_runtime_contracts::model::Cancellation>,
-    ) -> Result<ResponseStream, Error> {
+    ) -> Result<syzygy_provider_http::Response, Error> {
         let http = reqwest::Client::builder()
             .user_agent(CLIENT_NAME)
             .redirect(reqwest::redirect::Policy::none())
@@ -307,17 +319,37 @@ impl ChatGpt {
                 .bearer_auth(session.bearer()?)
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::ACCEPT, "text/event-stream")
-                .body(request.body.clone()),
+                .body(payload),
             cancellation,
         )
         .map_err(transport)?;
         let response = check_status(response.status(), response.headers().clone(), response)?;
+        Ok(response)
+    }
+
+    fn decode(
+        response: syzygy_provider_http::Response,
+        request: PreparedRequest,
+    ) -> Result<ResponseStream, Error> {
         let content_type = response.headers().get(header::CONTENT_TYPE);
         let require_created = content_type.is_none();
         if content_type.is_some_and(|value| !value.to_str().is_ok_and(is_event_stream)) {
             return Err(Error::Invalid("OpenAI returned an unexpected content type"));
         }
         Ok(ResponseStream::new(response, request, require_created))
+    }
+
+    #[cfg(test)]
+    fn stream(
+        &self,
+        session: &Session,
+        request: PreparedRequest,
+        cancellation: Option<&syzygy_runtime_contracts::model::Cancellation>,
+    ) -> Result<ResponseStream, Error> {
+        Self::decode(
+            self.post(session, request.body.clone(), cancellation)?,
+            request,
+        )
     }
 }
 

@@ -132,6 +132,13 @@ impl Host for Sample {
 struct Printed(Arc<dyn Provider>);
 
 impl Provider for Printed {
+    fn binding(&self, key: &str) -> syzygy_runtime_contracts::model::ProviderBinding {
+        self.0.binding(key)
+    }
+    fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
+        self.0.wire()
+    }
+
     fn connection(&self) -> &str {
         self.0.connection()
     }

@@ -91,6 +91,8 @@ impl PartialEq for Cancellation {
 /// instructions and tools, and the shape of the reply.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RequestOptions {
+    /// The admitted model row, local to this invocation and excluded from the wire.
+    pub provider_model: Option<std::sync::Arc<super::ProviderModel>>,
     /// Provider-hosted abilities. Never dispatched to a local tool handler.
     pub provider_tools: Vec<super::ProviderTool>,
     /// Request the provider's clear-thinking policy with every turn retained.

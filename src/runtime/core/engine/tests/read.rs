@@ -170,6 +170,8 @@ fn events_read_every_entry_and_serialize_with_their_type() {
             "created",
             "input",
             "request_started",
+            "config.created",
+            "config.resolved",
             "output",
             "reply",
             "request_ended"
@@ -182,17 +184,21 @@ fn events_read_every_entry_and_serialize_with_their_type() {
         (created.kind, created.parent.as_deref()),
         (Kind::Chat, None)
     );
-    let Fact::Output(output) = &events[3].fact else {
-        panic!("{:?}", events[3]);
+    assert!(matches!(events[3].fact, Fact::ConfigCreated(_)));
+    f.engine
+        .assignment_config("chat", events[3].position)
+        .unwrap();
+    let Fact::Output(output) = &events[5].fact else {
+        panic!("{:?}", events[5]);
     };
     assert_eq!((output.offset, output.text.as_str()), (0, "Hello."));
 
-    let reply = serde_json::to_value(&events[4]).unwrap();
+    let reply = serde_json::to_value(&events[6]).unwrap();
     assert_eq!(reply["type"], "reply");
     assert_eq!(reply["id"], "reply:3");
     assert_eq!(reply["detail"]["invocation"], "3");
     assert_eq!(reply["detail"]["message"]["source"], "model");
-    let end = serde_json::to_value(&events[5]).unwrap();
+    let end = serde_json::to_value(&events[7]).unwrap();
     assert_eq!(
         (end["type"].clone(), end["detail"]["outcome"].clone()),
         (json!("request_ended"), json!("completed"))
@@ -389,7 +395,13 @@ fn a_blocked_agent_ends_its_turn_and_its_parent_hears_of_it() {
             "child",
             Kind::Agent,
             "chat",
-            json!({"role": "researcher", "returns_to": "chat"}),
+            json!(syzygy_runtime_engine::AgentBinding {
+                returns_to: Some("chat".into()),
+                ..syzygy_runtime_engine::AgentBinding::new(
+                    "researcher",
+                    syzygy_runtime_engine::InputKind::Conversation
+                )
+            }),
         )
     };
     assert!(f.engine.create(child).unwrap());
@@ -404,7 +416,10 @@ fn a_blocked_agent_ends_its_turn_and_its_parent_hears_of_it() {
         .iter()
         .map(|event| name(&event.fact))
         .collect();
-    assert_eq!(names, ["created", "bound"]);
+    assert_eq!(
+        names,
+        ["created", "bound", "config.created", "config.resolved"]
+    );
     let Fact::Created(created) = &transcript.other[0].fact else {
         panic!();
     };
@@ -570,7 +585,17 @@ fn a_cancelled_agent_ends_every_open_turn() {
     f.chat("chat");
     let child = NewConversation {
         messages: vec![incoming("assignment", "Wait for me.", "parent")],
-        ..NewConversation::child("child", Kind::Agent, "chat", json!({"role": "helper"}))
+        ..NewConversation::child(
+            "child",
+            Kind::Agent,
+            "chat",
+            json!(syzygy_runtime_engine::AgentBinding {
+                ..syzygy_runtime_engine::AgentBinding::new(
+                    "helper",
+                    syzygy_runtime_engine::InputKind::Conversation
+                )
+            }),
+        )
     };
     assert!(f.engine.create(child).unwrap());
     f.engine

@@ -114,9 +114,10 @@ fn deliver(owner: &Owner, id: &str, text: String) {
         });
     if let Ok(message) = message {
         // A conversation removed meanwhile has no one left to tell.
-        let _ = owner
-            .engine
-            .deliver(&owner.conversation, Delivery::new(message, sources::TOOL));
+        let _ = owner.engine.deliver(
+            &owner.conversation,
+            Delivery::new(message, sources::TOOL).data(serde_json::json!({"job_wakeup":id})),
+        );
     }
 }
 

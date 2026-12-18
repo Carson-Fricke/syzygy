@@ -363,4 +363,13 @@ fn code_mode_executes_checked_tools_and_resumes_only_in_its_own_conversation() {
     assert!(wait(&ctx).is_err());
     assert!(!exec("await tools.answer({n:'invalid'})").ok);
     assert!(!exec("await tools.unknown()").ok);
+    let more = exec("// @exec: {\"max_output_tokens\":12}\ntext('abcdef'.repeat(2000))");
+    assert!(more.ok && more.text.len() < 256);
+    let pause = exec("await yield_control();text('should never run')");
+    let cancel = json!({"cell_id":pause.text.split_whitespace().last().unwrap(),"terminate":true});
+    let stopped = exposed[1]
+        .handler
+        .call(&ctx, cancel.as_object().unwrap())
+        .unwrap();
+    assert_eq!(stopped.text, "Cell terminated");
 }

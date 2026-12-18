@@ -13,6 +13,7 @@ pub mod claude_code;
 mod code_mode;
 pub mod codex;
 pub mod diff;
+mod dsh;
 pub mod files;
 pub mod patch;
 pub mod process;

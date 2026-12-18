@@ -1124,6 +1124,7 @@ fn hosted_abilities_and_profile_context_are_explicit_wire_settings() {
     use syzygy_runtime_contracts::model::ProviderTool;
     let options = RequestOptions {
         context_management: true,
+        provider_model: None,
         provider_tools: vec![
             ProviderTool::WebSearch {
                 allowed_domains: vec!["example.org".into()],
