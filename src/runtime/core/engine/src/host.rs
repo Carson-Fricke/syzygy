@@ -95,11 +95,12 @@ pub trait Host: Send + Sync {
         Err("missing agent registry".into())
     }
 
-    /// Declare a fixed agent for the current application or workflow assignment.
+    /// Supply authorized sessions and reuse the recorded configuration for this term.
     fn register(
         &self,
         _: &Conversation,
         _: &ToolSet,
+        _recorded: Option<&crate::configuration::AgentConfig>,
     ) -> Result<crate::configuration::Registration, HostError> {
         Err("missing application registry".into())
     }

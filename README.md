@@ -185,9 +185,12 @@ answered yet. `runtime::engine` keeps chats, sub-agents and workflow runs as
 conversations on that log and runs their turns: operator input that steers a
 running reply, tool calls with asynchronous results, durable streamed output,
 provider retries and continuations, and recovery of turns that a stopped
-process cut off. Hosts supply a `Log` and an engine `Host` with each
-conversation's model and `ToolSet`, then run turns with a `Worker` or their
-own loop. The app drives its chats' turns while a terminal or window has them
+process cut off. Hosts supply a `Log` and an engine `Host` with the authorized sessions,
+tool catalog and policy. A `Worker` or the host's own loop runs turns.
+The engine resolves the recorded configuration at a request boundary.
+Changes to facts are separate from changes to model, harness or tool versions.
+Rendered blocks and schemas stay in the prepared request. Version fingerprints
+allow recovery to reject a changed handler declaration. The app drives its chats' turns while a terminal or window has them
 open.
 Features `responses`, `anthropic`, and `openrouter` expose their provider crates
 through `runtime::responses`, `runtime::anthropic`, and `runtime::openrouter`.

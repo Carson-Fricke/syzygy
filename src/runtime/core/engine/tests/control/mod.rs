@@ -354,6 +354,7 @@ impl Host for ControlHost {
         &self,
         conversation: &Conversation,
         tools: &ToolSet,
+        _: Option<&syzygy_runtime_engine::configuration::AgentConfig>,
     ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
         syzygy_plain::Plain::register(
             conversation,

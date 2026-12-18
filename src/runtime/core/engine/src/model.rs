@@ -172,21 +172,31 @@ impl Turn<'_> {
                 Ok(tools) => tools,
                 Err(failure) => return self.interrupted(state, failure),
             };
-            let registration = match answer(host.register(&self.conversation, &tools))? {
-                Ok(model) => model,
-                Err(failure) => return self.interrupted(state, failure),
-            };
             let previous = state
                 .runs
                 .iter()
                 .rev()
                 .find_map(|run| run.start.assignment.as_deref())
                 .filter(|s| s.term == self.conversation.term);
-            let current = if registration.facts.is_some() && previous.is_some() {
+            let current = if previous.is_some_and(|r| r.persistent) {
                 Some(engine.configuration_at(&self.conversation.id, through)?)
             } else {
                 None
             };
+            let registration = match answer(host.register(
+                &self.conversation,
+                &tools,
+                current.as_ref().map(|c| &c.config),
+            ))? {
+                Ok(model) => model,
+                Err(failure) => return self.interrupted(state, failure),
+            };
+            if let Some(current) = &current
+                && let Some(change) = registration.withdrawal(current)?
+            {
+                self.try_claim(&change)?;
+                return Ok(Next::Continue);
+            }
             let definition = current
                 .as_ref()
                 .map_or_else(|| registration.config.clone(), |c| c.config.clone());

@@ -60,7 +60,7 @@ impl Profile for Plain {
             return vec![];
         }
         vec![block(
-            Role::UserNote,
+            Role::Instruction,
             format!(
                 "Workspace: {}\nShell: {}\nPlatform: {}\nDate: {} ({})\nGit: {}\n{}",
                 f.workspace.display(),
@@ -74,7 +74,7 @@ impl Profile for Plain {
         )]
     }
     fn notice(&self, n: &Notice) -> Block {
-        block(Role::UserNote, notice(n))
+        block(Role::Instruction, notice(n))
     }
 }
 
@@ -109,7 +109,7 @@ impl Plain {
         model: Model,
         tools: &ToolSet,
     ) -> Result<Registration, HostError> {
-        Self::sessions(conversation, vec![(None, model, 0)], tools, None)
+        Self::sessions(conversation, vec![(None, model, 0)], tools, None, None)
     }
 
     /// Register all grants. A declared model is a catalog key, independent of the
@@ -119,6 +119,7 @@ impl Plain {
         rows: Vec<(Option<AgentConfig>, Model, u32)>,
         tools: &ToolSet,
         facts: Option<Facts>,
+        recorded: Option<&AgentConfig>,
     ) -> Result<Registration, HostError> {
         let actor = conversation
             .metadata
@@ -252,69 +253,73 @@ impl Plain {
                 return Err(format!("duplicate application tool {name}").into());
             }
         }
-        let relation = syzygy_runtime_engine::Agent::assignment(conversation);
-
-        let model = if let Some(id) = direct {
-            if options.len() != 1 {
-                return Err("direct sessions require one account".into());
-            }
-            ModelSetting::Fixed {
-                config: options.remove(&id).expect("direct session"),
-                model: id,
-            }
+        let config = if let Some(recorded) = recorded {
+            recorded.clone()
         } else {
-            let default = relation
-                .as_ref()
-                .map(|r| r.config.model().clone())
-                .unwrap_or_else(|| "primary".to_string());
-            if relation
-                .as_ref()
-                .is_some_and(|r| matches!(r.config.spec().model, ModelSetting::Fixed { .. }))
-            {
-                let config = options
-                    .remove(&default)
-                    .ok_or("unregistered explicit model")?;
+            let relation = syzygy_runtime_engine::Agent::assignment(conversation);
+
+            let model = if let Some(id) = direct {
+                if options.len() != 1 {
+                    return Err("direct sessions require one account".into());
+                }
                 ModelSetting::Fixed {
-                    model: default,
-                    config,
+                    config: options.remove(&id).expect("direct session"),
+                    model: id,
                 }
             } else {
-                let default = if options.contains_key(&default) {
-                    default
+                let default = relation
+                    .as_ref()
+                    .map(|r| r.config.model().clone())
+                    .unwrap_or_else(|| "primary".to_string());
+                if relation
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.config.spec().model, ModelSetting::Fixed { .. }))
+                {
+                    let config = options
+                        .remove(&default)
+                        .ok_or("unregistered explicit model")?;
+                    ModelSetting::Fixed {
+                        model: default,
+                        config,
+                    }
                 } else {
-                    "primary".to_string()
-                };
-                ModelSetting::Listed { default, options }
-            }
+                    let default = if options.contains_key(&default) {
+                        default
+                    } else {
+                        "primary".to_string()
+                    };
+                    ModelSetting::Listed { default, options }
+                }
+            };
+            Arc::new(AgentSpec {
+                name: relation
+                    .as_ref()
+                    .map_or_else(|| conversation.id.clone(), |r| r.config.spec().name.clone()),
+                description: String::new(),
+                input: relation
+                    .as_ref()
+                    .map_or(InputKind::Conversation, |r| r.config.spec().input),
+                completion: None,
+                contract: relation
+                    .as_ref()
+                    .map(|r| r.config.spec().contract.clone())
+                    .unwrap_or_default(),
+                instructions: Instructions::Own(instructions.unwrap_or_default()),
+                model,
+                permissions: PermissionMode::ReadOnly.into(),
+                compaction: Compaction::None.into(),
+                capabilities: CapabilitySet::new(registry.system.keys().copied()).into(),
+                application_tools: Setting::parameter(ToolSelection::new(names)),
+                skills: SkillSelection::default().into(),
+                delegates: vec![].into(),
+                delegation_budget: 0.into(),
+                hooks: vec![],
+                metadata: relation
+                    .map(|r| r.config.spec().metadata.clone())
+                    .unwrap_or_else(|| serde_json::json!({})),
+            })
+            .default_config()
         };
-        let config = Arc::new(AgentSpec {
-            name: relation
-                .as_ref()
-                .map_or_else(|| conversation.id.clone(), |r| r.config.spec().name.clone()),
-            description: String::new(),
-            input: relation
-                .as_ref()
-                .map_or(InputKind::Conversation, |r| r.config.spec().input),
-            completion: None,
-            contract: relation
-                .as_ref()
-                .map(|r| r.config.spec().contract.clone())
-                .unwrap_or_default(),
-            instructions: Instructions::Own(instructions.unwrap_or_default()),
-            model,
-            permissions: PermissionMode::ReadOnly.into(),
-            compaction: Compaction::None.into(),
-            capabilities: CapabilitySet::new(registry.system.keys().copied()).into(),
-            application_tools: ToolSelection::new(names).into(),
-            skills: SkillSelection::default().into(),
-            delegates: vec![].into(),
-            delegation_budget: 0.into(),
-            hooks: vec![],
-            metadata: relation
-                .map(|r| r.config.spec().metadata.clone())
-                .unwrap_or_else(|| serde_json::json!({})),
-        })
-        .default_config();
         Ok(Registration {
             models,
             facts,

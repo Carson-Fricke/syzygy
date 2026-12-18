@@ -109,6 +109,7 @@ impl syzygy_runtime_engine::Host for Host {
         &self,
         conversation: &Conversation,
         tools: &ToolSet,
+        _: Option<&syzygy_runtime_engine::configuration::AgentConfig>,
     ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
         let served = self.served.fetch_add(1, Ordering::SeqCst);
         if self.requests.is_some_and(|limit| served >= limit) {

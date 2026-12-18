@@ -333,6 +333,7 @@ pub struct Registration {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AssignmentSnapshot {
+    pub persistent: bool,
     pub term: u64,
     pub spec: SpecHash,
     pub effective: Resolution,
@@ -428,6 +429,7 @@ impl Registration {
         model.options.typed_tools = prepared.typed_tools();
         let (namespace, description) = catalog.identity();
         let snapshot = AssignmentSnapshot {
+            persistent: current.is_some() || delta.is_some(),
             term,
             spec: config.spec_hash.clone(),
             effective: prepared.snapshot,

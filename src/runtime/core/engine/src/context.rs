@@ -111,7 +111,7 @@ pub(crate) fn assemble_view(
         // A job wakeup schedules a turn. The active profile renders the
         // corresponding job end exactly once, including after a switch.
         .filter(|m| {
-            !(state.configured
+            !((state.configured || !blocks.is_empty())
                 && m.source == crate::entries::sources::TOOL
                 && m.message.direction() == MessageDirection::Instruction
                 && m.data.get("job_wakeup").is_some())

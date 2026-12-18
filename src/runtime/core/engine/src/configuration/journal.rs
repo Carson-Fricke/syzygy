@@ -355,6 +355,47 @@ impl Engine {
     }
 }
 
+impl Registration {
+    /// The embedding host may withdraw a member of its parameterized tool
+    /// catalog between requests. Never extend an explicit selection, or
+    /// silently drop a tool required by a fixed setting.
+    pub(crate) fn withdrawal(&self, current: &Configuration) -> Result<Option<NewEntry>, Error> {
+        let old = &current.config;
+        if !matches!(old.spec.application_tools, Setting::Parameter { .. }) {
+            return Ok(None);
+        }
+        let retained = old
+            .application_tools()
+            .iter()
+            .filter(|name| self.registry.tools.contains_key(*name))
+            .cloned()
+            .collect::<Vec<_>>();
+        if retained.len() == old.application_tools().len() {
+            return Ok(None);
+        }
+        let next = old.with_tools(ToolSelection::new(retained))?;
+        let authority = Authority {
+            actor: &self.actor,
+            registries: &self.registry,
+            policy: self.policy.as_ref(),
+        };
+        let effective = authority.validate(&next, &current.events)?;
+        self.policy
+            .change(&self.actor, old, &next)
+            .map_err(|s| Layer::Host.rejects(s))?;
+        let change = Change {
+            by: self.actor.clone(),
+            selections: next.selections,
+            effective,
+        };
+        Ok(Some(NewEntry::new(
+            format!("{CHANGED}:{}", current.position + 1),
+            CHANGED,
+            json!(change),
+        )))
+    }
+}
+
 /// Registry objects bound to the actor and the workspace of the request.
 /// Providers are opened after composition and must match the selected account.
 pub struct Resources {
@@ -667,7 +708,7 @@ impl Engine {
         let catalog = self.host().catalog(&conversation).map_err(Error::host)?;
         let registration = self
             .host()
-            .register(&conversation, &catalog)
+            .register(&conversation, &catalog, Some(candidate))
             .map_err(Error::host)?;
         self.change_config(
             id,
