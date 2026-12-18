@@ -17,13 +17,13 @@ pub struct Creation {
     pub application: bool,
     pub by: String,
     pub spec: SpecHash,
-    selections: ParameterSelections,
+    selections: Box<ParameterSelections>,
     pub effective: Resolution,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
-    selections: ParameterSelections,
+    selections: Box<ParameterSelections>,
     pub by: String,
     pub effective: Resolution,
 }

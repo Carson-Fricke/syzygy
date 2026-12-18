@@ -88,6 +88,31 @@ fn model_families_and_explicit_choices_are_independent_of_the_endpoint() {
         let snapshot = compile(&r, &f, &config);
         assert_eq!(snapshot.resolved.harness.profile, harness);
         assert_eq!(snapshot.resolved.harness.variant, variant);
+        let capture = match model {
+            "gpt-5.5" => Some(include_str!(
+                "../../harness/tests/fixtures/codex-rust-v0.179.0/gpt-5.5.json"
+            )),
+            "gpt-5.6" => Some(include_str!(
+                "../../harness/tests/fixtures/codex-rust-v0.179.0/gpt-5.6.json"
+            )),
+            _ => None,
+        };
+        if let Some(capture) = capture {
+            let request: serde_json::Value = serde_json::from_str(capture).unwrap();
+            assert_eq!(request["input"][0]["role"], "developer");
+            assert_eq!(snapshot.blocks[0].block.role, Role::BasePrompt);
+            assert_eq!(
+                snapshot.blocks[0].block.text.trim_end(),
+                request["input"][0]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .trim_end()
+                    .lines()
+                    .map(str::trim_end)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
         let plain = compile(&r, &f, &config.with_harness(HarnessPick::Plain).unwrap());
         assert_eq!(plain.resolved.harness.profile, "plain");
         assert!(

@@ -229,7 +229,7 @@ pub struct AgentConfig {
     spec: Arc<AgentSpec>,
     #[serde(skip)]
     spec_hash: SpecHash,
-    selections: ParameterSelections, // only explicit overrides
+    selections: Box<ParameterSelections>, // only explicit overrides
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]

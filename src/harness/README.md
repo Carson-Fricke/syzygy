@@ -74,8 +74,9 @@ the granted system capabilities with the agent's application and engine tools.
 
 ## Tests
 
-- `tests/fixtures` holds results captured from both CLIs against a loopback
-  server, made by `tests/capture_results.py`.
-- The Claude Code schema fixture keeps only tool names and schema structure,
-  with every description removed.
-- The tests replay the captured calls and compare each result.
+See `tests/fixtures/PROVENANCE.md` for pinned releases and capture scope.
+The original captures are frozen. The versioned Claude fixture supplies
+the working prompt and the seven declarations, including field descriptions.
+The versioned Codex requests verify the developer prompt on both variants.
+The DSH test compares core declarations and replays captured calls locally.
+Capture is separate from automated tests and from runtime dispatch.

@@ -140,6 +140,7 @@ impl Turn<'_> {
             let mut options = RequestOptions {
                 reasoning_effort: resolved.reasoning.clone(),
                 provider_tools: resolved.provider_tools.clone(),
+                typed_tools: snapshot.typed_tools(),
                 provider_model: Some(Arc::new(snapshot.provider_model.clone())),
                 context_management: snapshot.needs.context_management
                     && snapshot.provider_model.support.context_management,

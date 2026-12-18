@@ -243,5 +243,21 @@ fn the_environment_block_names_the_session() {
     assert!(text.contains(r" - Working directory: C:\work"));
     assert!(text.contains(" - Shell: bash"));
     assert!(text.ends_with("You are running as the model claude-opus-5-5."));
-    assert!(claude_code::INSTRUCTIONS.starts_with("You are a coding agent."));
+    let request: Value =
+        serde_json::from_str(include_str!("fixtures/claude-2.1.347/claude-opus-5-5.json")).unwrap();
+    assert_eq!(request["system"][0]["text"], claude_code::INSTRUCTIONS);
+    let declarations: Value =
+        serde_json::from_str(include_str!("../src/claude_code/tools.json")).unwrap();
+    let agent: Value = serde_json::from_str(include_str!("../src/claude_code/agent.json")).unwrap();
+    for entry in request["tools"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        assert_eq!(
+            entry,
+            if name == "Agent" {
+                &agent
+            } else {
+                &declarations[name]
+            }
+        );
+    }
 }

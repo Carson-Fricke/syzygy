@@ -514,7 +514,7 @@ impl<'de> Deserialize<'de> for AgentConfig {
         #[serde(deny_unknown_fields)]
         struct Stored {
             spec: Arc<AgentSpec>,
-            selections: ParameterSelections,
+            selections: Box<ParameterSelections>,
         }
         let Stored { spec, selections } = Stored::deserialize(d)?;
         let mut config = spec.default_config();

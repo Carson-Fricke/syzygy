@@ -95,6 +95,9 @@ pub struct RequestOptions {
     pub provider_model: Option<std::sync::Arc<super::ProviderModel>>,
     /// Provider-hosted abilities. Never dispatched to a local tool handler.
     pub provider_tools: Vec<super::ProviderTool>,
+    /// Native declarations whose schema is defined by the wire protocol.
+    /// The matching tool still dispatches to a local handler.
+    pub typed_tools: std::collections::BTreeMap<String, String>,
     /// Request the provider's clear-thinking policy with every turn retained.
     pub context_management: bool,
     /// Local lifetime only. Never included in a request body or audit.

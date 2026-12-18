@@ -1125,6 +1125,7 @@ fn hosted_abilities_and_profile_context_are_explicit_wire_settings() {
     let options = RequestOptions {
         context_management: true,
         provider_model: None,
+        typed_tools: Default::default(),
         provider_tools: vec![
             ProviderTool::WebSearch {
                 allowed_domains: vec!["example.org".into()],
@@ -1148,4 +1149,53 @@ fn hosted_abilities_and_profile_context_are_explicit_wire_settings() {
             .get("context_management")
             .is_none()
     );
+}
+
+#[test]
+fn native_bash_has_a_local_handler_but_uses_the_provider_schema() {
+    let mut native = RequestOptions {
+        tools: vec![ToolNamespace {
+            name: String::new(),
+            description: String::new(),
+            tools: vec![Tool::Function(FunctionTool {
+                name: "bash".into(),
+                description: "local".into(),
+                parameters: json!({"type":"object"}),
+                strict: false,
+            })],
+        }],
+        typed_tools: [("bash".into(), "bash_20250124".into())].into(),
+        ..Default::default()
+    };
+    let history = [ModelItem::user("Read a.txt")];
+    assert_eq!(
+        prepare(&history, &native).unwrap()["tools"],
+        json!([{"name":"bash","type":"bash_20250124"}])
+    );
+    native.tools.clear();
+    assert!(prepare(&history, &native).is_err());
+}
+
+#[test]
+fn profile_request_defaults_match_the_pinned_messages_capture() {
+    let captured: Value = serde_json::from_str(include_str!(
+        "../../../../../harness/tests/fixtures/claude-2.1.347/claude-opus-5-5.json"
+    ))
+    .unwrap();
+    let options = RequestOptions {
+        context_management: true,
+        instructions: Some(captured["system"][0]["text"].as_str().unwrap().to_owned()),
+        ..Default::default()
+    };
+    let body = prepare(&[opening()], &options).unwrap();
+    for field in [
+        "system",
+        "stream",
+        "max_tokens",
+        "thinking",
+        "context_management",
+        "output_config",
+    ] {
+        assert_eq!(body[field], captured[field], "{field}");
+    }
 }

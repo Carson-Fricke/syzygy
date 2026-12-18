@@ -135,7 +135,7 @@ impl Plain {
                 family: Family::Other(provider.clone()),
                 default_harness: Plain.id(),
                 context_window: 0,
-                output_limit: model.options.max_output_tokens.unwrap_or_default() as u32,
+                output_limit: model.options.max_output_tokens.unwrap_or_default(),
                 reasoning: reasoning.clone(),
             },
         );

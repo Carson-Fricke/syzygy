@@ -105,6 +105,9 @@ pub(crate) fn prepare(
         "stream": true,
     });
     if options.context_management {
+        if options.max_output_tokens.is_none() {
+            body["max_tokens"] = json!(128000);
+        }
         body["context_management"] =
             json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]});
     }
@@ -125,11 +128,16 @@ pub(crate) fn prepare(
             }
         }
     }
-    body["thinking"] = json!({"type":"adaptive","display":"updates",
-        "block_binding":{"prefix_mismatch_behavior":"drop_block"}});
+    body["thinking"] = if options.context_management {
+        json!({"type":"adaptive","display":"omitted"})
+    } else {
+        json!({"type":"adaptive","display":"updates","block_binding":{"prefix_mismatch_behavior":"drop_block"}})
+    };
     let mut output = Map::new();
     if let Some(effort) = &options.reasoning_effort {
         output.insert("effort".into(), effort.as_str().into());
+    } else if options.context_management {
+        output.insert("effort".into(), "medium".into());
     }
     match &options.output_format {
         None | Some(OutputFormat::Text) => {}
@@ -430,6 +438,15 @@ impl Catalog {
                 if self.names.insert(wire.clone(), owner).is_some() {
                     return Err(invalid("Claude tool names conflict"));
                 }
+                if let Some(kind) = options.typed_tools.get(&wire) {
+                    if !namespace.name.is_empty()
+                        || (kind.as_str(), wire.as_str()) != ("bash_20250124", "bash")
+                    {
+                        return Err(invalid("unsupported Messages native declaration"));
+                    }
+                    tools.push(json!({"type":kind,"name":wire}));
+                    continue;
+                }
                 let mut descriptor = json!({"name":wire});
                 if !function.description.is_empty() {
                     descriptor["description"] = function.description.as_str().into();
@@ -437,6 +454,13 @@ impl Catalog {
                 descriptor["input_schema"] = function.parameters.clone();
                 tools.push(descriptor);
             }
+        }
+        if options
+            .typed_tools
+            .keys()
+            .any(|name| !self.names.contains_key(name))
+        {
+            return Err(invalid("native declaration has no handler"));
         }
         Ok(tools)
     }

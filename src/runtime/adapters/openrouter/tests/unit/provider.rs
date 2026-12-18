@@ -353,6 +353,7 @@ fn request_bodies_carry_each_requests_options() {
     let options = RequestOptions {
         context_management: false,
         provider_model: None,
+        typed_tools: Default::default(),
         provider_tools: vec![],
         instructions: Some("Route the request.".into()),
         tools: strict,

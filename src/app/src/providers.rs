@@ -151,6 +151,7 @@ pub fn registry(
                 (1_000_000, 384_000)
             }
             WireKind::AnthropicMessages => {
+                support.provider_typed_tools = vec!["bash_20250124".into()];
                 support.provider_tools = vec![
                     ProviderToolKind::WebSearch,
                     ProviderToolKind::WebFetch,

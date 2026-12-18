@@ -37,6 +37,18 @@ pub enum ContextEvent {
     Notice(Notice),
 }
 
+impl Resolution {
+    pub(crate) fn typed_tools(&self) -> BTreeMap<String, String> {
+        self.tools
+            .iter()
+            .filter_map(|tool| match tool {
+                Declaration::ProviderTyped { name, kind } => Some((name.clone(), kind.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 impl Facts {
     pub fn changes(&self, previous: Option<&Self>) -> Vec<FactKind> {
         let mut changes = vec![];
@@ -339,6 +351,7 @@ impl Registration {
         model.options.provider_model = Some(Arc::new(prepared.snapshot.provider_model.clone()));
         model.options.reasoning_effort = resolved.reasoning.clone();
         model.options.provider_tools = resolved.provider_tools.clone();
+        model.options.typed_tools = prepared.snapshot.typed_tools();
         let (namespace, description) = catalog.identity();
         let snapshot = AssignmentSnapshot {
             spec: self.config.spec_hash.clone(),
