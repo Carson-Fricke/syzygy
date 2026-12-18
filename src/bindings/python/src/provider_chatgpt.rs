@@ -239,6 +239,10 @@ struct Engine {
 }
 
 impl Provider for Engine {
+    fn wire(&self) -> runtime::contracts::model::WireKind {
+        use runtime::contracts::model::WireKind;
+        WireKind::OpenAiResponses
+    }
     fn binding(&self, _: &str) -> runtime::engine::configuration::ProviderBinding {
         runtime::engine::configuration::ProviderBinding {
             provider: "chatgpt".into(),

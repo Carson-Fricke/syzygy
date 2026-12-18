@@ -51,7 +51,27 @@ pub(crate) fn prepare(
         naming: settings.tool_names,
         names: HashMap::new(),
     };
-    let tools = catalog.advertise(options)?;
+    let mut tools = catalog.advertise(options)?;
+    use syzygy_runtime_contracts::model::ProviderTool;
+    for ability in &options.provider_tools {
+        let tool = match ability {
+            ProviderTool::WebSearch { allowed_domains } => {
+                let mut search = json!({"type":"web_search_20250305","name":"web_search"});
+                if !allowed_domains.is_empty() {
+                    search["allowed_domains"] = json!(allowed_domains)
+                }
+                search
+            }
+            ProviderTool::WebFetch => json!({"type":"web_fetch_20250910","name":"web_fetch"}),
+            ProviderTool::CodeExecution => {
+                json!({"type":"code_execution_20260120","name":"code_execution"})
+            }
+        };
+        if tools.iter().any(|t| t["name"] == tool["name"]) {
+            return Err(invalid("duplicate hosted tool"));
+        }
+        tools.push(tool)
+    }
     let mut system: Vec<&str> = options.instructions.as_deref().into_iter().collect();
     let mut transcript = Transcript::default();
     for item in history {
@@ -84,6 +104,10 @@ pub(crate) fn prepare(
         "max_tokens": options.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
         "stream": true,
     });
+    if options.context_management {
+        body["context_management"] =
+            json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]});
+    }
     if !system.is_empty() {
         body["system"] = system.into();
     }
@@ -220,7 +244,16 @@ fn decode(
                     .as_str()
                     .ok_or_else(|| invalid("unreadable Claude text"))?,
             ),
-            Some("thinking" | "redacted_thinking") => {}
+            Some(
+                "thinking"
+                | "redacted_thinking"
+                | "server_tool_use"
+                | "web_search_tool_result"
+                | "web_fetch_tool_result"
+                | "code_execution_tool_result"
+                | "bash_code_execution_tool_result"
+                | "text_editor_code_execution_tool_result",
+            ) => {}
             Some("tool_use") => {
                 let wire = field(block, "name")?;
                 let (namespace, name) = match tool(wire) {

@@ -95,12 +95,18 @@ pub trait Host: Send + Sync {
         Err("missing agent registry".into())
     }
 
-    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
-        Err("missing conversation configuration".into())
+    /// Declare a fixed agent for the current application or workflow assignment.
+    fn register(
+        &self,
+        _: &Conversation,
+        _: &ToolSet,
+    ) -> Result<crate::configuration::Registration, HostError> {
+        Err("missing application registry".into())
     }
 
-    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        Err("missing conversation configuration".into())
+    /// The host-authorized application catalog, also used for delegated allowances.
+    fn catalog(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+        Err("missing application catalog".into())
     }
 
     /// Each fragment of a conversation's own reply as it streams, for a host

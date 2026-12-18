@@ -1,4 +1,4 @@
-//! OpenRouter chat completions for the portable conversation runtime.
+//! Shared Chat Completions transport and codec for API-key providers.
 
 mod family;
 mod wire;
@@ -19,7 +19,28 @@ use syzygy_runtime_contracts::model::{
 pub use syzygy_provider_projection::ToolNames;
 use wire::Catalog;
 
-const PROVIDER: &str = "openrouter";
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Dialect {
+    OpenRouter,
+    DeepSeek,
+}
+impl Dialect {
+    pub fn provider(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "openrouter",
+            Self::DeepSeek => "deepseek",
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub context_window: u32,
+    pub output_limit: Option<u32>,
+    pub parameters: Vec<String>,
+    pub input: Vec<String>,
+}
+
 const STREAM_LIMIT: usize = 32 * 1024 * 1024;
 /// Options the OpenRouter adapter can honor before a client is opened.
 pub const CAPABILITIES: Capabilities = Capabilities {
@@ -32,6 +53,7 @@ pub const CAPABILITIES: Capabilities = Capabilities {
 /// Settings that stay the same for every request an `OpenRouter` sends.
 #[derive(Clone, Debug)]
 pub struct Settings {
+    pub dialect: Dialect,
     /// The API root. Requests go to `{base_url}/chat/completions`. Plain HTTP
     /// is accepted only for a loopback host.
     pub base_url: String,
@@ -55,6 +77,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            dialect: Dialect::OpenRouter,
             base_url: "https://openrouter.ai/api/v1".into(),
             referer: None,
             title: None,
@@ -69,7 +92,7 @@ impl Default for Settings {
 
 /// OpenRouter chat completions for one API key and model. Each request brings
 /// its own instructions, tools and reasoning effort.
-pub struct OpenRouter {
+pub struct ChatCompletions {
     http: Client,
     endpoint: Url,
     model: String,
@@ -99,7 +122,7 @@ pub fn request_body(
     wire::prepare(model, connection, settings, history, options).map(|(_, body)| body)
 }
 
-impl OpenRouter {
+impl ChatCompletions {
     pub fn new(api_key: &str, model: &str, settings: Settings) -> Result<Self, ProviderError> {
         if api_key.trim().is_empty() {
             return Err(ProviderError::auth("OpenRouter needs an API key"));
@@ -159,21 +182,90 @@ impl OpenRouter {
         })
     }
 
+    /// Account-filtered catalog. Never follow redirects with a credential.
+    pub fn discover(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        use serde_json::Value;
+        if self.settings.dialect != Dialect::OpenRouter {
+            return Err(ProviderError::invalid("model discovery is not configured"));
+        }
+        let url = endpoint(&self.settings.base_url, "models/user", "OpenRouter")?;
+        let response = deliver(
+            || {
+                self.http
+                    .get(url.clone())
+                    .header(header::ACCEPT, "application/json")
+            },
+            None,
+            "OpenRouter",
+        )?;
+        if !response.status().is_success() {
+            return Err(http_failure(
+                response.status().as_u16(),
+                None,
+                "model discovery failed",
+            ));
+        }
+        let invalid = || ProviderError::invalid("invalid account model list");
+        let body: Value =
+            serde_json::from_reader(response.take(16 * 1024 * 1024)).map_err(|_| invalid())?;
+        let mut rows = std::collections::BTreeMap::new();
+        for row in body["data"].as_array().ok_or_else(invalid)? {
+            let id = row["id"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.trim() == *s)
+                .ok_or_else(invalid)?
+                .to_string();
+            let names = |v: &Value| {
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            };
+            let limit = |v: &Value| {
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+            };
+            let info = DiscoveredModel {
+                id: id.clone(),
+                context_window: limit(&row["context_length"]).unwrap_or_default(),
+                output_limit: limit(&row["top_provider"]["max_completion_tokens"]),
+                parameters: names(&row["supported_parameters"]),
+                input: names(&row["architecture"]["input_modalities"]),
+            };
+            if rows.insert(id, info).is_some() {
+                return Err(invalid());
+            }
+        }
+        Ok(rows.into_values().collect())
+    }
     /// Send a request body. Only a request known never to have reached
     /// OpenRouter is sent again.
     fn send(&self, body: &str, options: &RequestOptions) -> Result<Response, ProviderError> {
         deliver(
             || self.http.post(self.endpoint.clone()).body(body.to_owned()),
             options.cancellation.as_ref(),
-            "OpenRouter",
+            match self.settings.dialect {
+                Dialect::DeepSeek => "DeepSeek",
+                Dialect::OpenRouter => "OpenRouter",
+            },
         )
     }
 }
 
-impl Provider for OpenRouter {
+impl Provider for ChatCompletions {
+    fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
+        use syzygy_runtime_contracts::model::WireKind;
+        WireKind::ChatCompletions(match self.settings.dialect {
+            Dialect::OpenRouter => syzygy_runtime_contracts::model::Dialect::OpenRouter,
+            Dialect::DeepSeek => syzygy_runtime_contracts::model::Dialect::DeepSeek,
+        })
+    }
+
     fn binding(&self, _: &str) -> syzygy_runtime_contracts::model::ProviderBinding {
         syzygy_runtime_contracts::model::ProviderBinding {
-            provider: PROVIDER.into(),
+            provider: self.settings.dialect.provider().into(),
             account: self.connection.clone(),
             model_id: self.model.clone(),
         }

@@ -17,6 +17,7 @@ pub struct Resolution {
     pub needs: WireNeeds,
     pub delegates: Vec<AgentRef>,
     pub delegation_budget: u64,
+    pub delegate_versions: BTreeMap<AgentRef, String>,
     pub blocks: Vec<PositionedBlock>,
     pub tools: Vec<Declaration>,
 }
@@ -243,6 +244,25 @@ impl AgentConfig {
             }
             tools.push(tool.clone().install(support, &mut handlers)?)
         }
+        for ability in &resolved.provider_tools {
+            let name = match ability {
+                ProviderTool::WebSearch { .. } => "web_search",
+                ProviderTool::WebFetch => "web_fetch",
+                ProviderTool::CodeExecution => "code_execution",
+            };
+            if tools.iter().any(|tool| tool.name() == name) {
+                return Err(Layer::Host.rejects(format!("duplicate provider tool {name}")));
+            }
+        }
+        let mut handlers = Arc::new(handlers);
+        if let Some(package) = profile.package(variant, &tools, handlers.clone()) {
+            let mut exposed = ToolSet::top_level();
+            tools.clear();
+            for tool in package {
+                tools.push(tool.install(support, &mut exposed)?)
+            }
+            handlers = Arc::new(exposed)
+        }
         let snapshot = Resolution {
             catalog: registry.models[&resolved.model].clone(),
             resolved,
@@ -250,13 +270,107 @@ impl AgentConfig {
             needs,
             delegates: self.delegates().to_owned(),
             delegation_budget: self.delegation_budget(),
+            delegate_versions: self
+                .delegates()
+                .iter()
+                .map(|id| (id.clone(), registry.delegates[id].version()))
+                .collect(),
             blocks,
             tools,
         };
         Ok(Prepared {
             snapshot,
             history,
-            handlers: Arc::new(handlers),
+            handlers,
         })
+    }
+}
+
+/// An application can bind a fresh catalog to each assignment. The compiler
+/// checks its declarations before the engine admits the request.
+pub struct Registration {
+    pub config: AgentConfig,
+    pub registry: Registries,
+    pub policy: Arc<dyn HostPolicy>,
+    pub actor: String,
+    pub model: crate::Model,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AssignmentSnapshot {
+    pub spec: AgentSpec,
+    pub effective: Resolution,
+    pub actor: String,
+    pub namespace: String,
+    pub description: String,
+}
+
+impl Registration {
+    pub(crate) fn prepare(
+        self,
+        catalog: &ToolSet,
+    ) -> Result<(crate::Model, AssignmentSnapshot, Arc<ToolSet>), crate::Error> {
+        let mut model = self.model;
+        let prepared =
+            self.config
+                .compile(&self.registry, self.policy.as_ref(), &[], vec![], false)?;
+        self.policy
+            .check_actor(&self.actor)
+            .map_err(|s| Layer::Host.rejects(s))?;
+        let resolved = &prepared.snapshot.resolved;
+        if model.provider.binding(&model.profile) != resolved.binding
+            || model.provider.wire() != prepared.snapshot.provider_model.wire
+        {
+            return Err(crate::Error::Invalid(
+                "unexpected application binding".into(),
+            ));
+        }
+        let blocks = prepared
+            .snapshot
+            .blocks
+            .iter()
+            .map(|b| b.block.text.as_str())
+            .collect::<Vec<_>>();
+        model.options.instructions = if blocks.is_empty() {
+            None
+        } else {
+            Some(blocks.join("\n\n"))
+        };
+        model.options.reasoning_effort = resolved.reasoning.clone();
+        model.options.provider_tools = resolved.provider_tools.clone();
+        let (namespace, description) = catalog.identity();
+        let snapshot = AssignmentSnapshot {
+            spec: self.config.spec().clone(),
+            effective: prepared.snapshot,
+            actor: self.actor,
+            namespace,
+            description,
+        };
+        let handlers = snapshot.bind(catalog).map_err(crate::Error::host)?;
+        Ok((model, snapshot, handlers))
+    }
+}
+impl AssignmentSnapshot {
+    /// Rebind only declarations present at admission. Never execute an
+    /// expanded or changed catalog after interruption.
+    pub(crate) fn bind(&self, catalog: &ToolSet) -> Result<Arc<ToolSet>, crate::HostError> {
+        if catalog.identity() != (self.namespace.clone(), self.description.clone()) {
+            return Err("application namespace changed".into());
+        }
+        let mut handlers = catalog.empty_catalog();
+        let mut available = catalog
+            .registered()
+            .map(|t| (t.declaration.name().to_owned(), t))
+            .collect::<BTreeMap<_, _>>();
+        for declaration in &self.effective.tools {
+            let tool = available
+                .remove(declaration.name())
+                .filter(|t| &t.declaration == declaration)
+                .ok_or_else(|| {
+                    format!("missing original declaration for {}", declaration.name())
+                })?;
+            tool.install(&self.effective.provider_model.support, &mut handlers)?;
+        }
+        Ok(Arc::new(handlers))
     }
 }

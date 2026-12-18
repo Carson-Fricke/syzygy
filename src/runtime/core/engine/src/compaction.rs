@@ -643,17 +643,48 @@ impl Turn<'_> {
         tools: &ToolSet,
         history: &[ModelItem],
         options: &RequestOptions,
+        configuration: Option<&crate::configuration::Resolution>,
     ) -> Result<Option<Next>, Error> {
         let engine = self.engine;
         let host = engine.host();
-        let Some(compaction) = host.compaction(&self.conversation).map_err(Error::host)? else {
-            return Ok(None);
+        use crate::configuration::Compaction as Mode;
+        let (compaction, threshold) = match configuration {
+            Some(snapshot) => {
+                let Mode::Summary { threshold } = &snapshot.resolved.compaction else {
+                    return Ok(None);
+                };
+                let mut policy = ContextPolicy::default();
+                if snapshot.catalog.context_window > 0 {
+                    policy.window_tokens = snapshot.catalog.context_window as usize;
+                }
+                let window = policy.window_tokens;
+                policy.output_tokens = match snapshot.catalog.output_limit {
+                    0 => policy.output_tokens,
+                    n => n as usize,
+                }
+                .min(window / 3)
+                .max(1);
+                policy.reserve_tokens = policy.reserve_tokens.min(window / 16);
+                policy.summary_tokens = policy.summary_tokens.min(window / 12).max(1);
+                policy.recent_tokens = policy.recent_tokens.min(window / 6);
+                policy.evidence_tokens = policy.evidence_tokens.min(window / 16);
+                (Compaction{policy,instructions:"Summarize the conversation for continuation. Preserve decisions, constraints, completed actions and open work. Return the summary alone.".into()},*threshold.initial())
+            }
+            None => {
+                let Some(compaction) = host.compaction(&self.conversation).map_err(Error::host)?
+                else {
+                    return Ok(None);
+                };
+                (compaction, 1.0)
+            }
         };
         compaction.policy.validate()?;
         let usage = context::estimate(host, history, options);
         let at_capacity = usage >= compaction.policy.input_limit();
         let requested = requested(state);
-        if at_capacity || !requested.ids.is_empty() {
+        let trigger =
+            (compaction.policy.input_limit() as f64 * f64::from(threshold)).ceil() as usize;
+        if usage >= trigger || !requested.ids.is_empty() {
             match plan(state, host, &compaction, &requested.focus) {
                 Planned::Plan(plan) => {
                     let summary = Summary {
@@ -706,6 +737,8 @@ impl Turn<'_> {
         ))];
         let capabilities = model.provider.capabilities();
         let options = RequestOptions {
+            context_management: false,
+            provider_tools: vec![],
             cancellation: None,
             instructions: Some(format!(
                 "{}\n\nKeep the summary under {} tokens.",
@@ -733,6 +766,7 @@ impl Turn<'_> {
         let n = state.checkpoints.len() + 1;
         let (anchor, through, last) = summary.plan.boundary.clone();
         let start = RequestStart {
+            assignment: None,
             invocation: crate::entries::ids::invocation(state.newest + 1),
             through,
             snapshot: context::snapshot(&history, &options),
@@ -974,6 +1008,7 @@ impl Turn<'_> {
             .map(|group| group.iter().map(SessionMessage::message_id).collect())
             .collect();
         let start = RequestStart {
+            assignment: None,
             invocation: invocation.clone(),
             through: plan.boundary.1,
             snapshot: format!(

@@ -611,7 +611,7 @@ fn allowance(engine: &Engine, caller: &Conversation) -> Result<Option<BTreeSet<S
     if caller.kind == Kind::Workflow {
         return Ok(None);
     }
-    let set = engine.host().tools(caller).map_err(Error::host)?;
+    let set = engine.host().catalog(caller).map_err(Error::host)?;
     let names = set
         .advertised()
         .into_iter()

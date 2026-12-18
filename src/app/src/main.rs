@@ -87,6 +87,20 @@ enum Action {
     List,
     /// Show the recorded messages, calls, and results.
     Show { chat: String },
+    /// Inspect the recorded resolution, or change settings for the next request.
+    Configure {
+        chat: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long,value_parser=PossibleValuesParser::new(providers::names()))]
+        provider: Option<String>,
+        #[arg(long)]
+        reasoning: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long,value_parser=["ask","accept-edits","autonomous","read-only"])]
+        permissions: Option<String>,
+    },
 }
 
 #[derive(Args, Clone, Default)]
@@ -240,6 +254,80 @@ fn entry(cli: Cli) -> Result<()> {
             Ok(())
         }
         Action::Show { chat } => show(&open_chats()?, &chat),
+        Action::Configure {
+            chat,
+            model,
+            provider,
+            reasoning,
+            harness,
+            permissions,
+        } => {
+            let chats = open_chats()?;
+            let saved = chats.settings(&chat)?;
+            let mut config = saved.config.clone();
+            let mut facts = saved.facts.clone();
+            if let Some(id) = model {
+                config = config.with_model(id)?
+            }
+            if let Some(id) = provider {
+                config = config.with_provider(ProviderPick::Named(id))?
+            }
+            if let Some(value) = reasoning {
+                config = config.with_reasoning(value)?
+            }
+            if let Some(value) = harness {
+                config = config.with_harness(if value == "default" {
+                    HarnessPick::ModelDefault
+                } else {
+                    HarnessPick::Named(value)
+                })?
+            }
+            if let Some(mode) = permissions {
+                facts.permissions = permission_mode(Some(&mode));
+                config = config.with_permissions(facts.permissions)?
+            }
+            if config != saved.config {
+                let provider = match config.provider_pick()? {
+                    ProviderPick::HostPreferred => {
+                        saved.effective.resolved.binding.provider.clone()
+                    }
+                    ProviderPick::Named(id) => id,
+                };
+                let handle = providers::open(
+                    &Profile {
+                        provider: &provider,
+                        model: config.model(),
+                    },
+                    &accounts,
+                )?;
+                let fingerprint = handle.connection().to_owned();
+                if provider == saved.effective.resolved.binding.provider
+                    && fingerprint != saved.effective.resolved.binding.account
+                {
+                    return Err("account mismatch".into());
+                }
+                chats.change(
+                    &chat,
+                    saved.position,
+                    &Session {
+                        config,
+                        facts,
+                        account: Account {
+                            provider,
+                            fingerprint,
+                        },
+                    },
+                )?;
+            }
+            let saved = chats.settings(&chat)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"position":saved.position,"settings":saved.config.inspect(),"effective":saved.effective.resolved})
+                )?
+            );
+            Ok(())
+        }
     }
 }
 
@@ -332,6 +420,14 @@ impl Choices {
         Ok(choices)
     }
 }
+fn permission_mode(mode: Option<&str>) -> PermissionMode {
+    match mode {
+        Some("read-only") => PermissionMode::ReadOnly,
+        Some("accept-edits") => PermissionMode::AcceptEdits,
+        Some("autonomous") => PermissionMode::Autonomous,
+        _ => PermissionMode::Ask,
+    }
+}
 impl ChatOptions {
     fn workspace_path(&self) -> Result<PathBuf> {
         let path = self.workspace.canonicalize()?;
@@ -401,12 +497,7 @@ impl ChatOptions {
         let connection = open_provider(&selected, profile.reasoning_effort.as_deref(), accounts)?
             .connection()
             .to_owned();
-        let permissions = match self.permissions.as_deref() {
-            Some("read-only") => PermissionMode::ReadOnly,
-            Some("accept-edits") => PermissionMode::AcceptEdits,
-            Some("autonomous") => PermissionMode::Autonomous,
-            _ => PermissionMode::Ask,
-        };
+        let permissions = permission_mode(self.permissions.as_deref());
         let mut config = syzygy_agent::coding(profile.model, self.agent)
             .with_provider(ProviderPick::Named(profile.provider.clone()))?
             .with_permissions(permissions)?;

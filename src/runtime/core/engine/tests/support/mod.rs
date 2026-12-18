@@ -436,22 +436,30 @@ pub struct TestHost {
 }
 
 impl Host for TestHost {
-    fn model(&self, conversation: &Conversation) -> Result<Model, HostError> {
-        Ok(Model {
-            provider: Arc::new(Tracked {
-                script: Arc::clone(&self.script),
-                overlap: Arc::clone(&self.overlap),
-                conversation: conversation.id.clone(),
-            }),
-            profile: "test-profile".into(),
-            options: RequestOptions {
-                instructions: Some("Answer briefly.".into()),
-                ..RequestOptions::default()
+    fn register(
+        &self,
+        conversation: &Conversation,
+        tools: &ToolSet,
+    ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
+        syzygy_plain::Plain::register(
+            conversation,
+            Model {
+                provider: Arc::new(Tracked {
+                    script: Arc::clone(&self.script),
+                    overlap: Arc::clone(&self.overlap),
+                    conversation: conversation.id.clone(),
+                }),
+                profile: "test-profile".into(),
+                options: RequestOptions {
+                    instructions: Some("Answer briefly.".into()),
+                    ..RequestOptions::default()
+                },
             },
-        })
+            tools,
+        )
     }
 
-    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+    fn catalog(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
         if let Some(Some(failure)) = lock(&self.catalog).pop_front() {
             return Err(Box::new(Interruption::new(failure)));
         }

@@ -13,11 +13,12 @@ use syzygy_runtime_contracts::model::{
     Tool, ToolCall, ToolChoice, ToolInput, ToolResult, settled_calls,
 };
 
-use crate::{PROVIDER, Settings, ToolNames, family::Family};
+use crate::{Dialect, Settings, ToolNames, family::Family};
 
 /// What reading a completion needs: the model and connection that scope its
 /// replay evidence, and the request's tools by wire name.
 pub(crate) struct Catalog {
+    dialect: Dialect,
     model: String,
     connection: String,
     naming: ToolNames,
@@ -45,7 +46,12 @@ pub(crate) fn prepare(
         model: model.into(),
         connection: connection.into(),
         naming: settings.tool_names,
-        family: Family::of(model),
+        dialect: settings.dialect,
+        family: if settings.dialect == Dialect::DeepSeek {
+            Family::DeepSeek
+        } else {
+            Family::of(model)
+        },
         names: HashMap::new(),
     };
     let tools = catalog.advertise(options)?;
@@ -79,6 +85,20 @@ pub(crate) fn prepare(
     }
     if let Some(format) = &options.output_format {
         body["response_format"] = response_format(format);
+    }
+    if settings.dialect == Dialect::DeepSeek {
+        if settings.upstream.is_some() {
+            return Err(ProviderError::invalid("DeepSeek has no upstream selection"));
+        }
+        if let Some(effort) = &options.reasoning_effort {
+            if !matches!(effort.as_str(), "high" | "max") {
+                return Err(ProviderError::invalid(
+                    "unsupported DeepSeek reasoning effort",
+                ));
+            }
+            body["reasoning_effort"] = json!(effort);
+        }
+        return Ok((catalog, body.to_string()));
     }
     if let Some(effort) = &options.reasoning_effort {
         body["reasoning"] = json!({"effort":effort});
@@ -152,7 +172,7 @@ fn response_format(format: &OutputFormat) -> Value {
 impl Catalog {
     fn scope(&self) -> ReplayScope<'_> {
         ReplayScope {
-            provider: PROVIDER,
+            provider: self.dialect.provider(),
             model: &self.model,
             connection: &self.connection,
         }

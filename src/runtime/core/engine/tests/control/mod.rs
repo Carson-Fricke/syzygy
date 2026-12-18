@@ -319,18 +319,26 @@ impl ControlHost {
 }
 
 impl Host for ControlHost {
-    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
-        Ok(Model {
-            provider: Arc::clone(&self.script) as Arc<dyn Provider>,
-            profile: "test-profile".into(),
-            options: RequestOptions {
-                instructions: Some("Answer briefly.".into()),
-                ..RequestOptions::default()
+    fn register(
+        &self,
+        conversation: &Conversation,
+        tools: &ToolSet,
+    ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
+        syzygy_plain::Plain::register(
+            conversation,
+            Model {
+                provider: Arc::clone(&self.script) as Arc<dyn Provider>,
+                profile: "test-profile".into(),
+                options: RequestOptions {
+                    instructions: Some("Answer briefly.".into()),
+                    ..RequestOptions::default()
+                },
             },
-        })
+            tools,
+        )
     }
 
-    fn tools(&self, conversation: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+    fn catalog(&self, conversation: &Conversation) -> Result<Arc<ToolSet>, HostError> {
         Ok(Arc::new(self.tool_set(conversation)))
     }
 

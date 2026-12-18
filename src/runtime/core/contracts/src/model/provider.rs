@@ -33,6 +33,10 @@ pub trait Provider: Send + Sync {
 
     /// Stable provider and model identifiers for replay. A host-defined
     /// provider can use its unique model key as an opaque identity.
+    fn wire(&self) -> super::WireKind {
+        super::WireKind::ChatCompletions(super::Dialect::Plain)
+    }
+
     fn binding(&self, key: &str) -> super::ProviderBinding {
         super::ProviderBinding {
             provider: key.into(),
@@ -87,6 +91,10 @@ impl PartialEq for Cancellation {
 /// instructions and tools, and the shape of the reply.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RequestOptions {
+    /// Provider-hosted abilities. Never dispatched to a local tool handler.
+    pub provider_tools: Vec<super::ProviderTool>,
+    /// Request the provider's clear-thinking policy with every turn retained.
+    pub context_management: bool,
     /// Local lifetime only. Never included in a request body or audit.
     pub cancellation: Option<Cancellation>,
     /// Instructions the model follows for this request.

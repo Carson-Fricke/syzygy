@@ -465,6 +465,8 @@ fn request(history: &[ModelItem], options: &RequestOptions, bytes: bool) -> (Str
         "max_output_tokens": options.max_output_tokens,
         "output_format": options.output_format.as_ref().map(|format| format!("{format:?}")),
         "reasoning_effort": options.reasoning_effort,
+        "provider_tools":options.provider_tools,
+        "context_management":options.context_management,
     });
     (request.to_string(), media)
 }

@@ -232,6 +232,12 @@ impl AgentConfig {
     pub fn spec(&self) -> &AgentSpec {
         &self.spec
     }
+    pub(super) fn version(&self) -> String {
+        let digest = Sha256::digest(
+            crate::canonical_json(&json!([self.spec_hash, self.selections])).as_bytes(),
+        );
+        format!("{digest:x}")
+    }
     pub fn spec_hash(&self) -> &str {
         &self.spec_hash
     }
@@ -251,6 +257,13 @@ impl AgentConfig {
     fn current(&mut self) -> &mut ModelSelections {
         let model = self.model().clone();
         self.selections.per_model.entry(model).or_default()
+    }
+    pub fn provider_pick(&self) -> Result<ProviderPick, ConfigError> {
+        Ok(self
+            .settings()?
+            .provider
+            .value(self.selected().provider.as_ref())
+            .clone())
     }
     pub fn delegates(&self) -> &[AgentRef] {
         self.spec

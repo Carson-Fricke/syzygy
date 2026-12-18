@@ -6,10 +6,7 @@ use std::{fs, path::Path, sync::Arc};
 use regex::Regex;
 use runtime::{
     contracts::model::Part,
-    engine::{
-        Conversation, Engine, Host, HostError, Kind, Model, Settings, ToolContext, ToolOutcome,
-        ToolSet,
-    },
+    engine::{Engine, Host, Kind, Settings, ToolContext, ToolOutcome, ToolSet},
     storage::MemoryLog,
 };
 use serde_json::{Map, Value, json};
@@ -23,15 +20,7 @@ use tempfile::tempdir;
 
 struct Quiet;
 
-impl Host for Quiet {
-    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
-        Err("no model in these tests".into())
-    }
-
-    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        Ok(Arc::new(ToolSet::top_level()))
-    }
-}
+impl Host for Quiet {}
 
 fn context() -> ToolContext {
     let engine = Engine::new(
@@ -312,4 +301,66 @@ fn the_tools_go_out_as_the_codex_cli_sent_them() {
         }
         assert_eq!(ours, &captured, "{name}");
     }
+}
+
+#[test]
+fn code_mode_executes_checked_tools_and_resumes_only_in_its_own_conversation() {
+    use runtime::engine::configuration::{Facts, Registries};
+    use syzygy_harness::profiles::Local;
+    let tmp = tempdir().unwrap();
+    let facts = Facts {
+        workspace: tmp.path().into(),
+        platform: "test".into(),
+        shell: "sh".into(),
+        date: "2026-01-01".parse().unwrap(),
+        timezone: "UTC".into(),
+        git: false,
+        permissions: PermissionMode::ReadOnly,
+    };
+    let mut r = Registries::default();
+    Local {
+        tasks: tmp.path().join("tasks"),
+        shell: Arc::new(LocalShell::default()),
+        approve: Arc::new(|_: Approval<'_>| Ok(false)),
+    }
+    .register(&mut r, &facts)
+    .unwrap();
+    let profile = r.harnesses.get("codex").unwrap();
+    let mut tools = ToolSet::top_level();
+    tools.add(runtime::engine::ToolSpec{name:"answer".into(),description:"Echo n".into(),parameters:json!({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}),operation:runtime::engine::Operation::Read,strict:false},|_:&ToolContext,a:&Map<String,Value>|Ok(ToolOutcome::ok(a["n"].to_string()))).unwrap();
+    let declarations = tools
+        .registered()
+        .map(|t| t.declaration)
+        .collect::<Vec<_>>();
+    let exposed = profile
+        .package(&"code-mode".into(), &declarations, Arc::new(tools))
+        .unwrap();
+    assert_eq!(
+        exposed
+            .iter()
+            .map(|t| t.declaration.name())
+            .collect::<Vec<_>>(),
+        ["exec", "wait"]
+    );
+    let ctx = context();
+    let exec = |source: &str| {
+        exposed[0]
+            .handler
+            .call(&ctx, json!({"input":source}).as_object().unwrap())
+            .unwrap()
+    };
+    let first = exec(
+        "text((await tools.answer({n:6*7})).output);await yield_control();text(typeof process);",
+    );
+    assert!(first.ok && first.text.starts_with("42\n"), "{first:?}");
+    let id = first.text.split_whitespace().last().unwrap();
+    let args = json!({"cell_id":id});
+    let wait = |ctx: &ToolContext| exposed[1].handler.call(ctx, args.as_object().unwrap());
+    let mut other = ctx.clone();
+    other.conversation.push('x');
+    assert!(wait(&other).is_err());
+    assert_eq!(wait(&ctx).unwrap().text, "undefined\n");
+    assert!(wait(&ctx).is_err());
+    assert!(!exec("await tools.answer({n:'invalid'})").ok);
+    assert!(!exec("await tools.unknown()").ok);
 }

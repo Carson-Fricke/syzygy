@@ -1118,3 +1118,33 @@ fn another_models_free_form_call_replays_as_its_input() {
         json!({"type":"tool_use","id":"call_1","name":"apply_patch","input":{"input":patch}})
     );
 }
+
+#[test]
+fn hosted_abilities_and_profile_context_are_explicit_wire_settings() {
+    use syzygy_runtime_contracts::model::ProviderTool;
+    let options = RequestOptions {
+        context_management: true,
+        provider_tools: vec![
+            ProviderTool::WebSearch {
+                allowed_domains: vec!["example.org".into()],
+            },
+            ProviderTool::WebFetch,
+            ProviderTool::CodeExecution,
+        ],
+        ..Default::default()
+    };
+    let body = prepare(&[opening()], &options).unwrap();
+    assert_eq!(
+        body["context_management"]["edits"][0],
+        json!({"type":"clear_thinking_20251015","keep":"all"})
+    );
+    assert_eq!(body["tools"][0]["allowed_domains"], json!(["example.org"]));
+    assert_eq!(body["tools"][1]["name"], "web_fetch");
+    assert_eq!(body["tools"][2]["name"], "code_execution");
+    assert!(
+        prepare(&[opening()], &RequestOptions::default())
+            .unwrap()
+            .get("context_management")
+            .is_none()
+    );
+}

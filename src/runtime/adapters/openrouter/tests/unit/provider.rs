@@ -37,8 +37,8 @@ fn settings(server: &Server) -> Settings {
     }
 }
 
-fn provider(server: &Server) -> OpenRouter {
-    OpenRouter::new("fixture-key", "provider/model", settings(server)).unwrap()
+fn provider(server: &Server) -> ChatCompletions {
+    ChatCompletions::new("fixture-key", "provider/model", settings(server)).unwrap()
 }
 
 /// A loopback address where nothing listens.
@@ -49,7 +49,7 @@ fn closed_port() -> String {
 
 /// Drain one response to the agent's request into its reply and the text it streamed.
 fn complete(
-    provider: &OpenRouter,
+    provider: &ChatCompletions,
     history: &[ModelItem],
 ) -> Result<(ModelReply, String), ProviderError> {
     let mut text = String::new();
@@ -109,7 +109,7 @@ fn sealed(model: &str, id: &str, native: Value, calls: Vec<ToolCall>) -> ModelRe
     };
     fields.insert("id".into(), id.into());
     let scope = ReplayScope {
-        provider: PROVIDER,
+        provider: "openrouter",
         model,
         connection: &connection("fixture-key"),
     };
@@ -302,7 +302,7 @@ fn refused_requests_report_their_status_and_requested_delay() {
         title: Some("FCA".into()),
         ..settings(&server)
     };
-    let provider = OpenRouter::new("fixture-key", "provider/model", attributed).unwrap();
+    let provider = ChatCompletions::new("fixture-key", "provider/model", attributed).unwrap();
     let worker = thread::spawn(move || {
         for (status, delay) in [(429, Some("1.5")), (401, None), (400, None)] {
             let (request, _) = request(&server);
@@ -351,6 +351,8 @@ fn request_bodies_carry_each_requests_options() {
         read.strict = true;
     }
     let options = RequestOptions {
+        context_management: false,
+        provider_tools: vec![],
         instructions: Some("Route the request.".into()),
         tools: strict,
         tool_choice: ToolChoice::Required,
@@ -603,7 +605,7 @@ fn requests_outside_its_capabilities_are_refused_before_sending() {
         base_url: closed_port(),
         ..Settings::default()
     };
-    let provider = OpenRouter::new("fixture-key", "provider/model", settings).unwrap();
+    let provider = ChatCompletions::new("fixture-key", "provider/model", settings).unwrap();
     assert!(!provider.capabilities().custom_tools);
     let custom = RequestOptions {
         tools: vec![ToolNamespace {
@@ -632,7 +634,7 @@ fn transport_failures_are_transient_and_keep_transport_text_out() {
         connect_timeout: Duration::from_millis(200),
         ..Settings::default()
     };
-    let provider = OpenRouter::new("fixture-key", "provider/model", unreachable).unwrap();
+    let provider = ChatCompletions::new("fixture-key", "provider/model", unreachable).unwrap();
     let history = [ModelItem::user("Hi")];
     let error = provider.stream(&history, &options()).err().unwrap();
     assert!(error.is_transient() && error.disconnected);
@@ -649,7 +651,7 @@ fn transport_failures_are_transient_and_keep_transport_text_out() {
         base_url: format!("http://{address}/api/v1"),
         ..Settings::default()
     };
-    let provider = OpenRouter::new("fixture-key", "provider/model", closing).unwrap();
+    let provider = ChatCompletions::new("fixture-key", "provider/model", closing).unwrap();
     let error = provider.stream(&history, &options()).err().unwrap();
     assert!(error.is_transient() && error.disconnected);
     assert_ne!(error.message, "OpenRouter is unreachable");
@@ -666,7 +668,7 @@ fn base_urls_must_keep_the_key_off_the_network_in_clear_text() {
             base_url: base_url.into(),
             ..Settings::default()
         };
-        OpenRouter::new("fixture-key", "provider/model", settings).map(|_| ())
+        ChatCompletions::new("fixture-key", "provider/model", settings).map(|_| ())
     };
     for accepted in [
         "https://openrouter.ai/api/v1/",
@@ -745,16 +747,75 @@ fn a_fixed_replay_identity_survives_a_key_change() {
         connection: Some("host-conversations".into()),
         ..Settings::default()
     };
-    let first = OpenRouter::new("first-key", "provider/model", fixed()).unwrap();
-    let rotated = OpenRouter::new("rotated-key", "provider/model", fixed()).unwrap();
+    let first = ChatCompletions::new("first-key", "provider/model", fixed()).unwrap();
+    let rotated = ChatCompletions::new("rotated-key", "provider/model", fixed()).unwrap();
     assert_eq!(first.connection(), "host-conversations");
     assert_eq!(rotated.connection(), first.connection());
-    let keyed = OpenRouter::new("first-key", "provider/model", Settings::default()).unwrap();
+    let keyed = ChatCompletions::new("first-key", "provider/model", Settings::default()).unwrap();
     assert_eq!(keyed.connection(), connection("first-key"));
     let empty = Settings {
         connection: Some(" ".into()),
         ..Settings::default()
     };
-    let refused = OpenRouter::new("first-key", "provider/model", empty).map(|_| ());
+    let refused = ChatCompletions::new("first-key", "provider/model", empty).map(|_| ());
     assert_eq!(refused.unwrap_err().kind, ErrorKind::Invalid);
+}
+
+#[test]
+fn account_discovery_uses_user_preferences_and_records_model_support() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let client = provider(&server);
+    let worker = thread::spawn(move || {
+        let req = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.url(), "/api/v1/models/user");
+        assert_eq!(header(&req, "authorization"), Some("Bearer fixture-key"));
+        req.respond(Response::from_string(json!({"data":[{"id":"test","architecture":{"input_modalities":["text","image"]},"context_length":512,"supported_parameters":["tools"],"top_provider":{"max_completion_tokens":64}}]}).to_string())).unwrap();
+    });
+    let list = client.discover().unwrap();
+    worker.join().unwrap();
+    assert_eq!(list[0].id, "test");
+    assert_eq!(list[0].input, ["text", "image"]);
+    assert_eq!(list[0].parameters, ["tools"]);
+    assert_eq!(list[0].context_window, 512);
+    assert_eq!(list[0].output_limit, Some(64));
+}
+#[test]
+fn deepseek_uses_the_chat_codec_without_router_options() {
+    let settings = Settings {
+        dialect: Dialect::DeepSeek,
+        base_url: closed_port(),
+        ..Default::default()
+    };
+    let provider = ChatCompletions::new("fixture-key", "deepseek-flash", settings.clone()).unwrap();
+    let history = [ModelItem::user("hello")];
+    let mut options = options();
+    assert!(
+        request_body(
+            "deepseek-flash",
+            provider.connection(),
+            &settings,
+            &history,
+            &options
+        )
+        .is_err()
+    );
+    options.reasoning_effort = Some("high".into());
+    let body: Value = serde_json::from_str(
+        &request_body(
+            "deepseek-flash",
+            provider.connection(),
+            &settings,
+            &history,
+            &options,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(provider.binding("").provider, "deepseek");
+    assert_eq!(body["reasoning_effort"], "high");
+    assert!(body.get("provider").is_none() && body.get("reasoning").is_none());
+    assert_eq!(body["tools"][0]["type"], "function");
 }

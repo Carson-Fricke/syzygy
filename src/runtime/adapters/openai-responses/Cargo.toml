@@ -23,5 +23,6 @@ uuid = { version = "1", features = ["serde", "v4"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [dev-dependencies]
+syzygy-plain.workspace = true
 syzygy-runtime-engine.workspace = true
 tempfile = "3"

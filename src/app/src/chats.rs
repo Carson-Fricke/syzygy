@@ -40,8 +40,9 @@ fn registry(
     model: &str,
     facts: &Facts,
     approve: Arc<dyn Approve>,
+    recorded: Option<&runtime::engine::configuration::Resolution>,
 ) -> Result<Registries, Error> {
-    let mut registry = crate::providers::registry(account, model)?;
+    let mut registry = crate::providers::registry(account, model, recorded)?;
     Local {
         tasks: tasks(),
         shell: Arc::new(processes().clone()),
@@ -198,8 +199,10 @@ impl Host for AppHost {
             config.config.model(),
             &config.facts,
             run.approve.clone(),
+            Some(&config.effective),
         )?;
         Ok(Resources {
+            actor: "operator".into(),
             registry: Arc::new(registry),
             policy: Arc::new(Operator),
             providers: vec![run.provider.clone()],
@@ -402,6 +405,7 @@ impl Chats {
             binding.config.model(),
             &binding.facts,
             Arc::new(|_: Approval<'_>| Ok(false)),
+            None,
         )?;
         self.engine.create_configured(
             chat,
@@ -414,6 +418,28 @@ impl Chats {
             },
         )?;
         Ok(())
+    }
+    pub fn settings(&self, chat: &str) -> Result<Configuration, Error> {
+        self.engine.configuration_at(chat, u64::MAX)
+    }
+    pub fn change(&self, chat: &str, position: u64, next: &Session) -> Result<(), Error> {
+        let registry = registry(
+            &next.account,
+            next.config.model(),
+            &next.facts,
+            Arc::new(|_: Approval<'_>| Ok(false)),
+            None,
+        )?;
+        self.engine.change_config(
+            chat,
+            position,
+            &next.config,
+            &Authority {
+                registries: &registry,
+                policy: &Operator,
+                actor: "operator",
+            },
+        )
     }
     pub(crate) fn binding(&self, chat: &str) -> Result<Session, Box<dyn StdError>> {
         let config = self

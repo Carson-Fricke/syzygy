@@ -329,6 +329,11 @@ impl Claude {
 }
 
 impl Provider for Claude {
+    fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
+        use syzygy_runtime_contracts::model::WireKind;
+        WireKind::AnthropicMessages
+    }
+
     fn binding(&self, _: &str) -> syzygy_runtime_contracts::model::ProviderBinding {
         syzygy_runtime_contracts::model::ProviderBinding {
             provider: "claude".into(),

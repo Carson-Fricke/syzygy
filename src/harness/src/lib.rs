@@ -10,6 +10,7 @@
 
 pub mod approve;
 pub mod claude_code;
+mod code_mode;
 pub mod codex;
 pub mod diff;
 pub mod files;

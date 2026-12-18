@@ -12,9 +12,7 @@ use std::{
 use regex::Regex;
 use runtime::{
     contracts::MessageDirection,
-    engine::{
-        Conversation, Engine, Host, HostError, Kind, Model, Settings, ToolContext, ToolSet, Window,
-    },
+    engine::{Engine, Host, Kind, Settings, ToolContext, Window},
     storage::MemoryLog,
 };
 use serde_json::{Map, Value, json};
@@ -27,15 +25,7 @@ use tempfile::tempdir;
 
 struct Quiet;
 
-impl Host for Quiet {
-    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
-        Err("no model in these tests".into())
-    }
-
-    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        Ok(Arc::new(ToolSet::top_level()))
-    }
-}
+impl Host for Quiet {}
 
 fn context() -> ToolContext {
     let engine = Engine::new(

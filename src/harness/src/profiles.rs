@@ -1,7 +1,7 @@
 //! Workspace-bound profiles over the shared tool implementations.
 //! Sources and capture procedure in tests/fixtures/PROVENANCE.md.
 use crate::{Approve, Shell, Workspace, approve, claude_code, codex, process};
-use runtime::engine::{AskTool, Error, SpawnTool, Tool, ToolContext, configuration::*};
+use runtime::engine::{AskTool, Error, Tool, ToolContext, configuration::*};
 use serde_json::{Map, Value, json};
 use std::{path::PathBuf, sync::Arc};
 
@@ -11,81 +11,9 @@ pub struct Local {
     pub approve: Arc<dyn Approve>,
 }
 
-fn block(role: Role, text: impl Into<String>) -> Block {
-    Block {
-        role,
-        text: text.into(),
-    }
-}
-fn notice(n: &Notice) -> String {
-    match n {
-        Notice::JobEnded {
-            job,
-            status,
-            output,
-        } => format!(
-            "Job {job} {}. {}",
-            status.as_str(),
-            output
-                .as_ref()
-                .map_or(String::new(), |p| format!("Output: {}", p.display()))
-        ),
-        Notice::ToolsChanged { from, to } => {
-            format!("Available tools changed from {from} to {to}. Use the current declarations.")
-        }
-    }
-}
-fn permissions(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::ReadOnly => "Commands and edits are denied.",
-        PermissionMode::Ask => "Commands and edits require approval.",
-        PermissionMode::AcceptEdits => "Commands require approval. File edits are allowed.",
-        PermissionMode::Autonomous => "Commands and edits are allowed without approval.",
-    }
-}
+pub use syzygy_plain::Plain;
+use syzygy_plain::{block, notice, permissions};
 
-pub struct Plain;
-impl Profile for Plain {
-    fn id(&self) -> String {
-        "plain".into()
-    }
-    fn version(&self) -> &str {
-        "1"
-    }
-    fn variant(&self, _: &ModelFacts) -> String {
-        "plain".into()
-    }
-    fn needs(&self, _: &Variant) -> WireNeeds {
-        WireNeeds::default()
-    }
-    fn prompt(&self, _: &Variant) -> Option<Block> {
-        None
-    }
-    fn tools(&self, _: &Variant, _: &CapabilitySet, _: &Support) -> Vec<NativeTool> {
-        vec![]
-    }
-    fn context(&self, f: &Facts, changed: &[FactKind]) -> Vec<Block> {
-        if changed.is_empty() {
-            return vec![];
-        }
-        vec![block(
-            Role::UserNote,
-            format!(
-                "Workspace: {}\nShell: {}\nPlatform: {}\nDate: {} ({})\nGit: {}\n{}",
-                f.workspace.display(),
-                f.shell,
-                f.platform,
-                f.date,
-                f.timezone,
-                f.git,
-                permissions(f.permissions)
-            ),
-        )]
-    }
-    fn notice(&self, n: &Notice) -> Block {
-        block(Role::UserNote, notice(n))
-    }
-}
 fn granted(tools: &[NativeTool], caps: &CapabilitySet) -> Vec<NativeTool> {
     tools
         .iter()
@@ -175,9 +103,9 @@ impl Profile for Codex {
         }
         .into()
     }
-    fn needs(&self, v: &Variant) -> WireNeeds {
+    fn needs(&self, _: &Variant) -> WireNeeds {
         WireNeeds {
-            freeform_tools: v == "tools",
+            freeform_tools: true,
             ..Default::default()
         }
     }
@@ -191,11 +119,16 @@ impl Profile for Codex {
             },
         ))
     }
-    fn tools(&self, v: &Variant, c: &CapabilitySet, _: &Support) -> Vec<NativeTool> {
+    fn tools(&self, _: &Variant, c: &CapabilitySet, _: &Support) -> Vec<NativeTool> {
         granted(&self.0, c)
-            .into_iter()
-            .filter(|t| v != "code-mode" || t.capability != Capability::WriteFiles)
-            .collect()
+    }
+    fn package(
+        &self,
+        v: &Variant,
+        tools: &[Declaration],
+        handlers: Arc<runtime::engine::ToolSet>,
+    ) -> Option<Vec<RegisteredTool>> {
+        (v == "code-mode" && !tools.is_empty()).then(|| crate::code_mode::package(tools, handlers))
     }
     fn context(&self, f: &Facts, changed: &[FactKind]) -> Vec<Block> {
         let mut blocks = vec![];
@@ -395,7 +328,7 @@ impl Local {
                 if !config.effective.delegates.iter().any(|d| d == role) {
                     return Err("unauthorized delegate".into());
                 }
-                SpawnTool.call(
+                DelegateTool.call(
                     ctx,
                     json!({"role":role,"task":args["prompt"]})
                         .as_object()
@@ -413,8 +346,8 @@ impl Local {
             (
                 SubAgents,
                 "spawn_agent",
-                SpawnTool::parameters(),
-                Arc::new(SpawnTool) as Arc<dyn Tool>,
+                DelegateTool::parameters(),
+                Arc::new(DelegateTool) as Arc<dyn Tool>,
             ),
         ] {
             r.system.entry(capability).or_default().push(

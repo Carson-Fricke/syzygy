@@ -65,9 +65,11 @@ impl Authority<'_> {
         if self.actor.trim().is_empty() {
             return Err(Error::Invalid("Host: an actor is required".into()));
         }
-        Ok(config
-            .compile(self.registries, self.policy, events, vec![], false)?
-            .snapshot)
+        let prepared = config.compile(self.registries, self.policy, events, vec![], false)?;
+        self.policy
+            .check_actor(self.actor)
+            .map_err(|s| Layer::Host.rejects(s))?;
+        Ok(prepared.snapshot)
     }
 }
 impl Engine {
@@ -96,17 +98,6 @@ impl Engine {
             selections: config.selections.clone(),
             effective,
         };
-        let definitions = [
-            NewEntry::conversation(
-                None,
-                Metadata::from([("kind".into(), "definitions".into())]),
-            ),
-            NewEntry::new(
-                format!("spec:{}", config.spec_hash),
-                DEFINITION,
-                json!(config.spec),
-            ),
-        ];
         let start = [
             NewEntry::conversation(
                 None,
@@ -118,41 +109,80 @@ impl Engine {
             NewEntry::new(CREATED, CREATED, json!(created)),
             NewEntry::new("fact:3", FACT, json!(initial)),
         ];
-        // A log append may create or join entries but cannot mix them.
-        // Retry only a competing insertion of a previously absent spec or header.
+        self.append_config(id, 0, &start, config, authority)
+    }
+    fn append_config(
+        &self,
+        id: &str,
+        position: u64,
+        entries: &[NewEntry],
+        config: &AgentConfig,
+        authority: &Authority<'_>,
+    ) -> Result<(), Error> {
+        // Keep every referenced definition in the same atomic write as the parent.
+        let mut definitions = vec![NewEntry::conversation(
+            None,
+            Metadata::from([("kind".into(), "definitions".into())]),
+        )];
+        let mut pending = vec![config];
+        let mut seen = BTreeSet::new();
+        while let Some(c) = pending.pop() {
+            if !seen.insert(c.version()) {
+                continue;
+            }
+            if c != config {
+                authority.validate(c, &[])?;
+            }
+            let key = format!("spec:{}", c.spec_hash);
+            if !definitions.iter().any(|d| d.id == key) {
+                definitions.push(NewEntry::new(key, DEFINITION, json!(c.spec)));
+            }
+            for role in c.delegates() {
+                pending.push(
+                    authority
+                        .registries
+                        .delegates
+                        .get(role)
+                        .ok_or_else(|| Error::Invalid(format!("missing delegate {role}")))?,
+                );
+            }
+        }
         let query = syzygy_runtime_storage::Query::conversation(self.workspace(), DEFINITIONS);
-        let ids = [definitions[0].id.as_str(), definitions[1].id.as_str()];
-        let mut known = 0;
+        let ids: Vec<_> = definitions.iter().map(|d| d.id.as_str()).collect();
         loop {
             let found = self.log().read(&query.ids(&ids))?;
-            if found.len() < known
-                || found
-                    .iter()
-                    .any(|entry| !definitions.iter().any(|expected| entry.matches(expected)))
+            if found
+                .iter()
+                .any(|entry| !definitions.iter().any(|d| entry.matches(d)))
             {
                 return Err(Error::Conflict("inconsistent spec ledger".into()));
             }
+            let missing: Vec<_> = definitions
+                .iter()
+                .filter(|d| !found.iter().any(|f| f.matches(d)))
+                .cloned()
+                .collect();
             let mut writes = vec![Write {
                 conversation: id,
-                after: Some(0),
-                entries: &start,
+                after: Some(position),
+                entries,
             }];
-            if found.len() < 2 {
+            if !missing.is_empty() {
                 writes.push(Write {
                     conversation: DEFINITIONS,
                     after: None,
-                    entries: &definitions[found.len()..],
-                });
+                    entries: &missing,
+                })
             }
             match self.log().append(self.workspace(), &writes) {
                 Ok(_) => return Ok(()),
                 Err(syzygy_runtime_storage::LogError::Reused)
-                    if found.len() < 2
+                    if !missing.is_empty()
                         && self.log().read(&query.ids(&ids))?.len() > found.len() =>
                 {
-                    known = found.len() + 1
+                    continue;
                 }
-                Err(error) => return Err(error.into()),
+                Err(err) => return Err(err.into()),
             }
         }
     }
@@ -302,15 +332,7 @@ impl Engine {
                 json!(delta),
             ))
         }
-        self.log().append(
-            self.workspace(),
-            &[Write {
-                conversation: id,
-                after: Some(expected),
-                entries: &entries,
-            }],
-        )?;
-        Ok(())
+        self.append_config(id, expected, &entries, candidate, authority)
     }
     pub fn record_facts(&self, id: &str, expected: u64, facts: Facts) -> Result<(), Error> {
         let current = self.configuration_at(id, expected)?;
@@ -338,6 +360,7 @@ impl Engine {
 /// Registry objects bound to the actor and the workspace of the request.
 /// Providers are opened after composition and must match the selected account.
 pub struct Resources {
+    pub actor: String,
     pub registry: Arc<Registries>,
     pub policy: Arc<dyn HostPolicy>,
     pub providers: Vec<Arc<dyn syzygy_runtime_contracts::model::Provider>>,
@@ -354,6 +377,10 @@ impl Configuration {
             )
         };
         let prepared = compile(&self.events)?;
+        resources
+            .policy
+            .check_actor(&resources.actor)
+            .map_err(|s| Layer::Host.rejects(s))?;
         if let Some(previous) = &self.last_request
             && (previous.tools != prepared.snapshot.tools
                 || previous.resolved.harness != prepared.snapshot.resolved.harness)
@@ -382,6 +409,7 @@ impl Engine {
     ) -> Result<Arc<crate::ToolSet>, crate::HostError> {
         let recorded = self.configuration_at(&conversation.id, through)?;
         let resources = self.host().resources(conversation, &recorded)?;
+        resources.policy.check_actor(&resources.actor)?;
         let snapshot = recorded
             .last_request
             .as_ref()
@@ -426,5 +454,143 @@ impl crate::ToolContext {
         let request: crate::read::RequestStart = record(model.body)?;
         self.engine
             .configuration_at(&self.conversation, request.through)
+    }
+}
+
+/// Delegate only to a definition selected by the author and authorized by the host.
+pub struct DelegateTool;
+impl DelegateTool {
+    pub fn parameters() -> Value {
+        json!({"type":"object","properties":{"role":{"type":"string"},"task":{"type":"string","minLength":1}},"required":["role","task"],"additionalProperties":false})
+    }
+}
+impl Tool for DelegateTool {
+    fn call(
+        &self,
+        ctx: &crate::ToolContext,
+        args: &serde_json::Map<String, Value>,
+    ) -> Result<crate::ToolOutcome, crate::ToolError> {
+        use crate::{Append, Delivery, Kind, Pending, ToolFailure, ToolOutcome, agents, sources};
+        let fail = |why: &str| ToolOutcome::failed(ToolFailure::new("denied", why));
+        let role = args
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or("missing delegate")?;
+        let task = args
+            .get("task")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("empty task")?;
+        let saved = ctx.configuration().map_err(agents::tool_error)?;
+        let original = saved.last_request.as_ref().ok_or("unrecorded delegation")?;
+        let Some(version) = original.delegate_versions.get(role) else {
+            return Ok(fail("unauthorized delegate"));
+        };
+        let engine = &ctx.engine;
+        let caller = engine
+            .conversation(&ctx.conversation)
+            .map_err(agents::tool_error)?;
+        let resources = engine
+            .host()
+            .resources(&caller, &saved)
+            .map_err(|e| format!("delegate resources: {e:?}"))?;
+        resources.policy.check_actor(&resources.actor)?;
+        let delegate = resources
+            .registry
+            .delegates
+            .get(role)
+            .filter(|c| c.version() == *version)
+            .ok_or_else(|| format!("missing delegate version for {role}"))?;
+        let spent = agents::children(engine, &caller.id)
+            .map_err(agents::tool_error)?
+            .into_iter()
+            .filter_map(|c| c.spec)
+            .filter_map(|s| s.get("budget").and_then(Value::as_u64))
+            .fold(0u64, |n, b| n.saturating_add(b).saturating_add(1));
+        if spent.saturating_add(delegate.delegation_budget()) >= original.delegation_budget {
+            return Ok(fail("delegation budget exhausted"));
+        }
+        if let Some(denial) = agents::check_limits(engine, &caller, delegate.delegation_budget())
+            .map_err(agents::tool_error)?
+        {
+            return Ok(fail(&denial.message));
+        }
+        let mut facts = saved.facts.clone();
+        facts.permissions = *delegate
+            .spec
+            .permissions
+            .value(delegate.selections.permissions.as_ref());
+        let initial = change(&facts, None);
+        let effective = delegate
+            .compile(
+                &resources.registry,
+                resources.policy.as_ref(),
+                &[(4, ContextEvent::Facts(initial.clone()))],
+                vec![],
+                false,
+            )
+            .map_err(|e| e.to_string())?
+            .snapshot;
+        let created = Creation {
+            spec: delegate.spec_hash.clone(),
+            selections: delegate.selections.clone(),
+            effective,
+        };
+        let mut relations = crate::AgentSpec::new(role, delegate.spec.input);
+        relations.call = Some(ctx.call_id.clone());
+        relations.returns_to = Some(caller.id.clone());
+        relations.budget = delegate.delegation_budget();
+        relations.completion = delegate.spec.completion;
+        relations.contract = delegate.spec.contract.clone();
+        relations.workflow = crate::AgentSpec::of(&caller)
+            .and_then(|s| s.workflow)
+            .map(|w| crate::Binding {
+                executor: false,
+                ..w
+            });
+        if let Err(denial) = engine.host().authorize_spawn(&caller, &mut relations) {
+            return Ok(fail(&denial.message));
+        }
+        if relations.role != role
+            || relations.returns_to.as_deref() != Some(caller.id.as_str())
+            || relations.budget != delegate.delegation_budget()
+        {
+            return Ok(fail("host changed the authorized delegation"));
+        }
+        let id = agents::derived("agent", &caller.id, &ctx.call_id);
+        let assignment = Delivery::new(
+            agents::incoming("assignment", task, sources::PARENT).map_err(agents::tool_error)?,
+            sources::PARENT,
+        );
+        let mut entries = vec![
+            NewEntry::new(CREATED, CREATED, json!(created)),
+            NewEntry::new("fact:4", FACT, json!(initial)),
+        ];
+        entries.extend(
+            Append::delivery(&id, &assignment)
+                .map_err(agents::tool_error)?
+                .entries,
+        );
+        let spec = crate::entries::kinds::SPEC;
+        let child = agents::creation(
+            &id,
+            &caller,
+            Kind::Agent,
+            NewEntry::new(spec, spec, json!(relations)),
+            entries,
+        );
+        let handle = Pending {
+            handle: id.clone(),
+            kind: Kind::Agent.as_str().into(),
+            detail: json!({"role":role}),
+        };
+        Ok(ToolOutcome::pending("Agent started", handle)
+            .with_result(
+                json!({"sub_agent_id":id,"role":role,"task":task,"status":"pending"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .with_append(child))
     }
 }

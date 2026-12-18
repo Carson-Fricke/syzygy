@@ -126,6 +126,7 @@ impl Host for Seeder {
     fn resources(&self, _: &Conversation, c: &Configuration) -> Result<Resources, HostError> {
         let b = c.effective.resolved.binding.clone();
         Ok(Resources {
+            actor: "operator".into(),
             providers: vec![Arc::new(Scripted(self.reply.clone(), b.clone()))],
             policy: Arc::new(syzygy_agent::Operator),
             registry: Arc::new(registry(&b, &self.tools)),

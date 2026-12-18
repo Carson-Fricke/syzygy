@@ -279,6 +279,44 @@ impl ToolSet {
             .is_some_and(|tool| matches!(tool.handler.definition, Advertised::Custom { .. }))
     }
 
+    /// Run a nested call under the outer request's grants and a distinct effect key.
+    pub fn nested(
+        &self,
+        parent: &ToolContext,
+        index: u32,
+        name: &str,
+        value: Value,
+    ) -> Result<ToolOutcome, ToolError> {
+        let mut ctx = parent.clone();
+        ctx.tool = name.into();
+        ctx.idempotency_key = format!("{}:{index}", parent.idempotency_key);
+        let value = if self.freeform(name) && value.is_string() {
+            json!({"input":value})
+        } else {
+            value
+        };
+        let args = value.as_object().ok_or("expected a JSON object")?;
+        match self
+            .catalog
+            .dispatch(name, &value, || true, |entry| entry.tool.call(&ctx, args))
+        {
+            Dispatched::Finished(outcome) => Ok(outcome),
+            Dispatched::Refused(reason) => {
+                Err(ToolError::new(format!("tool {name} refused: {reason:?}")))
+            }
+            Dispatched::Failed { error, .. } => Err(error),
+        }
+    }
+
+    pub(crate) fn identity(&self) -> (String, String) {
+        (self.namespace.clone(), self.description.clone())
+    }
+    pub(crate) fn empty_catalog(&self) -> Self {
+        let mut set = Self::new(&self.namespace, &self.description);
+        set.compact.clone_from(&self.compact);
+        set
+    }
+
     /// Project executable declarations without losing handler identity.
     pub fn registered(&self) -> impl Iterator<Item = crate::configuration::RegisteredTool> + '_ {
         use crate::configuration::{Declaration, RegisteredTool};

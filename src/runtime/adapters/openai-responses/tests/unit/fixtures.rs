@@ -105,22 +105,30 @@ impl Host {
 }
 
 impl syzygy_runtime_engine::Host for Host {
-    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
+    fn register(
+        &self,
+        conversation: &Conversation,
+        tools: &ToolSet,
+    ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
         let served = self.served.fetch_add(1, Ordering::SeqCst);
         if self.requests.is_some_and(|limit| served >= limit) {
             return Err("the host process stopped".into());
         }
-        Ok(Model {
-            provider: Arc::new(Recording {
-                inner: Arc::clone(&self.provider),
-                deltas: Arc::clone(&self.deltas),
-            }),
-            profile: "gpt-5.4".into(),
-            options: self.options.clone(),
-        })
+        syzygy_plain::Plain::register(
+            conversation,
+            Model {
+                provider: Arc::new(Recording {
+                    inner: Arc::clone(&self.provider),
+                    deltas: Arc::clone(&self.deltas),
+                }),
+                profile: "gpt-5.4".into(),
+                options: self.options.clone(),
+            },
+            tools,
+        )
     }
 
-    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+    fn catalog(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
         Ok(Arc::clone(&self.tools))
     }
 

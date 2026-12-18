@@ -29,6 +29,13 @@ pub fn endpoint(base_url: &str, path: &str, label: &str) -> Result<Url, Provider
     };
     let url =
         Url::parse(&format!("{}/{path}", base_url.trim_end_matches('/'))).map_err(|_| refused())?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(refused());
+    }
     let host = url.host_str().unwrap_or_default();
     let loopback = host.eq_ignore_ascii_case("localhost")
         || host

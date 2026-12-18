@@ -124,7 +124,7 @@ impl Assembler {
             Some("citations_delta") => ("text", "citation", None),
             _ => return Err(invalid("Anthropic sent an unsupported delta")),
         };
-        if block["type"] != kind {
+        if block["type"] != kind && !(kind == "tool_use" && block["type"] == "server_tool_use") {
             return Err(invalid("an Anthropic delta does not fit its content block"));
         }
         if field == "citation" {
@@ -159,7 +159,9 @@ impl Assembler {
     fn stop(&mut self) -> Result<(), ProviderError> {
         self.open = false;
         let block = self.content.last_mut().expect("the block that stopped");
-        if block["type"] == "tool_use" && !self.input.is_empty() {
+        if matches!(block["type"].as_str(), Some("tool_use" | "server_tool_use"))
+            && !self.input.is_empty()
+        {
             let input: Value = serde_json::from_str(&self.input)
                 .map_err(|_| invalid("Claude sent unreadable tool input"))?;
             if !input.is_object() {

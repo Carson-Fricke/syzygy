@@ -102,20 +102,28 @@ struct Sample {
 }
 
 impl Host for Sample {
-    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
-        Ok(Model {
-            provider: Arc::new(Printed(Arc::clone(&self.provider))),
-            profile: "sample".into(),
-            options: RequestOptions {
-                instructions: Some(
-                    "Use the research tool to read sample trial results when needed.".into(),
-                ),
-                ..RequestOptions::default()
+    fn register(
+        &self,
+        conversation: &Conversation,
+        tools: &ToolSet,
+    ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
+        syzygy_plain::Plain::register(
+            conversation,
+            Model {
+                provider: Arc::new(Printed(Arc::clone(&self.provider))),
+                profile: "sample".into(),
+                options: RequestOptions {
+                    instructions: Some(
+                        "Use the research tool to read sample trial results when needed.".into(),
+                    ),
+                    ..RequestOptions::default()
+                },
             },
-        })
+            tools,
+        )
     }
 
-    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+    fn catalog(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
         Ok(Arc::clone(&self.tools))
     }
 }

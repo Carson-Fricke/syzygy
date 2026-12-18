@@ -58,8 +58,10 @@ the formats the Codex CLI used when captured.
 - The environment context follows the layout the CLI sent on the wire.
 
 The profile adds request_user_input for operator questions. The gpt-5.6
-and gpt-6.x variants select a different prompt. Full JavaScript execution
-and suspended cells are still outstanding.
+and gpt-6.x variants package the checked catalog behind exec and wait.
+The QuickJS worker has a bounded lifetime, memory and stack. JavaScript
+can call the granted tools and yield with yield_control(). Suspended
+workers belong to one workspace and conversation and expire after two minutes.
 
 ## DSH and Plain
 

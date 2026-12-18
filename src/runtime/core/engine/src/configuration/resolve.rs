@@ -1,6 +1,8 @@
 use super::*;
 
 pub trait HostPolicy: Send + Sync {
+    /// Reject an identity that is not entitled to use this host.
+    fn check_actor(&self, actor: &str) -> Result<(), String>;
     fn change(&self, actor: &str, previous: &AgentConfig, next: &AgentConfig)
     -> Result<(), String>;
     /// The implementation is bound to a trusted actor by the host.
@@ -25,6 +27,8 @@ impl HarnessRegistry {
 pub struct Registries {
     pub models: BTreeMap<ModelRef, ModelFacts>,
     pub providers: BTreeMap<ProviderRef, ProviderSpec>,
+    /// Already authenticated sessions supplied by an embedding host.
+    pub bound: BTreeMap<(ProviderRef, AccountFingerprint), Vec<ProviderModel>>,
     pub discovered: BTreeMap<(ProviderRef, AccountFingerprint), Vec<ProviderModel>>,
     pub accounts: Vec<Account>,
     pub harnesses: HarnessRegistry,
@@ -53,15 +57,6 @@ impl Declaration {
         }
     }
 }
-impl ProviderTool {
-    pub fn kind(&self) -> ProviderToolKind {
-        match self {
-            Self::WebSearch { .. } => ProviderToolKind::WebSearch,
-            Self::WebFetch => ProviderToolKind::WebFetch,
-            Self::CodeExecution => ProviderToolKind::CodeExecution,
-        }
-    }
-}
 impl Registries {
     pub fn candidates<'a>(
         &'a self,
@@ -76,6 +71,10 @@ impl Registries {
                     ModelSource::Discovered { .. } => self
                         .discovered
                         .get(&(account.provider.clone(), account.fingerprint.clone())),
+                })
+                .or_else(|| {
+                    self.bound
+                        .get(&(account.provider.clone(), account.fingerprint.clone()))
                 });
             rows.into_iter()
                 .flatten()
@@ -164,6 +163,7 @@ impl AgentConfig {
             )
         });
         let mut failures = vec![];
+        let mut denials = vec![];
         for (binding, row) in choices {
             let support = &row.support;
             let mut calls = !application_tools.is_empty()
@@ -217,13 +217,13 @@ impl AgentConfig {
                 harness: HarnessBinding {
                     profile: harness.clone(),
                     version: profile.version().into(),
-                    variant,
+                    variant: variant.clone(),
                 },
-                reasoning,
+                reasoning: reasoning.clone(),
                 permissions: spec.permissions.value(s.permissions.as_ref()).to_owned(),
                 compaction,
-                capabilities,
-                application_tools,
+                capabilities: capabilities.clone(),
+                application_tools: application_tools.clone(),
                 provider_tools: tools.clone(),
                 skills: spec.skills.value(s.skills.as_ref()).0.clone(),
             };
@@ -245,10 +245,14 @@ impl AgentConfig {
                     }
                 }
             }
-            policy
-                .authorize(self, &resolved)
-                .map_err(|reason| Layer::Host.rejects(reason))?;
+            if let Err(reason) = policy.authorize(self, &resolved) {
+                denials.push(reason);
+                continue;
+            }
             return Ok(resolved);
+        }
+        if !denials.is_empty() {
+            return Err(Layer::Host.rejects(denials.join(", ")));
         }
         Err(Layer::Provider.rejects(if failures.is_empty() {
             format!("no account for {model} via {pick:?}")
@@ -272,7 +276,10 @@ impl AgentConfig {
                 };
                 (
                     id.clone(),
-                    choice.and_then(|c| c.resolve(registries, policy)),
+                    choice.and_then(|c| {
+                        c.compile(registries, policy, &[], vec![], false)
+                            .map(|p| p.snapshot.resolved)
+                    }),
                 )
             })
             .collect()

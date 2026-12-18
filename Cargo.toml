@@ -4,6 +4,7 @@ members = [
     "src/app",
     "src/bindings/python",
     "src/harness",
+    "src/harness/plain",
     "src/runtime/adapters/anthropic-messages",
     "src/runtime/adapters/openai-responses",
     "src/runtime/adapters/openrouter",
@@ -27,6 +28,7 @@ edition = "2024"
 rust-version = "1.98"
 
 [workspace.dependencies]
+syzygy-plain = { path = "src/harness/plain" }
 indexmap = { version = "2", features = ["serde"] }
 runtime = { path = "src/runtime/core" }
 serde = { version = "1", features = ["derive"] }

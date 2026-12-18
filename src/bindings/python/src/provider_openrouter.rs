@@ -13,7 +13,7 @@ use runtime::{
         Capabilities, ErrorKind, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
         RequestOptions, ToolInput,
     },
-    openrouter::{OpenRouter, Settings, ToolNames, request_body},
+    openrouter::{ChatCompletions, Settings, ToolNames, request_body},
 };
 use serde_json::{Value, json};
 
@@ -80,6 +80,7 @@ impl Routing {
     fn settings(&self, py: Python<'_>) -> PyResult<(String, Settings)> {
         let profile = self.profile.bind(py);
         let settings = Settings {
+            dialect: runtime::openrouter::Dialect::OpenRouter,
             base_url: profile.getattr("base_url")?.extract()?,
             referer: Some(profile.getattr("app_referer")?.extract()?),
             title: Some(profile.getattr("app_title")?.extract()?),
@@ -113,6 +114,8 @@ impl Routing {
             None => profile.getattr("max_output_tokens")?,
         };
         let request = RequestOptions {
+            context_management: false,
+            provider_tools: vec![],
             cancellation: None,
             instructions: None,
             tools: tool_catalog(tools)?,
@@ -395,7 +398,7 @@ impl OpenRouterProvider {
             let key = resolve_key(source.bind(py))?;
             let history = scoped(history, &runtime::openrouter::connection(&key), &served);
             let request: Request = Box::new(move || {
-                OpenRouter::new(&key, &served, settings)?.stream(&history, &request)
+                ChatCompletions::new(&key, &served, settings)?.stream(&history, &request)
             });
             Ok(request)
         });
@@ -450,7 +453,7 @@ impl OpenRouterProvider {
             route.request(py, ping.as_any(), None, None, None)?;
         request.max_output_tokens = Some(1);
         let probe = py.detach(|| {
-            OpenRouter::new(&key, &model, settings)?
+            ChatCompletions::new(&key, &model, settings)?
                 .stream(&history, &request)
                 .map(drop)
         });
@@ -490,6 +493,10 @@ impl Provider for Engine {
     fn connection(&self) -> &str {
         &self.account
     }
+    fn wire(&self) -> runtime::contracts::model::WireKind {
+        use runtime::contracts::model::WireKind;
+        WireKind::ChatCompletions(runtime::contracts::model::Dialect::OpenRouter)
+    }
     fn binding(&self, _: &str) -> runtime::engine::configuration::ProviderBinding {
         runtime::engine::configuration::ProviderBinding {
             provider: "openrouter".into(),
@@ -522,7 +529,7 @@ impl Provider for Engine {
                 "OpenRouter account or model changed after request admission",
             ));
         }
-        OpenRouter::new(&key, &model, settings)?.stream(history, &options)
+        ChatCompletions::new(&key, &model, settings)?.stream(history, &options)
     }
 
     /// The exact body the request sends, as the host audits it.

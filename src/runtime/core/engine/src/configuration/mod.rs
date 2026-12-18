@@ -46,12 +46,7 @@ pub enum ReusePolicy {
     Fresh,
     Continue,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProviderToolKind {
-    WebSearch,
-    WebFetch,
-    CodeExecution,
-}
+pub use syzygy_runtime_contracts::model::ProviderToolKind;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MediaKind {
     Image,
@@ -151,13 +146,7 @@ pub enum HarnessPick {
     Named(HarnessRef),
     Plain,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum ProviderTool {
-    WebSearch { allowed_domains: Vec<String> },
-    WebFetch,
-    CodeExecution,
-}
+pub use syzygy_runtime_contracts::model::ProviderTool;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -343,6 +332,15 @@ pub trait Profile: Send + Sync {
         granted: &CapabilitySet,
         support: &Support,
     ) -> Vec<NativeTool>;
+    /// A profile can expose its checked catalog through a language runtime.
+    fn package(
+        &self,
+        _variant: &Variant,
+        _tools: &[Declaration],
+        _handlers: Arc<crate::ToolSet>,
+    ) -> Option<Vec<RegisteredTool>> {
+        None
+    }
     /// A background task ended, the tools changed, ...
     fn notice(&self, notice: &Notice) -> Block;
 }
@@ -486,20 +484,7 @@ pub struct ProviderModel {
     pub support: Support,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum WireKind {
-    AnthropicMessages,
-    OpenAiResponses,
-    ChatCompletions(Dialect),
-}
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum Dialect {
-    Plain,
-    OpenRouter,
-    DeepSeek,
-}
+pub use syzygy_runtime_contracts::model::{Dialect, WireKind};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

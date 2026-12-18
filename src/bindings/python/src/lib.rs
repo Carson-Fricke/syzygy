@@ -211,3 +211,5 @@ fn account_failure(
     }
     raised
 }
+
+pub use syzygy_plain::Plain;

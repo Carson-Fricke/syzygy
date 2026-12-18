@@ -598,7 +598,16 @@ impl Turn<'_> {
                     .through;
                 self.engine.recover_tools(&self.conversation, through)
             } else {
-                self.engine.host().tools(&self.conversation)
+                let recorded = state
+                    .runs
+                    .iter()
+                    .find(|run| run.start.invocation == invocation)
+                    .and_then(|run| run.start.assignment.as_deref())
+                    .ok_or_else(|| Error::Invalid("missing assignment at admission".into()))?;
+                self.engine
+                    .host()
+                    .catalog(&self.conversation)
+                    .and_then(|t| recorded.bind(&t))
             })? {
                 Ok(tools) => Some(tools),
                 // The batch waits, unclaimed, for its continuation.

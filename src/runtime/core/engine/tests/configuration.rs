@@ -6,8 +6,8 @@ use syzygy_runtime_contracts::model::{
     Capabilities, FrameStream, ModelItem, Provider, ProviderError, RequestOptions,
 };
 use syzygy_runtime_engine::{
-    Conversation, Engine, Host, HostError, Model, Operation, Settings, ToolContext, ToolOutcome,
-    ToolSet, Turned, Window, configuration::*,
+    Conversation, Engine, Host, HostError, Operation, Settings, ToolContext, ToolOutcome, Turned,
+    Window, configuration::*,
 };
 use syzygy_runtime_storage::MemoryLog;
 
@@ -49,6 +49,13 @@ impl Profile for TestProfile {
 }
 struct Policy;
 impl HostPolicy for Policy {
+    fn check_actor(&self, actor: &str) -> Result<(), String> {
+        if actor == "operator" {
+            Ok(())
+        } else {
+            Err("operator identity required".into())
+        }
+    }
     fn authorize(&self, _: &AgentConfig, r: &Resolved) -> Result<(), String> {
         if r.permissions == PermissionMode::Autonomous {
             return Err("approval required".into());
@@ -102,16 +109,11 @@ impl Host for Local {
             })
             .collect();
         Ok(Resources {
+            actor: "operator".into(),
             registry: self.registry.clone(),
             policy: Arc::new(Policy),
             providers,
         })
-    }
-    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
-        panic!("must resolve through registries")
-    }
-    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        panic!("must use composed tools")
     }
 }
 fn tool(name: &str) -> RegisteredTool {
@@ -144,7 +146,7 @@ fn registry() -> Registries {
                 model: name.into(),
                 family: Family::Other("test".into()),
                 default_harness: name.into(),
-                context_window: 1024,
+                context_window: 128_000,
                 output_limit: 128,
                 reasoning: vec!["high".into()],
             },
@@ -249,6 +251,25 @@ fn selection_is_immutable_and_rejections_leave_the_log_unchanged() {
         policy: &Policy,
     };
     let base = config();
+    assert!(
+        engine
+            .create_configured(
+                "denied",
+                &base,
+                facts(),
+                &Authority {
+                    actor: "guest",
+                    ..a
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        engine
+            .entries("denied", Window::default())
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         base.with_compaction(Compaction::None).unwrap_err().layer,
         Layer::Spec
@@ -393,5 +414,87 @@ fn switch_replays_ordinary_pairs_and_restores_native_only_at_origin() {
             .unwrap()
             .len(),
         3
+    );
+}
+
+#[test]
+fn a_registered_delegate_gets_its_own_definition_assignment_and_budget() {
+    let mut r = registry();
+    let mut spec = config().spec().clone();
+    spec.name = "review".into();
+    spec.input = InputKind::OneShot;
+    spec.completion = Some(CompletionMode::Text);
+    spec.instructions = Instructions::Own("Review findings".into());
+    let delegate = Arc::new(spec)
+        .default_config()
+        .with_model("b".into())
+        .unwrap();
+    r.delegates.insert("review".into(), delegate.clone());
+    r.system.insert(
+        Capability::SubAgents,
+        vec![RegisteredTool {
+            operation: Operation::Interact,
+            handler: Arc::new(DelegateTool),
+            declaration: Declaration::Function {
+                name: "spawn".into(),
+                description: "Delegate".into(),
+                schema: DelegateTool::parameters(),
+                strict: false,
+            },
+        }],
+    );
+    let r = Arc::new(r);
+    let script = Arc::new(support::Script::default());
+    let engine = engine(&r, &script);
+    let authority = Authority {
+        actor: "operator",
+        registries: &r,
+        policy: &Policy,
+    };
+    let parent = config()
+        .with_delegates(vec!["review".into()])
+        .unwrap()
+        .with_delegation_budget(1)
+        .unwrap();
+    engine
+        .create_configured("chat", &parent, facts(), &authority)
+        .unwrap();
+    engine.send("chat", "ask", "start", Value::Null).unwrap();
+    script.reply(
+        "one",
+        "",
+        &[("denied", "spawn", r#"{"role":"intruder","task":"secret"}"#)],
+    );
+    script.reply(
+        "two",
+        "",
+        &[("allowed", "spawn", r#"{"role":"review","task":"inspect"}"#)],
+    );
+    script.reply("three", "waiting", &[]);
+    engine.turn("chat").unwrap();
+    let children = engine.agents("chat").unwrap();
+    assert_eq!(
+        children.len(),
+        1,
+        "{:?}",
+        engine.messages("chat", Window::default()).unwrap()
+    );
+    let id = &children[0].id;
+    let saved = engine.configuration_at(id, u64::MAX).unwrap();
+    assert_eq!(saved.config, delegate);
+    assert_eq!(saved.effective.resolved.model, "b");
+    assert_eq!(
+        engine.messages(id, Window::default()).unwrap()[0]
+            .message
+            .content()
+            .text(),
+        "inspect"
+    );
+    script.reply("four", "approved", &[]);
+    engine.turn(id).unwrap();
+    assert!(
+        script.requests().iter().any(
+            |h| matches!(h.first(),Some(ModelItem::Developer(text)) if text=="Review findings")
+        )
     );
 }

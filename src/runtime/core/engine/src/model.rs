@@ -108,14 +108,14 @@ impl Turn<'_> {
         let engine = self.engine;
         let host = engine.host();
         let through = state.newest;
-        let (tools, model, blocks) = if state.configured {
+        let (tools, model, blocks, configuration, assignment) = if state.configured {
             let current = engine.configuration_at(&self.conversation.id, through)?;
             let resources = match answer(host.resources(&self.conversation, &current))? {
                 Ok(resources) => resources,
                 Err(failure) => return self.interrupted(state, failure),
             };
             let prepared = current.prepare(&resources)?;
-            let snapshot = prepared.snapshot;
+            let mut snapshot = prepared.snapshot;
             let resolved = &snapshot.resolved;
             let binding = &resolved.binding;
             let profile =
@@ -136,9 +136,12 @@ impl Turn<'_> {
                 self.try_claim(&entry)?;
                 return Ok(Next::Continue);
             }
-            let mut blocks = snapshot.blocks;
+            let mut blocks = std::mem::take(&mut snapshot.blocks);
             let mut options = RequestOptions {
                 reasoning_effort: resolved.reasoning.clone(),
+                provider_tools: resolved.provider_tools.clone(),
+                context_management: snapshot.needs.context_management
+                    && snapshot.provider_model.support.context_management,
                 ..Default::default()
             };
             if blocks
@@ -155,19 +158,22 @@ impl Turn<'_> {
                     options,
                 },
                 blocks,
+                Some(snapshot),
+                None,
             )
         } else {
             // The tools come first: a catalog that cannot be read now holds the
             // request off before anything else about it is asked for.
-            let tools = match answer(host.tools(&self.conversation))? {
+            let tools = match answer(host.catalog(&self.conversation))? {
                 Ok(tools) => tools,
                 Err(failure) => return self.interrupted(state, failure),
             };
-            let model = match answer(host.model(&self.conversation))? {
+            let registration = match answer(host.register(&self.conversation, &tools))? {
                 Ok(model) => model,
                 Err(failure) => return self.interrupted(state, failure),
             };
-            (tools, model, vec![])
+            let (model, snapshot, handlers) = registration.prepare(&tools)?;
+            (handlers, model, vec![], None, Some(Box::new(snapshot)))
         };
         let binding = model.provider.binding(&model.profile);
         let origin = Origin(&binding);
@@ -188,10 +194,18 @@ impl Turn<'_> {
         options.files = engine.request_files();
         // A checkpoint, a failure to fit or a usage notice comes first; the
         // turn then reads the conversation again before any request.
-        if let Some(next) = self.prepare(state, &model, &tools, &history, &options)? {
+        if let Some(next) = self.prepare(
+            state,
+            &model,
+            &tools,
+            &history,
+            &options,
+            configuration.as_ref(),
+        )? {
             return Ok(next);
         }
         let start = RequestStart {
+            assignment,
             invocation: entries::ids::invocation(through + 1),
             through,
             snapshot: context::snapshot(&history, &options),

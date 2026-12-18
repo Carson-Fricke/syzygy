@@ -69,6 +69,11 @@ impl ResponsesProvider {
 }
 
 impl Provider for ResponsesProvider {
+    fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
+        use syzygy_runtime_contracts::model::WireKind;
+        WireKind::OpenAiResponses
+    }
+
     fn binding(&self, _: &str) -> syzygy_runtime_contracts::model::ProviderBinding {
         syzygy_runtime_contracts::model::ProviderBinding {
             provider: "chatgpt".into(),

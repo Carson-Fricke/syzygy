@@ -8,9 +8,7 @@ use std::{
 };
 
 use runtime::{
-    engine::{
-        Conversation, Engine, Host, HostError, Job, JobStart, JobState, Model, Settings, ToolSet,
-    },
+    engine::{Engine, Host, Job, JobStart, JobState, Settings},
     storage::MemoryLog,
 };
 use serde_json::{Map, json};
@@ -21,15 +19,7 @@ use tempfile::tempdir;
 /// jobs.
 struct Quiet;
 
-impl Host for Quiet {
-    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
-        Err("no model in these tests".into())
-    }
-
-    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        Ok(Arc::new(ToolSet::top_level()))
-    }
-}
+impl Host for Quiet {}
 
 fn engine() -> Engine {
     let engine = Engine::new(

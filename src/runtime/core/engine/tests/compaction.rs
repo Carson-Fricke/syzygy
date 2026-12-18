@@ -88,18 +88,26 @@ struct CompactingHost {
 }
 
 impl Host for CompactingHost {
-    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
-        Ok(Model {
-            provider: Arc::new(Capable(Arc::clone(&self.script))),
-            profile: "test-profile".into(),
-            options: RequestOptions {
-                instructions: Some(INSTRUCTIONS.into()),
-                ..RequestOptions::default()
+    fn register(
+        &self,
+        conversation: &Conversation,
+        tools: &ToolSet,
+    ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
+        syzygy_plain::Plain::register(
+            conversation,
+            Model {
+                provider: Arc::new(Capable(Arc::clone(&self.script))),
+                profile: "test-profile".into(),
+                options: RequestOptions {
+                    instructions: Some(INSTRUCTIONS.into()),
+                    ..RequestOptions::default()
+                },
             },
-        })
+            tools,
+        )
     }
 
-    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+    fn catalog(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
         Ok(Arc::clone(&self.tools))
     }
 

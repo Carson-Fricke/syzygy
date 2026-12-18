@@ -137,3 +137,42 @@ pub struct ProviderBinding {
     pub account: String,
     pub model_id: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ProviderTool {
+    WebSearch { allowed_domains: Vec<String> },
+    WebFetch,
+    CodeExecution,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProviderToolKind {
+    WebSearch,
+    WebFetch,
+    CodeExecution,
+}
+impl ProviderTool {
+    pub fn kind(&self) -> ProviderToolKind {
+        match self {
+            Self::WebSearch { .. } => ProviderToolKind::WebSearch,
+            Self::WebFetch => ProviderToolKind::WebFetch,
+            Self::CodeExecution => ProviderToolKind::CodeExecution,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum WireKind {
+    AnthropicMessages,
+    OpenAiResponses,
+    ChatCompletions(Dialect),
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Dialect {
+    Plain,
+    OpenRouter,
+    DeepSeek,
+}

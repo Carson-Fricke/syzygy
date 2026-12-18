@@ -17,6 +17,13 @@ impl HostPolicy for Operator {
             Err("only the operator may change coding settings".into())
         }
     }
+    fn check_actor(&self, actor: &str) -> Result<(), String> {
+        if actor == "operator" {
+            Ok(())
+        } else {
+            Err("operator identity required".into())
+        }
+    }
     fn authorize(&self, _: &AgentConfig, _: &Resolved) -> Result<(), String> {
         Ok(())
     }
