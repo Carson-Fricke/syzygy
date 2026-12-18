@@ -456,10 +456,23 @@ impl Drop for PythonFrames {
 /// A Python object with the host's provider port.
 struct PythonProvider {
     provider: Py<PyAny>,
+    origin: Option<(String, String)>,
     connection: String,
 }
 
 impl Provider for PythonProvider {
+    fn binding(&self, key: &str) -> runtime::contracts::model::ProviderBinding {
+        let (provider, model_id) = self
+            .origin
+            .clone()
+            .unwrap_or_else(|| (key.to_owned(), key.to_owned()));
+        runtime::contracts::model::ProviderBinding {
+            provider,
+            model_id,
+            account: self.connection.clone(),
+        }
+    }
+
     fn connection(&self) -> &str {
         &self.connection
     }
@@ -662,6 +675,7 @@ impl NativeSessionAdapter {
                 ));
             }
             let python: Arc<dyn Provider> = Arc::new(PythonProvider {
+                origin: origin.clone(),
                 provider: provider.clone().unbind(),
                 connection: format!("{}:python", crate::binding().replay_scope),
             });
