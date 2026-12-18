@@ -303,7 +303,7 @@ impl Turn<'_> {
     /// Claim a provider request, tool call or evidence selection. A phase
     /// completion can race the claim without writing to this participant.
     /// Recheck the phase if the run or its executor moved first.
-    fn try_claim(&mut self, entry: &NewEntry) -> Result<bool, Error> {
+    pub(crate) fn try_claim(&mut self, entry: &NewEntry) -> Result<bool, Error> {
         while let Dispatch::Ready(admission) = &self.dispatch {
             let mut writes = vec![Write {
                 conversation: &self.conversation.id,
@@ -505,6 +505,7 @@ impl Turn<'_> {
                 let message = partial(
                     invocation,
                     &run.start.profile,
+                    &run.start.binding,
                     &text,
                     &reasoning,
                     Some(&failure),
@@ -587,7 +588,18 @@ impl Turn<'_> {
             .map(|(_, tools)| tools);
         let tools = match (skip, offered) {
             (None, Some(tools)) => Some(tools),
-            (None, None) => match answer(self.engine.host().tools(&self.conversation))? {
+            (None, None) => match answer(if state.configured {
+                let through = state
+                    .runs
+                    .iter()
+                    .find(|run| run.start.invocation == invocation)
+                    .ok_or_else(|| Error::Invalid("missing request for call".into()))?
+                    .start
+                    .through;
+                self.engine.recover_tools(&self.conversation, through)
+            } else {
+                self.engine.host().tools(&self.conversation)
+            })? {
                 Ok(tools) => Some(tools),
                 // The batch waits, unclaimed, for its continuation.
                 Err(failure) => return self.interrupted(state, failure),

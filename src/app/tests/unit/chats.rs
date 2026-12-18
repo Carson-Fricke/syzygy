@@ -36,13 +36,11 @@ fn input(id: &str, text: &str) -> Option<(String, String)> {
 }
 
 #[test]
-fn a_chat_keeps_its_binding_as_attributes() {
+fn a_chat_reconstructs_its_settings_and_workspace_from_the_log() {
     let workspace = tempdir().unwrap();
     let chats = support::chats();
-    let binding = Binding {
-        reasoning_effort: Some("high".into()),
-        ..support::binding(workspace.path())
-    };
+    let mut binding = support::binding(workspace.path());
+    binding.config = binding.config.with_reasoning("high".into()).unwrap();
     chats.create("chat", &binding).unwrap();
     assert_eq!(chats.binding("chat").unwrap(), binding);
     assert_eq!(chats.list().unwrap(), [("chat".to_owned(), binding)]);
@@ -74,14 +72,21 @@ fn a_run_streams_output_runs_tools_and_gives_the_agent_plain_text() {
     assert_eq!(requests.len(), 2);
     let (first, options) = &requests[0];
     // The chat opens with Claude Code's environment block, then the prompt.
-    let [ModelItem::Developer(environment), prompt] = first.as_slice() else {
-        panic!("{first:?}");
+    let [ModelItem::User(_), prompt] = first.as_slice() else {
+        panic!("{first:?}")
     };
-    assert!(environment.starts_with("# Environment\n"), "{environment}");
+    assert!(texts(first)[0].starts_with(
+        "<system-reminder>
+# Environment
+"
+    ));
     assert_eq!(prompt, &ModelItem::user("What is here?"));
-    assert_eq!(
-        options.instructions.as_deref(),
-        Some(syzygy_agent::Harness::ClaudeCode.instructions())
+    assert!(
+        options
+            .instructions
+            .as_deref()
+            .unwrap()
+            .starts_with("You are a coding agent.")
     );
     let names: Vec<_> = options.tools[0]
         .tools
@@ -97,7 +102,9 @@ fn a_run_streams_output_runs_tools_and_gives_the_agent_plain_text() {
             json!("Write"),
             json!("Edit"),
             json!("Glob"),
-            json!("Grep")
+            json!("Grep"),
+            json!("inspect_image"),
+            json!("ask_operator")
         ]
     );
     let ModelItem::Assistant { reply, results } = &requests[1].0[2] else {

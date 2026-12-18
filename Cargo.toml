@@ -11,7 +11,6 @@ members = [
     "src/runtime/adapters/shared/http",
     "src/runtime/adapters/shared/projection",
     "src/runtime/core",
-    "src/runtime/core/config",
     "src/runtime/core/contracts",
     "src/runtime/core/engine",
     "src/runtime/core/scheduling",
@@ -38,7 +37,6 @@ syzygy-adapter-openai-responses = { path = "src/runtime/adapters/openai-response
 syzygy-adapter-openrouter = { path = "src/runtime/adapters/openrouter" }
 syzygy-adapter-postgres = { path = "src/runtime/adapters/postgres" }
 syzygy-agent = { path = "src/agent" }
-syzygy-agent-config = { path = "src/runtime/core/config" }
 syzygy-harness = { path = "src/harness" }
 syzygy-provider-http = { path = "src/runtime/adapters/shared/http" }
 syzygy-provider-projection = { path = "src/runtime/adapters/shared/projection" }

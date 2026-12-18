@@ -28,13 +28,24 @@ use crate::{
     },
 };
 
-/// The identity the host's OpenRouter replay evidence is bound to. It names no
-/// key, so a conversation continues across key rotation.
-fn connection() -> &'static str {
-    static SCOPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SCOPE.get_or_init(|| format!("{}:openrouter", crate::binding().replay_scope))
+/// A standalone projection can include prior turns from a different account.
+fn scoped(mut history: Vec<ModelItem>, account: &str, model: &str) -> Vec<ModelItem> {
+    for item in &mut history {
+        if let ModelItem::Assistant { reply, .. } = item
+            && !reply.replay.is_null()
+            && (reply.replay["connection"] != account
+                || reply.replay["model"] != model
+                || reply.replay["provider"] != "openrouter")
+        {
+            reply.replay = Value::Null;
+            reply.id.clear();
+            for call in &mut reply.calls {
+                call.namespace = None
+            }
+        }
+    }
+    history
 }
-
 struct Routing {
     key_source: Py<PyAny>,
     profile: Py<PyAny>,
@@ -74,7 +85,7 @@ impl Routing {
             title: Some(profile.getattr("app_title")?.extract()?),
             upstream: profile.getattr("upstream_provider")?.extract()?,
             tool_names: ToolNames::Flat,
-            connection: Some(connection().into()),
+            connection: None,
 
             connect_timeout: self.timeout,
             timeout: self.timeout,
@@ -369,12 +380,20 @@ impl OpenRouterProvider {
         let (model, settings, history, request) =
             route.request(py, messages, tools, response_format, options)?;
         // An invalid request fails here, as it does for the audit, before any I/O.
-        request_body(&model, connection(), &settings, &history, &request).map_err(invalid_input)?;
+        request_body(
+            &model,
+            "unbound",
+            &settings,
+            &scoped(history.clone(), "unbound", &model),
+            &request,
+        )
+        .map_err(invalid_input)?;
         let source = route.key_source.clone_ref(py);
         let served = model.clone();
         // The key is read again for every request, so a rotated key applies at once.
         let prepare: Prepare = Box::new(move |py| {
             let key = resolve_key(source.bind(py))?;
+            let history = scoped(history, &runtime::openrouter::connection(&key), &served);
             let request: Request = Box::new(move || {
                 OpenRouter::new(&key, &served, settings)?.stream(&history, &request)
             });
@@ -463,11 +482,20 @@ impl OpenRouterProvider {
 /// read again for every request, so a rotated key applies at once.
 struct Engine {
     provider: Py<OpenRouterProvider>,
+    account: String,
+    model: String,
 }
 
 impl Provider for Engine {
     fn connection(&self) -> &str {
-        connection()
+        &self.account
+    }
+    fn binding(&self, _: &str) -> runtime::engine::configuration::ProviderBinding {
+        runtime::engine::configuration::ProviderBinding {
+            provider: "openrouter".into(),
+            account: self.account.clone(),
+            model_id: self.model.clone(),
+        }
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -489,6 +517,11 @@ impl Provider for Engine {
             prepared.map_err(|error| crate::provider_adapter::provider_error(py, error))
         });
         let (key, model, settings, options) = prepared?;
+        if runtime::openrouter::connection(&key) != self.account || model != self.model {
+            return Err(ProviderError::auth(
+                "OpenRouter account or model changed after request admission",
+            ));
+        }
         OpenRouter::new(&key, &model, settings)?.stream(history, &options)
     }
 
@@ -506,7 +539,13 @@ impl Wire for Engine {
     ) -> Result<Value, ProviderError> {
         let (model, settings, options) = Python::attach(|py| self.prepared(py, options))
             .map_err(|error| ProviderError::invalid(error.to_string()))?;
-        let body = request_body(&model, connection(), &settings, history, &options)?;
+        let body = request_body(
+            &model,
+            &self.account,
+            &settings,
+            &scoped(history.to_vec(), &self.account, &model),
+            &options,
+        )?;
         Ok(json!({"projection": "syzygy-openrouter-v1", "wire_body": body}))
     }
 }
@@ -540,7 +579,23 @@ impl Engine {
 pub(crate) fn engine(
     provider: &Bound<'_, OpenRouterProvider>,
 ) -> PyResult<(Arc<dyn Provider>, Arc<dyn Wire>)> {
+    let py = provider.py();
+    let bound = provider.borrow();
+    let settings = bound.routing()?;
+    let model = settings.profile.bind(py).getattr("model")?.extract()?;
+    // A keyless adapter can prepare offline snapshots, but cannot send a request.
+    let account = resolve_key(settings.key_source.bind(py))
+        .map(|key| runtime::openrouter::connection(&key))
+        .or_else(|error| {
+            if error.is_instance_of::<PyException>(py) {
+                Ok("unbound".to_owned())
+            } else {
+                Err(error)
+            }
+        })?;
     let engine = Arc::new(Engine {
+        model,
+        account,
         provider: provider.clone().unbind(),
     });
     Ok((Arc::clone(&engine) as Arc<dyn Provider>, engine))

@@ -2,6 +2,7 @@
 //! supplies its own naming and error classes. All decisions about provider
 //! projection, native replay and completion status stay on the Syzygy side.
 
+pub mod configuration;
 mod contracts;
 pub mod json_codec;
 pub mod messages;
@@ -116,6 +117,7 @@ pub fn register(module: &Bound<'_, PyModule>, config: Binding) -> PyResult<()> {
     }
     module.add_function(wrap_pyfunction!(provider_metadata, module)?)?;
     module.add_function(wrap_pyfunction!(provider_status_is_transient, module)?)?;
+    module.add_class::<configuration::Configuration>()?;
     messages::register(module)?;
     module.add_class::<contracts::PyOutputDelta>()?;
     provider_reasoning::register(module)?;

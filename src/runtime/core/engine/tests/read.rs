@@ -36,6 +36,11 @@ fn facts(transcript: &Transcript, turn: usize) -> Vec<&'static str> {
 
 fn name(fact: &Fact) -> &'static str {
     match fact {
+        Fact::Definition(_) => "definition",
+        Fact::ConfigCreated(_) => "config.created",
+        Fact::ConfigChanged(_) => "config.changed",
+        Fact::ConfigResolved(_) => "config.resolved",
+        Fact::Environment(_) => "fact",
         Fact::Created(_) => "created",
         Fact::Bound(_) => "bound",
         Fact::Launched(_) => "launched",

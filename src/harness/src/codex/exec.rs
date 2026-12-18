@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     Approval, Approve, Workspace,
-    process::{self, Owner, Polled, Processes, Shell},
+    process::{self, Owner, Polled, Shell},
     workspace::plain,
 };
 
@@ -38,7 +38,8 @@ const APPROX_BYTES_PER_TOKEN: usize = 4;
 pub struct Exec {
     workspace: Workspace,
     shell: Shell,
-    processes: Processes,
+    processes: Arc<dyn crate::Shell>,
+    pub permissions: runtime::engine::configuration::PermissionMode,
     approve: Arc<dyn Approve>,
     /// The model's own output budget, in tokens.
     truncation: usize,
@@ -254,6 +255,7 @@ impl Exec {
             workspace: setup.workspace.clone(),
             shell: setup.shell.clone(),
             processes: setup.processes.clone(),
+            permissions: setup.permissions,
             approve: Arc::clone(&setup.approve),
             truncation: super::TRUNCATION_TOKENS,
         }
@@ -306,16 +308,24 @@ impl Exec {
             engine: context.engine.clone(),
             conversation: context.conversation.clone(),
         };
-        let (session, polled) = match self.processes.exec(
-            &owner,
-            &argv,
-            &cwd,
-            Duration::from_millis(yield_time),
-            OUTPUT_MAX_BYTES,
-        ) {
-            Ok(ran) => ran,
+        let cmd = crate::shell::Command {
+            argv,
+            cwd,
+            permissions: self.permissions,
+            limit: crate::shell::Limit {
+                duration: Duration::from_millis(yield_time),
+                bytes: OUTPUT_MAX_BYTES,
+            },
+            background: None,
+        };
+        let started_session = match self.processes.start(&cmd, owner) {
+            Ok(session) => session,
             Err(error) => return Ok(failed(format!("exec_command failed: {error}"))),
         };
+        let session = (!started_session.id.is_empty()).then_some(started_session.id);
+        let polled = started_session
+            .initial
+            .ok_or_else(|| ToolError::new("missing initial shell result"))?;
         let text = render(
             &polled,
             session.as_deref(),
@@ -328,7 +338,7 @@ impl Exec {
     /// Write to a session and read what it printed since.
     pub fn write_stdin(
         &self,
-        _context: &ToolContext,
+        context: &ToolContext,
         arguments: &Map<String, Value>,
     ) -> Result<ToolOutcome, ToolError> {
         let started = Instant::now();
@@ -347,11 +357,25 @@ impl Exec {
         } else {
             requested.min(MAX_YIELD_TIME_MS)
         };
-        let until = started + Duration::from_millis(yield_time);
-        let polled = match self.processes.poll(&session, chars, until) {
-            Ok(polled) => polled,
-            Err(error) => return Ok(failed(format!("write_stdin failed: {error}"))),
+        if !chars.is_empty()
+            && self.permissions == runtime::engine::configuration::PermissionMode::ReadOnly
+        {
+            return Ok(failed("read-only"));
+        }
+        let id = crate::shell::Session {
+            id: session.clone(),
+            workspace: context.engine.workspace().into(),
+            conversation: context.conversation.clone(),
+            initial: None,
         };
+        let polled =
+            match self
+                .processes
+                .poll(Ok(id), Some(chars), Duration::from_millis(yield_time))
+            {
+                Ok(polled) => polled,
+                Err(error) => return Ok(failed(format!("write_stdin failed: {error}"))),
+            };
         let text = render(
             &polled,
             Some(&session),

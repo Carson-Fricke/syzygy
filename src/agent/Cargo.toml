@@ -10,6 +10,7 @@ iana-time-zone = "0.1"
 runtime.workspace = true
 syzygy-harness.workspace = true
 
-[dev-dependencies]
 serde_json.workspace = true
+
+[dev-dependencies]
 tempfile = "3"

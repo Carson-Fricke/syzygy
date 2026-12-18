@@ -17,11 +17,10 @@ use runtime::{
         RequestOptions, ToolCall, ToolInput,
     },
     engine::{
-        Conversation, Engine, Host, HostError, Model, Operation, Settings, ToolContext, ToolError,
-        ToolOutcome, ToolSet, ToolSpec, Window,
+        Conversation, Engine, Host, HostError, Operation, Settings, ToolContext, ToolError,
+        ToolOutcome, ToolSet, ToolSpec, Window, configuration::*,
     },
     postgres::PostgresLog,
-    storage::Metadata,
 };
 use serde_json::{Map, Value, json};
 use tempfile::tempdir;
@@ -97,11 +96,14 @@ impl Drop for Schema {
 }
 
 /// Plays one reply.
-struct Scripted(ModelReply);
+struct Scripted(ModelReply, ProviderBinding);
 
 impl Provider for Scripted {
+    fn binding(&self, _: &str) -> ProviderBinding {
+        self.1.clone()
+    }
     fn connection(&self) -> &str {
-        "test-connection"
+        &self.1.account
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -121,17 +123,58 @@ struct Seeder {
 }
 
 impl Host for Seeder {
-    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
-        Ok(Model {
-            provider: Arc::new(Scripted(self.reply.clone())),
-            profile: "chatgpt:test-model".into(),
-            options: RequestOptions::default(),
+    fn resources(&self, _: &Conversation, c: &Configuration) -> Result<Resources, HostError> {
+        let b = c.effective.resolved.binding.clone();
+        Ok(Resources {
+            providers: vec![Arc::new(Scripted(self.reply.clone(), b.clone()))],
+            policy: Arc::new(syzygy_agent::Operator),
+            registry: Arc::new(registry(&b, &self.tools)),
         })
     }
-
-    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        Ok(Arc::clone(&self.tools))
+}
+fn registry(binding: &ProviderBinding, tools: &ToolSet) -> Registries {
+    let mut r = Registries {
+        plain: "plain".into(),
+        ..Default::default()
+    };
+    r.harnesses.register(Arc::new(syzygy_agent::Plain)).unwrap();
+    r.models.insert(
+        binding.model_id.clone(),
+        syzygy_agent::catalog(&binding.model_id, 10000, 512, vec![]),
+    );
+    r.accounts.push(Account {
+        provider: binding.provider.clone(),
+        fingerprint: binding.account.clone(),
+    });
+    r.tool_calling
+        .insert((binding.provider.clone(), binding.model_id.clone()));
+    let row = ProviderModel {
+        model: binding.model_id.clone(),
+        id: binding.model_id.clone(),
+        wire: WireKind::OpenAiResponses,
+        support: Support {
+            reasoning: vec![],
+            provider_tools: vec![],
+            freeform_tools: false,
+            provider_typed_tools: vec![],
+            media: vec![],
+            prompt: Placement::Instructions,
+            context_management: false,
+        },
+    };
+    r.providers.insert(
+        binding.provider.clone(),
+        ProviderSpec {
+            id: binding.provider.clone(),
+            endpoint: "https://example.invalid".parse().unwrap(),
+            auth: AuthKind::ChatGptAccount,
+            models: ModelSource::Listed(vec![row]),
+        },
+    );
+    for tool in tools.registered() {
+        r.tools.insert(tool.declaration.name().to_owned(), tool);
     }
+    r
 }
 
 /// The workspace tool `name`, which stops the process if it runs.
@@ -157,7 +200,7 @@ fn reply(text: &str, replay: Value, call: &str, arguments: &str) -> ModelReply {
         text: text.into(),
         calls: vec![ToolCall {
             call_id: "call".into(),
-            namespace: Some("workspace".into()),
+            namespace: None,
             name: call.into(),
             input: ToolInput::Function {
                 arguments: arguments.into(),
@@ -169,11 +212,36 @@ fn reply(text: &str, replay: Value, call: &str, arguments: &str) -> ModelReply {
 }
 
 /// A chat bound as the app binds one.
-fn create(engine: &Engine, chat: &str, binding: Value) {
-    let Value::Object(binding) = binding else {
-        unreachable!()
+fn create(engine: &Engine, chat: &str, binding: Value, tool: &str) {
+    let bound = ProviderBinding {
+        provider: binding["provider"].as_str().unwrap().into(),
+        model_id: binding["model"].as_str().unwrap().into(),
+        account: binding["connection"].as_str().unwrap().into(),
     };
-    engine.create_chat(chat, Metadata::new(), binding).unwrap();
+    let r = registry(&bound, &stopping(tool));
+    let config = syzygy_agent::coding(bound.model_id, None)
+        .with_harness(HarnessPick::Plain)
+        .unwrap()
+        .with_capabilities(CapabilitySet::default())
+        .unwrap()
+        .with_tools(ToolSelection::new([tool.into()]))
+        .unwrap();
+    let facts = syzygy_agent::facts(
+        binding["workspace"].as_str().unwrap().into(),
+        PermissionMode::Ask,
+    );
+    engine
+        .create_configured(
+            chat,
+            &config,
+            facts,
+            &Authority {
+                registries: &r,
+                actor: "operator",
+                policy: &syzygy_agent::Operator,
+            },
+        )
+        .unwrap();
 }
 
 fn entries(engine: &Engine, chat: &str) -> usize {
@@ -201,7 +269,7 @@ fn cli_lists_and_shows_a_cut_off_turn_without_credentials() {
     let engine = schema.engine(reading, stopping("read"));
     let binding = json!({"provider": "chatgpt", "workspace": tmp.path(),
         "connection": "test-connection", "model": "test-model"});
-    create(&engine, "local", binding);
+    create(&engine, "local", binding, "read");
     engine
         .send("local", "turn", "Please read main.rs", Value::Null)
         .unwrap();
@@ -259,7 +327,7 @@ fn claude_profile_needs_an_api_key_before_starting_or_resuming_work() {
     assert!(engine.chats().unwrap().is_empty());
     let binding = json!({"provider": "claude", "model": "claude-sonnet-5-5",
         "workspace": tmp.path(), "connection": "other"});
-    create(&engine, "claude-chat", binding);
+    create(&engine, "claude-chat", binding, "list");
     engine
         .send("claude-chat", "turn", "List files", Value::Null)
         .unwrap();

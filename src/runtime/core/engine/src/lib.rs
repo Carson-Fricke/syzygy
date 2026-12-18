@@ -28,6 +28,7 @@ use syzygy_runtime_storage::{FileStore, Log, LogError, Metadata};
 mod admission;
 mod agents;
 mod compaction;
+pub mod configuration;
 mod context;
 mod conversations;
 mod entries;

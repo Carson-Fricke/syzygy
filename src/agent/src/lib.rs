@@ -1,144 +1,100 @@
-//! The coding agent the Syzygy app runs. Each model works in the harness it
-//! was made for: Claude models in Claude Code's, OpenAI models in Codex's,
-//! with that harness's prompt, opening context and native tools. The
-//! runtime has no agents or tools of its own; the harness crate holds both
-//! harnesses, and this crate picks between them.
-
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
+//! Syzygy's coding agent and local host policy.
+use runtime::engine::configuration::*;
+use std::{path::PathBuf, sync::Arc};
+use syzygy_harness::process::Shell;
+pub use syzygy_harness::{
+    Approval, Approve,
+    process::LocalShell,
+    profiles::{Local, Plain},
 };
 
-use runtime::{
-    contracts::model::ToolNamespace,
-    engine::{Error, ToolSet},
-};
-pub use syzygy_harness::{Approval, Approve, process::Processes};
-use syzygy_harness::{
-    Workspace, claude_code,
-    codex::{self, Approvals},
-    process::Shell,
-};
-
-/// The harness a chat's agent works in.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Harness {
-    ClaudeCode,
-    Codex,
-}
-
-impl Harness {
-    /// The harness for `model` served by `provider`: Claude Code's for
-    /// Claude models, Codex's for the rest.
-    pub fn for_model(provider: &str, model: &str) -> Self {
-        let claude = match provider {
-            "claude" => true,
-            "openrouter" => model.starts_with("anthropic/"),
-            _ => model.starts_with("claude") || model.starts_with("anthropic/"),
-        };
-        if claude {
-            Self::ClaudeCode
+pub struct Operator;
+impl HostPolicy for Operator {
+    fn change(&self, actor: &str, _: &AgentConfig, _: &AgentConfig) -> Result<(), String> {
+        if actor == "operator" {
+            Ok(())
         } else {
-            Self::Codex
+            Err("only the operator may change coding settings".into())
         }
     }
-
-    /// How the agent is told to work: the system prompt or first developer
-    /// message.
-    pub fn instructions(self) -> &'static str {
-        match self {
-            Self::ClaudeCode => claude_code::INSTRUCTIONS,
-            Self::Codex => codex::INSTRUCTIONS,
-        }
-    }
-
-    /// What a new chat tells the model before its first prompt, as harness
-    /// instructions: where it runs, and for Codex what it may do.
-    pub fn context(self, workspace: &Path, model: &str) -> Vec<String> {
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-        match self {
-            Self::ClaudeCode => {
-                let platform = match std::env::consts::OS {
-                    "windows" => "win32",
-                    "macos" => "darwin",
-                    other => other,
-                };
-                vec![claude_code::environment(&claude_code::Environment {
-                    cwd: workspace,
-                    git: workspace.ancestors().any(|dir| dir.join(".git").exists()),
-                    platform,
-                    os: std::env::consts::OS,
-                    model: Some(model),
-                    date: &date,
-                })]
-            }
-            Self::Codex => {
-                let timezone =
-                    iana_time_zone::get_timezone().unwrap_or_else(|_| "Etc/UTC".to_owned());
-                vec![
-                    codex::permissions(Approvals::Ask),
-                    codex::environment_context(&codex::Environment {
-                        cwd: workspace,
-                        shell: &Shell::user().name(),
-                        date: &date,
-                        timezone: &timezone,
-                    }),
-                ]
-            }
-        }
-    }
-
-    /// The chat's tools, offered at the top level as the harness offers
-    /// them.
-    pub fn tools(self, chat: Chat) -> Result<ToolSet, Error> {
-        let workspace =
-            Workspace::new(&chat.workspace).map_err(|error| Error::Invalid(error.to_string()))?;
-        match self {
-            Self::ClaudeCode => claude_code::tools(claude_code::Setup {
-                workspace,
-                tasks: chat.tasks,
-                processes: chat.processes,
-                approve: chat.approve,
-            }),
-            Self::Codex => codex::tools(codex::Setup {
-                workspace,
-                shell: Shell::user(),
-                processes: chat.processes,
-                approve: chat.approve,
-                custom_tools: chat.custom_tools,
-            }),
-        }
+    fn authorize(&self, _: &AgentConfig, _: &Resolved) -> Result<(), String> {
+        Ok(())
     }
 }
-
-impl Harness {
-    /// The harness's tools as a model is offered them, as a provider with
-    /// free-form tools takes them.
-    pub fn advertised(self) -> Vec<ToolNamespace> {
-        let anywhere = std::env::temp_dir();
-        let chat = Chat {
-            workspace: anywhere.clone(),
-            tasks: anywhere,
-            processes: Processes::default(),
-            approve: Arc::new(|_: Approval<'_>| Ok(false)),
-            custom_tools: true,
-        };
-        self.tools(chat)
-            .map(|tools| tools.advertised())
-            .unwrap_or_default()
+pub fn facts(workspace: PathBuf, permissions: PermissionMode) -> Facts {
+    Facts {
+        git: workspace.ancestors().any(|dir| dir.join(".git").exists()),
+        workspace,
+        permissions,
+        shell: Shell::user().name(),
+        platform: std::env::consts::OS.into(),
+        date: chrono::Local::now().date_naive(),
+        timezone: iana_time_zone::get_timezone().unwrap_or_else(|_| "Etc/UTC".into()),
     }
 }
-
-/// What a chat's tools work with.
-pub struct Chat {
-    /// The chat's workspace directory.
-    pub workspace: PathBuf,
-    /// Where detached commands write their output.
-    pub tasks: PathBuf,
-    /// The processes this host runs past their calls, shared by its chats.
-    pub processes: Processes,
-    /// Who approves each edit and command.
-    pub approve: Arc<dyn Approve>,
-    /// Whether the provider takes free-form tools.
-    pub custom_tools: bool,
+pub fn coding(model: String, name: Option<String>) -> AgentConfig {
+    use Capability::*;
+    Arc::new(AgentSpec {
+        name: name.clone().unwrap_or_else(|| "coding".into()),
+        description: "Work in the operator's workspace".into(),
+        instructions: Instructions::OnHarness(String::new()),
+        input: InputKind::Conversation,
+        completion: None,
+        contract: serde_json::Value::Null,
+        model: ModelSetting::Any {
+            default: model,
+            requires: Requirements {
+                tool_calling: true,
+                ..Default::default()
+            },
+            overrides: Default::default(),
+        },
+        compaction: Setting::parameter(Compaction::None),
+        permissions: Setting::parameter(PermissionMode::Ask),
+        capabilities: Setting::parameter(CapabilitySet::new([
+            Capability::Shell,
+            ReadFiles,
+            WriteFiles,
+            Search,
+            ViewImages,
+            OperatorInput,
+        ])),
+        application_tools: Setting::parameter(Default::default()),
+        skills: Setting::parameter(Default::default()),
+        delegates: Setting::parameter(vec![]),
+        delegation_budget: Setting::parameter(0),
+        hooks: vec![],
+        metadata: serde_json::json!({"label":name}),
+    })
+    .default_config()
+}
+/// Classify catalog rows independently of the provider that discovered them.
+pub fn catalog(
+    model: &str,
+    context_window: u32,
+    output_limit: u32,
+    reasoning: Vec<String>,
+) -> ModelFacts {
+    let id = model
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (family, profile) = if id.starts_with("claude-") {
+        (Family::Claude, "claude-code")
+    } else if id.starts_with("gpt-") || id.starts_with("codex-") {
+        (Family::Gpt, "codex")
+    } else if id.starts_with("deepseek-") {
+        (Family::DeepSeek, "dsh")
+    } else {
+        (Family::Other(id), "plain")
+    };
+    ModelFacts {
+        model: model.into(),
+        family,
+        default_harness: profile.into(),
+        context_window,
+        output_limit,
+        reasoning,
+    }
 }

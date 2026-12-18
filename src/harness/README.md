@@ -21,7 +21,7 @@ formats, and supplies its prompt and context blocks.
   - A process that outlives its call is an engine job held by its runner. The
     runner takes the log's hold on `job:<id>` before recording the start, and
     records how the process ended.
-  - `Processes::sweep` records as failed every started shell job whose hold
+  - `LocalShell::sweep` records as failed every started shell job whose hold
     anyone can take, since its runner is gone. The app sweeps when it starts.
   - Jobs of other kinds stay their submitter's to reconcile.
 - `files` and `search` read, write, edit, glob and grep as Claude Code does.
@@ -37,11 +37,8 @@ the wire.
 - Bash runs in bash: Git Bash on Windows, never WSL. A detached command
   writes its output to a file that Read can open. When the command ends, a
   `<task-notification>` wakes the conversation.
-- The system prompt, environment block, tool descriptions and schema field
-  descriptions are our own words, not copies of Claude Code's.
-
-Not offered yet: sub-agents, web fetch and search, notebooks, tool search and
-the task tools.
+- The profile offers Agent when delegation is granted. Its schema comes from
+  the offline capture. The compiler restricts delegate names to the selection.
 
 ## Codex
 
@@ -60,8 +57,18 @@ the formats the Codex CLI used when captured.
   the ported files say where they came from.
 - The environment context follows the layout the CLI sent on the wire.
 
-Not offered yet: the code-mode runtime newer models use in place of these
-tools, web search, goals, user questions and tool search.
+The profile adds request_user_input for operator questions. The gpt-5.6
+and gpt-6.x variants select a different prompt. Full JavaScript execution
+and suspended cells are still outstanding.
+
+## DSH and Plain
+
+The DSH headless profile uses the dsh-v0.3.0-rc.3 base prompt and a subset of
+its captured tools over the local file and command implementations. See
+tests/fixtures/PROVENANCE.md for exclusions and the capture procedure.
+
+Plain has no base prompt and supplies no native tools. The compiler composes
+the granted system capabilities with the agent's application and engine tools.
 
 ## Tests
 

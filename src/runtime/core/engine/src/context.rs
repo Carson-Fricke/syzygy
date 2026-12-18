@@ -1,7 +1,6 @@
 //! What the model sees: a conversation's messages projected for a provider,
 //! with FCA's rules. A reply and its results form one tool group when every
-//! call has a result and the reply's native replay evidence belongs to the
-//! current profile and connection; otherwise the reply is shown as evidence.
+//! call has a result. Only the originating binding sees native data.
 //! Interrupted partial replies are shown as evidence of what arrived.
 //!
 //! Context assembly starts from the conversation's first message, or from
@@ -52,13 +51,9 @@ fn document_tokens(media_type: &str, size: usize) -> usize {
     }
 }
 
-/// The profile and connection a request goes to. Replay evidence from any
-/// other is never sent.
+/// Exact destination, including account identity.
 #[derive(Clone, Copy)]
-pub(crate) struct Origin<'a> {
-    pub profile: &'a str,
-    pub connection: &'a str,
-}
+pub(crate) struct Origin<'a>(pub &'a syzygy_runtime_contracts::model::ProviderBinding);
 
 /// The model's order of a conversation's messages: each reply right after
 /// the input its request covered, everything else by position. A message's
@@ -96,7 +91,7 @@ pub(crate) fn assemble(
     origin: Origin<'_>,
     host: &dyn Host,
 ) -> Result<Vec<ModelItem>, Error> {
-    assemble_view(state, state.checkpoints.last(), through, origin, host)
+    assemble_view(state, state.checkpoints.last(), through, origin, host, &[])
 }
 
 /// The model's history as `checkpoint` would leave it.
@@ -106,6 +101,7 @@ pub(crate) fn assemble_view(
     through: u64,
     origin: Origin<'_>,
     host: &dyn Host,
+    blocks: &[crate::configuration::PositionedBlock],
 ) -> Result<Vec<ModelItem>, Error> {
     let order = Order::new(state);
     let mut scope: Vec<&StoredMessage> = state
@@ -137,23 +133,34 @@ pub(crate) fn assemble_view(
             results: Vec::new(),
         });
     }
-    let shape: Vec<Message> = scope
-        .iter()
-        .map(|message| planned(message, origin))
-        .collect();
+    let shape: Vec<Message> = scope.iter().map(|message| planned(message)).collect();
     let plan = project(&shape).map_err(|error| Error::Invalid(error.to_string()))?;
     items.reserve(plan.len());
+    let mut blocks = blocks.iter().peekable();
+    let render = |positioned: &crate::configuration::PositionedBlock| match positioned.block.role {
+        crate::configuration::Role::UserNote => ModelItem::user(positioned.block.text.clone()),
+        _ => ModelItem::Developer(positioned.block.text.clone()),
+    };
     for item in plan {
+        let index = match &item {
+            Item::Ordinary { index }
+            | Item::Incomplete { index, .. }
+            | Item::Group { index, .. } => *index,
+        };
+        while let Some(block) = blocks.next_if(|b| b.position <= order.key(scope[index]).0) {
+            items.push(render(block));
+        }
         items.push(match item {
             Item::Ordinary { index } => ordinary(scope[index], origin, host),
             Item::Incomplete { index, reason } => incomplete(scope[index], reason),
             Item::Group { index, results } => group(&scope, index, &results, origin, host),
         });
     }
+    items.extend(blocks.map(render));
     Ok(items)
 }
 
-fn planned(message: &StoredMessage, origin: Origin<'_>) -> Message {
+fn planned(message: &StoredMessage) -> Message {
     let content = message.message.content();
     let requests: Vec<Request> = content
         .requests()
@@ -163,11 +170,7 @@ fn planned(message: &StoredMessage, origin: Origin<'_>) -> Message {
             name: request.name().to_owned(),
         })
         .collect();
-    let continuation = if requests.is_empty() || replayable(message, origin) {
-        Continuation::Local
-    } else {
-        Continuation::Foreign
-    };
+    let continuation = Continuation::Local;
     Message {
         message_id: message.id().to_owned(),
         requests,
@@ -176,24 +179,11 @@ fn planned(message: &StoredMessage, origin: Origin<'_>) -> Message {
     }
 }
 
-/// Whether a reply's native evidence can go back to the provider it came
-/// from: the same profile, and the same connection when the evidence names
-/// one. A reply a host wrote, which names no profile and carries no native
-/// evidence, goes to any provider.
 fn replayable(message: &StoredMessage, origin: Origin<'_>) -> bool {
-    let Some(profile) = message.result("profile").and_then(Value::as_str) else {
-        return message.result("replay").is_none_or(Value::is_null);
-    };
-    if profile != origin.profile {
-        return false;
-    }
-    match message.result("replay") {
-        Some(Value::Object(fields)) => fields
-            .get("connection")
-            .and_then(Value::as_str)
-            .is_none_or(|connection| connection == origin.connection),
-        _ => true,
-    }
+    message
+        .result("native")
+        .and_then(|native| native.get("binding"))
+        .is_some_and(|binding| binding == &json!(origin.0))
 }
 
 fn reply(
@@ -202,14 +192,23 @@ fn reply(
     calls: Vec<ToolCall>,
     origin: Origin<'_>,
 ) -> ModelReply {
-    let replay = match message.result("replay") {
-        Some(replay) if !message.interrupted() && replayable(message, origin) => replay.clone(),
-        _ => Value::Null,
+    let local = replayable(message, origin);
+    let replay = if local && !message.interrupted() {
+        message
+            .result("native")
+            .map(|native| native["data"].clone())
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
     };
-    let id = message
-        .result("reply")
-        .and_then(Value::as_str)
-        .unwrap_or(message.id());
+    let id = if local {
+        message
+            .result("reply")
+            .and_then(Value::as_str)
+            .unwrap_or(message.id())
+    } else {
+        message.id()
+    };
     ModelReply {
         id: id.to_owned(),
         text,
@@ -230,7 +229,7 @@ fn ordinary(message: &StoredMessage, origin: Origin<'_>, host: &dyn Host) -> Mod
             ModelItem::User(output.parts)
         }
         MessageDirection::Outgoing => {
-            let text = if message.interrupted() {
+            let text = if message.interrupted() && replayable(message, origin) {
                 interrupted(message)
             } else {
                 content.text().to_owned()
@@ -271,11 +270,13 @@ fn incomplete(message: &StoredMessage, reason: IncompleteReason) -> ModelItem {
         IncompleteReason::MissingResults => {
             "Incomplete request group (missing results) / runtime evidence:\n"
         }
-        IncompleteReason::ForeignOrigin => "Prior-model request / runtime evidence:\n",
+        IncompleteReason::Interrupted => "Interrupted request / runtime evidence:\n",
     };
     let mut value = serde_json::to_value(&message.message).unwrap_or(Value::Null);
     if let Some(Value::Object(result)) = value.pointer_mut("/content/result") {
-        result.remove("replay");
+        for key in ["native", "reasoning", "profile", "reply", "calls"] {
+            result.remove(key);
+        }
     }
     ModelItem::user(format!("{label}{}", canonical_json(&value)))
 }
@@ -297,6 +298,7 @@ fn group(
         .map(|(position, request)| {
             let shape = namespaces.and_then(|calls| calls.get(position));
             let namespace = shape
+                .filter(|_| replayable(message, origin))
                 .and_then(|shape| shape.get("namespace"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
@@ -380,7 +382,10 @@ pub fn render(message: &SessionMessage, request: Option<&ToolRequest>) -> String
     if let Value::Object(fields) = &mut value {
         fields.remove("requests");
         if let Some(Value::Object(result)) = fields.get_mut("result") {
-            result.remove("replay");
+            for key in ["native", "reasoning", "profile", "reply", "calls"] {
+                result.remove(key);
+            }
+            result.remove("native");
             result.remove(PARTS);
             let repeated = request
                 .and_then(|request| serde_json::from_str::<Value>(request.arguments()).ok())

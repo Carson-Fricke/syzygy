@@ -94,6 +94,11 @@ impl Event {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", content = "detail", rename_all = "snake_case")]
 pub enum Fact {
+    Definition(Box<crate::configuration::AgentSpec>),
+    ConfigCreated(Box<crate::configuration::Creation>),
+    ConfigChanged(Box<crate::configuration::Change>),
+    ConfigResolved(Box<crate::configuration::Resolution>),
+    Environment(crate::configuration::FactChange),
     /// The conversation was created: its first entry.
     Created(Created),
     /// An agent was bound to its spec: when it was created, and again for
@@ -382,6 +387,7 @@ impl Failure {
 /// entry's body.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RequestStart {
+    pub binding: syzygy_runtime_contracts::model::ProviderBinding,
     /// The request's name: the position its `model` entry holds.
     pub invocation: String,
     /// The newest input position it covers.
@@ -1261,6 +1267,11 @@ impl Finished {
 pub(crate) fn decode(entry: &Entry) -> Result<Option<Fact>, Error> {
     Ok(Some(match entry.kind.as_str() {
         MESSAGE => message(StoredMessage::read(entry)?),
+        crate::configuration::DEFINITION => Fact::Definition(body_of(entry)?),
+        crate::configuration::CREATED => Fact::ConfigCreated(body_of(entry)?),
+        crate::configuration::CHANGED => Fact::ConfigChanged(body_of(entry)?),
+        crate::configuration::RESOLVED => Fact::ConfigResolved(body_of(entry)?),
+        crate::configuration::FACT => Fact::Environment(body_of(entry)?),
         MODEL => Fact::RequestStarted(body_of(entry)?),
         MODEL_END => Fact::RequestEnded(body_of(entry)?),
         CALL => Fact::CallStarted(body_of(entry)?),

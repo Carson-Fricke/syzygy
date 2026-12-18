@@ -41,7 +41,7 @@ pub struct Request {
 #[derive(Debug)]
 pub enum Continuation {
     Local,
-    Foreign,
+    Interrupted,
     Invalid(String),
 }
 
@@ -64,7 +64,7 @@ pub enum Item {
 pub enum IncompleteReason {
     ReusedIds,
     MissingResults,
-    ForeignOrigin,
+    Interrupted,
 }
 
 #[derive(Debug)]
@@ -176,7 +176,7 @@ fn plan_message(
     };
     match &message.continuation {
         Continuation::Local => Ok(Item::Group { index, results }),
-        Continuation::Foreign => incomplete(IncompleteReason::ForeignOrigin),
+        Continuation::Interrupted => incomplete(IncompleteReason::Interrupted),
         Continuation::Invalid(message) => Err(ProjectionError(message.clone())),
     }
 }

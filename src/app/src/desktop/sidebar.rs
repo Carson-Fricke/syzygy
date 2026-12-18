@@ -113,11 +113,11 @@ pub(super) fn load(store: &Chats, initial: &Path) -> Result<(Vec<Workspace>, Vec
             .opening(&id)?
             .map_or_else(|| "Untitled chat".into(), |text| preview(&text));
         chats.push(Chat {
-            workspace: workspace(&mut groups, &binding.workspace),
+            workspace: workspace(&mut groups, &binding.facts.workspace),
             id,
             title,
-            profile: binding.agent.unwrap_or_else(|| binding.model.clone()),
-            model: Some(binding.model),
+            profile: binding.label(),
+            model: Some(binding.config.model().clone()),
             ..Chat::default()
         });
     }

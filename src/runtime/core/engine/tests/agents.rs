@@ -345,7 +345,7 @@ fn a_completion_a_dead_worker_left_undone_runs_on_the_next_turn() {
         NewEntry::new(
             "model:4",
             "model",
-            json!({"invocation": "4", "through": 3, "snapshot": "sha256:0", "profile": "test-profile"}),
+            json!({"invocation": "4", "through": 3, "snapshot": "sha256:0","binding":{"provider":"test-profile","account":"test-connection","model_id":"test-profile"}, "profile": "test-profile"}),
         ),
         NewEntry::new("reply:4", "message", json!({"message": body, "data": null}))
             .with("direction", "outgoing")

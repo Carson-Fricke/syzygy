@@ -8,12 +8,11 @@ use gpui_component::{
     plot::shape::{Arc, ArcData},
     tooltip::Tooltip,
 };
+use runtime::engine::configuration::Resolution;
 use runtime::engine::{
     StoredMessage,
     read::{RequestEnd, RequestStart},
 };
-use std::sync::LazyLock;
-use syzygy_agent::Harness;
 
 #[cfg(test)]
 #[path = "../../tests/unit/context_usage.rs"]
@@ -23,21 +22,9 @@ pub(super) fn tokens(text: &str) -> usize {
     tiktoken_rs::o200k_base_singleton().count_ordinary(text)
 }
 
-// Each harness's instructions and tools, shared by its chats. Avoid
-// tokenizing the schemas on every keystroke or when restoring a workspace
-// with many conversations.
-static BASE: LazyLock<[[usize; 2]; 2]> = LazyLock::new(|| {
-    [Harness::ClaudeCode, Harness::Codex].map(|harness| {
-        let tools =
-            serde_json::to_string(&harness.advertised()).expect("serializable tool schemas");
-        [tokens(harness.instructions()), tokens(&tools)]
-    })
-});
-
 #[derive(Default)]
 pub(super) struct Usage {
-    /// The chat's model works in Codex's harness, not Claude Code's.
-    codex: bool,
+    base: [usize; 2],
     messages: usize,
     calls: usize,
     results: usize,
@@ -58,13 +45,16 @@ impl Usage {
         }
     }
 
-    /// Count the instructions and tools of the harness `model` works in.
-    pub fn model(&mut self, model: Option<&str>) {
-        self.codex = model.is_some_and(|model| Harness::for_model("", model) == Harness::Codex);
+    pub fn resolve(&mut self, snapshot: &Resolution) {
+        self.base = [
+            snapshot.blocks.iter().map(|b| tokens(&b.block.text)).sum(),
+            tokens(&serde_json::to_string(&snapshot.tools).expect("tool declarations")),
+        ];
+        self.measured = None;
+        self.pending = None;
     }
-
     fn counts(&self) -> [usize; 5] {
-        let base = BASE[usize::from(self.codex)];
+        let base = self.base;
         [base[0], base[1], self.messages, self.calls, self.results]
     }
 

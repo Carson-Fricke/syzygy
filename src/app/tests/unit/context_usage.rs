@@ -6,6 +6,10 @@ use runtime::{
 
 fn start(invocation: &str, purpose: Option<&str>) -> RequestStart {
     RequestStart {
+        binding: serde_json::from_value(
+            serde_json::json!({"provider":"test","account":"test","model_id":"test"}),
+        )
+        .unwrap(),
         invocation: invocation.into(),
         through: 0,
         snapshot: String::new(),
@@ -39,7 +43,10 @@ fn end(invocation: &str, input_tokens: Option<u64>) -> RequestEnd {
 
 #[test]
 fn last_input_replaces_earlier_measurements_and_excludes_the_reply() {
-    let mut usage = Usage::default();
+    let mut usage = Usage {
+        base: [512, 320],
+        ..Default::default()
+    };
     let initial = usage.breakdown(0);
     assert!(initial[0] > 0 && initial[1] > 0);
     assert_eq!(initial[2..], [0; 5]);
@@ -61,7 +68,10 @@ fn last_input_replaces_earlier_measurements_and_excludes_the_reply() {
 
 #[test]
 fn smaller_provider_counts_fit_the_measured_prefix_only() {
-    let mut usage = Usage::default();
+    let mut usage = Usage {
+        base: [512, 320],
+        ..Default::default()
+    };
     usage.begin(&start("one", None));
     usage.messages += 10;
     usage.finish(&end("one", Some(42)));

@@ -946,6 +946,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
 ]
@@ -5667,7 +5668,6 @@ dependencies = [
  "syzygy-adapter-openai-responses",
  "syzygy-adapter-openrouter",
  "syzygy-adapter-postgres",
- "syzygy-agent-config",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
  "syzygy-runtime-engine",
@@ -6871,14 +6871,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "syzygy-agent-config"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "syzygy-harness"
 version = "0.1.0"
 dependencies = [
@@ -6941,6 +6933,7 @@ name = "syzygy-runtime-engine"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "indexmap",
  "postgres",
  "serde",
@@ -6955,6 +6948,7 @@ dependencies = [
  "syzygy-tool-dispatch",
  "syzygy-worker-execution",
  "syzygy-workflow-graph",
+ "url",
  "uuid",
 ]
 

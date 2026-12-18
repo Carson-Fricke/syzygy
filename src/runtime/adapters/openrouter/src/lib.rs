@@ -171,6 +171,14 @@ impl OpenRouter {
 }
 
 impl Provider for OpenRouter {
+    fn binding(&self, _: &str) -> syzygy_runtime_contracts::model::ProviderBinding {
+        syzygy_runtime_contracts::model::ProviderBinding {
+            provider: PROVIDER.into(),
+            account: self.connection.clone(),
+            model_id: self.model.clone(),
+        }
+    }
+
     fn connection(&self) -> &str {
         &self.connection
     }

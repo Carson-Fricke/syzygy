@@ -69,6 +69,7 @@ pub(crate) struct Awaited {
 pub(crate) struct State {
     /// The newest position in the conversation when it was read.
     pub newest: u64,
+    pub configured: bool,
     pub messages: Vec<StoredMessage>,
     pub claims: Vec<CallStart>,
     pub awaited: Vec<Awaited>,
@@ -114,6 +115,7 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
         .map(|entry| entry.position)
         .ok_or_else(|| Error::NotFound(format!("conversation {conversation:?}")))?;
     let entries = log.read(&here.kinds(&[
+        crate::configuration::CREATED,
         MESSAGE,
         CALL,
         PENDING,
@@ -140,6 +142,7 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
             answered.insert(handle.to_owned());
         }
         match fact {
+            Fact::ConfigCreated(_) => state.configured = true,
             Fact::CallStarted(call) => state.claims.push(call),
             Fact::Awaiting(awaiting) => state.awaited.push(Awaited {
                 awaiting,

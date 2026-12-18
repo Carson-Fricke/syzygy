@@ -758,7 +758,7 @@ fn a_retry_cut_off_by_a_dead_worker_waits_for_its_time() {
     let start = NewEntry::new(
         "model:3",
         kinds::MODEL,
-        json!({"invocation": "3", "through": 2, "snapshot": "sha256:0", "profile": "test-profile"}),
+        json!({"invocation": "3", "through": 2, "snapshot": "sha256:0","binding":{"provider":"test-profile","account":"test-connection","model_id":"test-profile"}, "profile": "test-profile"}),
     );
     let end = NewEntry::new(
         "model:3:end",
@@ -1402,7 +1402,7 @@ fn a_failure_recorded_after_a_stop_is_not_retried() {
     append(NewEntry::new(
         "model:3",
         kinds::MODEL,
-        json!({"invocation": "3", "through": 2, "snapshot": "sha256:0", "profile": "test-profile"}),
+        json!({"invocation": "3", "through": 2, "snapshot": "sha256:0","binding":{"provider":"test-profile","account":"test-connection","model_id":"test-profile"}, "profile": "test-profile"}),
     ));
     f.engine
         .control("chat", Control::new(Action::Stop))

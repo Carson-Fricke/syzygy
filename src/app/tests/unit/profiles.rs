@@ -57,12 +57,35 @@ fn explicit_selections_and_existing_catalogs_never_trigger_model_discovery() {
     fs::write(
         &catalog,
         r#"{
-        "profiles": {"custom": {"provider": "openrouter", "model": "vendor/model"}},
-        "agents": {"primary": {"model_profile": "custom"}}
+        "agents": {"primary": {"provider": "openrouter", "model": "vendor/model"}}
     }"#,
     )
     .unwrap();
     let configured = resolve(&[]).unwrap();
     assert_eq!(configured.provider, "openrouter");
     assert_eq!(configured.model, "vendor/model");
+}
+
+#[test]
+fn agent_selections_are_checked_as_a_whole_and_primary_serves_unmapped_roles() {
+    let home = tempdir().unwrap();
+    let config = home.path().join("agents.json");
+    let resolve = |name: &str| {
+        options(&["--agent", name]).profile(home.path(), || panic!("unexpected lookup"))
+    };
+    let mut data = serde_json::json!({"agents":{"primary":{"provider":"chatgpt","model":"a","reasoning_effort":"medium"},"research":{"provider":"openrouter","model":"b"}}});
+    fs::write(&config, data.to_string()).unwrap();
+    let fallback = resolve("other").unwrap();
+    assert_eq!(fallback.model, "a");
+    assert_eq!(fallback.provider, "chatgpt");
+    assert_eq!(fallback.reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(resolve("research").unwrap().model, "b");
+    for value in ["", "unknown", " chatgpt", "chatgpt\n"] {
+        data["agents"]["research"]["provider"] = value.into();
+        fs::write(&config, data.to_string()).unwrap();
+        assert!(resolve("primary").is_err());
+    }
+    data["agents"].as_object_mut().unwrap().remove("primary");
+    fs::write(&config, data.to_string()).unwrap();
+    assert!(resolve("research").is_err());
 }

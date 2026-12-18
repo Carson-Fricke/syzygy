@@ -279,6 +279,32 @@ impl ToolSet {
             .is_some_and(|tool| matches!(tool.handler.definition, Advertised::Custom { .. }))
     }
 
+    /// Project executable declarations without losing handler identity.
+    pub fn registered(&self) -> impl Iterator<Item = crate::configuration::RegisteredTool> + '_ {
+        use crate::configuration::{Declaration, RegisteredTool};
+        self.catalog.advertised().map(|entry| RegisteredTool {
+            declaration: match &entry.handler.definition {
+                Advertised::Function(f) => Declaration::Function {
+                    name: f.name.clone(),
+                    description: f.description.clone(),
+                    schema: f.parameters.clone(),
+                    strict: f.strict,
+                },
+                Advertised::Custom {
+                    name,
+                    description,
+                    format,
+                } => Declaration::Freeform {
+                    name: name.clone(),
+                    description: description.clone(),
+                    grammar: format.clone(),
+                },
+            },
+            operation: entry.operation,
+            handler: entry.handler.tool.clone(),
+        })
+    }
+
     /// The tools the model is offered: those the policy permits.
     pub fn advertised(&self) -> Vec<ToolNamespace> {
         let tools: Vec<Advertised> = self

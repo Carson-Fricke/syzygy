@@ -69,6 +69,14 @@ impl ResponsesProvider {
 }
 
 impl Provider for ResponsesProvider {
+    fn binding(&self, _: &str) -> syzygy_runtime_contracts::model::ProviderBinding {
+        syzygy_runtime_contracts::model::ProviderBinding {
+            provider: "chatgpt".into(),
+            account: self.connection.clone(),
+            model_id: self.model.clone(),
+        }
+    }
+
     fn connection(&self) -> &str {
         &self.connection
     }

@@ -128,3 +128,12 @@ pub fn validate_call_names_and_ids<'a, 'b>(
     }
     Ok(())
 }
+
+/// Stable origin of native response data. The account is a fingerprint only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderBinding {
+    pub provider: String,
+    pub account: String,
+    pub model_id: String,
+}

@@ -364,7 +364,12 @@ fn links(message: &SessionMessage) -> ContextEntry {
 fn row(message: &SessionMessage) -> Value {
     let mut value = serde_json::to_value(message).unwrap_or(Value::Null);
     if let Some(Value::Object(result)) = value.pointer_mut("/content/result") {
-        result.remove("replay");
+        if message.direction() == syzygy_runtime_contracts::MessageDirection::Outgoing {
+            result.remove("native");
+            result.remove("reasoning");
+            result.remove("reply");
+            result.remove("profile");
+        }
         let parts = result.get_mut(PARTS).and_then(Value::as_array_mut);
         for part in parts.into_iter().flatten() {
             if part["type"] == "image"
@@ -732,6 +737,7 @@ impl Turn<'_> {
             through,
             snapshot: context::snapshot(&history, &options),
             profile: model.profile.clone(),
+            binding: model.provider.binding(&model.profile),
             purpose: Some(SUMMARY.into()),
             detail: Some(json!({
                 "checkpoint": n,
@@ -809,11 +815,10 @@ impl Turn<'_> {
             invocation: start.invocation.clone(),
             position: 0,
         };
-        let origin = Origin {
-            profile: &model.profile,
-            connection: model.provider.connection(),
-        };
-        let view = context::assemble_view(state, Some(&checkpoint), state.newest, origin, host)?;
+        let binding = model.provider.binding(&model.profile);
+        let origin = Origin(&binding);
+        let view =
+            context::assemble_view(state, Some(&checkpoint), state.newest, origin, host, &[])?;
         let after = context::estimate(host, &view, summary.options);
         if after >= summary.usage {
             // A checkpoint the model asked for that would not help is
@@ -976,6 +981,11 @@ impl Turn<'_> {
                 Sha256::digest(canonical_json(&request).as_bytes())
             ),
             profile: String::new(),
+            binding: syzygy_runtime_contracts::model::ProviderBinding {
+                provider: String::new(),
+                account: String::new(),
+                model_id: String::new(),
+            },
             purpose: Some(EVIDENCE.into()),
             detail: Some(json!({"request": request, "groups": ids})),
             audit: None,

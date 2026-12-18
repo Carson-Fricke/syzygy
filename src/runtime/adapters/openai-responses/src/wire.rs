@@ -65,16 +65,28 @@ impl PreparedRequest {
                     "content": content(parts, options.files.as_ref())?,
                 })),
                 ModelItem::Assistant { reply, results } => {
-                    if reply.replay.is_null() && reply.calls.is_empty() {
-                        input.push(json!({"role":"assistant","content":reply.text}));
-                        continue;
+                    if reply.replay.is_null() {
+                        if !reply.text.is_empty() {
+                            input.push(json!({"role":"assistant","content":reply.text}));
+                        }
+                        for call in &reply.calls {
+                            let arguments = match &call.input {
+                                ToolInput::Function { arguments } => arguments.clone(),
+                                ToolInput::Custom { input } => json!({"input":input}).to_string(),
+                            };
+                            input.push(json!({"type":"function_call","call_id":call.call_id,"name":call.name,"arguments":arguments}));
+                        }
+                    } else {
+                        input.extend(request.native_output(reply)?.iter().cloned());
                     }
-                    input.extend(request.native_output(reply)?.iter().cloned());
                     let pairs = settled_calls(reply, results)
                         .map_err(|_| Error::Invalid("incomplete tool results in replay"))?;
                     for (call, result) in pairs {
                         let kind = match call.input {
                             ToolInput::Function { .. } => "function_call_output",
+                            ToolInput::Custom { .. } if reply.replay.is_null() => {
+                                "function_call_output"
+                            }
                             ToolInput::Custom { .. } => "custom_tool_call_output",
                         };
                         let output = tool_output(&result.output, options.files.as_ref())?;

@@ -1,0 +1,280 @@
+use super::*;
+
+pub trait HostPolicy: Send + Sync {
+    fn change(&self, actor: &str, previous: &AgentConfig, next: &AgentConfig)
+    -> Result<(), String>;
+    /// The implementation is bound to a trusted actor by the host.
+    fn authorize(&self, config: &AgentConfig, resolved: &Resolved) -> Result<(), String>;
+    fn preference(&self, _: &ProviderBinding) -> i32 {
+        0
+    }
+}
+impl HarnessRegistry {
+    pub fn register(&mut self, profile: Arc<dyn Profile>) -> Result<(), ConfigError> {
+        if self.get(&profile.id()).is_some() {
+            return Err(Layer::Host.rejects(format!("duplicate harness {}", profile.id())));
+        }
+        self.profiles.push(profile);
+        Ok(())
+    }
+    pub fn get(&self, id: &str) -> Option<&dyn Profile> {
+        self.profiles.iter().find(|p| p.id() == id).map(Arc::as_ref)
+    }
+}
+#[derive(Default, Clone)]
+pub struct Registries {
+    pub models: BTreeMap<ModelRef, ModelFacts>,
+    pub providers: BTreeMap<ProviderRef, ProviderSpec>,
+    pub discovered: BTreeMap<(ProviderRef, AccountFingerprint), Vec<ProviderModel>>,
+    pub accounts: Vec<Account>,
+    pub harnesses: HarnessRegistry,
+    pub plain: HarnessRef,
+    pub tools: BTreeMap<String, RegisteredTool>,
+    pub completion: Option<RegisteredTool>,
+    pub phase_completion: Option<RegisteredTool>,
+    pub system: BTreeMap<Capability, Vec<RegisteredTool>>,
+    pub delegates: BTreeMap<AgentRef, AgentConfig>,
+    pub hooks: BTreeSet<HookRef>,
+    pub skills: BTreeMap<String, String>,
+    pub tool_calling: BTreeSet<(ProviderRef, String)>,
+}
+#[derive(Clone)]
+pub struct RegisteredTool {
+    pub declaration: Declaration,
+    pub handler: Arc<dyn Tool>,
+    pub operation: crate::Operation,
+}
+impl Declaration {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Function { name, .. }
+            | Self::Freeform { name, .. }
+            | Self::ProviderTyped { name, .. } => name,
+        }
+    }
+}
+impl ProviderTool {
+    pub fn kind(&self) -> ProviderToolKind {
+        match self {
+            Self::WebSearch { .. } => ProviderToolKind::WebSearch,
+            Self::WebFetch => ProviderToolKind::WebFetch,
+            Self::CodeExecution => ProviderToolKind::CodeExecution,
+        }
+    }
+}
+impl Registries {
+    pub fn candidates<'a>(
+        &'a self,
+        model: &'a str,
+    ) -> impl Iterator<Item = (ProviderBinding, &'a ProviderModel)> {
+        self.accounts.iter().flat_map(move |account| {
+            let rows = self
+                .providers
+                .get(&account.provider)
+                .and_then(|spec| match &spec.models {
+                    ModelSource::Listed(rows) => Some(rows),
+                    ModelSource::Discovered { .. } => self
+                        .discovered
+                        .get(&(account.provider.clone(), account.fingerprint.clone())),
+                });
+            rows.into_iter()
+                .flatten()
+                .filter(move |row| row.model == model)
+                .map(move |row| {
+                    (
+                        ProviderBinding {
+                            provider: account.provider.clone(),
+                            account: account.fingerprint.clone(),
+                            model_id: row.id.clone(),
+                        },
+                        row,
+                    )
+                })
+        })
+    }
+    pub fn row(&self, resolved: &Resolved) -> Result<&ProviderModel, ConfigError> {
+        let model = self
+            .models
+            .get(&resolved.model)
+            .ok_or_else(|| Layer::Provider.rejects("missing model"))?;
+        self.candidates(&model.model)
+            .find(|(b, _)| b == &resolved.binding)
+            .map(|(_, row)| row)
+            .ok_or_else(|| Layer::Provider.rejects("missing account or model"))
+    }
+}
+impl AgentConfig {
+    pub fn resolve(
+        &self,
+        registries: &Registries,
+        policy: &dyn HostPolicy,
+    ) -> Result<Resolved, ConfigError> {
+        self.validate()?;
+        let model = self.model();
+        let facts = registries
+            .models
+            .get(model)
+            .ok_or_else(|| Layer::Provider.rejects(format!("unknown model {model}")))?;
+        let config = self.settings()?;
+        let selected = self.selected();
+        let s = &self.selections;
+        let spec = &self.spec;
+        let harness = match config.harness.value(selected.harness.as_ref()) {
+            HarnessPick::ModelDefault => &facts.default_harness,
+            HarnessPick::Named(id) => id,
+            HarnessPick::Plain => &registries.plain,
+        };
+        let profile = registries
+            .harnesses
+            .get(harness)
+            .ok_or_else(|| Layer::Provider.rejects(format!("missing harness {harness}")))?;
+        let variant = profile.variant(facts);
+        let pick = config.provider.value(selected.provider.as_ref());
+        let effort = config.reasoning.value(selected.reasoning.as_ref());
+        let reasoning = if effort.is_empty() {
+            None
+        } else {
+            Some(effort.clone())
+        };
+        let tools = config
+            .provider_tools
+            .value(selected.provider_tools.as_ref());
+        let mut capabilities = spec.capabilities.value(s.capabilities.as_ref()).clone();
+        if !self.delegates().is_empty() {
+            capabilities.0.insert(Capability::SubAgents);
+        }
+        let application_tools = spec
+            .application_tools
+            .value(s.application_tools.as_ref())
+            .0
+            .clone();
+        let mut choices = registries
+            .candidates(model)
+            .filter(|(b, _)| match pick {
+                ProviderPick::HostPreferred => true,
+                ProviderPick::Named(id) => b.provider == *id,
+            })
+            .collect::<Vec<_>>();
+        choices.sort_by_key(|(b, _)| {
+            (
+                std::cmp::Reverse(policy.preference(b)),
+                b.provider.clone(),
+                b.account.clone(),
+                b.model_id.clone(),
+            )
+        });
+        let mut failures = vec![];
+        for (binding, row) in choices {
+            let support = &row.support;
+            let mut calls = !application_tools.is_empty()
+                || !capabilities.0.is_empty()
+                || spec.completion == Some(CompletionMode::Explicit);
+            if let ModelSetting::Any { requires, .. } = &spec.model {
+                calls |= requires.tool_calling;
+                if requires
+                    .min_context
+                    .is_some_and(|n| n > facts.context_window)
+                    || !requires.media.iter().all(|m| support.media.contains(m))
+                    || !requires
+                        .provider_tools
+                        .iter()
+                        .all(|t| support.provider_tools.contains(t))
+                {
+                    failures.push("model requirements");
+                    continue;
+                }
+            }
+            if calls
+                && !registries
+                    .tool_calling
+                    .contains(&(binding.provider.clone(), row.id.clone()))
+            {
+                failures.push("tool calling");
+                continue;
+            }
+            if reasoning.as_ref().is_some_and(|effort| {
+                !support.reasoning.contains(effort) || !facts.reasoning.contains(effort)
+            }) {
+                failures.push("reasoning");
+                continue;
+            }
+            if !tools
+                .iter()
+                .all(|t| support.provider_tools.contains(&t.kind()))
+            {
+                failures.push("provider tools");
+                continue;
+            }
+            let compaction = match self.compaction() {
+                Compaction::None => Compaction::None,
+                Compaction::Summary { threshold } => Compaction::Summary {
+                    threshold: Setting::Fixed(*threshold.value(self.threshold())),
+                },
+            };
+            let resolved = Resolved {
+                model: model.clone(),
+                binding,
+                harness: HarnessBinding {
+                    profile: harness.clone(),
+                    version: profile.version().into(),
+                    variant,
+                },
+                reasoning,
+                permissions: spec.permissions.value(s.permissions.as_ref()).to_owned(),
+                compaction,
+                capabilities,
+                application_tools,
+                provider_tools: tools.clone(),
+                skills: spec.skills.value(s.skills.as_ref()).0.clone(),
+            };
+            for (kind, names) in [
+                ("tool", resolved.application_tools.as_slice()),
+                ("skill", &resolved.skills),
+                ("hook", &spec.hooks),
+                ("delegate", self.delegates()),
+            ] {
+                for name in names {
+                    let found = match kind {
+                        "tool" => registries.tools.contains_key(name),
+                        "skill" => registries.skills.contains_key(name),
+                        "hook" => registries.hooks.contains(name),
+                        _ => registries.delegates.contains_key(name),
+                    };
+                    if !found {
+                        return Err(Layer::Host.rejects(format!("missing {kind} {name}")));
+                    }
+                }
+            }
+            policy
+                .authorize(self, &resolved)
+                .map_err(|reason| Layer::Host.rejects(reason))?;
+            return Ok(resolved);
+        }
+        Err(Layer::Provider.rejects(if failures.is_empty() {
+            format!("no account for {model} via {pick:?}")
+        } else {
+            format!("unsupported for {model}: {}", failures.join(", "))
+        }))
+    }
+    pub fn choices(
+        &self,
+        registries: &Registries,
+        policy: &dyn HostPolicy,
+    ) -> BTreeMap<ModelRef, Result<Resolved, ConfigError>> {
+        registries
+            .models
+            .keys()
+            .map(|id| {
+                let choice = if id == self.model() {
+                    Ok(self.clone())
+                } else {
+                    self.with_model(id.clone())
+                };
+                (
+                    id.clone(),
+                    choice.and_then(|c| c.resolve(registries, policy)),
+                )
+            })
+            .collect()
+    }
+}

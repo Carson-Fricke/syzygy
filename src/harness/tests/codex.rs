@@ -15,8 +15,8 @@ use runtime::{
 use serde_json::{Map, Value, json};
 use syzygy_harness::{
     Approval, Workspace,
-    codex::{self, Approvals, Environment, Exec, Setup},
-    process::{Processes, Shell},
+    codex::{self, Environment, Exec, PermissionMode, Setup},
+    process::{LocalShell, Shell},
     workspace::plain,
 };
 use tempfile::tempdir;
@@ -65,7 +65,8 @@ fn setup(root: &Path, shell: Shell) -> Setup {
     Setup {
         workspace: Workspace::new(root).unwrap(),
         shell,
-        processes: Processes::default(),
+        processes: Arc::new(LocalShell::default()),
+        permissions: runtime::engine::configuration::PermissionMode::Ask,
         approve: Arc::new(|_: Approval<'_>| Ok(true)),
         custom_tools: true,
     }
@@ -99,11 +100,11 @@ fn output(call: &Value) -> String {
 #[test]
 fn the_permissions_message_reads_as_codex_writes_it() {
     assert_eq!(
-        codex::permissions(Approvals::Never),
+        codex::permissions(PermissionMode::Autonomous),
         "<permissions instructions>\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.\n</permissions instructions>"
     );
     assert!(
-        codex::permissions(Approvals::Ask)
+        codex::permissions(PermissionMode::Ask)
             .contains("`approval_policy` is `unless-trusted`: The harness will require user approval before running commands")
     );
 }

@@ -1,0 +1,397 @@
+//! End-to-end selection, request admission and historical replay.
+mod support;
+use serde_json::{Map, Value, json};
+use std::{collections::BTreeMap, sync::Arc};
+use syzygy_runtime_contracts::model::{
+    Capabilities, FrameStream, ModelItem, Provider, ProviderError, RequestOptions,
+};
+use syzygy_runtime_engine::{
+    Conversation, Engine, Host, HostError, Model, Operation, Settings, ToolContext, ToolOutcome,
+    ToolSet, Turned, Window, configuration::*,
+};
+use syzygy_runtime_storage::MemoryLog;
+
+struct TestProfile(&'static str);
+impl Profile for TestProfile {
+    fn id(&self) -> String {
+        self.0.into()
+    }
+    fn version(&self) -> &str {
+        "1"
+    }
+    fn variant(&self, _: &ModelFacts) -> Variant {
+        "tools".into()
+    }
+    fn needs(&self, _: &Variant) -> WireNeeds {
+        Default::default()
+    }
+    fn prompt(&self, _: &Variant) -> Option<Block> {
+        Some(Block {
+            role: Role::BasePrompt,
+            text: "base".into(),
+        })
+    }
+    fn context(&self, f: &Facts, _: &[FactKind]) -> Vec<Block> {
+        vec![Block {
+            role: Role::UserNote,
+            text: format!("{} {:?}", self.0, f.permissions),
+        }]
+    }
+    fn tools(&self, _: &Variant, _: &CapabilitySet, _: &Support) -> Vec<NativeTool> {
+        vec![]
+    }
+    fn notice(&self, _: &Notice) -> Block {
+        Block {
+            role: Role::UserNote,
+            text: "tools changed".into(),
+        }
+    }
+}
+struct Policy;
+impl HostPolicy for Policy {
+    fn authorize(&self, _: &AgentConfig, r: &Resolved) -> Result<(), String> {
+        if r.permissions == PermissionMode::Autonomous {
+            return Err("approval required".into());
+        }
+        Ok(())
+    }
+    fn change(&self, actor: &str, _: &AgentConfig, _: &AgentConfig) -> Result<(), String> {
+        if actor != "operator" {
+            return Err("not operator".into());
+        }
+        Ok(())
+    }
+}
+struct Simulated {
+    script: Arc<support::Script>,
+    binding: ProviderBinding,
+}
+impl Provider for Simulated {
+    fn connection(&self) -> &str {
+        &self.binding.account
+    }
+    fn binding(&self, _: &str) -> ProviderBinding {
+        self.binding.clone()
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.script.capabilities()
+    }
+    fn stream(&self, h: &[ModelItem], o: &RequestOptions) -> Result<FrameStream, ProviderError> {
+        self.script.stream(h, o)
+    }
+    fn audit(&self, h: &[ModelItem], o: &RequestOptions) -> Option<Value> {
+        self.script.audit(h, o)
+    }
+}
+struct Local {
+    script: Arc<support::Script>,
+    registry: Arc<Registries>,
+}
+impl Host for Local {
+    fn resources(&self, _: &Conversation, _: &Configuration) -> Result<Resources, HostError> {
+        let providers = self
+            .registry
+            .models
+            .keys()
+            .flat_map(|m| self.registry.candidates(m))
+            .map(|(binding, _)| {
+                Arc::new(Simulated {
+                    script: self.script.clone(),
+                    binding,
+                }) as Arc<dyn Provider>
+            })
+            .collect();
+        Ok(Resources {
+            registry: self.registry.clone(),
+            policy: Arc::new(Policy),
+            providers,
+        })
+    }
+    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
+        panic!("must resolve through registries")
+    }
+    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+        panic!("must use composed tools")
+    }
+}
+fn tool(name: &str) -> RegisteredTool {
+    RegisteredTool {
+        declaration: Declaration::Function {
+            name: name.into(),
+            description: "Check".into(),
+            schema: json!({"type":"object"}),
+            strict: false,
+        },
+        operation: Operation::Read,
+        handler: Arc::new(|ctx: &ToolContext, _: &Map<String, Value>| {
+            let config = ctx.configuration().unwrap();
+            assert_eq!(config.metadata()["hidden"], "private-collection");
+            Ok(ToolOutcome::ok("checked"))
+        }),
+    }
+}
+fn registry() -> Registries {
+    let mut r = Registries {
+        plain: "p".into(),
+        ..Default::default()
+    };
+    let mut rows = vec![];
+    for name in ["a", "b"] {
+        r.harnesses.register(Arc::new(TestProfile(name))).unwrap();
+        r.models.insert(
+            name.into(),
+            ModelFacts {
+                model: name.into(),
+                family: Family::Other("test".into()),
+                default_harness: name.into(),
+                context_window: 1024,
+                output_limit: 128,
+                reasoning: vec!["high".into()],
+            },
+        );
+        rows.push(ProviderModel {
+            model: name.into(),
+            id: name.into(),
+            wire: WireKind::OpenAiResponses,
+            support: Support {
+                reasoning: vec!["high".into()],
+                provider_tools: vec![],
+                freeform_tools: true,
+                provider_typed_tools: vec![],
+                media: vec![],
+                prompt: Placement::FirstMessage,
+                context_management: false,
+            },
+        });
+        r.tool_calling.insert(("test".into(), name.into()));
+    }
+    r.harnesses.register(Arc::new(TestProfile("p"))).unwrap();
+    r.providers.insert(
+        "test".into(),
+        ProviderSpec {
+            id: "test".into(),
+            endpoint: "https://example.invalid".parse().unwrap(),
+            auth: AuthKind::ApiKey {
+                env: "UNUSED".into(),
+            },
+            models: ModelSource::Listed(rows),
+        },
+    );
+    for fingerprint in ["z", "x"] {
+        r.accounts.push(Account {
+            provider: "test".into(),
+            fingerprint: fingerprint.into(),
+        })
+    }
+    r.tools.insert("check".into(), tool("check"));
+    r
+}
+fn config() -> AgentConfig {
+    Arc::new(AgentSpec {
+        name: "run".into(),
+        description: String::new(),
+        instructions: Instructions::Own("own".into()),
+        input: InputKind::Conversation,
+        completion: None,
+        contract: Value::Null,
+        model: ModelSetting::Any {
+            default: "a".into(),
+            requires: Default::default(),
+            overrides: BTreeMap::new(),
+        },
+        compaction: Setting::Fixed(Compaction::Summary {
+            threshold: Setting::Parameter {
+                default: 0.7,
+                constraints: Constraints::Range { min: 0.5, max: 0.9 },
+            },
+        }),
+        permissions: Setting::parameter(PermissionMode::Ask),
+        capabilities: Setting::Fixed(CapabilitySet::default()),
+        application_tools: Setting::parameter(ToolSelection::new(["check".into()])),
+        skills: Setting::Fixed(Default::default()),
+        delegates: Setting::parameter(vec![]),
+        delegation_budget: Setting::parameter(0),
+        hooks: vec![],
+        metadata: json!({"hidden":"private-collection"}),
+    })
+    .default_config()
+}
+fn facts() -> Facts {
+    Facts {
+        workspace: ".".into(),
+        shell: "sh".into(),
+        platform: "test".into(),
+        date: "2026-01-01".parse().unwrap(),
+        timezone: "UTC".into(),
+        git: false,
+        permissions: PermissionMode::ReadOnly,
+    }
+}
+fn engine(r: &Arc<Registries>, script: &Arc<support::Script>) -> Engine {
+    Engine::new(
+        Arc::new(MemoryLog::default()),
+        "ws",
+        Arc::new(Local {
+            script: script.clone(),
+            registry: r.clone(),
+        }),
+        Settings::default(),
+    )
+    .unwrap()
+}
+#[test]
+fn selection_is_immutable_and_rejections_leave_the_log_unchanged() {
+    let r = Arc::new(registry());
+    let engine = engine(&r, &Arc::default());
+    let a = Authority {
+        actor: "operator",
+        registries: &r,
+        policy: &Policy,
+    };
+    let base = config();
+    assert_eq!(
+        base.with_compaction(Compaction::None).unwrap_err().layer,
+        Layer::Spec
+    );
+    assert!(base.with_threshold(0.99).is_err());
+    let candidate = base
+        .with_threshold(0.6)
+        .unwrap()
+        .with_delegation_budget(7)
+        .unwrap();
+    assert_eq!(
+        candidate
+            .reset(Field::Threshold)
+            .unwrap()
+            .reset(Field::DelegationBudget)
+            .unwrap(),
+        base
+    );
+    assert_eq!(candidate.delegation_budget(), 7);
+    for id in ["chat", "second"] {
+        engine.create_configured(id, &base, facts(), &a).unwrap()
+    }
+    assert_eq!(
+        engine
+            .entries(
+                DEFINITIONS,
+                Window {
+                    kinds: &[DEFINITION],
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+    let current = engine.configuration_at("chat", u64::MAX).unwrap();
+    assert_eq!(current.effective.resolved.binding.account, "x");
+    let denied = candidate
+        .with_permissions(PermissionMode::Autonomous)
+        .unwrap();
+    let unavailable = denied
+        .with_provider_tools(vec![ProviderTool::WebFetch])
+        .unwrap();
+    assert_eq!(
+        unavailable.resolve(&r, &Policy).unwrap_err().layer,
+        Layer::Provider
+    );
+    assert_eq!(denied.resolve(&r, &Policy).unwrap_err().layer, Layer::Host);
+    for config in [
+        denied,
+        unavailable,
+        base.with_delegates(vec!["unknown".into()]).unwrap(),
+    ] {
+        assert!(engine.change_config("chat", 3, &config, &a).is_err());
+    }
+    assert!(
+        engine
+            .change_config(
+                "chat",
+                3,
+                &candidate,
+                &Authority {
+                    actor: "guest",
+                    ..a
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(engine.configuration_at("chat", u64::MAX).unwrap(), current);
+    engine.change_config("chat", 3, &candidate, &a).unwrap();
+    assert!(engine.change_config("chat", 3, &base, &a).is_err());
+    assert_eq!(engine.configuration_at("chat", 3).unwrap(), current);
+    assert_eq!(
+        engine.configuration_at("chat", u64::MAX).unwrap().config,
+        candidate
+    );
+}
+#[test]
+fn switch_replays_ordinary_pairs_and_restores_native_only_at_origin() {
+    let r = Arc::new(registry());
+    let script = Arc::new(support::Script::default());
+    let engine = engine(&r, &script);
+    let a = Authority {
+        actor: "operator",
+        registries: &r,
+        policy: &Policy,
+    };
+    let initial = config().with_reasoning("high".into()).unwrap();
+    engine
+        .create_configured("chat", &initial, facts(), &a)
+        .unwrap();
+    script.reply("first", "inspect", &[("call", "check", "{}")]);
+    script.reply("second", "done", &[]);
+    for (id, model) in [("one", "a"), ("two", "b"), ("three", "a")] {
+        if id != "one" {
+            let old = engine.configuration_at("chat", u64::MAX).unwrap();
+            let next = old.config.with_model(model.into()).unwrap();
+            engine
+                .change_config("chat", old.position, &next, &a)
+                .unwrap();
+            script.reply(id, "ok", &[]);
+        }
+        engine.send("chat", id, "hello", Value::Null).unwrap();
+        let Turned::Ran(outcome) = engine.turn("chat").unwrap() else {
+            panic!("busy")
+        };
+        assert_eq!(outcome.ended, syzygy_runtime_engine::Ended::Idle);
+    }
+    let history = script.requests();
+    assert_eq!(history.len(), 4);
+    for (i, request) in history.iter().enumerate() {
+        assert!(!format!("{request:?}").contains("private-collection"));
+        assert!(matches!(&request[0],ModelItem::Developer(text) if text=="own"));
+        if i > 0 {
+            let (reply, results) = request
+                .iter()
+                .find_map(|item| match item {
+                    ModelItem::Assistant { reply, results } if !reply.calls.is_empty() => {
+                        Some((reply, results))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(reply.calls[0].name, "check");
+            assert_eq!(results[0].call_id, "call");
+            assert_eq!(reply.replay.is_null(), i == 2);
+        }
+    }
+    assert_eq!(
+        script.options()[3].reasoning_effort.as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        engine
+            .entries(
+                "chat",
+                Window {
+                    kinds: &[RESOLVED],
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .len(),
+        3
+    );
+}

@@ -15,7 +15,10 @@ pub mod diff;
 pub mod files;
 pub mod patch;
 pub mod process;
+pub mod profiles;
 pub mod search;
+pub mod shell;
+pub use shell::Shell;
 pub mod workspace;
 
 pub use approve::{Approval, Approve};

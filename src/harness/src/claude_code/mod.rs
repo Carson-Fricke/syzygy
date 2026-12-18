@@ -4,11 +4,8 @@
 //!
 //! Names, schemas, result texts and the request's shape follow Claude Code
 //! 2.1.347 as captured on the wire. The prompt, the tool descriptions and
-//! the schemas' field descriptions are our own words: Claude Code's are not
-//! copied.
-//!
-//! Offered: Bash, Read, Write, Edit, Glob and Grep. Not yet: sub-agents,
-//! web fetch and search, notebooks, tool search and the task tools.
+//! the schemas' field descriptions are our own words for the local operations.
+//! The profile adds the pinned Agent declaration when delegation is enabled.
 
 mod bash;
 
@@ -25,7 +22,6 @@ use serde_json::{Map, Value, json};
 use crate::{
     Approve, Workspace, diff,
     files::{self, Read},
-    process::Processes,
     search::{self, GrepOptions},
     workspace::plain,
 };
@@ -40,7 +36,8 @@ pub struct Setup {
     /// Where detached commands write their output, which Read may open.
     pub tasks: PathBuf,
     /// The host's running processes, shared by every conversation.
-    pub processes: Processes,
+    pub processes: Arc<dyn crate::Shell>,
+    pub permissions: runtime::engine::configuration::PermissionMode,
     pub approve: Arc<dyn Approve>,
 }
 
@@ -244,6 +241,7 @@ fn shell(setup: &Setup) -> bash::Bash {
         workspace: setup.workspace.clone(),
         tasks: setup.tasks.clone(),
         processes: setup.processes.clone(),
+        permissions: setup.permissions,
         approve: Arc::clone(&setup.approve),
     }
 }

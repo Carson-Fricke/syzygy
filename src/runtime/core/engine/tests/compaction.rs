@@ -677,7 +677,7 @@ fn the_capacity_backstop_summarises_consumed_history_and_keeps_late_input() {
     );
     assert!(
         rows.iter()
-            .all(|row| row["content"]["result"].get("replay").is_none()),
+            .all(|row| row["content"]["result"].get("native").is_none()),
         "native replay evidence is not summary data"
     );
 

@@ -622,7 +622,7 @@ fn tools(runs: Arc<AtomicUsize>, overlap: Arc<Overlap>, answers: Answers) -> Too
             let start = NewEntry::new(
                 "model:99",
                 kinds::MODEL,
-                json!({"invocation": "99", "through": 1, "snapshot": "sha256:0", "profile": "other"}),
+                json!({"invocation": "99", "through": 1, "snapshot": "sha256:0","binding":{"provider":"test-profile","account":"test-connection","model_id":"test-profile"}, "profile": "other"}),
             );
             let write = Write {
                 conversation: &context.conversation,
@@ -878,7 +878,7 @@ pub fn plain_reply(log: Arc<dyn Log>) {
     );
     let result = f.result("chat", "reply:3");
     assert_eq!(result["reasoning"], "Thinking.");
-    assert_eq!(result["replay"]["native"], "r1");
+    assert_eq!(result["native"]["data"]["native"], "r1");
     assert_eq!(f.newest("chat", kinds::MODEL_END)["outcome"], "completed");
     assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
     assert_eq!(

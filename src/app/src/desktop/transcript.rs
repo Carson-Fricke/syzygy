@@ -64,6 +64,9 @@ impl Transcript {
             self.usage.message(message);
         }
         match &event.fact {
+            Fact::ConfigCreated(c) => self.usage.resolve(&c.effective),
+            Fact::ConfigChanged(c) => self.usage.resolve(&c.effective),
+            Fact::ConfigResolved(c) => self.usage.resolve(c),
             Fact::RequestStarted(start) => self.usage.begin(start),
             Fact::RequestEnded(end) => self.usage.finish(end),
             _ => {}

@@ -56,7 +56,7 @@ pub struct Model {
     pub provider: Arc<dyn Provider>,
     /// The host's name for this provider and model. A reply's native replay
     /// evidence is replayed only under the profile and connection that
-    /// recorded it; otherwise its tool calls are shown as evidence.
+    /// recorded it; complete call groups survive a binding change.
     pub profile: String,
     /// Instructions and reply settings. The engine sets `tools` from the
     /// conversation's tool set.
@@ -85,9 +85,23 @@ impl Denial {
 /// `model` or `tools` port that cannot answer now returns an
 /// [`Interruption`]; any other error fails the turn.
 pub trait Host: Send + Sync {
-    fn model(&self, conversation: &Conversation) -> Result<Model, HostError>;
+    /// Rebind names to host resources for the specified configuration. A
+    /// missing registry blocks execution without affecting log inspection.
+    fn resources(
+        &self,
+        _conversation: &Conversation,
+        _configuration: &crate::configuration::Configuration,
+    ) -> Result<crate::configuration::Resources, HostError> {
+        Err("missing agent registry".into())
+    }
 
-    fn tools(&self, conversation: &Conversation) -> Result<Arc<ToolSet>, HostError>;
+    fn model(&self, _: &Conversation) -> Result<Model, HostError> {
+        Err("missing conversation configuration".into())
+    }
+
+    fn tools(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
+        Err("missing conversation configuration".into())
+    }
 
     /// Each fragment of a conversation's own reply as it streams, for a host
     /// that shows replies live; `invocation` names the model request. A

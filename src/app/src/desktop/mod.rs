@@ -107,7 +107,6 @@ impl Chat {
     /// Apply what landed in the chat's log since the transcript last looked.
     /// While no run is going, also look whether one could continue the chat.
     fn refresh(&mut self, chats: &Chats) -> Result<()> {
-        self.transcript.usage.model(self.model.as_deref());
         let untitled = self.transcript.turns.is_empty();
         for event in chats.events(&self.id, self.transcript.position)? {
             self.transcript.apply(&event);
@@ -183,7 +182,7 @@ pub(super) fn open(
 ) -> Result<()> {
     let store = Arc::new(store);
     options.workspace = match &chat {
-        Some(id) => store.binding(id)?.workspace,
+        Some(id) => store.binding(id)?.facts.workspace,
         None => options.workspace_path()?,
     };
     let (workspaces, mut chats) = sidebar::load(&store, &options.workspace)?;

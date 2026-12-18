@@ -7,7 +7,7 @@
 //! hold on `job:<id>` before it records the job's start, keeps it while
 //! the process runs, and records how the process ended. A started job whose
 //! hold anyone else can take has lost its runner, as when the host stopped
-//! or crashed, so [`Processes::sweep`] records it as failed.
+//! or crashed, so [`LocalShell::sweep`] records it as failed.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -370,6 +370,7 @@ pub struct Polled {
 
 /// A process running past its call.
 struct Live {
+    scope: (String, String),
     child: Mutex<Child>,
     stdin: Mutex<Option<ChildStdin>>,
     /// Output a poll has not read yet, and the whole run's streams for the
@@ -387,7 +388,7 @@ struct Live {
 /// The processes this host runs past their calls: background shells and
 /// sessions. Share one per host process.
 #[derive(Clone, Default)]
-pub struct Processes {
+pub struct LocalShell {
     live: Arc<Mutex<HashMap<String, Arc<Live>>>>,
 }
 
@@ -447,7 +448,7 @@ fn finish_job(owner: &Owner, id: &str, code: Option<i32>, elapsed: Duration) {
     let _ = owner.engine.finish_job(end);
 }
 
-impl Processes {
+impl LocalShell {
     /// Start `argv` in `cwd` in the background with both streams written
     /// to `output`, as job `id` of `owner`'s conversation, and stop it if it
     /// runs past `limit`. When it ends the job records how, and `ended`
@@ -521,7 +522,7 @@ impl Processes {
     /// Start `argv` in `cwd` with its input open, and wait up to `wait` for
     /// it to end. One that is still running stays open as a session under
     /// a new id, and as a job of `owner`'s conversation held here, for
-    /// [`Processes::poll`] to read and write.
+    /// [`LocalShell::poll`] to read and write.
     pub fn exec(
         &self,
         owner: &Owner,
@@ -547,6 +548,7 @@ impl Processes {
             readers.push(pump(err, vec![Arc::clone(&unread), Arc::clone(&stderr)]));
         }
         let live = Arc::new(Live {
+            scope: (owner.engine.workspace().into(), owner.conversation.clone()),
             stdin: Mutex::new(child.stdin.take()),
             child: Mutex::new(child),
             unread,
@@ -573,9 +575,12 @@ impl Processes {
         let pid = lock(&live.child).id();
         match start_job(owner, &job_id(&owner.conversation, &id), SESSION, argv, pid) {
             Ok(hold) => self.watch(owner.clone(), id.clone(), Arc::clone(&live), hold),
-            Err(_) => {
-                // Without a job the session still serves its conversation
-                // in this process; the log just does not show it running.
+            Err(error) => {
+                lock(&self.live).remove(&id);
+                let mut child = lock(&live.child);
+                stop(&mut child);
+                let _ = child.wait();
+                return Err(io::Error::other(error.to_string()));
             }
         }
         Ok((Some(id), polled))
@@ -617,6 +622,16 @@ impl Processes {
             .get(id)
             .cloned()
             .ok_or_else(|| format!("Unknown process id {id}"))?;
+        self.read_session(id, &live, input, until)
+    }
+
+    fn read_session(
+        &self,
+        id: &str,
+        live: &Arc<Live>,
+        input: &str,
+        until: Instant,
+    ) -> Result<Polled, String> {
         if !input.is_empty() {
             let mut stdin = lock(&live.stdin);
             let written = stdin
@@ -630,9 +645,9 @@ impl Processes {
                 });
             written?;
         }
-        let polled = settle(&live, until);
+        let polled = settle(live, until);
         if !polled.running {
-            lock(&self.live).remove(id);
+            lock(&self.live).retain(|key, session| key != id || !Arc::ptr_eq(session, live));
         }
         Ok(polled)
     }
@@ -659,7 +674,11 @@ impl Processes {
             let held = engine
                 .log()
                 .hold_in(engine.workspace(), &format!("job:{id}"))?;
-            if held.is_some() {
+            if held.is_some()
+                && engine
+                    .job(id)?
+                    .is_some_and(|current| current.state == JobState::Running)
+            {
                 engine.finish_job(JobEnd::failed(
                     id.clone(),
                     "lost: the host that ran it stopped before it ended",
@@ -725,6 +744,84 @@ impl Live {
             timed_out: false,
             truncated: stdout.dropped > 0 || stderr.dropped > 0,
             elapsed: self.started.elapsed(),
+        }
+    }
+}
+
+impl crate::shell::Shell for LocalShell {
+    fn run(&self, cmd: &crate::shell::Command, limit: crate::shell::Limit) -> crate::shell::Ran {
+        if cmd.permissions == runtime::engine::configuration::PermissionMode::ReadOnly {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only"));
+        }
+        run(&cmd.argv, &cmd.cwd, limit.duration, limit.bytes)
+    }
+    fn start(&self, cmd: &crate::shell::Command, owner: Owner) -> crate::shell::SessionId {
+        if cmd.permissions == runtime::engine::configuration::PermissionMode::ReadOnly {
+            return Err("read-only".into());
+        }
+        let mut session = crate::shell::Session {
+            workspace: owner.engine.workspace().into(),
+            conversation: owner.conversation.clone(),
+            id: String::new(),
+            initial: None,
+        };
+        if let Some(task) = &cmd.background {
+            session.id = task.job.clone();
+            let ended = task.ended.clone();
+            self.background(
+                owner,
+                &task.job,
+                (&cmd.argv, &cmd.cwd),
+                &task.output,
+                cmd.limit.duration,
+                move |end| ended(end),
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            let (id, first) = self
+                .exec(
+                    &owner,
+                    &cmd.argv,
+                    &cmd.cwd,
+                    cmd.limit.duration,
+                    cmd.limit.bytes,
+                )
+                .map_err(|e| e.to_string())?;
+            session.id = id.unwrap_or_default();
+            session.initial = Some(first);
+        }
+        Ok(session)
+    }
+    fn poll(
+        &self,
+        id: crate::shell::SessionId,
+        input: Option<&str>,
+        wait: Duration,
+    ) -> crate::shell::Polled {
+        let session = id?;
+        let live = lock(&self.live)
+            .get(&session.id)
+            .filter(|live| live.scope == (session.workspace, session.conversation))
+            .cloned()
+            .ok_or_else(|| format!("Unknown process id {}", session.id))?;
+        self.read_session(
+            &session.id,
+            &live,
+            input.unwrap_or_default(),
+            Instant::now() + wait,
+        )
+    }
+    fn stop(&self, id: crate::shell::SessionId) {
+        if let Ok(session) = id
+            && let Some(live) = lock(&self.live)
+                .get(&session.id)
+                .filter(|live| live.scope == (session.workspace, session.conversation))
+                .cloned()
+        {
+            let mut child = lock(&live.child);
+            if matches!(child.try_wait(), Ok(None)) {
+                stop(&mut child)
+            }
         }
     }
 }

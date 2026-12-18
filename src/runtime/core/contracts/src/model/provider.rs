@@ -31,6 +31,16 @@ pub trait Provider: Send + Sync {
     /// and compare it before resuming one.
     fn connection(&self) -> &str;
 
+    /// Stable provider and model identifiers for replay. A host-defined
+    /// provider can use its unique model key as an opaque identity.
+    fn binding(&self, key: &str) -> super::ProviderBinding {
+        super::ProviderBinding {
+            provider: key.into(),
+            account: self.connection().into(),
+            model_id: key.into(),
+        }
+    }
+
     /// What this provider supports. Each request's options are checked against
     /// this value before anything is sent.
     fn capabilities(&self) -> Capabilities;

@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     Approval, Approve, Workspace,
-    process::{self, Ended, Owner, Processes, Ran, Shell},
+    process::{self, Ended, Owner, Ran, Shell},
     workspace::plain,
 };
 
@@ -32,7 +32,8 @@ pub(super) struct Bash {
     pub workspace: Workspace,
     /// Where detached commands write their output.
     pub tasks: PathBuf,
-    pub processes: Processes,
+    pub processes: Arc<dyn crate::Shell>,
+    pub permissions: runtime::engine::configuration::PermissionMode,
     pub approve: Arc<dyn Approve>,
 }
 
@@ -152,7 +153,23 @@ impl Bash {
             .unwrap_or(false);
         if !background {
             let limit = timeout(arguments, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
-            return match process::run(&argv, &cwd, limit, OUTPUT_LIMIT) {
+            let cmd = crate::shell::Command {
+                argv,
+                cwd,
+                permissions: self.permissions,
+                limit: crate::shell::Limit {
+                    duration: limit,
+                    bytes: OUTPUT_LIMIT,
+                },
+                background: None,
+            };
+            return match self.processes.run(
+                &cmd,
+                crate::shell::Limit {
+                    duration: limit,
+                    bytes: OUTPUT_LIMIT,
+                },
+            ) {
                 Ok(ran) => result(&ran, limit),
                 Err(error) => failed(error.to_string()),
             };
@@ -177,14 +194,25 @@ impl Bash {
             .unwrap_or(command)
             .to_owned();
         let (notify, call, file) = (owner.clone(), context.call_id.clone(), output.clone());
-        let started =
-            self.processes
-                .background(owner, &id, (&argv, &cwd), &output, limit, move |ended| {
+        let cmd = crate::shell::Command {
+            argv,
+            cwd,
+            permissions: self.permissions,
+            limit: crate::shell::Limit {
+                duration: limit,
+                bytes: OUTPUT_LIMIT,
+            },
+            background: Some(crate::shell::Background {
+                job: id.clone(),
+                output: output.clone(),
+                ended: Arc::new(move |ended| {
                     let text = notice(&ended, &call, &file, &description);
-                    deliver(&notify, &ended.id, text);
-                });
-        match started {
-            Ok(()) => ToolOutcome::ok(format!(
+                    deliver(&notify, &ended.id, text)
+                }),
+            }),
+        };
+        match self.processes.start(&cmd, owner) {
+            Ok(_) => ToolOutcome::ok(format!(
                 "Command running in background with ID: {id}. Output is being written to: {}. You will be notified when it completes. To check interim output, use Read on that file path.",
                 output.display()
             )),

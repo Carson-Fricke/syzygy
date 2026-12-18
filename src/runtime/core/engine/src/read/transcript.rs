@@ -302,6 +302,11 @@ impl Transcript {
                 None
             }
             Fact::Input(_)
+            | Fact::Definition(_)
+            | Fact::ConfigCreated(_)
+            | Fact::ConfigChanged(_)
+            | Fact::ConfigResolved(_)
+            | Fact::Environment(_)
             | Fact::Created(_)
             | Fact::Bound(_)
             | Fact::Launched(_)

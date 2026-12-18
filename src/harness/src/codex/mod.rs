@@ -6,9 +6,7 @@
 //! from openai/codex at `rust-v0.179.0` under the Apache License 2.0; see
 //! `third_party/codex` at the repository root. The environment context
 //! follows the layout the Codex CLI sent on the wire when captured.
-//!
-//! Not offered yet: the code-mode runtime newer models use in place of
-//! these tools, web search, goals, user questions and tool search.
+//! The profile adds the operator input declaration from the pinned capture.
 
 mod edit;
 mod exec;
@@ -26,11 +24,7 @@ use serde_json::{Map, Value, json};
 pub use edit::apply_patch;
 pub use exec::{Exec, approx_token_count, truncate};
 
-use crate::{
-    Approve, Workspace,
-    process::{Processes, Shell},
-    workspace::plain,
-};
+use crate::{Approve, Workspace, process::Shell, workspace::plain};
 
 /// The Codex release the vendored texts come from.
 pub const VERSION: &str = "rust-v0.179.0";
@@ -45,25 +39,20 @@ const DANGER_FULL_ACCESS: &str = include_str!("vendor/permissions/danger_full_ac
 const UNLESS_TRUSTED: &str = include_str!("vendor/permissions/unless_trusted.md");
 const NEVER_FULL_ACCESS: &str = include_str!("vendor/permissions/never_full_access.md");
 
-/// Whether a person approves commands before they run.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Approvals {
-    /// Each command and patch waits for the user's approval.
-    Ask,
-    /// Everything runs without asking.
-    Never,
-}
+pub use runtime::engine::configuration::PermissionMode;
 
 /// The permissions message, sent as a developer message after the
 /// instructions. Commands run unsandboxed with the network on.
-pub fn permissions(approvals: Approvals) -> String {
+pub fn permissions(approvals: PermissionMode) -> String {
     let mut text = DANGER_FULL_ACCESS.replace("{{ network_access }}", "enabled");
     if !text.ends_with('\n') {
         text.push('\n');
     }
     text.push_str(match approvals {
-        Approvals::Ask => UNLESS_TRUSTED,
-        Approvals::Never => NEVER_FULL_ACCESS,
+        PermissionMode::Ask => UNLESS_TRUSTED,
+        PermissionMode::ReadOnly => "Only reads are permitted. Commands and edits are denied.",
+        PermissionMode::AcceptEdits => "Edits are accepted. Ask before running commands.",
+        PermissionMode::Autonomous => NEVER_FULL_ACCESS,
     });
     if !text.ends_with('\n') {
         text.push('\n');
@@ -100,7 +89,8 @@ pub struct Setup {
     /// The user's shell, as [`Shell::user`] finds it.
     pub shell: Shell,
     /// The host's running processes, shared by every conversation.
-    pub processes: Processes,
+    pub processes: Arc<dyn crate::Shell>,
+    pub permissions: runtime::engine::configuration::PermissionMode,
     pub approve: Arc<dyn Approve>,
     /// Whether the provider takes free-form tools. Codex's `apply_patch`
     /// is one; elsewhere it takes the patch as a JSON argument.

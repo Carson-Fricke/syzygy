@@ -210,10 +210,6 @@ impl Catalog {
                     reasoning = true;
                 }
             }
-        } else if !reply.calls.is_empty() {
-            return Err(ProviderError::invalid(
-                "tool calls require native OpenRouter replay evidence",
-            ));
         }
         if !reasoning {
             self.family.without_reasoning(&mut message);

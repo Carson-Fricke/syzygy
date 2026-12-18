@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 use syzygy_harness::{
     Approval, Workspace,
     claude_code::{self, Environment, Setup},
-    process::Processes,
+    process::LocalShell,
 };
 use tempfile::tempdir;
 
@@ -69,7 +69,8 @@ fn setup(root: &Path, tasks: &Path) -> Setup {
     Setup {
         workspace: Workspace::new(root).unwrap(),
         tasks: tasks.to_path_buf(),
-        processes: Processes::default(),
+        processes: Arc::new(LocalShell::default()),
+        permissions: runtime::engine::configuration::PermissionMode::Ask,
         approve: Arc::new(|_: Approval<'_>| Ok(true)),
     }
 }

@@ -17,31 +17,100 @@ pub(crate) struct Profile<'a> {
 
 type Open = fn(&str, &AccountStore) -> Result<Box<dyn Provider>, ProviderError>;
 
-const PROVIDERS: [(&str, Open); 3] = [
-    ("chatgpt", chatgpt),
-    ("claude", claude),
-    ("openrouter", openrouter),
-];
+use runtime::engine::configuration::*;
 
-/// The provider names that `--provider` and agent profiles accept.
-pub(crate) fn names() -> impl Iterator<Item = &'static str> {
-    PROVIDERS.iter().map(|(name, _)| *name)
+struct Adapter {
+    id: &'static str,
+    open: Open,
+    endpoint: &'static str,
+    auth: AuthKind,
+    wire: WireKind,
 }
-
-/// Open the selected provider, signed in as its current account or key.
+fn adapters() -> Vec<Adapter> {
+    vec![
+        Adapter {
+            id: "chatgpt",
+            open: chatgpt,
+            endpoint: "https://chatgpt.com/backend-api/codex/",
+            auth: AuthKind::ChatGptAccount,
+            wire: WireKind::OpenAiResponses,
+        },
+        Adapter {
+            id: "claude",
+            open: claude,
+            endpoint: "https://api.anthropic.com/v1/",
+            auth: AuthKind::ApiKey {
+                env: "ANTHROPIC_API_KEY".into(),
+            },
+            wire: WireKind::AnthropicMessages,
+        },
+        Adapter {
+            id: "openrouter",
+            open: openrouter,
+            endpoint: "https://openrouter.ai/api/v1/",
+            auth: AuthKind::ApiKey {
+                env: "OPENROUTER_API_KEY".into(),
+            },
+            wire: WireKind::ChatCompletions(Dialect::OpenRouter),
+        },
+    ]
+}
+pub(crate) fn names() -> impl Iterator<Item = &'static str> {
+    adapters().into_iter().map(|a| a.id)
+}
+fn adapter(id: &str) -> Result<Adapter, ProviderError> {
+    adapters()
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| ProviderError::invalid(format!("no installed adapter for {id}")))
+}
 pub(crate) fn open(
     profile: &Profile<'_>,
     accounts: &AccountStore,
 ) -> Result<Box<dyn Provider>, ProviderError> {
-    let (_, open) = PROVIDERS
-        .iter()
-        .find(|(name, _)| *name == profile.provider)
-        .ok_or_else(|| {
-            ProviderError::invalid(format!("no installed adapter for {}", profile.provider))
-        })?;
-    open(profile.model, accounts)
+    (adapter(profile.provider)?.open)(profile.model, accounts)
 }
-
+pub fn registry(account: &Account, model: &str) -> Result<Registries, runtime::engine::Error> {
+    let a =
+        adapter(&account.provider).map_err(|e| runtime::engine::Error::Invalid(e.to_string()))?;
+    let mut r = Registries::default();
+    let reasoning = ["minimal", "low", "medium", "high", "xhigh", "max"]
+        .map(String::from)
+        .to_vec();
+    let support = Support {
+        reasoning: reasoning.clone(),
+        provider_tools: vec![],
+        provider_typed_tools: vec![],
+        media: vec![MediaKind::Image],
+        freeform_tools: a.wire == WireKind::OpenAiResponses,
+        context_management: a.wire == WireKind::AnthropicMessages,
+        prompt: if a.wire == WireKind::OpenAiResponses {
+            Placement::FirstMessage
+        } else {
+            Placement::Instructions
+        },
+    };
+    let row = ProviderModel {
+        model: model.into(),
+        id: model.into(),
+        wire: a.wire,
+        support,
+    };
+    r.models
+        .insert(model.into(), syzygy_agent::catalog(model, 0, 0, reasoning));
+    r.providers.insert(
+        a.id.into(),
+        ProviderSpec {
+            id: a.id.into(),
+            endpoint: a.endpoint.parse().expect("registered endpoint"),
+            auth: a.auth,
+            models: ModelSource::Listed(vec![row]),
+        },
+    );
+    r.accounts.push(account.clone());
+    r.tool_calling.insert((a.id.into(), model.into()));
+    Ok(r)
+}
 fn chatgpt(model: &str, accounts: &AccountStore) -> Result<Box<dyn Provider>, ProviderError> {
     let client = ChatGpt::new()?;
     let provider = ResponsesProvider::new(client, accounts.clone(), model, Settings::default())?;

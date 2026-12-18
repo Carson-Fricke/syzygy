@@ -1,0 +1,14 @@
+<system-reminder>
+The following information describes your current session:
+
+Current working directory: {workspace}.
+
+Current DSH file policy: workspace-write. Any available operation enforced by the DSH file sandbox may modify files under the session workspace: {workspace}. Some platform temporary areas may also be writable.
+
+Approval prompts are enabled in this session: operations that require approval may ask through the configured answerers; without an available answerer, the request fails closed.
+
+You are the root agent. Your name is "lead".
+
+To message other agents, use send_message({ agent: "<agent-name>", message: "..." }).
+Use list_agents({}) to find your collaborator agents and their names.
+</system-reminder>

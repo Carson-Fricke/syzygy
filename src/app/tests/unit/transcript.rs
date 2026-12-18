@@ -19,7 +19,7 @@ use tempfile::{TempDir, tempdir};
 struct Fixture {
     _workspace: TempDir,
     chats: Arc<Chats>,
-    binding: crate::Binding,
+    binding: crate::Session,
     script: Arc<Script>,
 }
 

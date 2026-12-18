@@ -46,6 +46,7 @@ pub(crate) struct Invocation {
     pub id: String,
     pub through: u64,
     pub profile: String,
+    pub binding: syzygy_runtime_contracts::model::ProviderBinding,
     /// The conversation's own request, rather than a summary or evidence
     /// request: its output reaches the host's live port.
     own: bool,
@@ -62,6 +63,7 @@ impl Invocation {
             id: start.invocation.clone(),
             through: start.through,
             profile: start.profile.clone(),
+            binding: start.binding.clone(),
             own: start.purpose.is_none(),
             streamed: false,
             buffer: OutputBuffer::default(),
@@ -105,22 +107,82 @@ impl Turn<'_> {
     pub(crate) fn generate(&mut self, state: &State) -> Result<Next, Error> {
         let engine = self.engine;
         let host = engine.host();
-        // The tools come first: a catalog that cannot be read now holds the
-        // request off before anything else about it is asked for.
-        let tools = match answer(host.tools(&self.conversation))? {
-            Ok(tools) => tools,
-            Err(failure) => return self.interrupted(state, failure),
-        };
-        let model = match answer(host.model(&self.conversation))? {
-            Ok(model) => model,
-            Err(failure) => return self.interrupted(state, failure),
-        };
-        let origin = Origin {
-            profile: &model.profile,
-            connection: model.provider.connection(),
-        };
         let through = state.newest;
-        let history = context::assemble(state, through, origin, host)?;
+        let (tools, model, blocks) = if state.configured {
+            let current = engine.configuration_at(&self.conversation.id, through)?;
+            let resources = match answer(host.resources(&self.conversation, &current))? {
+                Ok(resources) => resources,
+                Err(failure) => return self.interrupted(state, failure),
+            };
+            let prepared = current.prepare(&resources)?;
+            let snapshot = prepared.snapshot;
+            let resolved = &snapshot.resolved;
+            let binding = &resolved.binding;
+            let profile =
+                serde_json::to_string(&(&binding.provider, &binding.model_id)).expect("pair");
+            let provider = resources
+                .providers
+                .into_iter()
+                .find(|p| p.binding(&profile) == *binding)
+                .ok_or_else(|| {
+                    Error::Invalid(format!("missing provider binding {}", binding.provider))
+                })?;
+            if current.last_request.as_ref() != Some(&snapshot) {
+                let entry = syzygy_runtime_storage::NewEntry::new(
+                    format!("config.resolved:{}", through + 1),
+                    crate::configuration::RESOLVED,
+                    json!(snapshot),
+                );
+                self.try_claim(&entry)?;
+                return Ok(Next::Continue);
+            }
+            let mut blocks = snapshot.blocks;
+            let mut options = RequestOptions {
+                reasoning_effort: resolved.reasoning.clone(),
+                ..Default::default()
+            };
+            if blocks
+                .first()
+                .is_some_and(|b| b.block.role == crate::configuration::Role::BasePrompt)
+            {
+                options.instructions = Some(blocks.remove(0).block.text);
+            }
+            (
+                prepared.handlers,
+                crate::Model {
+                    provider,
+                    profile,
+                    options,
+                },
+                blocks,
+            )
+        } else {
+            // The tools come first: a catalog that cannot be read now holds the
+            // request off before anything else about it is asked for.
+            let tools = match answer(host.tools(&self.conversation))? {
+                Ok(tools) => tools,
+                Err(failure) => return self.interrupted(state, failure),
+            };
+            let model = match answer(host.model(&self.conversation))? {
+                Ok(model) => model,
+                Err(failure) => return self.interrupted(state, failure),
+            };
+            (tools, model, vec![])
+        };
+        let binding = model.provider.binding(&model.profile);
+        let origin = Origin(&binding);
+        let history = if blocks.is_empty() {
+            context::assemble(state, through, origin, host)?
+        } else {
+            context::assemble_view(
+                state,
+                state.checkpoints.last(),
+                through,
+                origin,
+                host,
+                &blocks,
+            )?
+        };
         let mut options = model.options.clone();
         options.tools = tools.advertised();
         options.files = engine.request_files();
@@ -134,6 +196,7 @@ impl Turn<'_> {
             through,
             snapshot: context::snapshot(&history, &options),
             profile: model.profile.clone(),
+            binding: binding.clone(),
             purpose: None,
             detail: None,
             audit: model.provider.audit(&history, &options),
@@ -320,6 +383,7 @@ impl Turn<'_> {
         let message = partial(
             &invocation.id,
             &invocation.profile,
+            &invocation.binding,
             text,
             invocation.reasoning(),
             None,
@@ -359,6 +423,7 @@ impl Turn<'_> {
             let message = partial(
                 &invocation.id,
                 &invocation.profile,
+                &invocation.binding,
                 invocation.text(),
                 invocation.reasoning(),
                 Some(&failure),
@@ -440,9 +505,10 @@ fn reply_message(invocation: &Invocation, reply: &ModelReply) -> Result<SessionM
     result.insert("invocation".into(), invocation.id.clone().into());
     result.insert("profile".into(), invocation.profile.clone().into());
     result.insert("reply".into(), reply.id.clone().into());
-    if !reply.replay.is_null() {
-        result.insert("replay".into(), reply.replay.clone());
-    }
+    result.insert(
+        "native".into(),
+        json!({"binding":invocation.binding,"data":reply.replay}),
+    );
     if !invocation.reasoning().is_empty() {
         result.insert("reasoning".into(), invocation.reasoning().into());
     }
@@ -477,6 +543,7 @@ fn reply_message(invocation: &Invocation, reply: &ModelReply) -> Result<SessionM
 pub(crate) fn partial(
     invocation: &str,
     profile: &str,
+    binding: &syzygy_runtime_contracts::model::ProviderBinding,
     text: &str,
     reasoning: &str,
     failure: Option<&Value>,
@@ -492,6 +559,7 @@ pub(crate) fn partial(
     let mut result = Map::new();
     result.insert("invocation".into(), invocation.into());
     result.insert("profile".into(), profile.into());
+    result.insert("native".into(), json!({"binding":binding,"data":null}));
     result.insert("reasoning".into(), reasoning.into());
     result.insert("interrupted".into(), true.into());
     if let Some(failure) = failure {

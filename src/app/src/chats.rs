@@ -1,8 +1,8 @@
 //! Chats as engine conversations: the app's host for the engine, and the loop
 //! that runs a chat's turns while this process has it open.
 //!
-//! Every chat is a conversation in one workspace of the log, and its binding
-//! is the chat's attributes. A chat runs only while a terminal or window
+//! Every chat is a conversation in one workspace of the log, with its configuration
+//! and environment recorded as events. A chat runs only while a terminal or window
 //! drives it: `Chats::drive` registers what its turns need (the bound
 //! provider, already opened and checked, the workspace tools with their
 //! approvals, and who hears about streamed output and new entries), then runs
@@ -17,29 +17,44 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use runtime::engine::configuration::{
+    Account, Authority, Configuration, Facts, Registries, Resources,
+};
 use runtime::{
     contracts::{
-        MessageDirection, OutputDelta,
-        model::{Provider, RequestOptions},
+        OutputDelta,
+        model::Provider,
         session::{MessageContent, SessionMessage, ToolRequest},
     },
     engine::{
-        Activity, Conversation, Delivery, Ended, Engine, Error, Host, HostError, Model, Settings,
-        ToolSet, Turned, Window,
+        Activity, Conversation, Ended, Engine, Error, Host, HostError, Settings, Turned, Window,
         read::{Event, Failure, Notice, NoticeKind, Status, failures},
     },
-    storage::{Appended, Entry, FileStore, Hold, Log, LogError, Metadata, Query, Watch, Write},
+    storage::{Appended, Entry, FileStore, Hold, Log, LogError, Query, Watch, Write},
 };
 use serde_json::Value;
-use syzygy_agent::{Approve, Chat, Processes};
+use syzygy_agent::{Approval, Approve, Local, LocalShell, Operator};
 
-use crate::Binding;
+fn registry(
+    account: &Account,
+    model: &str,
+    facts: &Facts,
+    approve: Arc<dyn Approve>,
+) -> Result<Registries, Error> {
+    let mut registry = crate::providers::registry(account, model)?;
+    Local {
+        tasks: tasks(),
+        shell: Arc::new(processes().clone()),
+        approve,
+    }
+    .register(&mut registry, facts)?;
+    Ok(registry)
+}
+
+use crate::Session;
 
 /// The log workspace that holds the app's chats.
 pub(crate) const WORKSPACE: &str = "syzygy";
-
-/// The source of the harness context a chat opens with.
-const CONTEXT: &str = "harness";
 
 /// Model requests one run makes before it pauses for the operator.
 const STEP_LIMIT: usize = 32;
@@ -69,9 +84,9 @@ pub(crate) fn blocked_message(reason: &str) -> String {
 }
 
 /// The processes this app runs past their calls, shared by its chats.
-fn processes() -> &'static Processes {
-    static PROCESSES: OnceLock<Processes> = OnceLock::new();
-    PROCESSES.get_or_init(Processes::default)
+fn processes() -> &'static LocalShell {
+    static PROCESSES: OnceLock<LocalShell> = OnceLock::new();
+    PROCESSES.get_or_init(LocalShell::default)
 }
 
 /// Where detached commands write their output.
@@ -82,9 +97,7 @@ fn tasks() -> PathBuf {
 /// What a chat's turns run with while this process drives it.
 pub(crate) struct Run {
     provider: Arc<dyn Provider>,
-    profile: String,
-    options: RequestOptions,
-    tools: Arc<ToolSet>,
+    approve: Arc<dyn Approve>,
     output: Box<dyn Fn(OutputDelta) + Send + Sync>,
     observe: Box<dyn Fn(&Event) + Send + Sync>,
 }
@@ -95,24 +108,18 @@ impl Run {
     /// edit and command, and showing `observe` every event this process
     /// lands in the chat.
     pub(crate) fn new(
-        binding: &Binding,
+        binding: &Session,
         provider: Arc<dyn Provider>,
         output: impl Fn(OutputDelta) + Send + Sync + 'static,
         approve: impl Approve + 'static,
         observe: impl Fn(&Event) + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        let tools = binding.harness().tools(Chat {
-            workspace: binding.workspace.clone(),
-            tasks: tasks(),
-            processes: processes().clone(),
-            approve: Arc::new(approve),
-            custom_tools: provider.capabilities().custom_tools,
-        })?;
+        if provider.connection() != binding.account.fingerprint {
+            return Err(Error::Invalid("account mismatch".into()));
+        }
         Ok(Self {
             provider,
-            profile: binding.profile(),
-            options: binding.options(),
-            tools: Arc::new(tools),
+            approve: Arc::new(approve),
             output: Box::new(output),
             observe: Box::new(observe),
         })
@@ -175,17 +182,28 @@ impl AppHost {
 }
 
 impl Host for AppHost {
-    fn model(&self, conversation: &Conversation) -> Result<Model, HostError> {
+    fn resources(
+        &self,
+        conversation: &Conversation,
+        config: &Configuration,
+    ) -> Result<Resources, HostError> {
         let run = self.run(conversation)?;
-        Ok(Model {
-            provider: Arc::clone(&run.provider),
-            profile: run.profile.clone(),
-            options: run.options.clone(),
+        let binding = &config.effective.resolved.binding;
+        let account = Account {
+            provider: binding.provider.clone(),
+            fingerprint: binding.account.clone(),
+        };
+        let registry = registry(
+            &account,
+            config.config.model(),
+            &config.facts,
+            run.approve.clone(),
+        )?;
+        Ok(Resources {
+            registry: Arc::new(registry),
+            policy: Arc::new(Operator),
+            providers: vec![run.provider.clone()],
         })
-    }
-
-    fn tools(&self, conversation: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        Ok(Arc::clone(&self.run(conversation)?.tools))
     }
 
     fn render(&self, message: &SessionMessage, _: Option<&ToolRequest>) -> String {
@@ -367,7 +385,7 @@ impl Chats {
         let engine = Engine::new(log, WORKSPACE, host, settings)?.with_files(files);
         // Commands a stopped or crashed app left running have no one to
         // record how they end.
-        Processes::sweep(&engine)?;
+        LocalShell::sweep(&engine)?;
         Ok(Self { engine, runs })
     }
 
@@ -378,46 +396,47 @@ impl Chats {
         &self.engine
     }
 
-    /// Save a new chat bound to `binding`, opening with its harness's
-    /// context: where the agent works and what it may do.
-    pub(crate) fn create(&self, chat: &str, binding: &Binding) -> Result<(), Box<dyn StdError>> {
-        let Value::Object(mut attributes) = serde_json::to_value(binding)? else {
-            return Err("a binding is a JSON object".into());
-        };
-        attributes.retain(|_, value| !value.is_null());
-        self.engine.create_chat(chat, Metadata::new(), attributes)?;
-        let context = binding
-            .harness()
-            .context(&binding.workspace, &binding.model);
-        for (n, text) in context.into_iter().enumerate() {
-            let content = MessageContent::new(text, CONTEXT, None, None, Vec::new())?;
-            let message = SessionMessage::new(
-                format!("context:{n}"),
-                MessageDirection::Instruction,
-                Arc::new(content),
-                0,
-            )?;
-            let mut delivery = Delivery::new(message, CONTEXT);
-            delivery.wake = false;
-            self.engine.deliver(chat, delivery)?;
-        }
+    pub(crate) fn create(&self, chat: &str, binding: &Session) -> Result<(), Box<dyn StdError>> {
+        let registry = registry(
+            &binding.account,
+            binding.config.model(),
+            &binding.facts,
+            Arc::new(|_: Approval<'_>| Ok(false)),
+        )?;
+        self.engine.create_configured(
+            chat,
+            &binding.config,
+            binding.facts.clone(),
+            &Authority {
+                actor: "operator",
+                policy: &Operator,
+                registries: &registry,
+            },
+        )?;
         Ok(())
     }
-
-    /// The settings a saved chat is bound to.
-    pub(crate) fn binding(&self, chat: &str) -> Result<Binding, Box<dyn StdError>> {
-        let attributes = self.engine.chat(chat).map_err(unknown)?.attributes;
-        Ok(serde_json::from_value(Value::Object(attributes))?)
+    pub(crate) fn binding(&self, chat: &str) -> Result<Session, Box<dyn StdError>> {
+        let config = self
+            .engine
+            .configuration_at(chat, u64::MAX)
+            .map_err(unknown)?;
+        let binding = config.effective.resolved.binding;
+        Ok(Session {
+            account: Account {
+                provider: binding.provider,
+                fingerprint: binding.account,
+            },
+            config: config.config,
+            facts: config.facts,
+        })
     }
-
-    /// Every saved chat and its binding, oldest first.
-    pub(crate) fn list(&self) -> Result<Vec<(String, Binding)>, Box<dyn StdError>> {
+    pub(crate) fn list(&self) -> Result<Vec<(String, Session)>, Box<dyn StdError>> {
         self.engine
             .chats()?
             .into_iter()
             .map(|chat| {
-                let binding = serde_json::from_value(Value::Object(chat.attributes))?;
-                Ok((chat.id, binding))
+                let session = self.binding(&chat.id)?;
+                Ok((chat.id, session))
             })
             .collect()
     }

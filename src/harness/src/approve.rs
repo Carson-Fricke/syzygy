@@ -33,3 +33,16 @@ where
         self(action)
     }
 }
+
+/// Apply the same policy that the active profile describes to the model.
+pub fn gate(
+    mode: runtime::engine::configuration::PermissionMode,
+    prompt: std::sync::Arc<dyn Approve>,
+) -> std::sync::Arc<dyn Approve> {
+    use runtime::engine::configuration::PermissionMode::*;
+    std::sync::Arc::new(move |action: Approval<'_>| match (mode, &action) {
+        (ReadOnly, _) => Ok(false),
+        (Autonomous, _) | (AcceptEdits, Approval::Edit { .. }) => Ok(true),
+        _ => prompt.approve(action),
+    })
+}

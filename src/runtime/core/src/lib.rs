@@ -11,7 +11,6 @@ pub use syzygy_adapter_openai_responses as responses;
 pub use syzygy_adapter_openrouter as openrouter;
 #[cfg(feature = "postgres")]
 pub use syzygy_adapter_postgres as postgres;
-pub use syzygy_agent_config as config;
 pub use syzygy_provider_projection as projection;
 pub use syzygy_runtime_contracts as contracts;
 pub use syzygy_runtime_engine as engine;

@@ -563,9 +563,6 @@ pub(crate) struct NativeSessionAdapter {
     provider: Arc<dyn Provider>,
     wrapped: Py<PyAny>,
     family: Py<PyAny>,
-    /// Whether the provider replays a tool call only with the sealed replay
-    /// evidence it recorded: Syzygy's providers do.
-    sealed_replay: bool,
     origin: Option<(String, String)>,
     max_output_tokens: u32,
     parameters: Mutex<Option<Py<PyDict>>>,
@@ -596,7 +593,6 @@ impl NativeSessionAdapter {
             messages,
             self.origin.clone(),
             &input_mode,
-            self.sealed_replay,
         )?;
         self.family
             .bind(py)
@@ -650,12 +646,6 @@ impl NativeSessionAdapter {
             Some(family) => family.clone(),
             None => native(py)?.getattr("NativeToolsAdapter")?.call0()?,
         };
-        let sealed_replay = provider
-            .cast::<provider_openrouter::OpenRouterProvider>()
-            .is_ok()
-            || provider
-                .cast::<provider_chatgpt::ChatGptSubscriptionProvider>()
-                .is_ok();
         let (engine, wire): (Arc<dyn Provider>, Option<Arc<dyn Wire>>) = if let Ok(openrouter) =
             provider.cast::<provider_openrouter::OpenRouterProvider>()
         {
@@ -681,7 +671,6 @@ impl NativeSessionAdapter {
             provider: engine,
             wrapped: provider.clone().unbind(),
             family: family.unbind(),
-            sealed_replay,
             origin,
             max_output_tokens,
             parameters: Mutex::new(Some(copy_payload(py, request_parameters)?.unbind())),

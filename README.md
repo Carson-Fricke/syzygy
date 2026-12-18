@@ -129,15 +129,10 @@ and the research agent uses OpenRouter. The coding agent uses Claude.
 
 ```json
 {
-  "profiles": {
-    "plan": {"provider": "chatgpt", "model": "gpt-5.4", "reasoning_effort": "medium"},
-    "claude": {"provider": "claude", "model": "claude-opus-5-5", "reasoning_effort": "high"},
-    "router": {"provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash"}
-  },
   "agents": {
-    "primary": {"model_profile": "plan"},
-    "coding": {"model_profile": "claude"},
-    "research": {"model_profile": "router"}
+    "primary": {"provider": "chatgpt", "model": "gpt-5.4", "reasoning_effort": "medium"},
+    "coding": {"provider": "claude", "model": "claude-opus-5-5", "reasoning_effort": "high"},
+    "research": {"provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash"}
   }
 }
 ```
@@ -173,8 +168,11 @@ The workflow callback contract supports Rust callables and local executable
 commands. See the [runtime documentation](src/runtime/core/README.md) for the JSON
 protocol, invocation retention, and timeout behavior.
 
-Use `runtime::config::AgentCatalog` to resolve agent model profiles. The host
-names the default agent whose profile serves any agent the catalog does not map.
+Create an immutable definition with `runtime::engine::configuration::AgentSpec`.
+Call `default_config()`, select parameters and pass the result and workspace
+facts to `Engine::create_configured`. Use `configuration_at` to inspect
+a historical resolution. Changes require the expected log position and
+operator authority. The CLI accepts `--harness` and `--permissions`.
 `runtime::contracts::model` defines the provider contract every adapter
 implements: a credential-free `connection`, its `capabilities`, and a `stream`
 of reasoning and text deltas that ends in one checked reply. Failures carry a

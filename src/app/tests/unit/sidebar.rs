@@ -48,6 +48,8 @@ fn chats_group_by_full_path_and_keep_independent_drafts() {
     let home = tempdir().unwrap();
     let a = home.path().join("first/project");
     let b = home.path().join("second/project");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
     let store = support::chats();
     store.create("one", &support::binding(&a)).unwrap();
     store.create("two", &support::binding(&b)).unwrap();

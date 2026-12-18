@@ -69,24 +69,6 @@ fn continuation<'py>(
     Ok((Some(fields), false))
 }
 
-/// Whether the provider this transcript goes to, named by its origin, is
-/// served by Syzygy.
-fn sealed_replay_required(origin: &Origin) -> bool {
-    origin.as_ref().is_some_and(|(provider, _)| {
-        provider.starts_with("chatgpt:")
-            || provider == crate::provider_capability::OPENROUTER
-            || provider.starts_with("openrouter:")
-    })
-}
-
-/// Whether continuation fields carry sealed Syzygy replay evidence.
-fn sealed(fields: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
-    match fields {
-        Some(fields) => fields.contains(crate::provider_syzygy::REPLAY),
-        None => Ok(false),
-    }
-}
-
 fn result<'py>(content: &MessageContent, py: Python<'py>) -> Bound<'py, PyAny> {
     content
         .result
@@ -106,11 +88,7 @@ fn canonical_json<'py>(
     encoder.getattr("dumps")?.call((value,), Some(&keywords))
 }
 
-fn planned_message(
-    value: &Bound<'_, SessionMessage>,
-    origin: &Origin,
-    sealed_replay: bool,
-) -> PyResult<Message> {
+fn planned_message(value: &Bound<'_, SessionMessage>, origin: &Origin) -> PyResult<Message> {
     let py = value.py();
     let message = value.get();
     let content = message.content.bind(py).get();
@@ -129,17 +107,8 @@ fn planned_message(
     } else {
         let data = result(content, py);
         match continuation(message, &data, origin) {
-            Ok((_, true)) => Continuation::Foreign,
-            Ok((None, false)) if interrupted(&data)? => Continuation::Foreign,
-            // Syzygy's providers replay a tool call only with the sealed replay
-            // evidence they recorded for it. Older replies without it become evidence.
-            Ok((fields, false))
-                if (sealed_replay || sealed_replay_required(origin))
-                    && !sealed(fields.as_ref())? =>
-            {
-                Continuation::Foreign
-            }
-            Ok((_, false)) => Continuation::Local,
+            Ok(_) if interrupted(&data)? => Continuation::Interrupted,
+            Ok(_) => Continuation::Local,
             Err(error) if error.is_instance_of::<PyValueError>(py) => {
                 Continuation::Invalid(error.value(py).str()?.to_str()?.to_owned())
             }
@@ -164,13 +133,17 @@ struct Projection<'py> {
 fn strip_native_replay(content: &Bound<'_, PyDict>) -> PyResult<()> {
     if let Some(data) = content.get_item("result")?
         && let Ok(data) = data.cast::<PyDict>()
-        && let Some(continuation) = data.get_item("provider_continuation")?
-        && let Ok(continuation) = continuation.cast::<PyDict>()
-        && let Some(fields) = continuation.get_item("fields")?
-        && let Ok(fields) = fields.cast::<PyDict>()
-        && fields.contains(crate::provider_syzygy::REPLAY)?
     {
-        data.del_item("provider_continuation")?;
+        for key in [
+            "provider_continuation",
+            "provider_metadata",
+            "native",
+            "reasoning",
+        ] {
+            if data.contains(key)? {
+                data.del_item(key)?;
+            }
+        }
         if data.is_empty() {
             content.set_item("result", content.py().None())?;
         }
@@ -235,20 +208,12 @@ impl<'py> Projection<'py> {
             } else {
                 "Model output interrupted by provider failure; partial evidence only.\n"
             };
-            let reasoning = field(&data, "reasoning")?;
-            let reasoning = if reasoning.is_truthy()? {
-                reasoning.str()?
-            } else {
-                PyString::new(py, "")
-            };
-            // Join as Python text to keep escaped surrogate input unchanged.
             PyString::new(py, "").call_method1(
                 "join",
                 ((
                     headline,
-                    "Reasoning so far:\n",
-                    reasoning,
-                    "\nPartial answer:\n",
+                    "Partial answer:
+",
                     text,
                 ),),
             )?
@@ -278,7 +243,14 @@ impl<'py> Projection<'py> {
             .cast_into::<PyDict>()?;
         let data = content.get_item("result")?.expect("canonical result");
         if let Ok(data) = data.cast::<PyDict>() {
-            data.call_method1("pop", ("provider_continuation", py.None()))?;
+            for key in [
+                "provider_continuation",
+                "provider_metadata",
+                "reasoning",
+                "native",
+            ] {
+                data.call_method1("pop", (key, py.None()))?;
+            }
             if data.is_empty() {
                 content.set_item("result", py.None())?;
             }
@@ -290,7 +262,7 @@ impl<'py> Projection<'py> {
             IncompleteReason::MissingResults => {
                 "Incomplete request group (missing results) / runtime evidence:\n"
             }
-            IncompleteReason::ForeignOrigin => "Prior-model request / runtime evidence:\n",
+            IncompleteReason::Interrupted => "Interrupted request / runtime evidence:\n",
         };
         let value = canonical_json(&self.json, value.as_any())?;
         let output = PyString::new(py, label).call_method1("__add__", (value,))?;
@@ -385,15 +357,12 @@ impl<'py> Projection<'py> {
 }
 
 /// Project the same immutable session inputs for live execution and replay.
-/// With `sealed_replay`, the provider replays a tool call only with the sealed
-/// replay evidence it recorded, so other tool exchanges become evidence.
 #[pyfunction]
-#[pyo3(signature = (messages, *, origin = None, input_mode = "conversation", sealed_replay = false))]
+#[pyo3(signature = (messages, *, origin = None, input_mode = "conversation"))]
 pub fn project_native_messages<'py>(
     messages: &Bound<'py, PyAny>,
     origin: Origin,
     input_mode: &str,
-    sealed_replay: bool,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let py = messages.py();
     let scope = messages
@@ -418,7 +387,7 @@ pub fn project_native_messages<'py>(
     }
     let shape = scope
         .iter()
-        .map(|value| planned_message(value, &origin, sealed_replay))
+        .map(|value| planned_message(value, &origin))
         .collect::<PyResult<Vec<_>>>()?;
     let plan = project(&shape).map_err(invalid_input)?;
     let mut projected = Vec::new();

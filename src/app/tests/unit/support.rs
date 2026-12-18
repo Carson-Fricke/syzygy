@@ -22,7 +22,7 @@ use serde_json::Value;
 use syzygy_agent::Approval;
 
 use crate::{
-    Binding,
+    Session,
     chats::{Chats, Run},
 };
 
@@ -105,6 +105,13 @@ impl Script {
 }
 
 impl Provider for Script {
+    fn binding(&self, _: &str) -> runtime::engine::configuration::ProviderBinding {
+        runtime::engine::configuration::ProviderBinding {
+            provider: "claude".into(),
+            account: self.connection().into(),
+            model_id: "claude-scripted".into(),
+        }
+    }
     fn connection(&self) -> &str {
         "test-connection"
     }
@@ -177,14 +184,17 @@ pub(crate) fn chats() -> Chats {
 
 /// A chat bound to the scripted model in `workspace`. Its name makes it a
 /// Claude model, so it works in Claude Code's harness.
-pub(crate) fn binding(workspace: &Path) -> Binding {
-    Binding {
-        provider: "script".into(),
-        model: "claude-scripted".into(),
-        workspace: workspace.to_owned(),
-        connection: "test-connection".into(),
-        reasoning_effort: None,
-        agent: None,
+pub(crate) fn binding(workspace: &Path) -> Session {
+    use runtime::engine::configuration::*;
+    Session {
+        config: syzygy_agent::coding("claude-scripted".into(), None)
+            .with_provider(ProviderPick::Named("claude".into()))
+            .unwrap(),
+        facts: syzygy_agent::facts(workspace.to_owned(), PermissionMode::Ask),
+        account: Account {
+            provider: "claude".into(),
+            fingerprint: "test-connection".into(),
+        },
     }
 }
 
@@ -215,7 +225,7 @@ impl Seen {
 }
 
 /// A run with the scripted model that answers every approval with `allow`.
-pub(crate) fn run(binding: &Binding, script: &Arc<Script>, seen: &Arc<Seen>, allow: bool) -> Run {
+pub(crate) fn run(binding: &Session, script: &Arc<Script>, seen: &Arc<Seen>, allow: bool) -> Run {
     let (output, observe) = (Arc::clone(seen), Arc::clone(seen));
     Run::new(
         binding,

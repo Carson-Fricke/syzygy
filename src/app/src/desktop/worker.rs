@@ -51,13 +51,10 @@ impl Request {
             Some(options) => {
                 let binding = options.binding(&self.accounts)?;
                 self.chats.create(&self.chat, &binding)?;
-                let profile = binding
-                    .agent
-                    .clone()
-                    .unwrap_or_else(|| binding.model.clone());
+                let profile = binding.label();
                 let _ = updates.send_blocking(Update::Created {
                     profile,
-                    model: binding.model.clone(),
+                    model: binding.config.model().clone(),
                 });
                 binding
             }

@@ -14,7 +14,7 @@ use runtime::{
     storage::MemoryLog,
 };
 use serde_json::{Map, json};
-use syzygy_harness::process::{self, BACKGROUND, Owner, Processes, SESSION, Shell};
+use syzygy_harness::process::{self, BACKGROUND, LocalShell, Owner, SESSION, Shell};
 use tempfile::tempdir;
 
 /// A host whose conversations never ask a model: these tests only track
@@ -114,7 +114,7 @@ fn a_background_command_is_a_job_its_runner_holds() {
     let dir = tempdir().unwrap();
     let output = dir.path().join("task.output");
     let (sender, ended) = mpsc::channel();
-    Processes::default()
+    LocalShell::default()
         .background(
             owner(&engine),
             "task1",
@@ -130,7 +130,7 @@ fn a_background_command_is_a_job_its_runner_holds() {
         (JobState::Running, BACKGROUND)
     );
     // The runner holds the job, so the sweep leaves it running.
-    assert!(Processes::sweep(&engine).unwrap().is_empty());
+    assert!(LocalShell::sweep(&engine).unwrap().is_empty());
 
     let end = ended.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(
@@ -164,7 +164,7 @@ fn the_sweep_fails_a_running_job_no_runner_holds() {
             detail: json!({}),
         })
         .unwrap();
-    assert_eq!(Processes::sweep(&engine).unwrap(), ["orphan"]);
+    assert_eq!(LocalShell::sweep(&engine).unwrap(), ["orphan"]);
     let lost = engine.job("orphan").unwrap().unwrap();
     assert_eq!(lost.state, JobState::Failed);
     assert!(lost.end.unwrap().failure.unwrap().starts_with("lost"));
@@ -179,7 +179,7 @@ fn the_sweep_fails_a_running_job_no_runner_holds() {
 fn a_command_that_ends_within_its_wait_needs_no_session() {
     let engine = engine();
     let dir = tempdir().unwrap();
-    let (session, polled) = Processes::default()
+    let (session, polled) = LocalShell::default()
         .exec(
             &owner(&engine),
             &bash("echo hi"),
@@ -201,7 +201,7 @@ fn a_command_that_ends_within_its_wait_needs_no_session() {
 fn a_session_runs_past_its_call_and_takes_input() {
     let engine = engine();
     let dir = tempdir().unwrap();
-    let processes = Processes::default();
+    let processes = LocalShell::default();
     let (session, first) = processes
         .exec(
             &owner(&engine),
@@ -251,7 +251,7 @@ fn a_background_command_past_its_limit_is_stopped() {
     let engine = engine();
     let dir = tempdir().unwrap();
     let (sender, ended) = mpsc::channel();
-    Processes::default()
+    LocalShell::default()
         .background(
             owner(&engine),
             "slow",

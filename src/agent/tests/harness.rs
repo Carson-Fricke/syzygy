@@ -1,73 +1,248 @@
-//! Each model gets the harness it was made for, with that harness's
-//! instructions, opening context and tools.
+//! Exercise both application designs through the same compiler.
+use runtime::engine::{Operation, ToolContext, ToolOutcome, configuration::*};
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+use syzygy_agent::{Approval, Local, LocalShell, Operator, catalog, coding, facts};
 
-use serde_json::Value;
-use syzygy_agent::Harness;
-use tempfile::tempdir;
-
-fn names(harness: Harness) -> Vec<String> {
-    harness.advertised()[0]
-        .tools
-        .iter()
-        .map(|tool| serde_json::to_value(tool).unwrap()["name"].clone())
-        .map(|name| name.as_str().unwrap().to_owned())
-        .collect()
+fn registry(f: &Facts, model: &str, freeform: bool) -> Registries {
+    let mut r = Registries::default();
+    Local {
+        tasks: f.workspace.join("tasks"),
+        shell: Arc::new(LocalShell::default()),
+        approve: Arc::new(|_: Approval<'_>| Ok(false)),
+    }
+    .register(&mut r, f)
+    .unwrap();
+    r.models
+        .insert(model.into(), catalog(model, 32000, 4096, vec![]));
+    r.accounts.push(Account {
+        provider: "local".into(),
+        fingerprint: "acct".into(),
+    });
+    r.tool_calling.insert(("local".into(), model.into()));
+    let support = Support {
+        reasoning: vec![],
+        provider_tools: vec![],
+        freeform_tools: freeform,
+        provider_typed_tools: vec![],
+        media: vec![MediaKind::Image],
+        prompt: Placement::FirstMessage,
+        context_management: true,
+    };
+    r.providers.insert(
+        "local".into(),
+        ProviderSpec {
+            id: "local".into(),
+            auth: AuthKind::ApiKey {
+                env: "UNUSED".into(),
+            },
+            endpoint: "http://127.0.0.1".parse().unwrap(),
+            models: ModelSource::Listed(vec![ProviderModel {
+                model: model.into(),
+                id: model.into(),
+                wire: WireKind::OpenAiResponses,
+                support,
+            }]),
+        },
+    );
+    r
+}
+fn compile(r: &Registries, f: &Facts, config: &AgentConfig) -> Resolution {
+    config
+        .compile(
+            r,
+            &Operator,
+            &[(
+                3,
+                ContextEvent::Facts(FactChange {
+                    facts: f.clone(),
+                    changed: f.changes(None),
+                }),
+            )],
+            vec![],
+            false,
+        )
+        .unwrap()
+        .snapshot
+}
+fn names(snapshot: &Resolution) -> Vec<&str> {
+    snapshot.tools.iter().map(Declaration::name).collect()
 }
 
 #[test]
-fn claude_models_work_in_claude_codes_harness_and_the_rest_in_codexs() {
-    let cases = [
-        ("claude", "claude-opus-5-5", Harness::ClaudeCode),
-        (
-            "openrouter",
-            "anthropic/claude-sonnet-5-5",
-            Harness::ClaudeCode,
-        ),
-        ("chatgpt", "gpt-5.5", Harness::Codex),
-        ("openrouter", "openai/gpt-5.5", Harness::Codex),
-        ("openrouter", "qwen/qwen3-coder", Harness::Codex),
-    ];
-    for (provider, model, harness) in cases {
-        assert_eq!(Harness::for_model(provider, model), harness, "{model}");
+fn model_families_and_explicit_choices_are_independent_of_the_endpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = facts(tmp.path().into(), PermissionMode::Ask);
+    for (model, harness, variant) in [
+        ("claude-opus-5-5", "claude-code", "tools"),
+        ("anthropic/claude-sonnet-5-5", "claude-code", "tools"),
+        ("gpt-5.5", "codex", "tools"),
+        ("openai/gpt-5.5", "codex", "tools"),
+        ("gpt-5.6", "codex", "code-mode"),
+        ("gpt-6.1", "codex", "code-mode"),
+        ("deepseek/deepseek-v4.1-flash", "dsh", "headless"),
+        ("qwen/qwen3-coder", "plain", "plain"),
+    ] {
+        let r = registry(&f, model, true);
+        let config = coding(model.into(), None);
+        let snapshot = compile(&r, &f, &config);
+        assert_eq!(snapshot.resolved.harness.profile, harness);
+        assert_eq!(snapshot.resolved.harness.variant, variant);
+        let plain = compile(&r, &f, &config.with_harness(HarnessPick::Plain).unwrap());
+        assert_eq!(plain.resolved.harness.profile, "plain");
+        assert!(
+            plain
+                .blocks
+                .iter()
+                .all(|b| b.block.role != Role::BasePrompt)
+        );
+        assert_eq!(
+            names(&plain),
+            [
+                "run_command",
+                "read_file",
+                "write_file",
+                "edit_file",
+                "find_files",
+                "search_files",
+                "inspect_image",
+                "ask_operator"
+            ]
+        );
+        assert!(
+            r.harnesses
+                .get("plain")
+                .unwrap()
+                .tools(
+                    &variant.into(),
+                    &snapshot.resolved.capabilities,
+                    &snapshot.provider_model.support
+                )
+                .is_empty()
+        );
     }
 }
-
 #[test]
-fn each_harness_offers_its_own_tools() {
+fn codex_uses_both_shell_operations_and_falls_back_only_for_missing_capabilities() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = facts(tmp.path().into(), PermissionMode::Ask);
+    for freeform in [true, false] {
+        let r = registry(&f, "gpt-5.5", freeform);
+        let snapshot = compile(&r, &f, &coding("gpt-5.5".into(), None));
+        let names = names(&snapshot);
+        assert!(
+            names.contains(&"exec_command")
+                && names.contains(&"write_stdin")
+                && !names.contains(&"run_command")
+        );
+        assert!(names.contains(&"view_image") && names.contains(&"request_user_input"));
+        let patch = snapshot
+            .tools
+            .iter()
+            .find(|d| d.name() == "apply_patch")
+            .unwrap();
+        assert_eq!(matches!(patch, Declaration::Freeform { .. }), freeform);
+        assert!(snapshot.blocks[0].block.text.starts_with("You are Codex"));
+        assert_eq!(snapshot.blocks[1].block.role, Role::Instruction);
+        assert!(snapshot.blocks[1].block.text.contains("unless-trusted"));
+        assert_eq!(snapshot.blocks[2].block.role, Role::UserNote);
+        assert!(
+            snapshot.blocks[2]
+                .block
+                .text
+                .starts_with("<environment_context>")
+        );
+        assert!(snapshot.blocks[2].block.text.contains("<current_date>"));
+    }
+}
+#[test]
+fn discovery_and_coding_share_the_compiler_and_do_not_leak_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = facts(tmp.path().into(), PermissionMode::Ask);
+    let mut r = registry(&f, "claude-opus-5-5", false);
+    let coding = coding("claude-opus-5-5".into(), None);
+    let claude = compile(&r, &f, &coding);
     assert_eq!(
-        names(Harness::ClaudeCode),
+        &names(&claude)[..6],
         ["Bash", "Read", "Write", "Edit", "Glob", "Grep"]
     );
-    assert_eq!(
-        names(Harness::Codex),
-        ["exec_command", "write_stdin", "apply_patch", "view_image"]
-    );
-    let patch = &Harness::Codex.advertised()[0].tools[2];
-    assert_eq!(
-        serde_json::to_value(patch).unwrap()["type"],
-        Value::from("custom")
-    );
-}
-
-#[test]
-fn a_chat_opens_with_its_harnesss_context() {
-    let workspace = tempdir().unwrap();
-    let claude = Harness::ClaudeCode.context(workspace.path(), "claude-opus-5-5");
-    assert_eq!(claude.len(), 1);
-    assert!(claude[0].starts_with("# Environment\n"));
-    assert!(claude[0].contains(" - Git repository: no"));
-
-    let codex = Harness::Codex.context(workspace.path(), "gpt-5.5");
-    assert_eq!(codex.len(), 2);
-    assert!(codex[0].starts_with("<permissions instructions>\n"));
-    assert!(codex[0].contains("`approval_policy` is `unless-trusted`"));
-    assert!(codex[1].starts_with("<environment_context>\n"));
-    assert!(codex[1].contains("<current_date>"));
-
     assert!(
-        Harness::ClaudeCode
-            .instructions()
+        claude.blocks[0]
+            .block
+            .text
             .starts_with("You are a coding agent.")
     );
-    assert!(Harness::Codex.instructions().starts_with("You are Codex"));
+    assert_eq!(claude.blocks[1].block.role, Role::UserNote);
+    assert!(
+        claude.blocks[1]
+            .block
+            .text
+            .contains(" - Git repository: no")
+    );
+    assert!(claude.needs.context_management);
+    let mut spec = coding.spec().clone();
+    spec.name = "discovery".into();
+    spec.instructions = Instructions::Own("Discover evidence".into());
+    spec.metadata = json!({"collection":"private-id"});
+    spec.capabilities = Setting::Fixed(CapabilitySet::new([
+        Capability::Search,
+        Capability::SubAgents,
+    ]));
+    spec.application_tools = Setting::Fixed(ToolSelection::new(["knowledge_search".into()]));
+    spec.delegates = Setting::Fixed(vec!["review".into()]);
+    spec.delegation_budget = Setting::Fixed(1);
+    let config = Arc::new(spec)
+        .default_config()
+        .with_harness(HarnessPick::Plain)
+        .unwrap();
+    r.tools.insert(
+        "knowledge_search".into(),
+        RegisteredTool {
+            declaration: Declaration::Function {
+                name: "knowledge_search".into(),
+                description: "Search the collection".into(),
+                schema: json!({"type":"object"}),
+                strict: false,
+            },
+            operation: Operation::Read,
+            handler: Arc::new(|_: &ToolContext, _: &Map<String, Value>| {
+                Ok(ToolOutcome::ok("match"))
+            }),
+        },
+    );
+    assert!(config.compile(&r, &Operator, &[], vec![], false).is_err());
+    r.delegates.insert("review".into(), coding);
+    let discovery = compile(&r, &f, &config);
+    assert_eq!(
+        names(&discovery),
+        [
+            "find_files",
+            "search_files",
+            "spawn_agent",
+            "knowledge_search"
+        ]
+    );
+    assert_eq!(discovery.blocks[0].block.text, "Discover evidence");
+    assert!(
+        !serde_json::to_string(&discovery)
+            .unwrap()
+            .contains("private-id")
+    );
+    let explicit = compile(
+        &r,
+        &f,
+        &config
+            .with_harness(HarnessPick::Named("claude-code".into()))
+            .unwrap(),
+    );
+    assert_eq!(
+        names(&explicit),
+        ["Glob", "Grep", "Agent", "knowledge_search"]
+    );
+    assert!(
+        !explicit
+            .blocks
+            .iter()
+            .any(|b| b.block.role == Role::BasePrompt)
+    );
 }

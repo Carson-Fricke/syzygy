@@ -137,10 +137,7 @@ impl Desktop {
                 }
                 match initial.catalog(&home) {
                     Ok(Some(catalog)) => {
-                        for name in catalog.agents() {
-                            let Ok(profile) = catalog.profile(name, None) else {
-                                continue;
-                            };
+                        for (name, profile) in &catalog.agents {
                             choices.push((
                                 name.to_owned(),
                                 format!("{} · {}", name, profile.model),

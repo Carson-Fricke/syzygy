@@ -239,6 +239,13 @@ struct Engine {
 }
 
 impl Provider for Engine {
+    fn binding(&self, _: &str) -> runtime::engine::configuration::ProviderBinding {
+        runtime::engine::configuration::ProviderBinding {
+            provider: "chatgpt".into(),
+            account: self.account.clone(),
+            model_id: self.model.clone(),
+        }
+    }
     fn connection(&self) -> &str {
         &self.account
     }

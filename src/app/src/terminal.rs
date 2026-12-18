@@ -17,7 +17,7 @@ use syzygy_agent::Approval;
 use uuid::Uuid;
 
 use super::{
-    AccountStore, Binding, Result, approval_preview,
+    AccountStore, Result, Session, approval_preview,
     chats::{Chats, Finish, PAUSED, Run, blocked_message, retrying},
     printable,
 };
@@ -71,7 +71,7 @@ impl Terminal {
 
     /// A run of the chat's turns in this terminal, with its provider opened
     /// and checked before any work starts.
-    fn run(self: &Arc<Self>, binding: &Binding, accounts: &AccountStore) -> Result<Run> {
+    fn run(self: &Arc<Self>, binding: &Session, accounts: &AccountStore) -> Result<Run> {
         let provider = binding.open(accounts)?;
         let (output, approve, observe) = (Arc::clone(self), Arc::clone(self), Arc::clone(self));
         Ok(Run::new(
@@ -88,7 +88,7 @@ pub(super) fn chat_loop(
     chats: &Chats,
     accounts: &AccountStore,
     chat: &str,
-    binding: &Binding,
+    binding: &Session,
     mut prompt: Option<String>,
 ) -> Result<()> {
     let interactive = prompt.is_none() && io::stdin().is_terminal();

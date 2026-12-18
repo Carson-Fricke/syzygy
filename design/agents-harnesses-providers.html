@@ -1,0 +1,761 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Syzygy: agents, harness profiles and providers</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1f; --muted: #5f6368; --line: #dcdcd7;
+    --runtime: #2f5fd0; --runtime-bg: #eaf0fd;
+    --harness: #0f7b5f; --harness-bg: #e5f5ef;
+    --provider: #7442c8; --provider-bg: #f1eafc;
+    --defs: #b4610a; --defs-bg: #fdf1e3;
+    --log: #4d5562; --log-bg: #eceef1;
+    --code-bg: #fbfbfa; --k: #a3297a; --t: #2f5fd0; --c: #6b7280; --s: #0f7b5f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16171a; --panel: #1f2125; --ink: #e8e8e6; --muted: #a2a6ad; --line: #34373d;
+      --runtime: #8fb0ff; --runtime-bg: #1f2a44;
+      --harness: #5fd0ad; --harness-bg: #17332b;
+      --provider: #c3a1ff; --provider-bg: #2c2240;
+      --defs: #f2b065; --defs-bg: #3a2a16;
+      --log: #b9c0cc; --log-bg: #2a2e35;
+      --code-bg: #1a1c20; --k: #f08bd1; --t: #8fb0ff; --c: #8a9099; --s: #5fd0ad;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 32px 24px 80px; }
+  h1 { font-size: 28px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h2 { font-size: 21px; margin: 48px 0 6px; padding-top: 12px; border-top: 1px solid var(--line); }
+  h3 { font-size: 16px; margin: 24px 0 8px; }
+  p { margin: 6px 0 10px; }
+  .lede { color: var(--muted); max-width: 820px; }
+  .sub { color: var(--muted); margin-bottom: 14px; max-width: 860px; }
+  code, pre { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; font-size: 13px; }
+  :not(pre) > code { background: var(--log-bg); padding: 1px 5px; border-radius: 4px; }
+  nav.toc { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 18px 0 4px; font-size: 14px; }
+  nav.toc a { color: var(--runtime); text-decoration: none; }
+  nav.toc a:hover { text-decoration: underline; }
+
+  .chip { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px;
+          border: 1px solid currentColor; white-space: nowrap; }
+  .runtime  { color: var(--runtime); }  .runtime-b  { background: var(--runtime-bg);  border-color: var(--runtime); }
+  .harness  { color: var(--harness); }  .harness-b  { background: var(--harness-bg);  border-color: var(--harness); }
+  .provider { color: var(--provider); } .provider-b { background: var(--provider-bg); border-color: var(--provider); }
+  .defs     { color: var(--defs); }     .defs-b     { background: var(--defs-bg);     border-color: var(--defs); }
+  .log      { color: var(--log); }      .log-b      { background: var(--log-bg);      border-color: var(--log); }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 0; }
+
+  /* Layer stack */
+  .stack { display: grid; gap: 8px; margin-top: 14px; }
+  .layer { display: grid; grid-template-columns: 210px 1fr 150px; gap: 14px; align-items: center;
+           border: 1px solid; border-radius: 10px; padding: 12px 16px; }
+  .layer .name { font-weight: 700; }
+  .layer .what { font-size: 14px; }
+  .layer .what code { background: transparent; padding: 0; }
+  .layer .where { text-align: right; font-size: 13px; color: var(--muted); }
+  .down { text-align: center; color: var(--muted); font-size: 13px; margin: -2px 0; }
+
+  /* Tables */
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line);
+          border-radius: 10px; overflow: hidden; font-size: 14px; }
+  th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+  th { background: var(--log-bg); font-weight: 600; }
+  tr:last-child td { border-bottom: 0; }
+
+  /* Code cards */
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); gap: 14px; }
+  figure.code { margin: 0; background: var(--code-bg); border: 1px solid var(--line); border-radius: 10px;
+                overflow: hidden; display: flex; flex-direction: column; }
+  figure.code figcaption { display: flex; justify-content: space-between; align-items: center; gap: 10px;
+                           padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel);
+                           font-weight: 600; font-size: 14px; }
+  figure.code pre { margin: 0; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+  .k { color: var(--k); } .t { color: var(--t); } .c { color: var(--c); font-style: italic; } .s { color: var(--s); }
+
+  /* Flow (pipeline) */
+  .flow { display: grid; gap: 0; margin-top: 12px; }
+  .step { display: grid; grid-template-columns: 44px 1fr; gap: 14px; }
+  .step .num { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; font-weight: 700;
+               color: #fff; margin-top: 10px; }
+  .step .body { border: 1px solid; border-radius: 10px; padding: 10px 14px; margin: 6px 0; }
+  .step .body h4 { margin: 0 0 4px; font-size: 15px; }
+  .step .body ul { margin: 4px 0 0; padding-left: 18px; }
+  .step .body li { margin: 2px 0; }
+  .rail { width: 2px; background: var(--line); margin: 0 auto; height: 14px; }
+  .n-runtime { background: var(--runtime); } .n-harness { background: var(--harness); }
+  .n-provider { background: var(--provider); } .n-log { background: var(--log); } .n-defs { background: var(--defs); }
+
+  /* Composition */
+  .compose { display: grid; grid-template-columns: 1fr 40px 1.1fr 40px 1fr; gap: 0; align-items: stretch; margin-top: 12px; }
+  .col { display: grid; gap: 8px; align-content: start; }
+  .box { border: 1px solid; border-radius: 10px; padding: 9px 12px; font-size: 14px; background: var(--panel); }
+  .box b { display: block; margin-bottom: 2px; }
+  .arrow { display: grid; place-items: center; color: var(--muted); font-size: 22px; }
+  .coltitle { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 700; }
+
+  /* Swimlane */
+  .scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+  .lanes { min-width: 980px; width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13.5px; }
+  .lanes th { position: sticky; top: 0; text-align: center; font-size: 12.5px; }
+  .lanes td { border-bottom: 1px dashed var(--line); border-right: 1px solid var(--line); padding: 6px; height: 1px; }
+  .lanes td:last-child { border-right: 0; }
+  .lanes td.idx { width: 36px; text-align: center; color: var(--muted); font-weight: 700; }
+  .act { border: 1px solid; border-radius: 8px; padding: 7px 9px; height: 100%; }
+  .note { border-left: 3px solid var(--runtime); background: var(--panel); padding: 10px 14px; border-radius: 0 8px 8px 0; margin: 12px 0; }
+  .note.warn { border-left-color: var(--defs); }
+  .small { font-size: 13px; color: var(--muted); }
+  .yes { color: var(--harness); font-weight: 600; } .no { color: #c2410c; font-weight: 600; }
+  @media (max-width: 860px) {
+    .layer { grid-template-columns: 1fr; } .layer .where { text-align: left; }
+    .compose { grid-template-columns: 1fr; } .arrow { transform: rotate(90deg); height: 30px; }
+    .grid2 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Agents, harness profiles and providers</h1>
+<p class="lede">Proposed structure for Syzygy, combining the agent specification plan (spec / config / agent) with
+the harness and provider decisions of 17 December 2026. Type names are proposals. Today's types and where they go are
+in the <a href="#migration">mapping table</a> at the end.</p>
+<div class="legend">
+  <span class="chip defs defs-b">definitions: app, FCA</span>
+  <span class="chip runtime runtime-b">runtime: types, engine, log</span>
+  <span class="chip harness harness-b">harness crate</span>
+  <span class="chip provider provider-b">runtime adapters: providers</span>
+  <span class="chip log log-b">append-only log</span>
+</div>
+<nav class="toc">
+  <a href="#layers">1. Layers</a><a href="#tools">2. Tool kinds</a><a href="#agent">3. Agent structs</a>
+  <a href="#harness">4. Harness structs</a><a href="#provider">5. Model and provider structs</a>
+  <a href="#logrec">6. Log records</a><a href="#compose">7. Composition</a><a href="#compile">8. Compilation</a>
+  <a href="#switch">9. Model switch</a><a href="#migration">10. Mapping from today</a><a href="#open">11. Open questions</a>
+</nav>
+
+<!-- ───────────────────────── 1. Layers ───────────────────────── -->
+<h2 id="layers">1. Layers</h2>
+<p class="sub">Each layer is a registry, so adding a provider, model or harness means adding one entry.
+The model picks the harness profile; the provider limits how that profile is rendered.</p>
+<div class="stack">
+  <div class="layer defs-b"><div class="name defs">Agent definitions</div>
+    <div class="what"><code>AgentSpec</code> values, application tools, provider rows, accounts, host policy</div>
+    <div class="where">app · FCA</div></div>
+  <div class="down">▼ default_config() · with_*()</div>
+  <div class="layer runtime-b"><div class="name runtime">Agent configuration</div>
+    <div class="what"><code>Setting&lt;T&gt;</code>, <code>AgentSpec</code>, <code>AgentConfig</code>, <code>Resolved</code>,
+      <code>Agent</code>, <code>AgentPhase</code>; validation; the compile driver</div>
+    <div class="where">runtime core</div></div>
+  <div class="down">▼ resolve() picks a profile and a provider binding</div>
+  <div class="layer harness-b"><div class="name harness">Harness profiles</div>
+    <div class="what"><code>Profile</code>: Claude Code, Codex, DSH, plain. Prompt, context blocks, native tools, notices.
+      Built over one shared implementation per capability: shell, files, search, patch, approvals, sub-agents.</div>
+    <div class="where">harness crate</div></div>
+  <div class="down">▼ blocks tagged by role, tool declarations, neutral history</div>
+  <div class="layer provider-b"><div class="name provider">Model catalog and providers</div>
+    <div class="what"><code>ModelFacts</code> (family → default harness), <code>ProviderSpec</code> (endpoint, sign-in,
+      per-model wire format and support), <code>Codec</code> per wire format</div>
+    <div class="where">runtime adapters</div></div>
+  <div class="down">▲ ▼ every step is recorded</div>
+  <div class="layer log-b"><div class="name log">Append-only log</div>
+    <div class="what">Specs by hash, config changes, resolutions, facts, messages, calls, results, effects, replies with
+      provider data tagged by binding</div>
+    <div class="where">storage</div></div>
+</div>
+
+<!-- ───────────────────────── 2. Tool kinds ───────────────────────── -->
+<h2 id="tools">2. Tool kinds</h2>
+<p class="sub">Each capability has one implementation and at most one declaration per request. A native tool replaces
+the system tool for the same capability.</p>
+<table>
+  <tr><th>Kind</th><th>Defined by</th><th>Run by</th><th>Examples</th><th>Declared as</th></tr>
+  <tr><td><b class="defs">Application tools</b></td><td>The app or FCA</td><td>Syzygy, calling the application's handler</td>
+      <td>FCA knowledge search, studies</td><td>Function schema, the same in every harness</td></tr>
+  <tr><td><b class="runtime">System tools</b></td><td>Syzygy</td><td>Syzygy</td>
+      <td>Completion, phase completion, spawn/message/cancel sub-agents, operator input; plain declarations of the
+      shared capabilities for agents without a harness</td><td>Function schema</td></tr>
+  <tr><td><b class="harness">Native tools</b></td><td>A harness profile</td><td>Syzygy, over the shared implementation</td>
+      <td>Claude Code: Bash, Read, Write, Edit, Glob, Grep, Agent. Codex: exec_command, write_stdin, apply_patch,
+      view_image, request_user_input</td><td>Function schema, free-form grammar, or a provider type
+      (<code>bash_20250124</code>)</td></tr>
+  <tr><td><b class="provider">Provider tools</b></td><td>The provider</td><td>The provider</td>
+      <td>Web search, web fetch, code execution, file search</td><td>Named by ability in the spec; the bound provider
+      supplies its declaration</td></tr>
+</table>
+
+<!-- ───────────────────────── 3. Agent structs ───────────────────────── -->
+<h2 id="agent">3. Agent structs <span class="chip runtime runtime-b">runtime core</span></h2>
+<p class="sub">Three types answer three questions: what an agent can be (<code>AgentSpec</code>), how it is configured
+(<code>AgentConfig</code>) and what it is doing (<code>Agent</code>). The spec is pure data: tools, hooks and skills are
+named and bound from host registries at run time, so it can be stored and replayed.</p>
+<div class="grid2">
+<script type="text/x-rust" data-title="Setting" data-where="runtime">
+/// A value the author fixes, or opens to selection within limits.
+pub enum Setting<T> {
+    Fixed(T),
+    Parameter { default: T, constraints: Constraints<T> },
+}
+
+pub enum Constraints<T> {
+    Unconstrained,          // whatever the provider and host allow
+    OneOf(Vec<T>),
+    Range { min: T, max: T },
+}
+// Validation order: spec constraints, then what the bound provider supports
+// for the model, then host policy. An error names the layer that refused.
+</script>
+<script type="text/x-rust" data-title="ModelSetting, ModelConfig" data-where="runtime">
+/// Which models an agent may run on.
+pub enum ModelSetting {
+    /// One model; its own settings can still be parameters.
+    Fixed { model: ModelRef, config: ModelConfig },
+    /// A default and specific alternatives, each with its own settings.
+    Listed { default: ModelRef, options: BTreeMap<ModelRef, ModelConfig> },
+    /// Any reachable model that meets `requires`. A model not in
+    /// `overrides` takes the catalog's defaults and its family's harness.
+    Any { default: ModelRef, requires: Requirements,
+          overrides: BTreeMap<ModelRef, ModelConfig> },
+}
+
+/// Settings that depend on the model.
+pub struct ModelConfig {
+    pub reasoning: Setting<ReasoningEffort>,
+    pub provider: Setting<ProviderPick>,
+    pub harness: Setting<HarnessPick>,
+    pub provider_tools: Setting<Vec<ProviderTool>>,
+}
+
+pub enum ProviderPick { HostPreferred, Named(ProviderRef) }
+pub enum HarnessPick { ModelDefault, Named(HarnessRef), Plain }
+pub enum ProviderTool { WebSearch { allowed_domains: Vec<String> }, WebFetch, CodeExecution }
+
+pub struct Requirements {
+    pub tool_calling: bool,
+    pub min_context: Option<u32>,
+    pub media: Vec<MediaKind>,              // images, documents
+    pub provider_tools: Vec<ProviderToolKind>,
+}
+</script>
+<script type="text/x-rust" data-title="AgentSpec" data-where="runtime">
+/// What an agent can be. Immutable; stored once in the log by hash.
+pub struct AgentSpec {
+    pub name: String,
+    pub description: String,
+    pub instructions: Instructions,
+    pub input: InputKind,                   // conversation | one_shot
+    pub completion: Option<CompletionMode>,
+    pub contract: Value,                    // completion contract
+
+    pub model: ModelSetting,
+    pub compaction: Setting<Compaction>,
+    pub permissions: Setting<PermissionMode>,
+
+    pub capabilities: Setting<CapabilitySet>,      // system or native tools
+    pub application_tools: Setting<ToolSelection>, // by registry name
+    pub skills: Setting<SkillSelection>,
+    pub delegates: Setting<Vec<AgentRef>>,         // agents it may spawn
+    pub delegation_budget: Setting<u64>,
+
+    pub hooks: Vec<HookRef>,                       // fixed, by name
+    pub metadata: Value,          // opaque; never shown to the model
+}
+</script>
+<script type="text/x-rust" data-title="Instructions, capabilities and the rest" data-where="runtime">
+pub enum Instructions {
+    /// The harness profile's base prompt, then this text.
+    OnHarness(String),
+    /// Only this text: no harness prompt (FCA's workflow agents).
+    Own(String),
+}
+
+pub enum Capability {
+    Shell, ReadFiles, WriteFiles, Search, ViewImages,
+    SubAgents, OperatorInput, Plan,
+}
+pub struct CapabilitySet(BTreeSet<Capability>);
+pub struct ToolSelection(Vec<String>);    // application tool names
+pub struct SkillSelection(Vec<String>);
+
+pub enum Compaction {
+    None,
+    Summary { threshold: Setting<f32> },  // the engine's own summary
+    // Provider-side compaction: not now.
+}
+
+/// One setting with three effects: the approval gate, the profile's
+/// context text, and the sandbox policy of a hosted shell.
+pub enum PermissionMode { ReadOnly, Ask, AcceptEdits, Autonomous }
+</script>
+<script type="text/x-rust" data-title="AgentConfig" data-where="runtime">
+/// How an agent is configured. Reusable across chats, phases and
+/// delegation. Every change returns a new, validated config.
+pub struct AgentConfig {
+    spec: Arc<AgentSpec>,
+    spec_hash: SpecHash,
+    selections: ParameterSelections,     // only explicit overrides
+}
+
+impl AgentSpec {
+    pub fn default_config(self: &Arc<Self>) -> AgentConfig;
+}
+
+impl AgentConfig {
+    pub fn with_model(&self, model: ModelRef) -> Result<Self, ConfigError>;
+    /// For the selected model; kept if the model changes and changes back.
+    pub fn with_reasoning(&self, effort: ReasoningEffort) -> Result<Self, ConfigError>;
+    pub fn with_provider(&self, pick: ProviderPick) -> Result<Self, ConfigError>;
+    pub fn with_harness(&self, pick: HarnessPick) -> Result<Self, ConfigError>;
+    pub fn with_permissions(&self, mode: PermissionMode) -> Result<Self, ConfigError>;
+    // ... with_compaction, with_capabilities, with_tools, with_skills, reset(field)
+
+    pub fn inspect(&self) -> Vec<ParameterView>;     // available and selected values
+    pub fn resolve(&self, registries: &Registries, policy: &dyn HostPolicy)
+        -> Result<Resolved, ConfigError>;
+}
+</script>
+<script type="text/x-rust" data-title="ParameterSelections (private)" data-where="runtime">
+struct ParameterSelections {
+    model: Option<ModelRef>,
+    per_model: HashMap<ModelRef, ModelSelections>,  // survive switches
+    compaction: Option<CompactionSelections>,
+    permissions: Option<PermissionMode>,
+    capabilities: Option<CapabilitySet>,
+    application_tools: Option<ToolSelection>,
+    skills: Option<SkillSelection>,
+    delegates: Option<Vec<AgentRef>>,
+}
+
+struct ModelSelections {
+    reasoning: Option<ReasoningEffort>,
+    provider: Option<ProviderPick>,
+    harness: Option<HarnessPick>,
+    provider_tools: Option<Vec<ProviderTool>>,
+}
+</script>
+<script type="text/x-rust" data-title="Resolved" data-where="runtime">
+/// Everything one request runs under. Logged whenever it changes.
+pub struct Resolved {
+    pub model: ModelRef,
+    pub binding: ProviderBinding,
+    pub harness: HarnessBinding,
+    pub reasoning: Option<ReasoningEffort>,
+    pub permissions: PermissionMode,
+    pub compaction: Compaction,
+    pub capabilities: CapabilitySet,
+    pub application_tools: Vec<String>,
+    pub provider_tools: Vec<ProviderTool>,
+    pub skills: Vec<String>,
+}
+
+pub struct ProviderBinding {
+    pub provider: ProviderRef,        // "anthropic", "chatgpt", "copilot", ...
+    pub account: AccountFingerprint,  // never the secret
+    pub model_id: String,             // the provider's name for the model
+}
+
+pub struct HarnessBinding {
+    pub profile: HarnessRef,          // "claude-code", "codex", "dsh", "plain"
+    pub version: String,              // "2.1.347", "rust-v0.179.0"
+    pub variant: String,              // e.g. Codex "tools" or "code-mode"
+}
+</script>
+<script type="text/x-rust" data-title="Agent, AgentPhase" data-where="runtime">
+/// What an agent is doing. These fields live in today's engine
+/// AgentSpec and move here.
+pub struct Agent {
+    pub id: AgentId,
+    pub config: AgentConfig,
+    pub owner: Option<AgentId>,
+    pub returns_to: Option<AgentId>,
+    pub call: Option<CallId>,               // the call that spawned it
+    pub workflow: Option<WorkflowBinding>,
+    pub message_targets: Vec<AgentId>,
+    pub budget_spent: u64,                  // the limit is in the config
+    pub status: AgentStatus,
+}
+
+/// A phase names a configured agent instead of repeating its fields.
+pub struct AgentPhase {
+    pub agent: AgentConfig,
+    pub assignment: Assignment,
+    pub reuse: ReusePolicy,
+}
+// Phase { name, inputs, kind: Agent(AgentPhase) | Deterministic | Terminal,
+//         route, required } is unchanged.
+</script>
+</div>
+
+<!-- ───────────────────────── 4. Harness structs ───────────────────────── -->
+<h2 id="harness">4. Harness structs <span class="chip harness harness-b">harness crate</span></h2>
+<p class="sub">A profile reproduces a first-party harness as its models saw it in training. It labels text by role,
+not by wire format; the provider's codec decides placement. Profiles render facts from the log, so a harness switch
+re-renders the context from the same facts.</p>
+<div class="grid2">
+<script type="text/x-rust" data-title="Profile" data-where="harness">
+pub trait Profile: Send + Sync {
+    fn id(&self) -> HarnessRef;
+    fn version(&self) -> &str;
+    /// The tool set for this model: Codex's tools for gpt-5.5,
+    /// its code mode for gpt-5.6 and gpt-6.x.
+    fn variant(&self, model: &ModelFacts) -> Variant;
+    /// What it wants from the wire, each with a fallback.
+    fn needs(&self, variant: &Variant) -> WireNeeds;
+
+    fn prompt(&self, variant: &Variant) -> Option<Block>;
+    /// Context for the facts that changed at one log position.
+    fn context(&self, facts: &Facts, changed: &[FactKind]) -> Vec<Block>;
+    /// Native tools for the granted capabilities. A capability it
+    /// leaves out gets the system tool.
+    fn tools(&self, variant: &Variant, granted: &CapabilitySet,
+             support: &Support) -> Vec<NativeTool>;
+    /// A background task ended, the tools changed, ...
+    fn notice(&self, notice: &Notice) -> Block;
+}
+
+pub struct HarnessRegistry { profiles: Vec<Arc<dyn Profile>> }  // one line per harness
+</script>
+<script type="text/x-rust" data-title="Block, NativeTool, Declaration" data-where="harness">
+pub struct Block { pub role: Role, pub text: String }
+
+pub enum Role {
+    BasePrompt,   // Anthropic system · Codex's first developer message
+    Instruction,  // a developer message · a system block before the chat
+    UserNote,     // <system-reminder> in a user turn ·
+                  // Codex's <environment_context> user message
+}
+
+pub struct NativeTool {
+    pub capability: Capability,      // replaces the system tool for it
+    pub declaration: Declaration,
+    pub handler: Arc<dyn Tool>,      // native result text over the shared implementation
+}
+
+pub enum Declaration {
+    Function { name: String, description: String, schema: Value, strict: bool },
+    /// Codex's apply_patch. Becomes a function taking `input` where the
+    /// provider has no free-form tools.
+    Freeform { name: String, description: String, grammar: Option<Grammar> },
+    /// A provider-defined tool we run (Anthropic `bash_20250124`).
+    ProviderTyped { name: String, kind: String },
+}
+</script>
+<script type="text/x-rust" data-title="Facts, Notice" data-where="harness">
+/// Folded from `fact` entries in the log, up to a position.
+pub struct Facts {
+    pub workspace: PathBuf,
+    pub shell: ShellKind,
+    pub platform: String,
+    pub date: NaiveDate,
+    pub timezone: String,
+    pub git: bool,
+    pub permissions: PermissionMode,
+}
+
+pub enum Notice {
+    JobEnded { job: JobId, status: JobStatus, output: Option<PathBuf> },
+    ToolsChanged { from: HarnessRef, to: HarnessRef },
+}
+</script>
+<script type="text/x-rust" data-title="Shared implementations" data-where="harness">
+// One implementation per capability. Profiles call these; models never
+// see them directly.
+pub trait Shell: Send + Sync {          // local runner today; a hosted sandbox later
+    fn run(&self, cmd: &Command, limit: Limit) -> Ran;
+    fn start(&self, cmd: &Command, owner: Owner) -> SessionId;  // job + lease
+    fn poll(&self, id: SessionId, input: Option<&str>, wait: Duration) -> Polled;
+    fn stop(&self, id: SessionId);
+}
+pub trait Approve: Send + Sync { fn approve(&self, action: Approval<'_>) -> Result<bool, Error>; }
+
+pub mod files  { /* read, write, edit */ }
+pub mod search { /* glob, grep */ }
+pub mod patch  { /* Codex apply_patch: parse, plan, commit */ }
+pub mod diff   { /* unified diffs for FileChange effects */ }
+// Sub-agents and operator input go through the engine (spawn, pause);
+// a profile only declares and formats them.
+</script>
+</div>
+
+<!-- ───────────────────────── 5. Provider structs ───────────────────────── -->
+<h2 id="provider">5. Model and provider structs <span class="chip provider provider-b">runtime adapters</span></h2>
+<p class="sub">A model's identity and family are separate from the providers that serve it. A provider is an endpoint,
+a sign-in method and an entry for each model it serves; an account holds the credentials. Wire formats are few and
+shared, so Copilot reuses the Messages and Responses codecs with its own transport.</p>
+<div class="grid2">
+<script type="text/x-rust" data-title="ModelFacts" data-where="provider">
+/// The model catalog: what a model is, wherever it is served.
+pub struct ModelFacts {
+    pub model: ModelRef,             // "claude-opus-5-5", "gpt-5.5", "deepseek-v4.1-flash"
+    pub family: Family,
+    pub default_harness: HarnessRef, // Claude → claude-code, Gpt → codex, DeepSeek → dsh
+    pub context_window: u32,
+    pub output_limit: u32,
+    pub reasoning: Vec<ReasoningEffort>,
+}
+
+pub enum Family { Claude, Gpt, DeepSeek, Other(String) }  // Other → plain
+</script>
+<script type="text/x-rust" data-title="ProviderSpec, Account" data-where="provider">
+/// One row per provider; most are data.
+pub struct ProviderSpec {
+    pub id: ProviderRef,          // "anthropic", "chatgpt", "openrouter", "copilot", "deepseek"
+    pub endpoint: Url,
+    pub auth: AuthKind,
+    pub models: ModelSource,
+}
+
+pub enum AuthKind {
+    ApiKey { env: String },       // ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, ...
+    ChatGptAccount,               // OpenAI's sign-in for third-party apps
+    GitHubDevice,                 // Copilot, once its terms are checked
+}
+
+pub enum ModelSource {
+    Listed(Vec<ProviderModel>),
+    Discovered { list: Url },     // Copilot, OpenRouter: plan- and org-dependent
+}
+
+/// Credentials stay outside the log; the log keeps the fingerprint.
+pub struct Account { pub provider: ProviderRef, pub fingerprint: AccountFingerprint }
+</script>
+<script type="text/x-rust" data-title="ProviderModel, Support" data-where="provider">
+/// One model as one provider serves it.
+pub struct ProviderModel {
+    pub model: ModelRef,
+    pub id: String,               // "anthropic/claude-opus-5-5" on OpenRouter
+    pub wire: WireKind,           // chosen per model: Copilot differs by family
+    pub support: Support,
+}
+
+pub enum WireKind { AnthropicMessages, OpenAiResponses, ChatCompletions(Dialect) }
+pub enum Dialect { Plain, OpenRouter, DeepSeek }
+
+pub struct Support {
+    pub reasoning: Vec<ReasoningEffort>,
+    pub provider_tools: Vec<ProviderToolKind>,
+    pub freeform_tools: bool,
+    pub provider_typed_tools: Vec<String>,
+    pub media: Vec<MediaKind>,
+    pub prompt: Placement,        // an instructions field or the first message
+    pub context_management: bool, // Claude Code's clear-thinking setting
+}
+</script>
+<script type="text/x-rust" data-title="Codec" data-where="provider">
+/// One per wire format. Renders a prepared request and reads the stream.
+pub trait Codec: Send + Sync {
+    fn render(&self, request: &Prepared, model: &ProviderModel)
+        -> Result<Body, ProviderError>;
+    /// The reply keeps provider data (signatures, encrypted reasoning,
+    /// item ids) tagged with the binding that produced it.
+    fn read(&self, stream: EventStream, binding: &ProviderBinding) -> Reply;
+}
+
+/// Transport: endpoint, headers, sign-in. Copilot = its own transport
+/// with the Messages, Responses or Chat Completions codec per model.
+pub trait Transport: Send + Sync {
+    fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError>;
+}
+</script>
+</div>
+
+<!-- ───────────────────────── 6. Log records ───────────────────────── -->
+<h2 id="logrec">6. Log records <span class="chip log log-b">append-only log</span></h2>
+<p class="sub">Config changes and the facts a profile renders are log entries, so replay and recovery rebuild exactly
+what each request ran under. Existing message, call, result and effect entries stay as they are.</p>
+<table>
+  <tr><th>Entry</th><th>Body</th><th>Written when</th></tr>
+  <tr><td><code>spec:&lt;sha256&gt;</code></td><td><code>AgentSpec</code></td><td>Once per spec version, the first time it is used</td></tr>
+  <tr><td><code>config.created</code></td><td><code>{ spec: sha256, selections }</code></td><td>An agent starts</td></tr>
+  <tr><td><code>config.changed</code></td><td><code>{ selections, by }</code>, validated whole</td><td>An operator or host changes a parameter; applies at the next request boundary</td></tr>
+  <tr><td><code>config.resolved</code></td><td><code>Resolved</code></td><td>The resolution differs from the last one: new model, binding, profile version, ...</td></tr>
+  <tr><td><code>fact</code></td><td><code>{ workspace | shell | date | permissions | ... }</code></td><td>Start, and whenever a fact changes</td></tr>
+  <tr><td><code>message</code> · <code>call</code> · <code>result</code> · <code>effect</code></td><td>Unchanged, provider-neutral</td><td>As today</td></tr>
+  <tr><td><code>reply</code></td><td>Today's reply plus <code>native: { binding, data }</code></td><td>A model replies; the data replays only under the same binding</td></tr>
+</table>
+
+<!-- ───────────────────────── 7. Composition ───────────────────────── -->
+<h2 id="compose">7. Composition</h2>
+<p class="sub">A spec and its selections are resolved against the registries. The tool set is then composed per
+capability, so each capability gets exactly one declaration.</p>
+<div class="compose">
+  <div class="col">
+    <div class="coltitle">Inputs</div>
+    <div class="box defs-b"><b class="defs">AgentSpec</b>defaults, constraints, capabilities, application tool names, delegates</div>
+    <div class="box runtime-b"><b class="runtime">Selections</b>from <code>config.created</code> and each <code>config.changed</code></div>
+    <div class="box provider-b"><b class="provider">Model catalog, providers, accounts</b>what each model is; who serves it and how</div>
+    <div class="box harness-b"><b class="harness">Harness registry</b>profiles and their variants</div>
+    <div class="box defs-b"><b class="defs">Host registries and policy</b>application tools, hooks, skills; who may change what</div>
+  </div>
+  <div class="arrow">→</div>
+  <div class="col">
+    <div class="coltitle">resolve()</div>
+    <div class="box runtime-b"><b class="runtime">1 · Model</b>the selection, else the setting's default; must meet <code>Requirements</code></div>
+    <div class="box provider-b"><b class="provider">2 · Provider binding</b><code>ProviderPick</code> + an account that serves the model → provider, account, provider model id</div>
+    <div class="box harness-b"><b class="harness">3 · Harness</b><code>HarnessPick</code>; <code>ModelDefault</code> = the family's profile; variant by model</div>
+    <div class="box runtime-b"><b class="runtime">4 · Validate</b>spec constraints ∩ the provider's <code>Support</code> ∩ host policy; the profile's needs against support</div>
+    <div class="box log-b"><b class="log">5 · Record</b><code>config.resolved</code> if anything differs</div>
+  </div>
+  <div class="arrow">→</div>
+  <div class="col">
+    <div class="coltitle">Tool set per request</div>
+    <div class="box harness-b"><b class="harness">For each granted capability</b>the profile's native tool if it has one, else the system tool</div>
+    <div class="box runtime-b"><b class="runtime">Engine tools</b>completion (from completion mode), phase completion (in a workflow), delegation (from <code>delegates</code>), unless a native tool covers them</div>
+    <div class="box defs-b"><b class="defs">Application tools</b>by name from the host registry; the same in every harness</div>
+    <div class="box provider-b"><b class="provider">Provider tools</b>by ability; the bound provider supplies the declaration, or validation fails</div>
+  </div>
+</div>
+<div class="note">Example. FCA's discovery agent: <code>Instructions::Own</code>, <code>HarnessPick::Plain</code>,
+capabilities <code>{Search, SubAgents}</code>, application tools <code>["knowledge_search", ...]</code>. The app's coding
+agent: <code>Instructions::OnHarness</code>, <code>ModelSetting::Any</code>, <code>HarnessPick::ModelDefault</code>, all
+workspace capabilities. Both use the same types and the same compile step.</div>
+
+<!-- ───────────────────────── 8. Compilation ───────────────────────── -->
+<h2 id="compile">8. Compilation: log to request</h2>
+<p class="sub">Every request is compiled from the log in two stages, harness then provider. Neither stage rewrites the
+log.</p>
+<div class="flow">
+  <div class="step"><div class="num n-log">0</div><div class="body log-b"><h4>Log</h4>
+    Specs, config entries, facts, messages, calls, results, effects, replies.</div></div>
+  <div class="step"><div class="num n-runtime">1</div><div class="body runtime-b"><h4>Fold <span class="small">(engine)</span></h4><ul>
+    <li>The <code>AgentConfig</code> in force at this position: spec plus every change up to the last request boundary.</li>
+    <li><code>Facts</code> and where each changed.</li>
+    <li>Neutral history: messages, calls and results under their original names, replies with tagged provider data.</li></ul></div></div>
+  <div class="step"><div class="num n-runtime">2</div><div class="body runtime-b"><h4>Resolve <span class="small">(engine, with the registries)</span></h4><ul>
+    <li>Model, provider binding, harness profile and variant, as in section 7.</li>
+    <li>Write <code>config.resolved</code> when it differs from the last.</li></ul></div></div>
+  <div class="step"><div class="num n-harness">3</div><div class="body harness-b"><h4>Harness stage <span class="small">(the profile)</span></h4><ul>
+    <li>Prompt: the profile's <code>BasePrompt</code> block and the agent's instructions, or the agent's own text only.</li>
+    <li>Context: <code>profile.context(facts)</code> rendered at each position where facts changed.</li>
+    <li>Notices: job endings and tool changes rendered as the profile's blocks (Claude Code's <code>&lt;task-notification&gt;</code>).</li>
+    <li>Tools: the composition in section 7, with <code>Declaration</code>s, not wire JSON.</li>
+    <li>Output: <code>Prepared { blocks, history, tools }</code>, labelled by role.</li></ul></div></div>
+  <div class="step"><div class="num n-provider">4</div><div class="body provider-b"><h4>Provider stage <span class="small">(the codec for the binding's wire format)</span></h4><ul>
+    <li>Placement by role: Anthropic system blocks and <code>&lt;system-reminder&gt;</code> text; Responses developer and user messages; Chat Completions system and user messages.</li>
+    <li>Replies: provider data replayed only if provider, account and model all match; otherwise visible text only, and reasoning is dropped.</li>
+    <li>Past calls to tools not offered now: sent under their original names with their results (open question 1).</li>
+    <li>Declarations: free-form to function where unsupported; provider types where supported; provider tools in the provider's form.</li>
+    <li>Request settings: reasoning effort, cache markers, context management where the profile needs it.</li></ul></div></div>
+  <div class="step"><div class="num n-provider">5</div><div class="body provider-b"><h4>Send and read <span class="small">(transport)</span></h4>
+    The reply is appended with its provider data tagged by the binding. Tool calls run through the handlers in the
+    composed tool set; their results and effects are appended.</div></div>
+</div>
+
+<h3>The same history, three bindings</h3>
+<table>
+  <tr><th></th><th>Claude Code · Anthropic</th><th>Codex (gpt-5.5) · ChatGPT</th><th>Claude Code · OpenRouter</th></tr>
+  <tr><td>Wire format</td><td>Messages</td><td>Responses</td><td>Chat Completions (OpenRouter dialect)</td></tr>
+  <tr><td>Base prompt</td><td>System blocks</td><td>First developer message, as Codex 0.179 sends it</td><td>System message</td></tr>
+  <tr><td>Environment</td><td><code>&lt;system-reminder&gt;</code> user note</td><td>Permissions developer message, <code>&lt;environment_context&gt;</code> user message</td><td>Same block as Anthropic, in a user message</td></tr>
+  <tr><td>Workspace tools</td><td>Bash, Read, Write, Edit, Glob, Grep</td><td>exec_command, write_stdin, apply_patch (grammar), view_image</td><td>Bash, Read, Write, Edit, Glob, Grep</td></tr>
+  <tr><td>Own earlier replies</td><td>Signed thinking replayed</td><td>Encrypted reasoning replayed</td><td>OpenRouter reasoning fields replayed</td></tr>
+  <tr><td>Another model's replies</td><td colspan="3">Visible text, and calls with results under their original names; no reasoning; no provider data</td></tr>
+</table>
+
+<!-- ───────────────────────── 9. Model switch ───────────────────────── -->
+<h2 id="switch">9. Model switch</h2>
+<p class="sub">Example: a chat on <code>claude-opus-5-5</code> through Anthropic switches to <code>gpt-5.5</code>
+through ChatGPT. The switch changes the config and the next compile, never the history.</p>
+<div class="scroll"><table class="lanes">
+  <tr><th></th><th>Operator or app</th><th>AgentConfig</th><th>Log</th><th>Engine</th><th>Harness stage</th><th>Provider stage</th></tr>
+  <tr><td class="idx">1</td><td><div class="act defs-b">Picks gpt-5.5</div></td><td></td><td></td><td></td><td></td><td></td></tr>
+  <tr><td class="idx">2</td><td></td><td><div class="act runtime-b"><code>with_model(gpt-5.5)</code>: in the spec's options? reachable with an account? allowed by host policy? Profile needs met?</div></td><td></td><td></td><td></td><td></td></tr>
+  <tr><td class="idx">3</td><td></td><td></td><td><div class="act log-b"><code>config.changed</code></div></td><td><div class="act runtime-b">A request or tool call in flight finishes under the old resolution</div></td><td></td><td></td></tr>
+  <tr><td class="idx">4</td><td></td><td></td><td><div class="act log-b"><code>config.resolved</code>: codex rust-v0.179.0, tools variant; chatgpt, account, gpt-5.5</div></td><td><div class="act runtime-b">Next request boundary: fold, resolve</div></td><td></td><td></td></tr>
+  <tr><td class="idx">5</td><td></td><td></td><td></td><td></td><td><div class="act harness-b">Codex prompt. The same facts re-rendered as permissions and <code>&lt;environment_context&gt;</code>. Codex's tools; application tools unchanged. A "tools changed" notice.</div></td><td></td></tr>
+  <tr><td class="idx">6</td><td></td><td></td><td></td><td></td><td></td><td><div class="act provider-b">Responses codec. Claude's thinking dropped. Its Bash and Read calls sent under their names with their results. No Anthropic data replayed.</div></td></tr>
+  <tr><td class="idx">7</td><td></td><td></td><td><div class="act log-b">Reply tagged with the ChatGPT binding</div></td><td></td><td></td><td></td></tr>
+  <tr><td class="idx">8</td><td><div class="act defs-b">Switches back later</div></td><td><div class="act runtime-b">Claude's reasoning selection is still there (<code>per_model</code>)</div></td><td></td><td></td><td><div class="act harness-b">Claude Code's prompt and tools again</div></td><td><div class="act provider-b">Claude's own earlier replies replay natively again</div></td></tr>
+</table></div>
+
+<h3>What carries across a switch</h3>
+<table>
+  <tr><th>Item</th><th>Same model, provider and account</th><th>Different model or provider</th></tr>
+  <tr><td>Messages, results, effects</td><td class="yes">As recorded</td><td class="yes">As recorded</td></tr>
+  <tr><td>Calls</td><td class="yes">Native</td><td class="yes">Under their original names, with their results</td></tr>
+  <tr><td>Reasoning</td><td class="yes">Native (signed or encrypted)</td><td class="no">Dropped; a labelled summary note only if evals show it helps</td></tr>
+  <tr><td>Provider data (item ids, signatures)</td><td class="yes">Replayed</td><td class="no">Not sent</td></tr>
+  <tr><td>Prompt, context, tools</td><td class="yes">The active profile's</td><td class="yes">Re-rendered by the new profile from the same facts</td></tr>
+  <tr><td>Selections for each model</td><td class="yes">Kept</td><td class="yes">Kept, restored on switching back</td></tr>
+  <tr><td>Our compaction summaries</td><td class="yes">Kept</td><td class="yes">Kept: plain text</td></tr>
+</table>
+
+<!-- ───────────────────────── 10. Mapping ───────────────────────── -->
+<h2 id="migration">10. Mapping from today</h2>
+<table>
+  <tr><th>Today</th><th>Where it goes</th></tr>
+  <tr><td>Engine <code>AgentSpec</code> (<code>src/runtime/core/engine/src/agents.rs</code>): role, input, completion, contract, tools, profile, budget, returns_to, call, workflow, message_targets, owner, data</td>
+      <td>Definition fields → <code>AgentSpec</code>; relations and state → <code>Agent</code>; <code>data</code> → <code>metadata</code>; <code>profile</code> → <code>ModelSetting</code></td></tr>
+  <tr><td>Workflow <code>AgentPhase</code> (<code>workflows.rs</code>): input, role, prompt, tools, profile, contract, budget, reuse</td>
+      <td><code>AgentPhase { agent: AgentConfig, assignment, reuse }</code></td></tr>
+  <tr><td><code>AgentCatalog</code> and <code>ModelProfile</code> (<code>src/runtime/core/config</code>): role → provider, model, effort</td>
+      <td><code>ModelSetting</code> in each spec, provider rows, host preference</td></tr>
+  <tr><td>App <code>Binding</code> (<code>src/app/src/main.rs</code>): provider, model, workspace, reasoning effort</td>
+      <td>An <code>AgentConfig</code> of the app's coding agent; workspace → a <code>fact</code></td></tr>
+  <tr><td><code>syzygy_agent::Harness</code> enum and <code>for_model</code></td>
+      <td><code>HarnessRegistry</code>; <code>ModelFacts.default_harness</code></td></tr>
+  <tr><td>Desktop meter's two-harness flag (<code>context_usage.rs</code>)</td><td>Reads the resolved profile from the registry</td></tr>
+  <tr><td><code>PROVIDERS</code> table (<code>src/app/src/providers.rs</code>)</td><td><code>ProviderSpec</code> rows over shared codecs and transports</td></tr>
+  <tr><td><code>Host::model</code>, <code>Host::tools</code> (<code>host.rs</code>)</td><td>The engine resolves from the config; the host supplies registries, accounts and policy</td></tr>
+  <tr><td>Context saved as <code>context:{n}</code> messages at chat creation</td><td><code>fact</code> entries rendered by the profile at compile time</td></tr>
+  <tr><td><code>codex::Approvals { Ask, Never }</code></td><td><code>PermissionMode</code></td></tr>
+  <tr><td><code>harness::process::Processes</code></td><td>The local backend of the <code>Shell</code> trait</td></tr>
+</table>
+
+<!-- ───────────────────────── 11. Open questions ───────────────────────── -->
+<h2 id="open">11. Open questions</h2>
+<ol>
+  <li><b>Another model's calls: as calls or as evidence text?</b> OpenCode sends them as ordinary calls under their
+    original names. Our engine shows them as evidence when the profile or connection differs (<code>host.rs</code>).
+    Compare with evals.</li>
+  <li><b>Codex code mode.</b> Codex 0.179's model list marks gpt-5.6 and gpt-6.x code-mode only. Those models need a
+    code-mode variant of the Codex profile.</li>
+  <li><b>Copilot.</b> Check GitHub's terms for third-party clients before building; read Copilot's per-model wire format from its
+    model list.</li>
+  <li><b>Models with no known family.</b> Proposal: the plain profile, with system tools only.</li>
+  <li><b>Provider tools across providers.</b> Named by ability in the spec; a provider that lacks one fails validation
+    rather than dropping it.</li>
+</ol>
+<p class="small">Proposal for discussion, 17 December 2026. Nothing here is built yet beyond the Claude Code and Codex
+profiles, the shared implementations and today's adapters.</p>
+
+</main>
+<script>
+(() => {
+  const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const re = /(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*")|\b(pub|struct|enum|trait|fn|impl|for|mut|let|dyn|where|type|const|mod|self|Self)\b|\b([A-Z][A-Za-z0-9_]*)\b/g;
+  const highlight = src => {
+    let out = "", last = 0, m;
+    re.lastIndex = 0;
+    while ((m = re.exec(src))) {
+      const cls = m[1] ? "c" : m[2] ? "s" : m[3] ? "k" : "t";
+      out += esc(src.slice(last, m.index)) + `<span class="${cls}">${esc(m[0])}</span>`;
+      last = re.lastIndex;
+    }
+    return out + esc(src.slice(last));
+  };
+  const dedent = text => {
+    const lines = text.replace(/\t/g, "    ").split("\n");
+    while (lines.length && !lines[0].trim()) lines.shift();
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+    const indent = Math.min(...lines.filter(l => l.trim()).map(l => l.match(/^ */)[0].length));
+    return lines.map(l => l.slice(indent)).join("\n");
+  };
+  const labels = { runtime: "runtime core", harness: "harness crate", provider: "runtime adapters" };
+  document.querySelectorAll('script[type="text/x-rust"]').forEach(node => {
+    const fig = document.createElement("figure");
+    fig.className = "code";
+    const where = node.dataset.where;
+    fig.innerHTML = `<figcaption><span>${esc(node.dataset.title)}</span>` +
+      `<span class="chip ${where} ${where}-b">${labels[where] || where}</span></figcaption>` +
+      `<pre>${highlight(dedent(node.textContent))}</pre>`;
+    node.replaceWith(fig);
+  });
+})();
+</script>
+</body>
+</html>
