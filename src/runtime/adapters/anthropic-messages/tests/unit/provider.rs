@@ -618,7 +618,7 @@ fn events(events: &[Value]) -> String {
 }
 
 fn complete(claude: &Claude, history: &[ModelItem]) -> Result<ModelReply, ProviderError> {
-    for frame in claude.stream(history, &options())? {
+    for frame in claude.request(history, &options())? {
         if let Frame::Completed(reply) = frame? {
             return Ok(reply);
         }
@@ -753,7 +753,7 @@ fn a_stream_that_stops_early_is_transient_with_what_arrived() {
         );
     });
     let history = [opening()];
-    let mut frames = claude.stream(&history, &options()).unwrap();
+    let mut frames = claude.request(&history, &options()).unwrap();
     let delta = frames.next().unwrap().unwrap();
     assert_eq!(
         delta,
@@ -769,7 +769,7 @@ fn a_stream_that_stops_early_is_transient_with_what_arrived() {
     assert!(frames.next().is_none());
     // A second request while the first is still held opens its own
     // connection: the first one's runtime is not running.
-    let error = claude.stream(&history, &options()).err().unwrap();
+    let error = claude.request(&history, &options()).err().unwrap();
     assert_eq!(error.kind, ErrorKind::Invalid);
     worker.join().unwrap();
 }
@@ -901,7 +901,7 @@ fn complete_with(
     history: &[ModelItem],
     options: &RequestOptions,
 ) -> Result<ModelReply, ProviderError> {
-    for frame in claude.stream(history, options)? {
+    for frame in claude.request(history, options)? {
         if let Frame::Completed(reply) = frame? {
             return Ok(reply);
         }
@@ -1141,7 +1141,7 @@ fn context_edits_are_authorized_on_the_actual_http_request() {
     });
     let mut request = options();
     request.context_management = true;
-    let frames = claude.stream(&[opening()], &request).unwrap();
+    let frames = claude.request(&[opening()], &request).unwrap();
     assert!(
         frames
             .into_iter()

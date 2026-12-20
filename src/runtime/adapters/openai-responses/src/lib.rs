@@ -13,9 +13,7 @@ use std::{error::Error as StdError, fmt, io::Read, time::Duration};
 use reqwest::{Url, blocking::Client, header};
 use serde::de::DeserializeOwned;
 use syzygy_provider_projection::{http_failure, http_failure_usage, is_event_stream, retry_after};
-use syzygy_runtime_contracts::model::{
-    Capabilities, FrameStream, ModelItem, Provider, ProviderError,
-};
+use syzygy_runtime_contracts::model::{ModelItem, ProviderError, Support, Transport};
 
 pub use account::AccountStore;
 pub use auth::{HostId, Session};
@@ -25,15 +23,18 @@ pub use syzygy_runtime_contracts::model::{
 pub use wire::Settings;
 
 use stream::ResponseStream;
-use wire::PreparedRequest;
+use syzygy_runtime_contracts::model::ProviderBinding;
 
 const PROVIDER: &str = "openai-responses";
 /// Options the Responses adapter can honor before a session is opened.
-pub const CAPABILITIES: Capabilities = Capabilities {
-    custom_tools: true,
-    tool_choice: true,
-    max_output_tokens: false,
-    json_output: true,
+pub const SUPPORT: Support = {
+    let mut support = Support::basic();
+
+    support.freeform_tools = true;
+    support.tool_choice = true;
+    support.max_output_tokens = false;
+    support.json_output = true;
+    support
 };
 
 /// Streams Responses for the account signed in to an `AccountStore`. The turn
@@ -68,21 +69,22 @@ impl ResponsesProvider {
     }
 }
 
-use syzygy_provider_http::exchange::{Body, Codec, EventStream, Prepared, Transport, exchange};
 use syzygy_runtime_contracts::model::{Account, ProviderModel};
+use syzygy_runtime_contracts::model::{Body, Codec, EventStream, Prepared};
 
 pub struct Responses<'a>(pub &'a Settings);
 impl Codec for Responses<'_> {
     fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
-        let encoded = PreparedRequest::from_history(
+        let (_, payload) = wire::prepare(
             &model.id,
             &request.binding.account,
             request.history,
             request.options,
             self.0,
         )?;
-        Ok(Body::new(request, encoded.body.clone(), move |response| {
-            Ok(Box::new(ChatGpt::decode(response, encoded)?))
+        let binding = request.binding.clone();
+        Ok(Body::new(request, payload, move |response| {
+            Ok(Box::new(ChatGpt::decode(response, binding)?))
         }))
     }
 }
@@ -96,36 +98,25 @@ impl Transport for ResponsesProvider {
             Ok(self.client.post(&session, payload, cancellation)?)
         })
     }
-}
-
-impl Provider for ResponsesProvider {
     fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
         use syzygy_runtime_contracts::model::WireKind;
         WireKind::OpenAiResponses
     }
 
-    fn binding(&self, _: &str) -> syzygy_runtime_contracts::model::ProviderBinding {
-        syzygy_runtime_contracts::model::ProviderBinding {
-            provider: "chatgpt".into(),
-            account: self.connection.clone(),
-            model_id: self.model.clone(),
-        }
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.model)
     }
 
     fn connection(&self) -> &str {
         &self.connection
     }
 
-    fn capabilities(&self) -> Capabilities {
-        CAPABILITIES
+    fn support(&self) -> Support {
+        SUPPORT
     }
 
-    fn stream(
-        &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
-        exchange(self, &Responses(&self.settings), self, history, options)
+    fn codec(&self, _: &Prepared<'_>) -> Result<Box<dyn Codec + '_>, ProviderError> {
+        Ok(Box::new(Responses(&self.settings)))
     }
 }
 
@@ -139,9 +130,9 @@ pub fn request_body(
     options: &RequestOptions,
     settings: &Settings,
 ) -> Result<String, ProviderError> {
-    CAPABILITIES.check(options)?;
-    let request = PreparedRequest::from_history(model, connection, history, options, settings)?;
-    Ok(request.body)
+    SUPPORT.check(options)?;
+    let (_, body) = wire::prepare(model, connection, history, options, settings)?;
+    Ok(body)
 }
 
 /// A missing or unreadable grant needs a new sign-in.
@@ -329,27 +320,24 @@ impl ChatGpt {
 
     fn decode(
         response: syzygy_provider_http::Response,
-        request: PreparedRequest,
+        binding: ProviderBinding,
     ) -> Result<ResponseStream, Error> {
         let content_type = response.headers().get(header::CONTENT_TYPE);
         let require_created = content_type.is_none();
         if content_type.is_some_and(|value| !value.to_str().is_ok_and(is_event_stream)) {
             return Err(Error::Invalid("OpenAI returned an unexpected content type"));
         }
-        Ok(ResponseStream::new(response, request, require_created))
+        Ok(ResponseStream::new(response, binding, require_created))
     }
 
     #[cfg(test)]
     fn stream(
         &self,
         session: &Session,
-        request: PreparedRequest,
+        (binding, body): (ProviderBinding, String),
         cancellation: Option<&syzygy_runtime_contracts::model::Cancellation>,
     ) -> Result<ResponseStream, Error> {
-        Self::decode(
-            self.post(session, request.body.clone(), cancellation)?,
-            request,
-        )
+        Self::decode(self.post(session, body, cancellation)?, binding)
     }
 }
 

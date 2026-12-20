@@ -20,10 +20,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use syzygy_runtime_contracts::{
     OutputDelta,
-    model::{
-        Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
-        RequestOptions,
-    },
+    model::{Frame, ModelReply, ProviderError, RequestOptions, Support, Transport},
     session::{SessionMessage, ToolRequest},
 };
 use syzygy_runtime_engine::{
@@ -68,7 +65,7 @@ pub(crate) fn research(fixture: &Value, runs: &Arc<AtomicUsize>) -> ToolSet {
 /// sees each message's plain text, as the captured history shows it, and
 /// streamed output is recorded.
 pub(crate) struct Host {
-    pub(crate) provider: Arc<dyn Provider>,
+    pub(crate) provider: Arc<dyn Transport>,
     pub(crate) tools: Arc<ToolSet>,
     pub(crate) options: RequestOptions,
     pub(crate) deltas: Arc<Mutex<Vec<OutputDelta>>>,
@@ -80,7 +77,7 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) fn new(
-        provider: Arc<dyn Provider>,
+        provider: Arc<dyn Transport>,
         tools: ToolSet,
         options: RequestOptions,
     ) -> Self {
@@ -104,18 +101,20 @@ impl Host {
     }
 }
 
+#[path = "../../../../core/engine/tests/support/host.rs"]
+mod scripted;
+
 impl syzygy_runtime_engine::Host for Host {
-    fn register(
+    fn resources(
         &self,
         conversation: &Conversation,
-        tools: &ToolSet,
-        _: Option<&syzygy_runtime_engine::configuration::AgentConfig>,
-    ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
+        _: Option<&syzygy_runtime_engine::configuration::Configuration>,
+    ) -> Result<syzygy_runtime_engine::configuration::Resources, HostError> {
         let served = self.served.fetch_add(1, Ordering::SeqCst);
         if self.requests.is_some_and(|limit| served >= limit) {
             return Err("the host process stopped".into());
         }
-        syzygy_plain::Plain::register(
+        scripted::resources(
             conversation,
             Model {
                 provider: Arc::new(Recording {
@@ -125,12 +124,9 @@ impl syzygy_runtime_engine::Host for Host {
                 profile: "gpt-5.4".into(),
                 options: self.options.clone(),
             },
-            tools,
+            Arc::clone(&self.tools),
+            None,
         )
-    }
-
-    fn catalog(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        Ok(Arc::clone(&self.tools))
     }
 
     fn render(&self, message: &SessionMessage, _: Option<&ToolRequest>) -> String {
@@ -140,13 +136,13 @@ impl syzygy_runtime_engine::Host for Host {
 
 /// The provider, with its streamed output recorded.
 struct Recording {
-    inner: Arc<dyn Provider>,
+    inner: Arc<dyn Transport>,
     deltas: Arc<Mutex<Vec<OutputDelta>>>,
 }
 
-impl Provider for Recording {
-    fn binding(&self, key: &str) -> syzygy_runtime_contracts::model::ProviderBinding {
-        self.inner.binding(key)
+impl Transport for Recording {
+    fn model_id(&self) -> Option<&str> {
+        self.inner.model_id()
     }
     fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
         self.inner.wire()
@@ -156,22 +152,24 @@ impl Provider for Recording {
         self.inner.connection()
     }
 
-    fn capabilities(&self) -> Capabilities {
-        self.inner.capabilities()
+    fn support(&self) -> Support {
+        self.inner.support()
     }
 
-    fn stream(
+    fn send(
         &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
-        let deltas = Arc::clone(&self.deltas);
-        let frames = self.inner.stream(history, options)?;
-        Ok(Box::new(frames.inspect(move |frame| {
-            if let Ok(Frame::Delta(delta)) = frame {
-                deltas.lock().unwrap().push(delta.clone());
-            }
-        })))
+        body: syzygy_runtime_contracts::model::Body,
+        account: &syzygy_runtime_contracts::model::Account,
+    ) -> Result<syzygy_runtime_contracts::model::EventStream, ProviderError> {
+        body.frames(account, |history, options| {
+            let deltas = Arc::clone(&self.deltas);
+            let frames = self.inner.request(history, options)?;
+            Ok(Box::new(frames.inspect(move |frame| {
+                if let Ok(Frame::Delta(delta)) = frame {
+                    deltas.lock().unwrap().push(delta.clone());
+                }
+            })))
+        })
     }
 }
 

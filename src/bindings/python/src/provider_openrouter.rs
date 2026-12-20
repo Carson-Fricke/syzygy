@@ -10,8 +10,8 @@ use pyo3::{
 };
 use runtime::{
     contracts::model::{
-        Capabilities, ErrorKind, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
-        RequestOptions, ToolInput,
+        ErrorKind, ModelItem, ModelReply, ProviderError, RequestOptions, Support, ToolInput,
+        Transport,
     },
     openrouter::{ChatCompletions, Settings, ToolNames, request_body},
 };
@@ -400,7 +400,7 @@ impl OpenRouterProvider {
             let key = resolve_key(source.bind(py))?;
             let history = scoped(history, &runtime::openrouter::connection(&key), &served);
             let request: Request = Box::new(move || {
-                ChatCompletions::new(&key, &served, settings)?.stream(&history, &request)
+                ChatCompletions::new(&key, &served, settings)?.request(&history, &request)
             });
             Ok(request)
         });
@@ -456,7 +456,7 @@ impl OpenRouterProvider {
         request.max_output_tokens = Some(1);
         let probe = py.detach(|| {
             ChatCompletions::new(&key, &model, settings)?
-                .stream(&history, &request)
+                .request(&history, &request)
                 .map(drop)
         });
         match probe {
@@ -491,7 +491,7 @@ struct Engine {
     model: String,
 }
 
-impl Provider for Engine {
+impl Transport for Engine {
     fn connection(&self) -> &str {
         &self.account
     }
@@ -499,39 +499,37 @@ impl Provider for Engine {
         use runtime::contracts::model::WireKind;
         WireKind::ChatCompletions(runtime::contracts::model::Dialect::OpenRouter)
     }
-    fn binding(&self, _: &str) -> runtime::engine::configuration::ProviderBinding {
-        runtime::engine::configuration::ProviderBinding {
-            provider: "openrouter".into(),
-            account: self.account.clone(),
-            model_id: self.model.clone(),
-        }
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.model)
     }
 
-    fn capabilities(&self) -> Capabilities {
-        runtime::openrouter::CAPABILITIES
+    fn support(&self) -> Support {
+        runtime::openrouter::SUPPORT
     }
 
-    fn stream(
+    fn send(
         &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
-        let prepared = Python::attach(|py| {
-            let prepared = (|| {
-                let provider = self.provider.bind(py).borrow();
-                let key = resolve_key(provider.routing()?.key_source.bind(py))?;
-                let (model, settings, options) = self.prepared(py, options)?;
-                Ok::<_, PyErr>((key, model, settings, options))
-            })();
-            prepared.map_err(|error| crate::provider_adapter::provider_error(py, error))
-        });
-        let (key, model, settings, options) = prepared?;
-        if runtime::openrouter::connection(&key) != self.account || model != self.model {
-            return Err(ProviderError::auth(
-                "OpenRouter account or model changed after request admission",
-            ));
-        }
-        ChatCompletions::new(&key, &model, settings)?.stream(history, &options)
+        body: runtime::contracts::model::Body,
+        account: &runtime::contracts::model::Account,
+    ) -> Result<runtime::contracts::model::EventStream, ProviderError> {
+        body.frames(account, |history, options| {
+            let prepared = Python::attach(|py| {
+                let prepared = (|| {
+                    let provider = self.provider.bind(py).borrow();
+                    let key = resolve_key(provider.routing()?.key_source.bind(py))?;
+                    let (model, settings, options) = self.prepared(py, options)?;
+                    Ok::<_, PyErr>((key, model, settings, options))
+                })();
+                prepared.map_err(|error| crate::provider_adapter::provider_error(py, error))
+            });
+            let (key, model, settings, options) = prepared?;
+            if runtime::openrouter::connection(&key) != self.account || model != self.model {
+                return Err(ProviderError::auth(
+                    "OpenRouter account or model changed after request admission",
+                ));
+            }
+            ChatCompletions::new(&key, &model, settings)?.request(history, &options)
+        })
     }
 
     /// The exact body the request sends, as the host audits it.
@@ -587,7 +585,7 @@ impl Engine {
 /// The engine provider for an OpenRouter provider, and its request bodies.
 pub(crate) fn engine(
     provider: &Bound<'_, OpenRouterProvider>,
-) -> PyResult<(Arc<dyn Provider>, Arc<dyn Wire>)> {
+) -> PyResult<(Arc<dyn Transport>, Arc<dyn Wire>)> {
     let py = provider.py();
     let bound = provider.borrow();
     let settings = bound.routing()?;
@@ -607,7 +605,7 @@ pub(crate) fn engine(
         account,
         provider: provider.clone().unbind(),
     });
-    Ok((Arc::clone(&engine) as Arc<dyn Provider>, engine))
+    Ok((Arc::clone(&engine) as Arc<dyn Transport>, engine))
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {

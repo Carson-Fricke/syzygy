@@ -621,6 +621,7 @@ fn rejection(reason: &str, reply: &ModelReply, size: usize, limit: usize) -> Val
 
 /// What a summary request needs to know.
 struct Summary<'a, 's> {
+    binding: &'a crate::configuration::ProviderBinding,
     compaction: &'a Compaction,
     model: &'a Model,
     /// The conversation's own next request, for comparing sizes.
@@ -643,40 +644,11 @@ impl Turn<'_> {
         tools: &ToolSet,
         history: &[ModelItem],
         options: &RequestOptions,
-        configuration: Option<&crate::configuration::Resolution>,
+        summary: Option<(Compaction, f32, &crate::configuration::ProviderBinding)>,
     ) -> Result<Option<Next>, Error> {
-        let engine = self.engine;
-        let host = engine.host();
-        use crate::configuration::Compaction as Mode;
-        let (compaction, threshold) = match configuration {
-            Some(snapshot) => {
-                let Mode::Summary { threshold } = &snapshot.resolved.compaction else {
-                    return Ok(None);
-                };
-                let mut policy = ContextPolicy::default();
-                if snapshot.catalog.context_window > 0 {
-                    policy.window_tokens = snapshot.catalog.context_window as usize;
-                }
-                let window = policy.window_tokens;
-                policy.output_tokens = match snapshot.catalog.output_limit {
-                    0 => policy.output_tokens,
-                    n => n as usize,
-                }
-                .min(window / 3)
-                .max(1);
-                policy.reserve_tokens = policy.reserve_tokens.min(window / 16);
-                policy.summary_tokens = policy.summary_tokens.min(window / 12).max(1);
-                policy.recent_tokens = policy.recent_tokens.min(window / 6);
-                policy.evidence_tokens = policy.evidence_tokens.min(window / 16);
-                (Compaction{policy,instructions:"Summarize the conversation for continuation. Preserve decisions, constraints, completed actions and open work. Return the summary alone.".into()},*threshold.initial())
-            }
-            None => {
-                let Some(compaction) = host.compaction(&self.conversation).map_err(Error::host)?
-                else {
-                    return Ok(None);
-                };
-                (compaction, 1.0)
-            }
+        let host = self.engine.host();
+        let Some((compaction, threshold, binding)) = summary else {
+            return Ok(None);
         };
         compaction.policy.validate()?;
         let usage = context::estimate(host, history, options);
@@ -688,6 +660,7 @@ impl Turn<'_> {
             match plan(state, host, &compaction, &requested.focus) {
                 Planned::Plan(plan) => {
                     let summary = Summary {
+                        binding,
                         compaction: &compaction,
                         model,
                         options,
@@ -735,18 +708,19 @@ impl Turn<'_> {
         let history = vec![ModelItem::user(canonical_json(
             &json!({"transcript": rows}),
         ))];
-        let capabilities = model.provider.capabilities();
+        let capabilities = &model
+            .options
+            .provider_model
+            .as_ref()
+            .expect("admitted model")
+            .support;
         let options = RequestOptions {
             context_management: false,
-            provider_model: None,
+            provider_model: model.options.provider_model.clone(),
             typed_tools: Default::default(),
             provider_tools: vec![],
             cancellation: None,
-            instructions: Some(format!(
-                "{}\n\nKeep the summary under {} tokens.",
-                summary.compaction.instructions.trim_end(),
-                policy.summary_tokens / 2
-            )),
+            instructions: Some(summary.compaction.instructions.clone()),
             tools: Vec::new(),
             tool_choice: if capabilities.tool_choice {
                 ToolChoice::None
@@ -768,12 +742,11 @@ impl Turn<'_> {
         let n = state.checkpoints.len() + 1;
         let (anchor, through, last) = summary.plan.boundary.clone();
         let start = RequestStart {
-            assignment: None,
-            invocation: crate::entries::ids::invocation(state.newest + 1),
+            invocation: crate::entries::ids::invocation(self.newest + 1),
             through,
             snapshot: context::snapshot(&history, &options),
             profile: model.profile.clone(),
-            binding: model.provider.binding(&model.profile),
+            binding: summary.binding.clone(),
             purpose: Some(SUMMARY.into()),
             detail: Some(json!({
                 "checkpoint": n,
@@ -851,8 +824,7 @@ impl Turn<'_> {
             invocation: start.invocation.clone(),
             position: 0,
         };
-        let binding = model.provider.binding(&model.profile);
-        let origin = Origin(&binding);
+        let origin = Origin(summary.binding);
         let view =
             context::assemble_view(state, Some(&checkpoint), state.newest, origin, host, &[])?;
         let after = context::estimate(host, &view, summary.options);
@@ -1010,7 +982,6 @@ impl Turn<'_> {
             .map(|group| group.iter().map(SessionMessage::message_id).collect())
             .collect();
         let start = RequestStart {
-            assignment: None,
             invocation: invocation.clone(),
             through: plan.boundary.1,
             snapshot: format!(

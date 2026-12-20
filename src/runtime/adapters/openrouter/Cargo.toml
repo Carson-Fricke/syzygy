@@ -13,4 +13,5 @@ syzygy-provider-projection.workspace = true
 syzygy-runtime-contracts.workspace = true
 
 [dev-dependencies]
+socket2 = "0.6"
 tiny_http = "0.12"

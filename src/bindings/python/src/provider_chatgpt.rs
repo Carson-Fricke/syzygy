@@ -15,7 +15,7 @@ use pyo3::{
     types::{PyDict, PyTuple},
 };
 use runtime::{
-    contracts::model::{Capabilities, ModelItem, ModelReply, Provider, ProviderError, ToolInput},
+    contracts::model::{ModelItem, ModelReply, ProviderError, Support, ToolInput, Transport},
     responses::{AccountStore, ChatGpt, RequestOptions, ResponsesProvider, Settings, request_body},
 };
 use serde_json::{Value, json};
@@ -154,7 +154,7 @@ fn start(
     if provider.connection() != account {
         return Err(ProviderError::auth("selected ChatGPT account changed"));
     }
-    provider.stream(history, options)
+    provider.request(history, options)
 }
 
 fn completion<'py>(
@@ -238,32 +238,30 @@ struct Engine {
     account: String,
 }
 
-impl Provider for Engine {
+impl Transport for Engine {
     fn wire(&self) -> runtime::contracts::model::WireKind {
         use runtime::contracts::model::WireKind;
         WireKind::OpenAiResponses
     }
-    fn binding(&self, _: &str) -> runtime::engine::configuration::ProviderBinding {
-        runtime::engine::configuration::ProviderBinding {
-            provider: "chatgpt".into(),
-            account: self.account.clone(),
-            model_id: self.model.clone(),
-        }
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.model)
     }
     fn connection(&self) -> &str {
         &self.account
     }
 
-    fn capabilities(&self) -> Capabilities {
-        runtime::responses::CAPABILITIES
+    fn support(&self) -> Support {
+        runtime::responses::SUPPORT
     }
 
-    fn stream(
+    fn send(
         &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<runtime::contracts::model::FrameStream, ProviderError> {
-        start(&self.model, &self.account, history, &self.options(options))
+        body: runtime::contracts::model::Body,
+        account: &runtime::contracts::model::Account,
+    ) -> Result<runtime::contracts::model::EventStream, ProviderError> {
+        body.frames(account, |history, options| {
+            start(&self.model, &self.account, history, &self.options(options))
+        })
     }
 
     /// The exact body the request sends, as the host audits it.
@@ -308,14 +306,14 @@ impl Engine {
 /// The engine provider for a ChatGPT subscription, and its request bodies.
 pub(crate) fn engine(
     provider: &Bound<'_, ChatGptSubscriptionProvider>,
-) -> (Arc<dyn Provider>, Arc<dyn Wire>) {
+) -> (Arc<dyn Transport>, Arc<dyn Wire>) {
     let provider = provider.get();
     let engine = Arc::new(Engine {
         model: provider.model.clone(),
         reasoning_effort: provider.reasoning_effort.clone(),
         account: provider.account.clone(),
     });
-    (Arc::clone(&engine) as Arc<dyn Provider>, engine)
+    (Arc::clone(&engine) as Arc<dyn Transport>, engine)
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {

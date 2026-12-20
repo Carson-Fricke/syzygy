@@ -636,7 +636,7 @@ impl Turn<'_> {
             .map(|(_, tools)| tools);
         let tools = match (skip, offered) {
             (None, Some(tools)) => Some(tools),
-            (None, None) => match answer(if state.configured {
+            (None, None) => match answer({
                 let through = state
                     .runs
                     .iter()
@@ -645,17 +645,6 @@ impl Turn<'_> {
                     .start
                     .through;
                 self.engine.recover_tools(&self.conversation, through)
-            } else {
-                let recorded = state
-                    .runs
-                    .iter()
-                    .find(|run| run.start.invocation == invocation)
-                    .and_then(|run| run.start.assignment.as_deref())
-                    .ok_or_else(|| Error::Invalid("missing assignment at admission".into()))?;
-                self.engine
-                    .host()
-                    .catalog(&self.conversation)
-                    .and_then(|t| recorded.bind(&t))
             })? {
                 Ok(tools) => Some(tools),
                 // The batch waits, unclaimed, for its continuation.

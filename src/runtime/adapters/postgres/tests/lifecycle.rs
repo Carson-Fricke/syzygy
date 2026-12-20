@@ -18,8 +18,8 @@ use std::{
 use serde_json::{Map, Value, json};
 use support::{Schema, log_in};
 use syzygy_runtime_contracts::model::{
-    Capabilities, Frame, FrameStream, ModelItem, ModelReply, Part, Provider, ProviderError,
-    RequestOptions, ToolCall, ToolInput,
+    Frame, ModelItem, ModelReply, Part, ProviderError, RequestOptions, Support, ToolCall,
+    ToolInput, Transport,
 };
 use syzygy_runtime_engine::{
     Activity, Conversation, Ended, Engine, Error, Host, HostError, Model, Operation, Settings,
@@ -32,51 +32,52 @@ use syzygy_runtime_storage::{
 /// A scripted model. Its replies go straight to the engine's own checks.
 struct Scripted<F>(F);
 
-impl<F: Fn(&[ModelItem]) -> ModelReply + Send + Sync> Provider for Scripted<F> {
+impl<F: Fn(&[ModelItem]) -> ModelReply + Send + Sync> Transport for Scripted<F> {
     fn connection(&self) -> &str {
         "scripted"
     }
 
-    fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
+    fn support(&self) -> Support {
+        Support::default()
     }
 
-    fn stream(
+    fn send(
         &self,
-        history: &[ModelItem],
-        _: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
-        let reply = self.0(history);
-        Ok(Box::new(std::iter::once(Ok(Frame::Completed(reply)))))
+        body: syzygy_runtime_contracts::model::Body,
+        account: &syzygy_runtime_contracts::model::Account,
+    ) -> Result<syzygy_runtime_contracts::model::EventStream, ProviderError> {
+        body.frames(account, |history, _| {
+            let reply = self.0(history);
+            Ok(Box::new(std::iter::once(Ok(Frame::Completed(reply)))))
+        })
     }
 }
 
 /// The model and one `write` tool, run by `write`.
 struct Agent {
-    provider: Arc<dyn Provider>,
+    provider: Arc<dyn Transport>,
     tools: Arc<ToolSet>,
 }
 
+#[path = "../../../core/engine/tests/support/host.rs"]
+mod scripted;
+
 impl Host for Agent {
-    fn register(
+    fn resources(
         &self,
         conversation: &Conversation,
-        tools: &ToolSet,
-        _: Option<&syzygy_runtime_engine::configuration::AgentConfig>,
-    ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
-        syzygy_plain::Plain::register(
+        _: Option<&syzygy_runtime_engine::configuration::Configuration>,
+    ) -> Result<syzygy_runtime_engine::configuration::Resources, HostError> {
+        scripted::resources(
             conversation,
             Model {
                 provider: Arc::clone(&self.provider),
                 profile: "scripted".into(),
                 options: RequestOptions::default(),
             },
-            tools,
+            Arc::clone(&self.tools),
+            None,
         )
-    }
-
-    fn catalog(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        Ok(Arc::clone(&self.tools))
     }
 }
 

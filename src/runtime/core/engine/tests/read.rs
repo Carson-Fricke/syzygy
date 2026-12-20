@@ -171,6 +171,7 @@ fn events_read_every_entry_and_serialize_with_their_type() {
             "input",
             "request_started",
             "config.created",
+            "fact",
             "config.resolved",
             "output",
             "reply",
@@ -186,19 +187,19 @@ fn events_read_every_entry_and_serialize_with_their_type() {
     );
     assert!(matches!(events[3].fact, Fact::ConfigCreated(_)));
     f.engine
-        .assignment_config("chat", events[3].position)
+        .assignment_config("chat", events[5].position)
         .unwrap();
-    let Fact::Output(output) = &events[5].fact else {
-        panic!("{:?}", events[5]);
+    let Fact::Output(output) = &events[6].fact else {
+        panic!("{:?}", events[6]);
     };
     assert_eq!((output.offset, output.text.as_str()), (0, "Hello."));
 
-    let reply = serde_json::to_value(&events[6]).unwrap();
+    let reply = serde_json::to_value(&events[7]).unwrap();
     assert_eq!(reply["type"], "reply");
     assert_eq!(reply["id"], "reply:3");
     assert_eq!(reply["detail"]["invocation"], "3");
     assert_eq!(reply["detail"]["message"]["source"], "model");
-    let end = serde_json::to_value(&events[7]).unwrap();
+    let end = serde_json::to_value(&events[8]).unwrap();
     assert_eq!(
         (end["type"].clone(), end["detail"]["outcome"].clone()),
         (json!("request_ended"), json!("completed"))
@@ -418,7 +419,13 @@ fn a_blocked_agent_ends_its_turn_and_its_parent_hears_of_it() {
         .collect();
     assert_eq!(
         names,
-        ["created", "bound", "config.created", "config.resolved"]
+        [
+            "created",
+            "bound",
+            "config.created",
+            "fact",
+            "config.resolved"
+        ]
     );
     let Fact::Created(created) = &transcript.other[0].fact else {
         panic!();

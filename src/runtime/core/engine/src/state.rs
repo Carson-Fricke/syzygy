@@ -69,7 +69,7 @@ pub(crate) struct Awaited {
 pub(crate) struct State {
     /// The newest position in the conversation when it was read.
     pub newest: u64,
-    pub configured: bool,
+    pub configuration_term: Option<u64>,
     pub messages: Vec<StoredMessage>,
     pub claims: Vec<CallStart>,
     pub awaited: Vec<Awaited>,
@@ -142,7 +142,7 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
             answered.insert(handle.to_owned());
         }
         match fact {
-            Fact::ConfigCreated(c) => state.configured = !c.application,
+            Fact::ConfigCreated(c) => state.configuration_term = Some(c.term),
             Fact::CallStarted(call) => state.claims.push(call),
             Fact::Awaiting(awaiting) => state.awaited.push(Awaited {
                 awaiting,

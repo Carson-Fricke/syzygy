@@ -63,6 +63,9 @@ fn headless_calls_match_the_pinned_declarations_and_results() {
     let capture: Value =
         serde_json::from_str(include_str!("fixtures/dsh-v0.3.0-rc.3/deepseek-flash.json")).unwrap();
     let support = Support {
+        tool_choice: true,
+        max_output_tokens: true,
+        json_output: true,
         reasoning: vec![],
         provider_tools: vec![],
         freeform_tools: false,

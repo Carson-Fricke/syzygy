@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+http = "1"
 indexmap.workspace = true
 serde = { workspace = true, features = ["rc"] }
 # Session results keep their key order and exact numbers, as FCA wrote them.

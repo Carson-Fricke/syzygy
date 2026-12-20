@@ -4,8 +4,8 @@ use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     OutputChannel, OutputDelta,
     model::{
-        Capabilities, ErrorKind, Frame, FunctionTool, ModelItem, ModelReply, OutputFormat,
-        ProviderError, ProviderOutcome, ReplayScope, RequestOptions, TokenUsage, Tool, ToolCall,
+        ErrorKind, Frame, FunctionTool, ModelItem, ModelReply, OutputFormat, ProviderError,
+        ProviderOutcome, ReplayScope, RequestOptions, Support, TokenUsage, Tool, ToolCall,
         ToolChoice, ToolInput, ToolNamespace, ToolOutput, ToolResult, checked_stream,
         settled_calls,
     },
@@ -173,7 +173,7 @@ fn capabilities_reject_options_a_provider_cannot_honour() {
         output_format: Some(OutputFormat::Text),
         ..RequestOptions::default()
     };
-    let basic = Capabilities::default();
+    let basic = Support::default();
     for supported in [&function, &plain_text, &RequestOptions::default()] {
         assert!(basic.check(supported).is_ok());
     }
@@ -183,11 +183,12 @@ fn capabilities_reject_options_a_provider_cannot_honour() {
             ErrorKind::Invalid
         );
     }
-    let full = Capabilities {
-        custom_tools: true,
+    let full = Support {
+        freeform_tools: true,
         tool_choice: true,
         max_output_tokens: true,
         json_output: true,
+        ..Support::basic()
     };
     for options in [&custom, &restricted, &limited, &json_only] {
         assert!(full.check(options).is_ok());

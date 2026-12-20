@@ -6,11 +6,11 @@ use std::{fmt, sync::Arc};
 use serde_json::Value;
 use syzygy_runtime_contracts::{
     OutputDelta,
-    model::{Provider, RequestOptions},
+    model::{RequestOptions, Transport},
     session::{SessionMessage, ToolRequest},
 };
 
-use crate::{Agent, Compaction, Conversation, Definition, EvidenceRanker, ToolSet};
+use crate::{Agent, Conversation, Definition, EvidenceRanker};
 
 pub type HostError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -51,9 +51,9 @@ pub(crate) fn answer<T>(asked: Result<T, HostError>) -> Result<Result<T, Value>,
     }
 }
 
-/// The model that answers a conversation.
+/// An authenticated model session bound to a provider row.
 pub struct Model {
-    pub provider: Arc<dyn Provider>,
+    pub provider: Arc<dyn Transport>,
     /// The host's name for this provider and model. A reply's native replay
     /// evidence is replayed only under the profile and connection that
     /// recorded it; complete call groups survive a binding change.
@@ -90,24 +90,9 @@ pub trait Host: Send + Sync {
     fn resources(
         &self,
         _conversation: &Conversation,
-        _configuration: &crate::configuration::Configuration,
+        _configuration: Option<&crate::configuration::Configuration>,
     ) -> Result<crate::configuration::Resources, HostError> {
         Err("missing agent registry".into())
-    }
-
-    /// Supply authorized sessions and reuse the recorded configuration for this term.
-    fn register(
-        &self,
-        _: &Conversation,
-        _: &ToolSet,
-        _recorded: Option<&crate::configuration::AgentConfig>,
-    ) -> Result<crate::configuration::Registration, HostError> {
-        Err("missing application registry".into())
-    }
-
-    /// The host-authorized application catalog, also used for delegated allowances.
-    fn catalog(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        Err("missing application catalog".into())
     }
 
     /// Each fragment of a conversation's own reply as it streams, for a host
@@ -125,13 +110,6 @@ pub trait Host: Send + Sync {
     /// message content as canonical JSON.
     fn render(&self, message: &SessionMessage, request: Option<&ToolRequest>) -> String {
         crate::render(message, request)
-    }
-
-    /// The conversation's context budgets and summary instructions. With
-    /// none, the default, every request carries the whole history: there
-    /// are no usage notices, checkpoints or capacity backstop.
-    fn compaction(&self, _conversation: &Conversation) -> Result<Option<Compaction>, HostError> {
-        Ok(None)
     }
 
     /// A ranker that picks retiring evidence to keep verbatim beside a

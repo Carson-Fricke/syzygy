@@ -24,8 +24,7 @@ use support::{Gate, ManualClock, Script, Step, incoming, lock, reply, texts_of};
 use syzygy_runtime_contracts::{
     MessageDirection,
     model::{
-        Capabilities, FrameStream, ModelItem, Part, Provider, ProviderError, RequestOptions,
-        TokenUsage, ToolChoice,
+        ModelItem, Part, ProviderError, RequestOptions, Support, TokenUsage, ToolChoice, Transport,
     },
     session::{MessageContent, SessionMessage, ToolRequest, correlation},
 };
@@ -57,26 +56,27 @@ fn policy() -> ContextPolicy {
 /// limits.
 struct Capable(Arc<Script>);
 
-impl Provider for Capable {
+impl Transport for Capable {
     fn connection(&self) -> &str {
         self.0.connection()
     }
 
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            custom_tools: true,
+    fn support(&self) -> Support {
+        Support {
+            freeform_tools: true,
             tool_choice: true,
             max_output_tokens: true,
             json_output: true,
+            ..Support::basic()
         }
     }
 
-    fn stream(
+    fn send(
         &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
-        self.0.stream(history, options)
+        body: syzygy_runtime_contracts::model::Body,
+        account: &syzygy_runtime_contracts::model::Account,
+    ) -> Result<syzygy_runtime_contracts::model::EventStream, ProviderError> {
+        self.0.send(body, account)
     }
 }
 
@@ -87,14 +87,15 @@ struct CompactingHost {
     ranker: Mutex<Option<Arc<dyn EvidenceRanker>>>,
 }
 
+use crate::support::scripted;
+
 impl Host for CompactingHost {
-    fn register(
+    fn resources(
         &self,
         conversation: &Conversation,
-        tools: &ToolSet,
-        _: Option<&syzygy_runtime_engine::configuration::AgentConfig>,
-    ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
-        syzygy_plain::Plain::register(
+        _: Option<&syzygy_runtime_engine::configuration::Configuration>,
+    ) -> Result<syzygy_runtime_engine::configuration::Resources, HostError> {
+        scripted::resources(
             conversation,
             Model {
                 provider: Arc::new(Capable(Arc::clone(&self.script))),
@@ -104,16 +105,16 @@ impl Host for CompactingHost {
                     ..RequestOptions::default()
                 },
             },
-            tools,
+            Arc::clone(&self.tools),
+            lock(&self.compaction).clone().map(|mut c| {
+                c.instructions = format!(
+                    "{}\n\nKeep the summary under {} tokens.",
+                    c.instructions.trim_end(),
+                    c.policy.summary_tokens / 2
+                );
+                c
+            }),
         )
-    }
-
-    fn catalog(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        Ok(Arc::clone(&self.tools))
-    }
-
-    fn compaction(&self, _: &Conversation) -> Result<Option<Compaction>, HostError> {
-        Ok(lock(&self.compaction).clone())
     }
 
     fn evidence_ranker(&self, _: &Conversation) -> Option<Arc<dyn EvidenceRanker>> {
@@ -242,7 +243,27 @@ impl F {
             .unwrap();
     }
 
+    fn sync_compaction(&self, chat: &str) {
+        // Test setup switches compaction through the same typed setting as a user.
+        if let Ok(current) = self.engine.configuration_at(chat, u64::MAX) {
+            use syzygy_runtime_engine::configuration::Compaction as Mode;
+            let desired = if lock(&self.host.compaction).is_some() {
+                Mode::Summary {
+                    threshold: 1.0.into(),
+                }
+            } else {
+                Mode::None
+            };
+            if desired != current.effective.resolved.compaction {
+                let candidate = current.config.with_compaction(desired).unwrap();
+                self.engine
+                    .change_assignment(chat, current.position, &candidate, chat)
+                    .unwrap();
+            }
+        }
+    }
     fn turn(&self, chat: &str) -> TurnOutcome {
+        self.sync_compaction(chat);
         match self.engine.turn(chat).unwrap() {
             Turned::Ran(outcome) => outcome,
             Turned::Busy => panic!("the conversation was busy"),
@@ -266,16 +287,17 @@ impl F {
     }
 
     /// Run `work` with compaction off.
-    fn quietly(&self, work: impl FnOnce()) {
+    fn quietly(&self, chat: &str, work: impl FnOnce()) {
         let saved = lock(&self.host.compaction).take();
         work();
         *lock(&self.host.compaction) = saved;
+        self.sync_compaction(chat);
     }
 
     /// From zero, an assignment; then exchanges the model has seen, each an
     /// input and a reply holding `tildes` tokens. Made with compaction off.
     fn seed(&self, chat: &str, from: usize, count: usize, tildes: usize) {
-        self.quietly(|| {
+        self.quietly(chat, || {
             if from == 0 {
                 self.script.reply("assigned", "Understood.", &[]);
                 self.send(
@@ -290,7 +312,7 @@ impl F {
     }
 
     fn seed_each(&self, chat: &str, from: usize, tildes: &[usize]) {
-        self.quietly(|| {
+        self.quietly(chat, || {
             for (offset, size) in tildes.iter().enumerate() {
                 let n = from + offset;
                 self.say(

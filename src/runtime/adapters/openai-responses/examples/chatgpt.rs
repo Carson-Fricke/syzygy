@@ -12,7 +12,7 @@ use syzygy_adapter_openai_responses::{
 };
 use syzygy_runtime_contracts::{
     OutputChannel,
-    model::{Capabilities, Frame, FrameStream, ModelItem, Provider, ProviderError},
+    model::{Frame, ProviderError, Support, Transport},
 };
 use syzygy_runtime_engine::{
     Conversation, Engine, Host, HostError, Model, Operation, ToolContext, ToolOutcome, ToolSet,
@@ -97,44 +97,120 @@ fn research() -> Result<ToolSet, Box<dyn Error + Send + Sync>> {
 
 /// Serves the sample's model and tool, and prints the answer as it streams.
 struct Sample {
-    provider: Arc<dyn Provider>,
+    provider: Arc<dyn Transport>,
     tools: Arc<ToolSet>,
 }
 
 impl Host for Sample {
-    fn register(
+    fn resources(
         &self,
         conversation: &Conversation,
-        tools: &ToolSet,
-        _: Option<&syzygy_runtime_engine::configuration::AgentConfig>,
-    ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
-        syzygy_plain::Plain::register(
-            conversation,
-            Model {
-                provider: Arc::new(Printed(Arc::clone(&self.provider))),
-                profile: "sample".into(),
-                options: RequestOptions {
-                    instructions: Some(
-                        "Use the research tool to read sample trial results when needed.".into(),
-                    ),
-                    ..RequestOptions::default()
+        _: Option<&syzygy_runtime_engine::configuration::Configuration>,
+    ) -> Result<syzygy_runtime_engine::configuration::Resources, HostError> {
+        let model = Model {
+            provider: Arc::new(Printed(Arc::clone(&self.provider))),
+            profile: "sample".into(),
+            options: RequestOptions {
+                instructions: Some(
+                    "Use the research tool to read sample trial results when needed.".into(),
+                ),
+                ..RequestOptions::default()
+            },
+        };
+        let tools = Arc::clone(&self.tools);
+        let summary = None;
+        use syzygy_runtime_engine::configuration as cfg;
+        let binding = cfg::ProviderBinding {
+            provider: ("chatgpt").into(),
+            account: model.provider.connection().into(),
+            model_id: model.provider.model_id().unwrap_or(&model.profile).into(),
+        };
+        let key = model.profile.clone();
+        let mut names = vec![];
+        let mut capabilities = vec![];
+        for t in tools.registered() {
+            if matches!(t.declaration, cfg::Declaration::Freeform { .. }) {
+                capabilities.push(if t.operation == syzygy_runtime_engine::Operation::Write {
+                    cfg::Capability::WriteFiles
+                } else {
+                    cfg::Capability::Shell
+                });
+            } else {
+                names.push(t.declaration.name().to_owned());
+            }
+        }
+        let effort = model.options.reasoning_effort.clone().unwrap_or_default();
+        let config = Arc::new(cfg::AgentSpec {
+            name: conversation.id.clone(),
+            description: String::new(),
+            input: cfg::InputKind::Conversation,
+            contract: Default::default(),
+            completion: None,
+            metadata: Default::default(),
+            model: cfg::ModelSetting::Fixed {
+                model: key.clone(),
+                config: cfg::ModelConfig {
+                    provider: cfg::ProviderPick::Named(binding.provider.clone()).into(),
+                    harness: cfg::HarnessPick::Plain.into(),
+                    reasoning: effort.clone().into(),
+                    provider_tools: vec![].into(),
                 },
             },
+            instructions: cfg::Instructions::Own(
+                model.options.instructions.clone().unwrap_or_default(),
+            ),
+            application_tools: cfg::Setting::parameter(cfg::ToolSelection::new(names)),
+            permissions: cfg::PermissionMode::ReadOnly.into(),
+            compaction: if summary.is_some() {
+                cfg::Compaction::Summary {
+                    threshold: 1.0.into(),
+                }
+            } else {
+                cfg::Compaction::None
+            }
+            .into(),
+            capabilities: cfg::CapabilitySet::new(capabilities).into(),
+            skills: cfg::SkillSelection::default().into(),
+            delegates: vec![].into(),
+            hooks: vec![],
+            delegation_budget: 0.into(),
+        })
+        .default_config();
+        let facts = cfg::Facts {
+            workspace: Default::default(),
+            platform: String::new(),
+            shell: String::new(),
+            timezone: String::new(),
+            date: Default::default(),
+            git: false,
+            permissions: cfg::PermissionMode::ReadOnly,
+        };
+        syzygy_plain::resources(
+            conversation.id.clone(),
+            config,
+            facts,
             tools,
+            vec![syzygy_plain::Grant {
+                binding,
+                key,
+                model,
+                summary,
+                reasoning: if effort.is_empty() {
+                    vec![]
+                } else {
+                    vec![effort]
+                },
+            }],
         )
-    }
-
-    fn catalog(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        Ok(Arc::clone(&self.tools))
     }
 }
 
 /// The provider, printing its streamed text.
-struct Printed(Arc<dyn Provider>);
+struct Printed(Arc<dyn Transport>);
 
-impl Provider for Printed {
-    fn binding(&self, key: &str) -> syzygy_runtime_contracts::model::ProviderBinding {
-        self.0.binding(key)
+impl Transport for Printed {
+    fn model_id(&self) -> Option<&str> {
+        self.0.model_id()
     }
     fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
         self.0.wire()
@@ -144,24 +220,26 @@ impl Provider for Printed {
         self.0.connection()
     }
 
-    fn capabilities(&self) -> Capabilities {
-        self.0.capabilities()
+    fn support(&self) -> Support {
+        self.0.support()
     }
 
-    fn stream(
+    fn send(
         &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
-        Ok(Box::new(self.0.stream(history, options)?.inspect(
-            |frame| {
-                if let Ok(Frame::Delta(delta)) = frame
-                    && delta.channel == OutputChannel::Text
-                {
-                    print!("{}", delta.text);
-                    let _ = io::stdout().flush();
-                }
-            },
-        )))
+        body: syzygy_runtime_contracts::model::Body,
+        account: &syzygy_runtime_contracts::model::Account,
+    ) -> Result<syzygy_runtime_contracts::model::EventStream, ProviderError> {
+        body.frames(account, |history, options| {
+            Ok(Box::new(self.0.request(history, options)?.inspect(
+                |frame| {
+                    if let Ok(Frame::Delta(delta)) = frame
+                        && delta.channel == OutputChannel::Text
+                    {
+                        print!("{}", delta.text);
+                        let _ = io::stdout().flush();
+                    }
+                },
+            )))
+        })
     }
 }

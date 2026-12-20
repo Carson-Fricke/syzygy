@@ -348,6 +348,10 @@ pub trait Profile: Send + Sync {
     }
     /// A background task ended, the tools changed, ...
     fn notice(&self, notice: &Notice) -> Block;
+    /// Supply the summary instructions and limits for the resolved model.
+    fn summary(&self, _model: &ModelFacts) -> Option<crate::Compaction> {
+        None
+    }
 }
 
 #[derive(Default, Clone)]
@@ -459,6 +463,7 @@ pub struct ProviderSpec {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum AuthKind {
+    Session,
     ApiKey { env: String }, // ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, ...
     ChatGptAccount,         // OpenAI's sign-in for third-party apps
     GitHubDevice,           // Copilot, once its terms are checked

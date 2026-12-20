@@ -18,8 +18,8 @@ use pyo3::{
 use runtime::contracts::{
     MessageDirection,
     model::{
-        Capabilities, Frame, FrameStream, ModelItem, ModelReply, Part, Provider, ProviderError,
-        RequestOptions, Tool, ToolCall, ToolInput,
+        Frame, FrameStream, ModelItem, ModelReply, Part, ProviderError, RequestOptions, Support,
+        Tool, ToolCall, ToolInput, Transport,
     },
     model::{TokenUsage, checked_stream},
 };
@@ -35,11 +35,14 @@ use crate::{
 };
 
 /// Every option a Python provider can be asked for.
-const PYTHON_CAPABILITIES: Capabilities = Capabilities {
-    custom_tools: false,
-    tool_choice: true,
-    max_output_tokens: true,
-    json_output: true,
+const PYTHON_SUPPORT: Support = {
+    let mut support = Support::basic();
+
+    support.freeform_tools = false;
+    support.tool_choice = true;
+    support.max_output_tokens = true;
+    support.json_output = true;
+    support
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -460,55 +463,49 @@ struct PythonProvider {
     connection: String,
 }
 
-impl Provider for PythonProvider {
-    fn binding(&self, key: &str) -> runtime::contracts::model::ProviderBinding {
-        let (provider, model_id) = self
-            .origin
-            .clone()
-            .unwrap_or_else(|| (key.to_owned(), key.to_owned()));
-        runtime::contracts::model::ProviderBinding {
-            provider,
-            model_id,
-            account: self.connection.clone(),
-        }
+impl Transport for PythonProvider {
+    fn model_id(&self) -> Option<&str> {
+        self.origin.as_ref().map(|(_, id)| id.as_str())
     }
 
     fn connection(&self) -> &str {
         &self.connection
     }
 
-    fn capabilities(&self) -> Capabilities {
-        PYTHON_CAPABILITIES
+    fn support(&self) -> Support {
+        PYTHON_SUPPORT
     }
 
-    fn stream(
+    fn send(
         &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
-        Python::attach(|py| {
-            let started = (|| {
-                let fields = PyDict::new(py);
-                fields.set_item("messages", provider_messages(py, history, options)?)?;
-                fields.set_item("role", "primary")?;
-                fields.set_item("tools", tool_descriptors(py, options)?)?;
-                fields.set_item("response_format", response_format(py, options)?)?;
-                let frames = self
-                    .provider
-                    .bind(py)
-                    .call_method("stream", (), Some(&fields))?;
-                frames
-                    .try_iter()
-                    .map(|iterator| iterator.into_any().unbind())
-            })();
-            match started {
-                Ok(frames) => Ok(Box::new(PythonFrames {
-                    frames: Some(frames),
-                    reasoned: false,
-                    held: None,
-                }) as FrameStream),
-                Err(error) => Err(provider_error(py, error)),
-            }
+        body: runtime::contracts::model::Body,
+        account: &runtime::contracts::model::Account,
+    ) -> Result<runtime::contracts::model::EventStream, ProviderError> {
+        body.frames(account, |history, options| {
+            Python::attach(|py| {
+                let started = (|| {
+                    let fields = PyDict::new(py);
+                    fields.set_item("messages", provider_messages(py, history, options)?)?;
+                    fields.set_item("role", "primary")?;
+                    fields.set_item("tools", tool_descriptors(py, options)?)?;
+                    fields.set_item("response_format", response_format(py, options)?)?;
+                    let frames = self
+                        .provider
+                        .bind(py)
+                        .call_method("stream", (), Some(&fields))?;
+                    frames
+                        .try_iter()
+                        .map(|iterator| iterator.into_any().unbind())
+                })();
+                match started {
+                    Ok(frames) => Ok(Box::new(PythonFrames {
+                        frames: Some(frames),
+                        reasoned: false,
+                        held: None,
+                    }) as FrameStream),
+                    Err(error) => Err(provider_error(py, error)),
+                }
+            })
         })
     }
 
@@ -573,7 +570,7 @@ pub(crate) trait Wire: Send + Sync {
 /// A conversation's model provider, for the engine.
 #[pyclass(module = "syzygy", frozen)]
 pub(crate) struct NativeSessionAdapter {
-    provider: Arc<dyn Provider>,
+    provider: Arc<dyn Transport>,
     wrapped: Py<PyAny>,
     family: Py<PyAny>,
     origin: Option<(String, String)>,
@@ -584,7 +581,7 @@ pub(crate) struct NativeSessionAdapter {
 }
 
 impl NativeSessionAdapter {
-    pub(crate) fn engine_provider(&self) -> Arc<dyn Provider> {
+    pub(crate) fn engine_provider(&self) -> Arc<dyn Transport> {
         Arc::clone(&self.provider)
     }
 
@@ -659,7 +656,7 @@ impl NativeSessionAdapter {
             Some(family) => family.clone(),
             None => native(py)?.getattr("NativeToolsAdapter")?.call0()?,
         };
-        let (engine, wire): (Arc<dyn Provider>, Option<Arc<dyn Wire>>) = if let Ok(openrouter) =
+        let (engine, wire): (Arc<dyn Transport>, Option<Arc<dyn Wire>>) = if let Ok(openrouter) =
             provider.cast::<provider_openrouter::OpenRouterProvider>()
         {
             let (engine, wire) = provider_openrouter::engine(openrouter)?;
@@ -674,7 +671,7 @@ impl NativeSessionAdapter {
                     "a provider streams: it needs stream(messages=..., tools=...)",
                 ));
             }
-            let python: Arc<dyn Provider> = Arc::new(PythonProvider {
+            let python: Arc<dyn Transport> = Arc::new(PythonProvider {
                 origin: origin.clone(),
                 provider: provider.clone().unbind(),
                 connection: format!("{}:python", crate::binding().replay_scope),
@@ -799,7 +796,7 @@ impl NativeSessionAdapter {
         let options = self.request_options(tools, response_format, None)?;
         let provider = Arc::clone(&self.provider);
         let reply = py.detach(move || -> Result<ModelReply, ProviderError> {
-            for frame in checked_stream(&history, provider.stream(&history, &options)?) {
+            for frame in checked_stream(&history, provider.request(&history, &options)?) {
                 if let Frame::Completed(reply) = frame? {
                     return Ok(reply);
                 }

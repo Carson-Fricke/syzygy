@@ -27,7 +27,7 @@ use pyo3::{
     prelude::*,
     types::{PyDict, PyStringMethods},
 };
-use runtime::contracts::model::Provider;
+use runtime::contracts::model::Transport;
 use std::sync::{Arc, OnceLock};
 
 /// Declare the identity and Python API of the embedding extension once,
@@ -59,7 +59,7 @@ fn errors(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     py.import(binding().errors)
 }
 
-pub fn engine_provider(model: &Bound<'_, PyAny>) -> PyResult<Arc<dyn Provider>> {
+pub fn engine_provider(model: &Bound<'_, PyAny>) -> PyResult<Arc<dyn Transport>> {
     Ok(model
         .cast::<provider_adapter::NativeSessionAdapter>()?
         .get()
@@ -213,4 +213,4 @@ fn account_failure(
     raised
 }
 
-pub use syzygy_plain::Plain;
+pub use syzygy_plain as plain;

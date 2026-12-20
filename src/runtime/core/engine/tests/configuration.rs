@@ -2,9 +2,7 @@
 mod support;
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, sync::Arc};
-use syzygy_runtime_contracts::model::{
-    Capabilities, FrameStream, ModelItem, Provider, ProviderError, RequestOptions,
-};
+use syzygy_runtime_contracts::model::{ModelItem, ProviderError, RequestOptions, Transport};
 use syzygy_runtime_engine::{
     Conversation, Engine, Host, HostError, Operation, Settings, ToolContext, ToolOutcome, Turned,
     Window, configuration::*,
@@ -13,6 +11,9 @@ use syzygy_runtime_storage::MemoryLog;
 
 struct TestProfile(&'static str);
 impl Profile for TestProfile {
+    fn summary(&self, m: &ModelFacts) -> Option<syzygy_runtime_engine::Compaction> {
+        Some(syzygy_plain::summary(m))
+    }
     fn id(&self) -> String {
         self.0.into()
     }
@@ -73,18 +74,25 @@ struct Simulated {
     script: Arc<support::Script>,
     binding: ProviderBinding,
 }
-impl Provider for Simulated {
+impl Transport for Simulated {
+    fn wire(&self) -> WireKind {
+        WireKind::OpenAiResponses
+    }
     fn connection(&self) -> &str {
         &self.binding.account
     }
-    fn binding(&self, _: &str) -> ProviderBinding {
-        self.binding.clone()
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.binding.model_id)
     }
-    fn capabilities(&self) -> Capabilities {
-        self.script.capabilities()
+    fn support(&self) -> Support {
+        self.script.support()
     }
-    fn stream(&self, h: &[ModelItem], o: &RequestOptions) -> Result<FrameStream, ProviderError> {
-        self.script.stream(h, o)
+    fn send(
+        &self,
+        body: syzygy_runtime_contracts::model::Body,
+        account: &syzygy_runtime_contracts::model::Account,
+    ) -> Result<syzygy_runtime_contracts::model::EventStream, ProviderError> {
+        self.script.send(body, account)
     }
     fn audit(&self, h: &[ModelItem], o: &RequestOptions) -> Option<Value> {
         self.script.audit(h, o)
@@ -95,20 +103,34 @@ struct Local {
     registry: Arc<Registries>,
 }
 impl Host for Local {
-    fn resources(&self, _: &Conversation, _: &Configuration) -> Result<Resources, HostError> {
+    fn resources(
+        &self,
+        _: &Conversation,
+        c: Option<&Configuration>,
+    ) -> Result<Resources, HostError> {
+        let c = c.unwrap();
         let providers = self
             .registry
             .models
             .keys()
             .flat_map(|m| self.registry.candidates(m))
             .map(|(binding, _)| {
-                Arc::new(Simulated {
-                    script: self.script.clone(),
-                    binding,
-                }) as Arc<dyn Provider>
+                (
+                    binding.clone(),
+                    syzygy_runtime_engine::Model {
+                        profile: binding.model_id.clone(),
+                        provider: Arc::new(Simulated {
+                            script: self.script.clone(),
+                            binding,
+                        }),
+                        options: Default::default(),
+                    },
+                )
             })
             .collect();
         Ok(Resources {
+            config: c.config.clone(),
+            facts: c.facts.clone(),
             actor: "operator".into(),
             registry: self.registry.clone(),
             policy: Arc::new(Policy),
@@ -156,6 +178,9 @@ fn registry() -> Registries {
             id: name.into(),
             wire: WireKind::OpenAiResponses,
             support: Support {
+                tool_choice: true,
+                max_output_tokens: false,
+                json_output: true,
                 reasoning: vec!["high".into()],
                 provider_tools: vec![],
                 freeform_tools: true,

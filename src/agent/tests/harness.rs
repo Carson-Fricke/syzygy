@@ -21,6 +21,9 @@ fn registry(f: &Facts, model: &str, freeform: bool) -> Registries {
     });
     r.tool_calling.insert(("local".into(), model.into()));
     let support = Support {
+        tool_choice: true,
+        max_output_tokens: true,
+        json_output: true,
         reasoning: vec![],
         provider_tools: vec![],
         freeform_tools: freeform,
@@ -47,7 +50,7 @@ fn registry(f: &Facts, model: &str, freeform: bool) -> Registries {
     );
     r
 }
-fn compile(r: &Registries, f: &Facts, config: &AgentConfig) -> Prepared {
+fn compile(r: &Registries, f: &Facts, config: &AgentConfig) -> Compilation {
     config
         .compile(
             r,
@@ -64,7 +67,7 @@ fn compile(r: &Registries, f: &Facts, config: &AgentConfig) -> Prepared {
         )
         .unwrap()
 }
-fn names(snapshot: &Prepared) -> Vec<&str> {
+fn names(snapshot: &Compilation) -> Vec<&str> {
     snapshot.tools.iter().map(Declaration::name).collect()
 }
 

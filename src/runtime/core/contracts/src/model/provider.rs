@@ -23,50 +23,6 @@ pub enum Frame {
 /// Response frames pulled by the host. Dropping the stream cancels the request.
 pub type FrameStream = Box<dyn Iterator<Item = Result<Frame, ProviderError>> + Send>;
 
-/// A model provider. Every host drives every provider the same way, and one
-/// provider can serve requests from several threads and agents at once.
-pub trait Provider: Send + Sync {
-    /// Credential-free identity of the account or key that this provider's
-    /// native replay evidence is bound to. Hosts store it with a conversation
-    /// and compare it before resuming one.
-    fn connection(&self) -> &str;
-
-    /// Stable provider and model identifiers for replay. A host-defined
-    /// provider can use its unique model key as an opaque identity.
-    fn wire(&self) -> super::WireKind {
-        super::WireKind::ChatCompletions(super::Dialect::Plain)
-    }
-
-    fn binding(&self, key: &str) -> super::ProviderBinding {
-        super::ProviderBinding {
-            provider: key.into(),
-            account: self.connection().into(),
-            model_id: key.into(),
-        }
-    }
-
-    /// What this provider supports. Each request's options are checked against
-    /// this value before anything is sent.
-    fn capabilities(&self) -> Capabilities;
-
-    /// Start a response to the settled history. An error returned here means
-    /// the request was refused or never sent. An error from the stream means
-    /// the response broke off after it started.
-    fn stream(
-        &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError>;
-
-    /// What a request for the settled history sends, as this provider sends
-    /// it, kept with the request for audit. `None`, the default, keeps
-    /// nothing.
-    fn audit(&self, history: &[ModelItem], options: &RequestOptions) -> Option<Value> {
-        let _ = (history, options);
-        None
-    }
-}
-
 /// A request's lifetime. Dropping its owner cancels pending transport I/O.
 #[derive(Clone, Debug)]
 pub struct Cancellation(std::sync::Weak<()>);
@@ -142,29 +98,16 @@ pub enum OutputFormat {
     },
 }
 
-/// Features that differ between providers.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Capabilities {
-    /// Accepts free-form custom tools as well as JSON function tools.
-    pub custom_tools: bool,
-    /// Honours a tool choice other than `Auto`.
-    pub tool_choice: bool,
-    /// Honours a limit on the reply's length.
-    pub max_output_tokens: bool,
-    /// Holds the reply to a JSON output format.
-    pub json_output: bool,
-}
-
-impl Capabilities {
+impl super::Support {
     /// Reject request options this provider cannot honour.
-    pub fn check(self, options: &RequestOptions) -> Result<(), ProviderError> {
+    pub fn check(&self, options: &RequestOptions) -> Result<(), ProviderError> {
         validate_tools(&options.tools).map_err(ProviderError::invalid)?;
         let custom = options
             .tools
             .iter()
             .flat_map(|namespace| &namespace.tools)
             .any(|tool| matches!(tool, Tool::Custom { .. }));
-        let unsupported = if custom && !self.custom_tools {
+        let unsupported = if custom && !self.freeform_tools {
             Some("this provider supports only JSON function tools")
         } else if options.tool_choice != ToolChoice::Auto && !self.tool_choice {
             Some("this provider cannot restrict which tools the model calls")

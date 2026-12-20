@@ -6888,6 +6888,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "syzygy-provider-http",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
@@ -6985,6 +6986,7 @@ dependencies = [
 name = "syzygy-runtime-contracts"
 version = "0.1.0"
 dependencies = [
+ "http",
  "indexmap",
  "serde",
  "serde_json",

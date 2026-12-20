@@ -12,7 +12,7 @@ use syzygy_provider_projection::{
     CompletionStream, SseDecoder, http_failure, http_failure_usage, is_event_stream, retry_after,
 };
 use syzygy_runtime_contracts::model::{
-    Capabilities, Frame, FrameStream, ModelItem, Provider, ProviderError, RequestOptions,
+    Frame, ModelItem, ProviderError, RequestOptions, Support, Transport,
 };
 
 pub use syzygy_provider_projection::ToolNames;
@@ -42,11 +42,14 @@ pub struct DiscoveredModel {
 
 const STREAM_LIMIT: usize = 32 * 1024 * 1024;
 /// Options the OpenRouter adapter can honor before a client is opened.
-pub const CAPABILITIES: Capabilities = Capabilities {
-    custom_tools: false,
-    tool_choice: true,
-    max_output_tokens: true,
-    json_output: true,
+pub const SUPPORT: Support = {
+    let mut support = Support::basic();
+
+    support.freeform_tools = false;
+    support.tool_choice = true;
+    support.max_output_tokens = true;
+    support.json_output = true;
+    support
 };
 
 /// Settings that stay the same for every request an `OpenRouter` sends.
@@ -117,7 +120,7 @@ pub fn request_body(
     history: &[ModelItem],
     options: &RequestOptions,
 ) -> Result<String, ProviderError> {
-    CAPABILITIES.check(options)?;
+    SUPPORT.check(options)?;
     wire::prepare(model, connection, settings, history, options).map(|(_, body)| body)
 }
 
@@ -241,8 +244,9 @@ impl ChatCompletions {
     }
 }
 
-use syzygy_provider_http::exchange::{Body, Codec, KeyTransport, Prepared, exchange};
+use syzygy_provider_http::exchange::KeyTransport;
 use syzygy_runtime_contracts::model::ProviderModel;
+use syzygy_runtime_contracts::model::{Account, Body, Codec, EventStream, Prepared};
 
 pub struct Completions<'a>(pub &'a Settings);
 impl Codec for Completions<'_> {
@@ -294,7 +298,7 @@ impl Codec for Completions<'_> {
     }
 }
 
-impl Provider for ChatCompletions {
+impl Transport for ChatCompletions {
     fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
         use syzygy_runtime_contracts::model::WireKind;
         WireKind::ChatCompletions(match self.settings.dialect {
@@ -303,27 +307,22 @@ impl Provider for ChatCompletions {
         })
     }
 
-    fn binding(&self, _: &str) -> syzygy_runtime_contracts::model::ProviderBinding {
-        syzygy_runtime_contracts::model::ProviderBinding {
-            provider: self.settings.dialect.provider().into(),
-            account: self.connection.clone(),
-            model_id: self.model.clone(),
-        }
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.model)
     }
 
     fn connection(&self) -> &str {
         &self.connection
     }
 
-    fn capabilities(&self) -> Capabilities {
-        CAPABILITIES
+    fn support(&self) -> Support {
+        SUPPORT
     }
 
-    fn stream(
-        &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
+    fn codec(&self, _: &Prepared<'_>) -> Result<Box<dyn Codec + '_>, ProviderError> {
+        Ok(Box::new(Completions(&self.settings)))
+    }
+    fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError> {
         let transport = KeyTransport {
             client: &self.http,
             endpoint: &self.endpoint,
@@ -333,13 +332,7 @@ impl Provider for ChatCompletions {
             },
             fingerprint: &self.connection,
         };
-        exchange(
-            self,
-            &Completions(&self.settings),
-            &transport,
-            history,
-            options,
-        )
+        transport.send(body, account)
     }
 }
 

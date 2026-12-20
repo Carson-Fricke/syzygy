@@ -1,7 +1,9 @@
 //! Provider-neutral model input, output, streaming, and tool contracts.
 
+mod exchange;
 mod files;
 mod provider;
+pub use exchange::{Body, Codec, EventStream, Prepared, Response, Transport, dispatch};
 mod results;
 mod tools;
 mod usage;
@@ -14,8 +16,8 @@ use serde_json::Value;
 pub use crate::OutputDelta;
 pub use files::{FileReader, Files, Uploaded};
 pub use provider::{
-    Cancellation, Capabilities, ErrorKind, Frame, FrameStream, OutputFormat, Provider,
-    ProviderError, ReplayScope, RequestOptions, ToolChoice, checked_stream, settled_calls,
+    Cancellation, ErrorKind, Frame, FrameStream, OutputFormat, ProviderError, ReplayScope,
+    RequestOptions, ToolChoice, checked_stream, settled_calls,
 };
 pub use results::{
     ChangeKind, CommandRun, FileChange, FileRef, Part, PlanStep, PlanUpdate, StepStatus,
@@ -130,7 +132,7 @@ pub fn validate_call_names_and_ids<'a, 'b>(
 }
 
 /// Stable origin of native response data. The account is a fingerprint only.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderBinding {
     pub provider: String,
@@ -208,6 +210,9 @@ pub struct ProviderModel {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Support {
+    pub tool_choice: bool,
+    pub max_output_tokens: bool,
+    pub json_output: bool,
     pub reasoning: Vec<String>,
     pub provider_tools: Vec<ProviderToolKind>,
     pub freeform_tools: bool,
@@ -215,4 +220,26 @@ pub struct Support {
     pub media: Vec<MediaKind>,
     pub prompt: Placement,        // an instructions field or the first message
     pub context_management: bool, // Claude Code's clear-thinking setting
+}
+
+impl Support {
+    pub const fn basic() -> Self {
+        Self {
+            tool_choice: false,
+            max_output_tokens: false,
+            json_output: false,
+            reasoning: Vec::new(),
+            provider_tools: Vec::new(),
+            freeform_tools: false,
+            provider_typed_tools: Vec::new(),
+            media: Vec::new(),
+            prompt: Placement::Instructions,
+            context_management: false,
+        }
+    }
+}
+impl Default for Support {
+    fn default() -> Self {
+        Self::basic()
+    }
 }

@@ -387,7 +387,6 @@ impl Failure {
 /// entry's body.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RequestStart {
-    pub assignment: Option<Box<crate::configuration::AssignmentSnapshot>>,
     pub binding: syzygy_runtime_contracts::model::ProviderBinding,
     /// The request's name: the position its `model` entry holds.
     pub invocation: String,

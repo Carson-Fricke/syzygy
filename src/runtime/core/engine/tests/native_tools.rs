@@ -12,7 +12,7 @@ use std::{
 use serde_json::{Map, Value, json};
 use support::{Overlap, Script, Step, TestHost, lock};
 use syzygy_runtime_contracts::model::{
-    Capabilities, ModelItem, ModelReply, Tool, ToolCall, ToolInput, validate_tools,
+    ModelItem, ModelReply, Support, Tool, ToolCall, ToolInput, validate_tools,
 };
 use syzygy_runtime_engine::{
     Engine, Operation, Settings, ToolContext, ToolOutcome, ToolSet, ToolSpec, TurnOutcome, Turned,
@@ -59,9 +59,9 @@ fn native_tools(seen: &Seen) -> ToolSet {
 }
 
 fn engine(tools: ToolSet) -> (Engine, Arc<Script>) {
-    let script = Arc::new(Script::with_capabilities(Capabilities {
-        custom_tools: true,
-        ..Capabilities::default()
+    let script = Arc::new(Script::with_capabilities(Support {
+        freeform_tools: true,
+        ..Support::default()
     }));
     let host = TestHost {
         script: Arc::clone(&script),

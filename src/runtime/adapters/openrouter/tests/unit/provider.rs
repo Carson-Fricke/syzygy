@@ -53,7 +53,7 @@ fn complete(
     history: &[ModelItem],
 ) -> Result<(ModelReply, String), ProviderError> {
     let mut text = String::new();
-    for frame in provider.stream(history, &options())? {
+    for frame in provider.request(history, &options())? {
         match frame? {
             Frame::Delta(delta) => text.push_str(&delta.text),
             Frame::Completed(reply) => return Ok((reply, text)),
@@ -323,7 +323,7 @@ fn refused_requests_report_their_status_and_requested_delay() {
     });
     let history = [ModelItem::user("Hi")];
     let errors: Vec<_> = (0..3)
-        .map(|_| provider.stream(&history, &options()).err().unwrap())
+        .map(|_| provider.request(&history, &options()).err().unwrap())
         .collect();
     assert_eq!(
         errors[0].kind,
@@ -608,7 +608,7 @@ fn requests_outside_its_capabilities_are_refused_before_sending() {
         ..Settings::default()
     };
     let provider = ChatCompletions::new("fixture-key", "provider/model", settings).unwrap();
-    assert!(!provider.capabilities().custom_tools);
+    assert!(!provider.support().freeform_tools);
     let custom = RequestOptions {
         tools: vec![ToolNamespace {
             name: "workspace".into(),
@@ -622,7 +622,7 @@ fn requests_outside_its_capabilities_are_refused_before_sending() {
         ..RequestOptions::default()
     };
     let history = [ModelItem::user("Hi")];
-    let Err(error) = provider.stream(&history, &custom) else {
+    let Err(error) = provider.request(&history, &custom) else {
         panic!("OpenRouter accepted a custom tool");
     };
     // A request that was sent would have failed as unreachable instead.
@@ -631,14 +631,23 @@ fn requests_outside_its_capabilities_are_refused_before_sending() {
 
 #[test]
 fn transport_failures_are_transient_and_keep_transport_text_out() {
+    // Hold the address without listening so another parallel fixture cannot claim it.
+    let reserved =
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    reserved
+        .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
     let unreachable = Settings {
-        base_url: closed_port(),
+        base_url: format!(
+            "http://{}/api/v1",
+            reserved.local_addr().unwrap().as_socket().unwrap()
+        ),
         connect_timeout: Duration::from_millis(200),
         ..Settings::default()
     };
     let provider = ChatCompletions::new("fixture-key", "provider/model", unreachable).unwrap();
     let history = [ModelItem::user("Hi")];
-    let error = provider.stream(&history, &options()).err().unwrap();
+    let error = provider.request(&history, &options()).err().unwrap();
     assert!(error.is_transient() && error.disconnected);
     assert_eq!(error.message, "OpenRouter is unreachable");
 
@@ -654,7 +663,7 @@ fn transport_failures_are_transient_and_keep_transport_text_out() {
         ..Settings::default()
     };
     let provider = ChatCompletions::new("fixture-key", "provider/model", closing).unwrap();
-    let error = provider.stream(&history, &options()).err().unwrap();
+    let error = provider.request(&history, &options()).err().unwrap();
     assert!(error.is_transient() && error.disconnected);
     assert_ne!(error.message, "OpenRouter is unreachable");
     let listener = server.join().unwrap();
@@ -816,7 +825,12 @@ fn deepseek_uses_the_chat_codec_without_router_options() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(provider.binding("").provider, "deepseek");
+    assert_eq!(
+        provider.wire(),
+        syzygy_runtime_contracts::model::WireKind::ChatCompletions(
+            syzygy_runtime_contracts::model::Dialect::DeepSeek
+        )
+    );
     assert_eq!(body["reasoning_effort"], "high");
     assert!(body.get("provider").is_none() && body.get("reasoning").is_none());
     assert_eq!(body["tools"][0]["type"], "function");

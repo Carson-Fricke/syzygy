@@ -23,7 +23,7 @@ use runtime::engine::configuration::{
 use runtime::{
     contracts::{
         OutputDelta,
-        model::Provider,
+        model::Transport,
         session::{MessageContent, SessionMessage, ToolRequest},
     },
     engine::{
@@ -97,7 +97,7 @@ fn tasks() -> PathBuf {
 
 /// What a chat's turns run with while this process drives it.
 pub(crate) struct Run {
-    provider: Arc<dyn Provider>,
+    provider: Arc<dyn Transport>,
     approve: Arc<dyn Approve>,
     output: Box<dyn Fn(OutputDelta) + Send + Sync>,
     observe: Box<dyn Fn(&Event) + Send + Sync>,
@@ -110,7 +110,7 @@ impl Run {
     /// lands in the chat.
     pub(crate) fn new(
         binding: &Session,
-        provider: Arc<dyn Provider>,
+        provider: Arc<dyn Transport>,
         output: impl Fn(OutputDelta) + Send + Sync + 'static,
         approve: impl Approve + 'static,
         observe: impl Fn(&Event) + Send + Sync + 'static,
@@ -186,8 +186,9 @@ impl Host for AppHost {
     fn resources(
         &self,
         conversation: &Conversation,
-        config: &Configuration,
+        config: Option<&Configuration>,
     ) -> Result<Resources, HostError> {
+        let config = config.ok_or("missing configured chat")?;
         let run = self.run(conversation)?;
         let binding = &config.effective.resolved.binding;
         let account = Account {
@@ -205,7 +206,17 @@ impl Host for AppHost {
             actor: "operator".into(),
             registry: Arc::new(registry),
             policy: Arc::new(Operator),
-            providers: vec![run.provider.clone()],
+            config: config.config.clone(),
+            facts: config.facts.clone(),
+            providers: [(
+                binding.clone(),
+                runtime::engine::Model {
+                    profile: config.config.model().clone(),
+                    provider: run.provider.clone(),
+                    options: Default::default(),
+                },
+            )]
+            .into(),
         })
     }
 

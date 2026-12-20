@@ -18,8 +18,8 @@ use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel, OutputDelta,
     model::{
-        Cancellation, ErrorKind, Frame, FrameStream, ModelItem, ModelReply, Provider,
-        ProviderError, RequestOptions, ToolCall, ToolInput, checked_stream,
+        Cancellation, ErrorKind, Frame, FrameStream, ModelItem, ModelReply, Prepared,
+        ProviderError, RequestOptions, ToolCall, ToolInput, Transport, dispatch,
     },
     session::{MessageContent, SessionMessage, ToolRequest},
 };
@@ -107,116 +107,89 @@ impl Turn<'_> {
     pub(crate) fn generate(&mut self, state: &State) -> Result<Next, Error> {
         let engine = self.engine;
         let host = engine.host();
-        let through = state.newest;
-        let (tools, model, blocks, configuration, assignment, definition) = if state.configured {
-            let current = engine.configuration_at(&self.conversation.id, through)?;
-            let resources = match answer(host.resources(&self.conversation, &current))? {
-                Ok(resources) => resources,
-                Err(failure) => return self.interrupted(state, failure),
-            };
-            let prepared = current.prepare(&resources)?;
-            let typed_tools = prepared.typed_tools();
-            let snapshot = prepared.snapshot;
-            let resolved = &snapshot.resolved;
-            let binding = &resolved.binding;
-            let profile =
-                serde_json::to_string(&(&binding.provider, &binding.model_id)).expect("pair");
-            let provider = resources
-                .providers
-                .into_iter()
-                .find(|p| p.binding(&profile) == *binding)
-                .ok_or_else(|| {
-                    Error::Invalid(format!("missing provider binding {}", binding.provider))
-                })?;
-            if current.last_request.as_ref() != Some(&snapshot) {
-                let entry = syzygy_runtime_storage::NewEntry::new(
-                    format!("config.resolved:{}", through + 1),
-                    crate::configuration::RESOLVED,
-                    json!(snapshot),
-                );
-                self.try_claim(&entry)?;
-                return Ok(Next::Continue);
-            }
-            let mut blocks = prepared.blocks;
-            let mut options = RequestOptions {
-                reasoning_effort: resolved.reasoning.clone(),
-                provider_tools: resolved.provider_tools.clone(),
-                typed_tools,
-                provider_model: Some(Arc::new(snapshot.provider_model.clone())),
-                context_management: snapshot.needs.context_management
-                    && snapshot.provider_model.support.context_management,
-                ..Default::default()
-            };
-            if blocks
-                .first()
-                .is_some_and(|b| b.block.role == crate::configuration::Role::BasePrompt)
-            {
-                options.instructions = Some(blocks.remove(0).block.text);
-            }
-            (
-                prepared.handlers,
-                crate::Model {
-                    provider,
-                    profile,
-                    options,
-                },
-                blocks,
-                Some(snapshot),
-                None,
-                None,
-            )
-        } else {
-            // The tools come first: a catalog that cannot be read now holds the
-            // request off before anything else about it is asked for.
-            let tools = match answer(host.catalog(&self.conversation))? {
-                Ok(tools) => tools,
-                Err(failure) => return self.interrupted(state, failure),
-            };
-            let previous = state
-                .runs
-                .iter()
-                .rev()
-                .find_map(|run| run.start.assignment.as_deref())
-                .filter(|s| s.term == self.conversation.term);
-            let current = if previous.is_some_and(|r| r.persistent) {
-                Some(engine.configuration_at(&self.conversation.id, through)?)
-            } else {
-                None
-            };
-            let registration = match answer(host.register(
-                &self.conversation,
-                &tools,
-                current.as_ref().map(|c| &c.config),
-            ))? {
-                Ok(model) => model,
-                Err(failure) => return self.interrupted(state, failure),
-            };
-            if let Some(current) = &current
-                && let Some(change) = registration.withdrawal(current)?
-            {
+        let conversation = &self.conversation;
+        let current = (state.configuration_term == Some(conversation.term))
+            .then(|| engine.configuration_at(&conversation.id, state.newest))
+            .transpose()?;
+        let mut resources = match answer(host.resources(conversation, current.as_ref()))? {
+            Ok(r) => r,
+            Err(failure) => return self.interrupted(state, failure),
+        };
+        if let Some(recorded) = &current {
+            resources.config = recorded.config.clone();
+            if let Some(change) = resources.withdrawal(recorded)? {
                 self.try_claim(&change)?;
                 return Ok(Next::Continue);
             }
-            let definition = current
-                .as_ref()
-                .map_or_else(|| registration.config.clone(), |c| c.config.clone());
-            let crate::configuration::ApplicationRequest {
-                model,
-                snapshot,
-                handlers,
-                blocks,
-                delta,
-            } = registration.prepare(&tools, current.as_ref(), self.conversation.term, through)?;
-            (
-                handlers,
-                model,
-                blocks,
-                None,
-                Some(Box::new(snapshot)),
-                Some((definition, delta)),
-            )
+        }
+        let (prepared, delta) = resources.compose(current.as_ref(), state.newest)?;
+        let typed_tools = prepared.typed_tools();
+        let snapshot = prepared.snapshot;
+        let resolved = &snapshot.resolved;
+        let binding = resolved.binding.clone();
+        let mut model = resources.providers.remove(&binding).ok_or_else(|| {
+            Error::Invalid(format!("missing provider binding {}", binding.provider))
+        })?;
+        if model.provider.connection() != binding.account
+            || model
+                .provider
+                .model_id()
+                .is_some_and(|id| id != binding.model_id)
+            || model.provider.wire() != snapshot.provider_model.wire
+        {
+            return Err(Error::Invalid("provider session changed".into()));
+        }
+        let profile = resources
+            .registry
+            .harnesses
+            .get(&resolved.harness.profile)
+            .ok_or_else(|| Error::Invalid("missing profile".into()))?;
+        let summary = match resolved.compaction {
+            crate::configuration::Compaction::None => None,
+            crate::configuration::Compaction::Summary { ref threshold } => {
+                let policy = profile
+                    .summary(&snapshot.catalog)
+                    .ok_or_else(|| Error::Invalid("missing summary instructions".into()))?;
+                policy.policy.validate()?;
+                Some((policy, *threshold.initial(), &binding))
+            }
         };
-        let binding = model.provider.binding(&model.profile);
+        let through = state.newest;
+        let journal = engine.journal_config(
+            through + 1,
+            conversation.term,
+            &resources,
+            &snapshot,
+            current.as_ref(),
+            delta,
+        )?;
+        let tools = prepared.handlers;
+        let mut blocks = prepared.blocks;
+        model.options.reasoning_effort = resolved.reasoning.clone();
+        model.options.provider_tools = resolved.provider_tools.clone();
+        model.options.typed_tools = typed_tools;
+        model.options.provider_model = Some(Arc::new(snapshot.provider_model.clone()));
+        model.options.context_management =
+            snapshot.needs.context_management && snapshot.provider_model.support.context_management;
+        let own = snapshot.provider_model.support.prompt
+            == crate::configuration::Placement::Instructions
+            && matches!(
+                resources.config.spec().instructions,
+                crate::configuration::Instructions::Own(_)
+            );
+        let head = blocks
+            .iter()
+            .take_while(|b| {
+                b.position == 0 && (own || b.block.role == crate::configuration::Role::BasePrompt)
+            })
+            .count();
+        model.options.instructions = (head > 0).then(|| {
+            blocks
+                .drain(..head)
+                .map(|b| b.block.text)
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        });
         let origin = Origin(&binding);
         let history = if blocks.is_empty() {
             context::assemble(state, through, origin, host)?
@@ -235,33 +208,11 @@ impl Turn<'_> {
         options.files = engine.request_files();
         // A checkpoint, a failure to fit or a usage notice comes first; the
         // turn then reads the conversation again before any request.
-        if let Some(next) = self.prepare(
-            state,
-            &model,
-            &tools,
-            &history,
-            &options,
-            configuration.as_ref(),
-        )? {
+        if let Some(next) = self.prepare(state, &model, &tools, &history, &options, summary)? {
             return Ok(next);
         }
-        if let (Some((definition, delta)), Some(snapshot)) = (definition, assignment.as_deref()) {
-            let previous = state
-                .runs
-                .iter()
-                .rev()
-                .find_map(|run| run.start.assignment.as_deref())
-                .filter(|s| s.term == snapshot.term);
-            self.journal = Some(engine.journal_assignment(
-                through + 1,
-                &definition,
-                snapshot,
-                previous,
-                delta,
-            )?);
-        }
+        self.journal = Some(journal);
         let start = RequestStart {
-            assignment,
             invocation: entries::ids::invocation(through + 1),
             through,
             snapshot: context::snapshot(&history, &options),
@@ -289,21 +240,28 @@ impl Turn<'_> {
     pub(crate) fn stream(
         &mut self,
         invocation: &mut Invocation,
-        provider: Arc<dyn Provider>,
+        provider: Arc<dyn Transport>,
         history: Vec<ModelItem>,
         mut options: RequestOptions,
     ) -> Result<Streamed, Error> {
         let lifetime = Arc::new(());
         options.cancellation = Some(Cancellation::new(&lifetime));
-        if let Err(error) = provider.capabilities().check(&options) {
-            return Ok(Streamed::Failed(error));
-        }
+        let binding = invocation.binding.clone();
+        let row = options
+            .provider_model
+            .clone()
+            .ok_or_else(|| Error::Invalid("missing admitted provider model".into()))?;
         let (poll, flush) = (self.engine.settings().poll, self.engine.settings().flush);
         // Open the stream on the reader thread too. Waiting for the HTTP
         // headers can take just as long as waiting for the next frame.
         let open = std::iter::once_with(move || -> FrameStream {
-            match provider.stream(&history, &options) {
-                Ok(frames) => checked_stream(&history, frames),
+            let request = Prepared {
+                history: &history,
+                options: &options,
+                binding: &binding,
+            };
+            match dispatch(provider.as_ref(), &request, &row) {
+                Ok(frames) => frames,
                 Err(error) => Box::new(std::iter::once(Err(error))),
             }
         });

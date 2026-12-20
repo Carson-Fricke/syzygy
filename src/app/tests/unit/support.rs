@@ -11,8 +11,8 @@ use runtime::{
     contracts::{
         OutputChannel, OutputDelta,
         model::{
-            Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
-            RequestOptions, ToolCall, ToolInput,
+            Frame, ModelItem, ModelReply, ProviderError, RequestOptions, Support, ToolCall,
+            ToolInput, Transport,
         },
     },
     engine::read::Event,
@@ -104,51 +104,52 @@ impl Script {
     }
 }
 
-impl Provider for Script {
-    fn binding(&self, _: &str) -> runtime::engine::configuration::ProviderBinding {
-        runtime::engine::configuration::ProviderBinding {
-            provider: "claude".into(),
-            account: self.connection().into(),
-            model_id: "claude-scripted".into(),
-        }
+impl Transport for Script {
+    fn wire(&self) -> runtime::contracts::model::WireKind {
+        runtime::contracts::model::WireKind::AnthropicMessages
+    }
+    fn model_id(&self) -> Option<&str> {
+        Some("claude-scripted")
     }
     fn connection(&self) -> &str {
         "test-connection"
     }
 
-    fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
+    fn support(&self) -> Support {
+        Support::default()
     }
 
-    fn stream(
+    fn send(
         &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
-        lock(&self.requests).push((history.to_vec(), options.clone()));
-        let steps = lock(&self.responses)
-            .pop_front()
-            .expect("the model got a request no response was scripted for");
-        if let Some(Step::Refuse(error)) = steps.first() {
-            return Err(error.clone());
-        }
-        let mut steps = VecDeque::from(steps);
-        Ok(Box::new(std::iter::from_fn(move || {
-            loop {
-                match steps.pop_front()? {
-                    Step::Text(text) => {
-                        return Some(Ok(Frame::Delta(OutputDelta {
-                            channel: OutputChannel::Text,
-                            text: text.to_owned(),
-                        })));
-                    }
-                    Step::Gate(gate) => gate.pass(),
-                    Step::Complete(reply) => return Some(Ok(Frame::Completed(reply))),
-                    Step::Refuse(error) => return Some(Err(error)),
-                    Step::Panic => panic!("the process stopped mid-stream"),
-                }
+        body: runtime::contracts::model::Body,
+        account: &runtime::contracts::model::Account,
+    ) -> Result<runtime::contracts::model::EventStream, ProviderError> {
+        body.frames(account, |history, options| {
+            lock(&self.requests).push((history.to_vec(), options.clone()));
+            let steps = lock(&self.responses)
+                .pop_front()
+                .expect("the model got a request no response was scripted for");
+            if let Some(Step::Refuse(error)) = steps.first() {
+                return Err(error.clone());
             }
-        })))
+            let mut steps = VecDeque::from(steps);
+            Ok(Box::new(std::iter::from_fn(move || {
+                loop {
+                    match steps.pop_front()? {
+                        Step::Text(text) => {
+                            return Some(Ok(Frame::Delta(OutputDelta {
+                                channel: OutputChannel::Text,
+                                text: text.to_owned(),
+                            })));
+                        }
+                        Step::Gate(gate) => gate.pass(),
+                        Step::Complete(reply) => return Some(Ok(Frame::Completed(reply))),
+                        Step::Refuse(error) => return Some(Err(error)),
+                        Step::Panic => panic!("the process stopped mid-stream"),
+                    }
+                }
+            })))
+        })
     }
 }
 
@@ -229,7 +230,7 @@ pub(crate) fn run(binding: &Session, script: &Arc<Script>, seen: &Arc<Seen>, all
     let (output, observe) = (Arc::clone(seen), Arc::clone(seen));
     Run::new(
         binding,
-        Arc::clone(script) as Arc<dyn Provider>,
+        Arc::clone(script) as Arc<dyn Transport>,
         move |delta| lock(&output.output).push(delta),
         move |_: Approval<'_>| Ok(allow),
         move |event: &Event| lock(&observe.events).push(event.clone()),

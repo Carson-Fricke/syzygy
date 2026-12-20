@@ -104,7 +104,6 @@ fn the_engine_reads_what_it_schedules_from_strictly_and_the_rest_as_it_can() {
 #[test]
 fn stored_bodies_read_back_as_written() {
     let start = RequestStart {
-        assignment: None,
         binding: serde_json::from_value(
             serde_json::json!({"provider":"test","account":"test","model_id":"test"}),
         )

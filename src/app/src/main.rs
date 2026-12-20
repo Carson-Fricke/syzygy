@@ -22,7 +22,7 @@ use runtime::engine::configuration::{
     Account, AgentConfig, Facts, HarnessPick, PermissionMode, ProviderPick,
 };
 use runtime::{
-    contracts::model::{Provider, RequestOptions},
+    contracts::model::{RequestOptions, Transport},
     engine::{
         read::{ControlAction, Event, Fact},
         sources,
@@ -108,7 +108,7 @@ struct ChatOptions {
     /// Ad hoc model. Without a model or catalog, use the first model from `syzygy models`.
     #[arg(long, conflicts_with_all=["agent", "config"])]
     model: Option<String>,
-    /// Provider for an ad hoc model (defaults to ChatGPT).
+    /// Transport for an ad hoc model (defaults to ChatGPT).
     #[arg(
         long,
         requires = "model",
@@ -145,9 +145,9 @@ fn open_provider(
     profile: &Profile<'_>,
     reasoning_effort: Option<&str>,
     accounts: &AccountStore,
-) -> Result<Arc<dyn Provider>> {
+) -> Result<Arc<dyn Transport>> {
     let provider = providers::open(profile, accounts)?;
-    provider.capabilities().check(&RequestOptions {
+    provider.support().check(&RequestOptions {
         reasoning_effort: reasoning_effort.map(str::to_owned),
         ..Default::default()
     })?;
@@ -163,7 +163,7 @@ impl Session {
             .into()
     }
     /// Open this chat's provider, still signed in as the account or key it was bound to.
-    fn open(&self, accounts: &AccountStore) -> Result<Arc<dyn Provider>> {
+    fn open(&self, accounts: &AccountStore) -> Result<Arc<dyn Transport>> {
         let profile = Profile {
             provider: &self.account.provider,
             model: self.config.model(),

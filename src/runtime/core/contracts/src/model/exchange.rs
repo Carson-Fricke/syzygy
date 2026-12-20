@@ -1,0 +1,206 @@
+//! The single render, send and read boundary. Only the transport owns credentials.
+use super::{
+    Account, Cancellation, Dialect, FrameStream, ModelItem, ProviderBinding, ProviderError,
+    ProviderModel, RequestOptions, Support, WireKind, checked_stream,
+};
+use std::io::Read;
+
+pub struct Response {
+    status: http::StatusCode,
+    headers: http::HeaderMap,
+    reader: Box<dyn Read + Send>,
+}
+impl Response {
+    pub fn new(
+        status: http::StatusCode,
+        headers: http::HeaderMap,
+        reader: impl Read + Send + 'static,
+    ) -> Self {
+        Self {
+            status,
+            headers,
+            reader: Box::new(reader),
+        }
+    }
+    pub fn status(&self) -> http::StatusCode {
+        self.status
+    }
+    pub fn headers(&self) -> &http::HeaderMap {
+        &self.headers
+    }
+}
+impl Read for Response {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.read(out)
+    }
+}
+pub struct Prepared<'a> {
+    pub history: &'a [ModelItem],
+    pub options: &'a RequestOptions,
+    pub binding: &'a ProviderBinding,
+}
+
+pub trait Codec: Send + Sync {
+    fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError>;
+    fn read(&self, stream: EventStream, binding: &ProviderBinding) -> Reply {
+        if binding != &stream.binding {
+            return Err(ProviderError::auth("response binding changed"));
+        }
+        (stream.decode)()
+    }
+}
+
+pub type Reply = Result<FrameStream, ProviderError>;
+type Decode = Box<dyn FnOnce(Response) -> Reply + Send>;
+
+pub enum Body {
+    Encoded(Encoded),
+    Session(Box<(ProviderBinding, Vec<ModelItem>, RequestOptions)>),
+}
+pub struct Encoded {
+    pub payload: String,
+    binding: ProviderBinding,
+    cancellation: Option<Cancellation>,
+    decode: Decode,
+}
+pub struct EventStream {
+    binding: ProviderBinding,
+    decode: Box<dyn FnOnce() -> Reply + Send>,
+}
+impl Body {
+    pub fn new(
+        request: &Prepared<'_>,
+        payload: String,
+        decode: impl FnOnce(Response) -> Reply + Send + 'static,
+    ) -> Self {
+        Self::Encoded(Encoded {
+            payload,
+            binding: request.binding.clone(),
+            cancellation: request.options.cancellation.clone(),
+            decode: Box::new(decode),
+        })
+    }
+    /// A host session accepts logical items directly and yields model frames.
+    pub fn frames(
+        self,
+        account: &Account,
+        send: impl FnOnce(&[ModelItem], &RequestOptions) -> Reply,
+    ) -> Result<EventStream, ProviderError> {
+        let Self::Session(request) = self else {
+            return Err(ProviderError::invalid("expected session body"));
+        };
+        let (binding, history, options) = *request;
+        if binding.provider != account.provider || binding.account != account.fingerprint {
+            return Err(ProviderError::auth("session account changed"));
+        }
+        let frames = send(&history, &options)?;
+        Ok(EventStream {
+            binding,
+            decode: Box::new(move || Ok(frames)),
+        })
+    }
+    pub fn deliver(
+        self,
+        account: &Account,
+        send: impl FnOnce(String, Option<&Cancellation>) -> Result<Response, ProviderError>,
+    ) -> Result<EventStream, ProviderError> {
+        let Self::Encoded(encoded) = self else {
+            return Err(ProviderError::invalid("expected encoded body"));
+        };
+        if encoded.binding.provider != account.provider
+            || encoded.binding.account != account.fingerprint
+        {
+            return Err(ProviderError::auth("request account changed"));
+        }
+        let response = send(encoded.payload, encoded.cancellation.as_ref())?;
+        Ok(EventStream {
+            binding: encoded.binding,
+            decode: Box::new(move || (encoded.decode)(response)),
+        })
+    }
+}
+
+struct SessionCodec;
+impl Codec for SessionCodec {
+    fn render(&self, request: &Prepared<'_>, _: &ProviderModel) -> Result<Body, ProviderError> {
+        Ok(Body::Session(Box::new((
+            request.binding.clone(),
+            request.history.to_vec(),
+            request.options.clone(),
+        ))))
+    }
+}
+pub trait Transport: Send + Sync {
+    fn connection(&self) -> &str;
+    fn wire(&self) -> WireKind {
+        WireKind::ChatCompletions(Dialect::Plain)
+    }
+    fn support(&self) -> Support;
+    /// Sessions can be opaque. A transport fixed to a model must match the admitted row.
+    fn model_id(&self) -> Option<&str> {
+        None
+    }
+    fn codec(&self, _: &Prepared<'_>) -> Result<Box<dyn Codec + '_>, ProviderError> {
+        Ok(Box::new(SessionCodec))
+    }
+    fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError>;
+    fn audit(&self, _: &[ModelItem], _: &RequestOptions) -> Option<serde_json::Value> {
+        None
+    }
+    /// Direct clients without an agent use the same codec boundary.
+    fn request(&self, history: &[ModelItem], options: &RequestOptions) -> Reply {
+        let id = self.model_id().unwrap_or("session");
+        let direct;
+        let row = if let Some(row) = options.provider_model.as_deref() {
+            row
+        } else {
+            direct = ProviderModel {
+                model: id.into(),
+                id: id.into(),
+                wire: self.wire(),
+                support: self.support(),
+            };
+            &direct
+        };
+        let binding = ProviderBinding {
+            provider: "direct".into(),
+            account: self.connection().into(),
+            model_id: row.id.clone(),
+        };
+        dispatch(
+            self,
+            &Prepared {
+                history,
+                options,
+                binding: &binding,
+            },
+            row,
+        )
+    }
+}
+pub fn dispatch<T: Transport + ?Sized>(
+    transport: &T,
+    request: &Prepared<'_>,
+    row: &ProviderModel,
+) -> Reply {
+    let binding = request.binding;
+    if row.id != binding.model_id
+        || transport.model_id().is_some_and(|id| id != row.id)
+        || row.wire != transport.wire()
+        || binding.account != transport.connection()
+    {
+        return Err(ProviderError::invalid("admitted binding or wire changed"));
+    }
+    row.support.check(request.options)?;
+    let account = Account {
+        provider: binding.provider.clone(),
+        fingerprint: binding.account.clone(),
+    };
+    let codec = transport.codec(request)?;
+    let body = codec.render(request, row)?;
+    let stream = transport.send(body, &account)?;
+    Ok(checked_stream(
+        request.history,
+        codec.read(stream, binding)?,
+    ))
+}

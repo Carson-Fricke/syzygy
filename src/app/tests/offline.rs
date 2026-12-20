@@ -12,10 +12,7 @@ use std::{
 
 use postgres::{Client, NoTls};
 use runtime::{
-    contracts::model::{
-        Capabilities, Frame, FrameStream, ModelItem, ModelReply, Provider, ProviderError,
-        RequestOptions, ToolCall, ToolInput,
-    },
+    contracts::model::{Frame, ModelReply, ProviderError, Support, ToolCall, ToolInput, Transport},
     engine::{
         Conversation, Engine, Host, HostError, Operation, Settings, ToolContext, ToolError,
         ToolOutcome, ToolSet, ToolSpec, Window, configuration::*,
@@ -98,21 +95,30 @@ impl Drop for Schema {
 /// Plays one reply.
 struct Scripted(ModelReply, ProviderBinding);
 
-impl Provider for Scripted {
-    fn binding(&self, _: &str) -> ProviderBinding {
-        self.1.clone()
+impl Transport for Scripted {
+    fn wire(&self) -> runtime::contracts::model::WireKind {
+        runtime::contracts::model::WireKind::OpenAiResponses
+    }
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.1.model_id)
     }
     fn connection(&self) -> &str {
         &self.1.account
     }
 
-    fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
+    fn support(&self) -> Support {
+        Support::default()
     }
 
-    fn stream(&self, _: &[ModelItem], _: &RequestOptions) -> Result<FrameStream, ProviderError> {
-        let reply = Frame::Completed(self.0.clone());
-        Ok(Box::new(std::iter::once(Ok(reply))))
+    fn send(
+        &self,
+        body: runtime::contracts::model::Body,
+        account: &runtime::contracts::model::Account,
+    ) -> Result<runtime::contracts::model::EventStream, ProviderError> {
+        body.frames(account, |_, _| {
+            let reply = Frame::Completed(self.0.clone());
+            Ok(Box::new(std::iter::once(Ok(reply))))
+        })
     }
 }
 
@@ -123,11 +129,26 @@ struct Seeder {
 }
 
 impl Host for Seeder {
-    fn resources(&self, _: &Conversation, c: &Configuration) -> Result<Resources, HostError> {
+    fn resources(
+        &self,
+        _: &Conversation,
+        c: Option<&Configuration>,
+    ) -> Result<Resources, HostError> {
+        let c = c.unwrap();
         let b = c.effective.resolved.binding.clone();
         Ok(Resources {
             actor: "operator".into(),
-            providers: vec![Arc::new(Scripted(self.reply.clone(), b.clone()))],
+            config: c.config.clone(),
+            facts: c.facts.clone(),
+            providers: [(
+                b.clone(),
+                runtime::engine::Model {
+                    profile: c.config.model().clone(),
+                    provider: Arc::new(Scripted(self.reply.clone(), b.clone())),
+                    options: Default::default(),
+                },
+            )]
+            .into(),
             policy: Arc::new(syzygy_agent::Operator),
             registry: Arc::new(registry(&b, &self.tools)),
         })
@@ -138,7 +159,9 @@ fn registry(binding: &ProviderBinding, tools: &ToolSet) -> Registries {
         plain: "plain".into(),
         ..Default::default()
     };
-    r.harnesses.register(Arc::new(syzygy_agent::Plain)).unwrap();
+    r.harnesses
+        .register(Arc::new(syzygy_agent::Plain::default()))
+        .unwrap();
     r.models.insert(
         binding.model_id.clone(),
         syzygy_agent::catalog(&binding.model_id, 10000, 512, vec![]),
@@ -154,6 +177,9 @@ fn registry(binding: &ProviderBinding, tools: &ToolSet) -> Registries {
         id: binding.model_id.clone(),
         wire: WireKind::OpenAiResponses,
         support: Support {
+            tool_choice: true,
+            max_output_tokens: true,
+            json_output: true,
             reasoning: vec![],
             provider_tools: vec![],
             freeform_tools: false,

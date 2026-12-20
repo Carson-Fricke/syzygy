@@ -2102,7 +2102,7 @@ fn accept(
 }
 
 /// The launch a caller asks for, checked and ready to land.
-struct Prepared {
+struct LaunchPlan {
     id: String,
     definition: String,
     entry: String,
@@ -2115,7 +2115,7 @@ fn prepare_launch(
     id: String,
     mut launch: Launch,
     call: Option<String>,
-) -> Result<Result<Prepared, Denial>, Error> {
+) -> Result<Result<LaunchPlan, Denial>, Error> {
     if lifecycle(engine, caller)?.terminal() {
         let message = format!("{} has ended and cannot launch a workflow", caller.id);
         return Ok(Err(Denial::new("ended", message)));
@@ -2177,7 +2177,7 @@ fn prepare_launch(
         NewEntry::new(LAUNCH, LAUNCH, body),
         Vec::new(),
     );
-    Ok(Ok(Prepared {
+    Ok(Ok(LaunchPlan {
         id,
         definition: definition.id.clone(),
         entry,

@@ -13,7 +13,7 @@ use std::{
 };
 
 use serde_json::{Map, Value, json};
-use syzygy_runtime_contracts::model::{ModelItem, Provider, RequestOptions};
+use syzygy_runtime_contracts::model::{ModelItem, RequestOptions, Transport};
 use syzygy_runtime_engine::{
     Agent, AskTool, Clock, CompleteTool, Conversation, Definition, Delivery, Denial, Engine,
     Extension, Host, HostError, InputKind, LaunchTool, MessageTool, Model, Operation, Outcome,
@@ -349,29 +349,27 @@ impl ControlHost {
     }
 }
 
+use crate::support::scripted;
+
 impl Host for ControlHost {
-    fn register(
+    fn resources(
         &self,
         conversation: &Conversation,
-        tools: &ToolSet,
-        _: Option<&syzygy_runtime_engine::configuration::AgentConfig>,
-    ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
-        syzygy_plain::Plain::register(
+        _: Option<&syzygy_runtime_engine::configuration::Configuration>,
+    ) -> Result<syzygy_runtime_engine::configuration::Resources, HostError> {
+        scripted::resources(
             conversation,
             Model {
-                provider: Arc::clone(&self.script) as Arc<dyn Provider>,
+                provider: Arc::clone(&self.script) as Arc<dyn Transport>,
                 profile: "test-profile".into(),
                 options: RequestOptions {
                     instructions: Some("Answer briefly.".into()),
                     ..RequestOptions::default()
                 },
             },
-            tools,
+            Arc::new(self.tool_set(conversation)),
+            None,
         )
-    }
-
-    fn catalog(&self, conversation: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        Ok(Arc::new(self.tool_set(conversation)))
     }
 
     fn authorize_spawn(&self, _: &Conversation, spec: &mut Agent) -> Result<(), Denial> {

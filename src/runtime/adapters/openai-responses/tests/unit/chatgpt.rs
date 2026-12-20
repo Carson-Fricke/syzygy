@@ -111,10 +111,9 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
     let options = research_options();
     let settings = research_settings();
     let mut history = vec![ModelItem::user("Read the result for trial-7.")];
-    let initial =
-        PreparedRequest::from_history("gpt-5.4", &scope, &history, &options, &settings).unwrap();
+    let initial = crate::wire::prepare("gpt-5.4", &scope, &history, &options, &settings).unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&initial.body).unwrap(),
+        serde_json::from_str::<Value>(&initial.1).unwrap(),
         fixture["requests"][0]
     );
     let (first_deltas, first) = drain(client.stream(&session, initial, None).unwrap());
@@ -145,8 +144,7 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
             output: ToolOutput::text(r#"{"passed":true}"#),
         }],
     });
-    let request =
-        PreparedRequest::from_history("gpt-5.4", &scope, &history, &options, &settings).unwrap();
+    let request = crate::wire::prepare("gpt-5.4", &scope, &history, &options, &settings).unwrap();
     let (deltas, final_response) = drain(client.stream(&session, request, None).unwrap());
     let final_response = final_response.unwrap();
     assert!(
@@ -211,7 +209,7 @@ fn missing_content_type_requires_a_created_event_and_a_completed_reply() {
             Ok(())
         })
         .unwrap();
-    let request = PreparedRequest::from_history(
+    let request = crate::wire::prepare(
         "gpt-6.2-sol",
         &session.replay_scope(),
         &[ModelItem::user("Reply READY.")],
@@ -282,7 +280,7 @@ fn refused_http_requests_keep_usage_and_omit_the_error_body() {
 #[test]
 fn failed_or_interrupted_stream_never_returns_a_completion() {
     let scope = fixture_session().replay_scope();
-    let request = PreparedRequest::from_history(
+    let request = crate::wire::prepare(
         "gpt-5.4",
         &scope,
         &[ModelItem::user("Produce a result.")],
@@ -315,7 +313,7 @@ fn failed_or_interrupted_stream_never_returns_a_completion() {
         }
         let failure = json!({"type":event,"response":response});
         let bytes = sse(&[delta.clone(), failure]);
-        let (deltas, result) = drain(crate::stream::decode(bytes.as_bytes(), &request));
+        let (deltas, result) = drain(crate::stream::decode(bytes.as_bytes(), &request.0));
         let error = result.unwrap_err();
         assert_eq!(error.kind, kind);
         assert_eq!(error.evidence["code"], code);
@@ -326,7 +324,7 @@ fn failed_or_interrupted_stream_never_returns_a_completion() {
     let start =
         json!({"type":"response.created","response":{"id":"resp","usage":{"input_tokens":7}}});
     let cutoff = sse(&[start, delta]);
-    let (deltas, result) = drain(crate::stream::decode(cutoff.as_bytes(), &request));
+    let (deltas, result) = drain(crate::stream::decode(cutoff.as_bytes(), &request.0));
     let error = result.unwrap_err();
     assert!(error.is_transient());
     assert_eq!(error.usage.unwrap().input_tokens, Some(7));
@@ -336,7 +334,7 @@ fn failed_or_interrupted_stream_never_returns_a_completion() {
 #[test]
 fn a_completed_assistant_refusal_is_an_answer() {
     let scope = fixture_session().replay_scope();
-    let request = PreparedRequest::from_history(
+    let request = crate::wire::prepare(
         "gpt-5.4",
         &scope,
         &[ModelItem::user("Hi")],
@@ -348,7 +346,7 @@ fn a_completed_assistant_refusal_is_an_answer() {
         "status":"completed","usage":{"output_tokens":2},
         "output":[{"type":"message","content":[{"type":"refusal","refusal":"No."}]}]}});
     let bytes = sse(&[completed]);
-    let (_, result) = drain(crate::stream::decode(bytes.as_bytes(), &request));
+    let (_, result) = drain(crate::stream::decode(bytes.as_bytes(), &request.0));
     let reply = result.unwrap();
     assert_eq!(reply.text, "No.");
     assert_eq!(reply.usage.unwrap().output_tokens, Some(2));
@@ -364,7 +362,7 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
     let options = RequestOptions::default();
     let settings = Settings::default();
     let prepare = |model: &str, scope: &str, history: &[ModelItem]| {
-        PreparedRequest::from_history(model, scope, history, &options, &settings)
+        crate::wire::prepare(model, scope, history, &options, &settings)
     };
     let request = prepare("gpt-5.4", &scope, &history).unwrap();
     let output = json!([
@@ -376,7 +374,7 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
         json!({"type":"response.output_item.done","output_index":1,"item":output[1]}),
         json!({"type":"response.completed","response":{"id":"r1"}}),
     ]);
-    let (_, completion) = drain(crate::stream::decode(events.as_bytes(), &request));
+    let (_, completion) = drain(crate::stream::decode(events.as_bytes(), &request.0));
     let completion = completion.unwrap();
     // A failed result with data reads as text; one with an image as items.
     let labeled = ToolOutput {
@@ -426,7 +424,7 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
     let next = prepare("gpt-5.4", &scope, &history).unwrap();
     // Hosts audit exactly the bytes the provider sends, without signing in.
     let audited = request_body("gpt-5.4", &scope, &history, &options, &settings).unwrap();
-    assert_eq!(audited, next.body);
+    assert_eq!(audited, next.1);
     let foreign = request_body("gpt-5.4", "another_account", &history, &options, &settings);
     assert!(
         foreign
@@ -435,7 +433,7 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
             .contains("another ChatGPT account")
     );
     assert!(prepare("another_model", &scope, &history).is_err());
-    let body: Value = serde_json::from_str(&next.body).unwrap();
+    let body: Value = serde_json::from_str(&next.1).unwrap();
     let input = body["input"].as_array().unwrap();
     assert_eq!(input[2..4], *output.as_array().unwrap());
     assert_eq!(
@@ -452,7 +450,7 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
     // A terminal provider event reusing a previous ID fails before callers receive a dispatchable reply.
     let reused = syzygy_runtime_contracts::model::checked_stream(
         &history,
-        crate::stream::decode(events.as_bytes(), &next),
+        crate::stream::decode(events.as_bytes(), &next.0),
     );
     assert_eq!(drain(reused).1.unwrap_err().kind, ErrorKind::Invalid);
 }
@@ -469,7 +467,7 @@ fn requests_are_checked_against_its_capabilities() {
         Settings::default(),
     )
     .unwrap();
-    assert!(provider.capabilities().custom_tools);
+    assert!(provider.support().freeform_tools);
     let scope = fixture_session().replay_scope();
     let history = [ModelItem::user("Patch the trial.")];
     let body = |options: &RequestOptions| {
@@ -591,9 +589,8 @@ fn top_level_tools_go_by_their_own_names() {
     };
     let history = [ModelItem::user("Patch it.")];
     let request =
-        PreparedRequest::from_history("gpt-5.5", "scope", &history, &options, &research_settings())
-            .unwrap();
-    let body: Value = serde_json::from_str(&request.body).unwrap();
+        crate::wire::prepare("gpt-5.5", "scope", &history, &options, &research_settings()).unwrap();
+    let body: Value = serde_json::from_str(&request.1).unwrap();
     assert_eq!(
         body["tools"],
         json!([

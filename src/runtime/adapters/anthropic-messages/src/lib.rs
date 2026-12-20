@@ -28,8 +28,8 @@ use syzygy_provider_projection::{
     Kind, SseDecoder, http_failure, is_event_stream, kind, retry_after,
 };
 use syzygy_runtime_contracts::model::{
-    Capabilities, ErrorKind, FileRef, Files, Frame, FrameStream, ModelItem, Part, Provider,
-    ProviderError, RequestOptions, Uploaded,
+    ErrorKind, FileRef, Files, Frame, ModelItem, Part, ProviderError, RequestOptions, Support,
+    Transport, Uploaded,
 };
 
 use stream::{Assembler, Step};
@@ -51,11 +51,14 @@ const STREAM_LIMIT: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_TOKENS: u32 = 64_000;
 /// Options the adapter can honor before a client is opened. Replies can be
 /// held to a JSON schema but not to any JSON object.
-pub const CAPABILITIES: Capabilities = Capabilities {
-    custom_tools: false,
-    tool_choice: true,
-    max_output_tokens: true,
-    json_output: true,
+pub const SUPPORT: Support = {
+    let mut support = Support::basic();
+
+    support.freeform_tools = false;
+    support.tool_choice = true;
+    support.max_output_tokens = true;
+    support.json_output = true;
+    support
 };
 
 /// Settings that stay the same for every request a `Claude` sends.
@@ -123,7 +126,7 @@ pub fn request_body(
     history: &[ModelItem],
     options: &RequestOptions,
 ) -> Result<Value, ProviderError> {
-    CAPABILITIES.check(options)?;
+    SUPPORT.check(options)?;
     let sources = Sources {
         files: options.files.as_ref(),
         connection,
@@ -318,8 +321,9 @@ impl Claude {
     }
 }
 
-use syzygy_provider_http::exchange::{Body, Codec, KeyTransport, Prepared, exchange};
+use syzygy_provider_http::exchange::KeyTransport;
 use syzygy_runtime_contracts::model::ProviderModel;
+use syzygy_runtime_contracts::model::{Account, Body, Codec, EventStream, Prepared};
 
 pub struct Messages<'a> {
     pub settings: &'a Settings,
@@ -370,52 +374,40 @@ impl Codec for Messages<'_> {
     }
 }
 
-impl Provider for Claude {
+impl Transport for Claude {
     fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
         use syzygy_runtime_contracts::model::WireKind;
         WireKind::AnthropicMessages
     }
 
-    fn binding(&self, _: &str) -> syzygy_runtime_contracts::model::ProviderBinding {
-        syzygy_runtime_contracts::model::ProviderBinding {
-            provider: "claude".into(),
-            account: self.connection.clone(),
-            model_id: self.model.clone(),
-        }
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.model)
     }
 
     fn connection(&self) -> &str {
         &self.connection
     }
 
-    fn capabilities(&self) -> Capabilities {
-        CAPABILITIES
+    fn support(&self) -> Support {
+        SUPPORT
     }
 
-    fn stream(
-        &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
-        self.capabilities().check(options)?;
+    fn codec(&self, request: &Prepared<'_>) -> Result<Box<dyn Codec + '_>, ProviderError> {
         let until = until(&self.settings);
-        self.upload_files(history, options, until);
+        self.upload_files(request.history, request.options, until);
+        Ok(Box::new(Messages {
+            settings: &self.settings,
+            until,
+        }))
+    }
+    fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError> {
         let transport = KeyTransport {
             client: &self.http,
             endpoint: &self.endpoint,
             label: LABEL,
             fingerprint: &self.connection,
         };
-        exchange(
-            self,
-            &Messages {
-                settings: &self.settings,
-                until,
-            },
-            &transport,
-            history,
-            options,
-        )
+        transport.send(body, account)
     }
 
     fn audit(&self, history: &[ModelItem], options: &RequestOptions) -> Option<Value> {

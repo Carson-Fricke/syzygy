@@ -19,6 +19,7 @@ pub struct Resolution {
     pub delegation_budget: u64,
     pub delegate_versions: BTreeMap<AgentRef, String>,
     pub tool_versions: Vec<(String, String)>,
+    pub namespace: (String, String),
     pub prompt_version: String,
     pub prompt_bytes: usize,
     pub declaration_bytes: usize,
@@ -31,7 +32,7 @@ fn digest(value: &impl Serialize) -> String {
 }
 
 /// Rendered material is local to this compilation, never a configuration record.
-pub struct Prepared {
+pub struct Compilation {
     pub blocks: Vec<PositionedBlock>,
     pub tools: Vec<Declaration>,
     pub snapshot: Resolution,
@@ -49,7 +50,7 @@ pub enum ContextEvent {
     Notice(Notice),
 }
 
-impl Prepared {
+impl Compilation {
     pub(crate) fn typed_tools(&self) -> BTreeMap<String, String> {
         self.tools
             .iter()
@@ -166,7 +167,7 @@ impl AgentConfig {
         events: &[(u64, ContextEvent)],
         history: Vec<ModelItem>,
         phase: bool,
-    ) -> Result<Prepared, ConfigError> {
+    ) -> Result<Compilation, ConfigError> {
         let resolved = self.resolve(registry, policy)?;
         let provider_model = registry.row(&resolved)?.clone();
         let profile = registry
@@ -225,7 +226,10 @@ impl AgentConfig {
             }
             native.entry(tool.capability).or_default().push(tool.into());
         }
-        let mut handlers = ToolSet::top_level();
+        let mut handlers = registry
+            .namespace
+            .as_ref()
+            .map_or_else(ToolSet::top_level, |t| t.empty_catalog());
         let mut tools = vec![];
         for cap in resolved.capabilities.iter() {
             let family = native
@@ -253,12 +257,23 @@ impl AgentConfig {
         } else {
             None
         };
-        if let Some(tool) = completion {
-            tools.push(
-                tool.clone()
-                    .ok_or_else(|| Layer::Host.rejects("missing completion handler"))?
-                    .install(support, &mut handlers)?,
-            )
+        if let Some(handler) = completion {
+            let tool = handler
+                .as_ref()
+                .ok_or_else(|| Layer::Host.rejects("missing completion handler"))?;
+            let name = tool.declaration.name();
+            // A host can already advertise its completion tool in a specific position.
+            if resolved.application_tools.iter().any(|n| n == name) {
+                let registered = &registry.tools[name];
+                if !std::sync::Arc::ptr_eq(&tool.handler, &registered.handler)
+                    || tool.declaration != registered.declaration
+                    || tool.operation != registered.operation
+                {
+                    return Err(Layer::Host.rejects("conflicting completion handler"));
+                }
+            } else {
+                tools.push(tool.clone().install(support, &mut handlers)?)
+            }
         }
         for name in &resolved.application_tools {
             let tool = &registry.tools[name];
@@ -291,6 +306,7 @@ impl AgentConfig {
             handlers = Arc::new(exposed)
         }
         let snapshot = Resolution {
+            namespace: handlers.identity(),
             catalog: registry.models[&resolved.model].clone(),
             resolved,
             provider_model,
@@ -310,7 +326,7 @@ impl AgentConfig {
             prompt_bytes,
             declaration_bytes: serde_json::to_vec(&tools).expect("tool declarations").len(),
         };
-        Ok(Prepared {
+        Ok(Compilation {
             blocks,
             tools,
             snapshot,
@@ -320,36 +336,6 @@ impl AgentConfig {
     }
 }
 
-/// An application can bind a fresh catalog to each assignment. The compiler
-/// checks its declarations before the engine admits the request.
-pub struct Registration {
-    pub config: AgentConfig,
-    pub registry: Registries,
-    pub policy: Arc<dyn HostPolicy>,
-    pub actor: String,
-    pub models: BTreeMap<ModelRef, crate::Model>,
-    pub facts: Option<Facts>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AssignmentSnapshot {
-    pub persistent: bool,
-    pub term: u64,
-    pub spec: SpecHash,
-    pub effective: Resolution,
-    pub actor: String,
-    pub namespace: String,
-    pub description: String,
-}
-
-pub(crate) struct ApplicationRequest {
-    pub model: crate::Model,
-    pub snapshot: AssignmentSnapshot,
-    pub handlers: Arc<ToolSet>,
-    pub delta: Option<FactChange>,
-    pub blocks: Vec<PositionedBlock>,
-}
-
 impl Resolution {
     pub(crate) fn notice(&self, next: &Self) -> Option<Notice> {
         (self.tool_versions != next.tool_versions || self.resolved.harness != next.resolved.harness)
@@ -357,119 +343,5 @@ impl Resolution {
                 from: self.resolved.harness.profile.clone(),
                 to: next.resolved.harness.profile.clone(),
             })
-    }
-}
-
-impl Registration {
-    pub(crate) fn prepare(
-        mut self,
-        catalog: &ToolSet,
-        current: Option<&Configuration>,
-        term: u64,
-        through: u64,
-    ) -> Result<ApplicationRequest, crate::Error> {
-        let config = current.map_or(&self.config, |c| &c.config);
-        let mut events = current.map(|c| c.events.clone()).unwrap_or_default();
-        // The initial workspace describes the whole assignment, including its opening message.
-        if let Some((position, ContextEvent::Facts(_))) = events.first_mut() {
-            *position = 1;
-        }
-        let delta = self.facts.and_then(|facts| {
-            let changed = facts.changes(current.map(|c| &c.facts));
-            (!changed.is_empty()).then_some(FactChange { facts, changed })
-        });
-        if let Some(change) = &delta {
-            events.push((
-                if current.is_none() { 1 } else { through + 2 },
-                ContextEvent::Facts(change.clone()),
-            ));
-        }
-        let compile = |events: &[_]| {
-            config.compile(&self.registry, self.policy.as_ref(), events, vec![], false)
-        };
-        let mut prepared = compile(&events)?;
-        if let Some(previous) = current.and_then(|c| c.last_request.as_ref())
-            && let Some(notice) = previous.notice(&prepared.snapshot)
-        {
-            events.push((
-                through + 2 + u64::from(delta.is_some()),
-                ContextEvent::Notice(notice),
-            ));
-            prepared = compile(&events)?;
-        }
-        let mut model = self
-            .models
-            .remove(&prepared.snapshot.resolved.model)
-            .ok_or_else(|| crate::Error::Invalid("missing selected model session".into()))?;
-        self.policy
-            .check_actor(&self.actor)
-            .map_err(|s| Layer::Host.rejects(s))?;
-        let resolved = &prepared.snapshot.resolved;
-        if model.provider.binding(&model.profile) != resolved.binding
-            || model.provider.wire() != prepared.snapshot.provider_model.wire
-        {
-            return Err(crate::Error::Invalid(
-                "unexpected application binding".into(),
-            ));
-        }
-        let instructions = prepared
-            .blocks
-            .iter()
-            .filter(|b| b.position == 0)
-            .map(|b| b.block.text.as_str())
-            .collect::<Vec<_>>();
-        model.options.instructions = if instructions.is_empty() {
-            None
-        } else {
-            Some(instructions.join("\n\n"))
-        };
-        model.options.provider_model = Some(Arc::new(prepared.snapshot.provider_model.clone()));
-        model.options.reasoning_effort = resolved.reasoning.clone();
-        model.options.provider_tools = resolved.provider_tools.clone();
-        model.options.typed_tools = prepared.typed_tools();
-        let (namespace, description) = catalog.identity();
-        let snapshot = AssignmentSnapshot {
-            persistent: current.is_some() || delta.is_some(),
-            term,
-            spec: config.spec_hash.clone(),
-            effective: prepared.snapshot,
-            actor: self.actor,
-            namespace,
-            description,
-        };
-        let handlers = snapshot.bind(catalog).map_err(crate::Error::host)?;
-        Ok(ApplicationRequest {
-            model,
-            snapshot,
-            handlers,
-            delta,
-            blocks: prepared
-                .blocks
-                .into_iter()
-                .filter(|b| b.position > 0)
-                .collect(),
-        })
-    }
-}
-impl AssignmentSnapshot {
-    /// Rebind only declarations present at admission. Never execute an
-    /// expanded or changed catalog after interruption.
-    pub(crate) fn bind(&self, catalog: &ToolSet) -> Result<Arc<ToolSet>, crate::HostError> {
-        if catalog.identity() != (self.namespace.clone(), self.description.clone()) {
-            return Err("application namespace changed".into());
-        }
-        let mut handlers = catalog.empty_catalog();
-        let mut available = catalog
-            .registered()
-            .map(|t| (t.declaration.name().to_owned(), t))
-            .collect::<BTreeMap<_, _>>();
-        for (name, version) in &self.effective.tool_versions {
-            let tool = available
-                .remove(name)
-                .filter(|t| &digest(&t.declaration) == version)
-                .ok_or_else(|| format!("missing original declaration for {name}"))?;
-            tool.install(&self.effective.provider_model.support, &mut handlers)?;
-        }
-        Ok(Arc::new(handlers))
     }
 }

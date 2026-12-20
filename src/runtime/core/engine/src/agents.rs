@@ -28,7 +28,6 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use syzygy_runtime_contracts::{
     MessageDirection,
-    model::Tool as Advertised,
     session::{MessageContent, SessionMessage},
 };
 use syzygy_runtime_storage::{CONVERSATION, LogError, NewEntry, Query, Write};
@@ -616,16 +615,16 @@ fn allowance(engine: &Engine, caller: &Conversation) -> Result<Option<BTreeSet<S
     if caller.kind == Kind::Workflow {
         return Ok(None);
     }
-    let set = engine.host().catalog(caller).map_err(Error::host)?;
-    let names = set
-        .advertised()
-        .into_iter()
-        .flat_map(|namespace| namespace.tools)
-        .map(|tool| match tool {
-            Advertised::Function(function) => function.name,
-            Advertised::Custom { name, .. } => name,
-        })
-        .collect();
+    let current = match engine.configuration_at(&caller.id, u64::MAX) {
+        Ok(c) => Some(c),
+        Err(Error::NotFound(_)) => None,
+        Err(e) => return Err(e),
+    };
+    let resources = engine
+        .host()
+        .resources(caller, current.as_ref())
+        .map_err(Error::host)?;
+    let names = resources.registry.tools.keys().cloned().collect();
     Ok(Some(names))
 }
 
@@ -1145,33 +1144,10 @@ impl Engine {
             Kind::Workflow => return Err(Error::NotFound(format!("agent {id:?}"))),
             Kind::Agent => Agent::assignment(conversation)
                 .ok_or_else(|| Error::Invalid("missing agent assignment".into()))?,
-            Kind::Chat => {
-                let config = if state.configured {
-                    self.configuration_at(id, u64::MAX)?.config
-                } else {
-                    self.assignment_config(id, u64::MAX)?
-                };
-                Agent::bind(config)
-            }
+            Kind::Chat => Agent::bind(self.configuration_at(id, u64::MAX)?.config),
         };
-        if conversation.kind == Kind::Agent {
-            if state.configured {
-                agent.config = self.configuration_at(id, u64::MAX)?.config;
-            } else if state
-                .runs
-                .iter()
-                .rev()
-                .find_map(|r| r.start.assignment.as_ref())
-                .is_some_and(|a| a.term == conversation.term)
-            {
-                let config = self.assignment_config(id, u64::MAX)?;
-                if matches!(
-                    config.spec().model,
-                    crate::configuration::ModelSetting::Listed { .. }
-                ) {
-                    agent.config = config;
-                }
-            }
+        if conversation.kind == Kind::Agent && state.configuration_term == Some(conversation.term) {
+            agent.config = self.configuration_at(id, u64::MAX)?.config;
         }
         agent.id = id.clone();
         agent.status = lifecycle_of(&state);

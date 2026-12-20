@@ -4,7 +4,7 @@
 
 use runtime::{
     anthropic::{Claude, Settings as ClaudeSettings},
-    contracts::model::{Provider, ProviderError},
+    contracts::model::{ProviderError, Transport},
     openrouter::{ChatCompletions, Settings as OpenRouterSettings},
     responses::{AccountStore, ChatGpt, ResponsesProvider, Settings},
 };
@@ -15,69 +15,116 @@ pub(crate) struct Profile<'a> {
     pub(crate) model: &'a str,
 }
 
-type Open = fn(&str, &AccountStore) -> Result<Box<dyn Provider>, ProviderError>;
-
 use runtime::engine::configuration::*;
 
-struct Adapter {
-    id: &'static str,
-    open: Open,
-    endpoint: &'static str,
-    auth: AuthKind,
-    wire: WireKind,
-}
-fn adapters() -> Vec<Adapter> {
-    vec![
-        Adapter {
-            id: "chatgpt",
-            open: chatgpt,
-            endpoint: "https://chatgpt.com/backend-api/codex/",
-            auth: AuthKind::ChatGptAccount,
-            wire: WireKind::OpenAiResponses,
-        },
-        Adapter {
-            id: "claude",
-            open: claude,
-            endpoint: "https://api.anthropic.com/v1/",
-            auth: AuthKind::ApiKey {
-                env: "ANTHROPIC_API_KEY".into(),
-            },
-            wire: WireKind::AnthropicMessages,
-        },
-        Adapter {
-            id: "deepseek",
-            open: deepseek,
-            endpoint: "https://api.deepseek.com/",
-            auth: AuthKind::ApiKey {
-                env: "DEEPSEEK_API_KEY".into(),
-            },
-            wire: WireKind::ChatCompletions(Dialect::DeepSeek),
-        },
-        Adapter {
-            id: "openrouter",
-            open: openrouter,
-            endpoint: "https://openrouter.ai/api/v1/",
-            auth: AuthKind::ApiKey {
-                env: "OPENROUTER_API_KEY".into(),
-            },
-            wire: WireKind::ChatCompletions(Dialect::OpenRouter),
-        },
-    ]
-}
+const IDS: [&str; 4] = ["chatgpt", "claude", "deepseek", "openrouter"];
 pub(crate) fn names() -> impl Iterator<Item = &'static str> {
-    adapters().into_iter().map(|a| a.id)
+    IDS.into_iter()
 }
-fn adapter(id: &str) -> Result<Adapter, ProviderError> {
-    adapters()
-        .into_iter()
-        .find(|a| a.id == id)
-        .ok_or_else(|| ProviderError::invalid(format!("no installed adapter for {id}")))
+
+fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
+    let api = |env: &str| AuthKind::ApiKey { env: env.into() };
+    let (endpoint, auth, wire) = match id {
+        "chatgpt" => (
+            "https://chatgpt.com/backend-api/codex/",
+            AuthKind::ChatGptAccount,
+            WireKind::OpenAiResponses,
+        ),
+        "claude" => (
+            "https://api.anthropic.com/v1/",
+            api("ANTHROPIC_API_KEY"),
+            WireKind::AnthropicMessages,
+        ),
+        "deepseek" => (
+            "https://api.deepseek.com/",
+            api("DEEPSEEK_API_KEY"),
+            WireKind::ChatCompletions(Dialect::DeepSeek),
+        ),
+        "openrouter" => (
+            "https://openrouter.ai/api/v1/",
+            api("OPENROUTER_API_KEY"),
+            WireKind::ChatCompletions(Dialect::OpenRouter),
+        ),
+        _ => {
+            return Err(ProviderError::invalid(format!(
+                "no installed adapter for {id}"
+            )));
+        }
+    };
+    let models = if matches!(wire, WireKind::ChatCompletions(Dialect::OpenRouter)) {
+        ModelSource::Discovered {
+            list: format!("{endpoint}models/user")
+                .parse()
+                .expect("registered path"),
+        }
+    } else {
+        ModelSource::Listed(vec![])
+    };
+    Ok((
+        ProviderSpec {
+            id: id.into(),
+            endpoint: endpoint.parse().expect("registered endpoint"),
+            auth,
+            models,
+        },
+        wire,
+    ))
 }
+
+fn chat_transport(
+    spec: &ProviderSpec,
+    dialect: Dialect,
+    model: &str,
+) -> Result<ChatCompletions, ProviderError> {
+    let AuthKind::ApiKey { env } = &spec.auth else {
+        return Err(ProviderError::invalid("missing API key source"));
+    };
+    let dialect = match dialect {
+        Dialect::OpenRouter => runtime::openrouter::Dialect::OpenRouter,
+        Dialect::DeepSeek => runtime::openrouter::Dialect::DeepSeek,
+        Dialect::Plain => return Err(ProviderError::invalid("missing chat dialect")),
+    };
+    ChatCompletions::new(
+        &api_key(env)?,
+        model,
+        OpenRouterSettings {
+            base_url: spec.endpoint.to_string(),
+            dialect,
+            ..Default::default()
+        },
+    )
+}
+
 pub(crate) fn open(
     profile: &Profile<'_>,
     accounts: &AccountStore,
-) -> Result<Box<dyn Provider>, ProviderError> {
-    (adapter(profile.provider)?.open)(profile.model, accounts)
+) -> Result<Box<dyn Transport>, ProviderError> {
+    let (spec, wire) = definition(profile.provider)?;
+    let model = profile.model;
+    match (wire, &spec.auth) {
+        (WireKind::OpenAiResponses, AuthKind::ChatGptAccount) => {
+            Ok(Box::new(ResponsesProvider::new(
+                ChatGpt::new()?,
+                accounts.clone(),
+                model,
+                Settings::default(),
+            )?))
+        }
+        (WireKind::AnthropicMessages, AuthKind::ApiKey { env }) => Ok(Box::new(Claude::new(
+            &api_key(env)?,
+            model,
+            ClaudeSettings {
+                base_url: spec.endpoint.to_string(),
+                ..Default::default()
+            },
+        )?)),
+        (WireKind::ChatCompletions(dialect), _) => {
+            Ok(Box::new(chat_transport(&spec, dialect, model)?))
+        }
+        _ => Err(ProviderError::invalid(
+            "unsupported wire and account combination",
+        )),
+    }
 }
 pub fn registry(
     account: &Account,
@@ -86,30 +133,31 @@ pub fn registry(
 ) -> Result<Registries, runtime::engine::Error> {
     use runtime::engine::Error;
     let invalid = |e: ProviderError| Error::Invalid(e.to_string());
-    let a = adapter(&account.provider).map_err(invalid)?;
+    let (mut spec, wire) = definition(&account.provider).map_err(invalid)?;
     let mut registry = Registries::default();
-    let discovered = matches!(a.wire, WireKind::ChatCompletions(Dialect::OpenRouter));
     let (catalog, row) = if let Some(s) = recorded {
         (s.catalog.clone(), s.provider_model.clone())
     } else {
         let mut support = Support {
+            tool_choice: true,
+            max_output_tokens: wire != WireKind::OpenAiResponses,
+            json_output: wire != WireKind::AnthropicMessages,
             reasoning: vec![],
             provider_tools: vec![],
             provider_typed_tools: vec![],
             media: vec![MediaKind::Image],
-            freeform_tools: a.wire == WireKind::OpenAiResponses,
-            context_management: a.wire == WireKind::AnthropicMessages,
-            prompt: if a.wire == WireKind::OpenAiResponses {
+            freeform_tools: wire == WireKind::OpenAiResponses,
+            context_management: wire == WireKind::AnthropicMessages,
+            prompt: if wire == WireKind::OpenAiResponses {
                 Placement::FirstMessage
             } else {
                 Placement::Instructions
             },
         };
-        let (window, limit) = match a.wire {
+        let (window, limit) = match wire {
             WireKind::ChatCompletions(Dialect::OpenRouter) => {
-                let key = api_key("OPENROUTER_API_KEY").map_err(invalid)?;
-                let provider = ChatCompletions::new(&key, model, OpenRouterSettings::default())
-                    .map_err(invalid)?;
+                let provider =
+                    chat_transport(&spec, Dialect::OpenRouter, model).map_err(invalid)?;
                 if provider.connection() != account.fingerprint {
                     return Err(Error::Invalid("account changed during discovery".into()));
                 }
@@ -176,73 +224,26 @@ pub fn registry(
             ProviderModel {
                 model: model.into(),
                 id: model.into(),
-                wire: a.wire,
+                wire,
                 support,
             },
         )
     };
     registry.models.insert(model.into(), catalog);
-    let endpoint = a.endpoint.parse().expect("registered endpoint");
-    let models = if discovered {
-        registry.discovered.insert(
-            (account.provider.clone(), account.fingerprint.clone()),
-            vec![row],
-        );
-        ModelSource::Discovered {
-            list: format!("{}models/user", a.endpoint)
-                .parse()
-                .expect("registered path"),
+    match &mut spec.models {
+        ModelSource::Listed(rows) => rows.push(row),
+        ModelSource::Discovered { .. } => {
+            registry
+                .discovered
+                .insert((spec.id.clone(), account.fingerprint.clone()), vec![row]);
         }
-    } else {
-        ModelSource::Listed(vec![row])
-    };
-    registry.providers.insert(
-        a.id.into(),
-        ProviderSpec {
-            id: a.id.into(),
-            endpoint,
-            auth: a.auth,
-            models,
-        },
-    );
+    }
     registry.accounts.push(account.clone());
-    registry.tool_calling.insert((a.id.into(), model.into()));
+    registry
+        .tool_calling
+        .insert((spec.id.clone(), model.into()));
+    registry.providers.insert(spec.id.clone(), spec);
     Ok(registry)
-}
-fn chatgpt(model: &str, accounts: &AccountStore) -> Result<Box<dyn Provider>, ProviderError> {
-    let client = ChatGpt::new()?;
-    let provider = ResponsesProvider::new(client, accounts.clone(), model, Settings::default())?;
-    Ok(Box::new(provider))
-}
-
-fn claude(model: &str, _: &AccountStore) -> Result<Box<dyn Provider>, ProviderError> {
-    let key = api_key("ANTHROPIC_API_KEY")?;
-    Ok(Box::new(Claude::new(
-        &key,
-        model,
-        ClaudeSettings::default(),
-    )?))
-}
-
-fn deepseek(model: &str, _: &AccountStore) -> Result<Box<dyn Provider>, ProviderError> {
-    let settings = OpenRouterSettings {
-        base_url: adapter("deepseek")?.endpoint.into(),
-        dialect: runtime::openrouter::Dialect::DeepSeek,
-        ..Default::default()
-    };
-    Ok(Box::new(ChatCompletions::new(
-        &api_key("DEEPSEEK_API_KEY")?,
-        model,
-        settings,
-    )?))
-}
-fn openrouter(model: &str, _: &AccountStore) -> Result<Box<dyn Provider>, ProviderError> {
-    let key = api_key("OPENROUTER_API_KEY")?;
-    Ok(Box::new(ChatCompletions::new(
-        &key,
-        model,
-        OpenRouterSettings::default(),
-    )?))
 }
 
 /// The API key in the environment variable `name`.

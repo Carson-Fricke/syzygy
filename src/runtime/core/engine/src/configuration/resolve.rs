@@ -27,8 +27,8 @@ impl HarnessRegistry {
 pub struct Registries {
     pub models: BTreeMap<ModelRef, ModelFacts>,
     pub providers: BTreeMap<ProviderRef, ProviderSpec>,
-    /// Already authenticated sessions supplied by an embedding host.
-    pub bound: BTreeMap<(ProviderRef, AccountFingerprint), Vec<ProviderModel>>,
+    /// Host tool namespace and compaction action. Only selected handlers are installed.
+    pub namespace: Option<Arc<crate::ToolSet>>,
     pub discovered: BTreeMap<(ProviderRef, AccountFingerprint), Vec<ProviderModel>>,
     pub accounts: Vec<Account>,
     pub harnesses: HarnessRegistry,
@@ -66,15 +66,12 @@ impl Registries {
             let rows = self
                 .providers
                 .get(&account.provider)
+                .filter(|spec| spec.id == account.provider)
                 .and_then(|spec| match &spec.models {
                     ModelSource::Listed(rows) => Some(rows),
                     ModelSource::Discovered { .. } => self
                         .discovered
                         .get(&(account.provider.clone(), account.fingerprint.clone())),
-                })
-                .or_else(|| {
-                    self.bound
-                        .get(&(account.provider.clone(), account.fingerprint.clone()))
                 });
             rows.into_iter()
                 .flatten()

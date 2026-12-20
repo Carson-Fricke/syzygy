@@ -18,132 +18,127 @@ pub struct Settings {
     pub prompt_cache_key: Option<String>,
 }
 
-/// Credential-free request bytes for one model, account and settled history.
-#[derive(Clone)]
-pub(crate) struct PreparedRequest {
-    pub(crate) body: String,
-    model: String,
-    connection: String,
+use syzygy_runtime_contracts::model::ProviderBinding;
+
+fn scope(binding: &ProviderBinding) -> ReplayScope<'_> {
+    ReplayScope {
+        provider: PROVIDER,
+        model: &binding.model_id,
+        connection: &binding.account,
+    }
 }
 
-impl PreparedRequest {
-    fn scope(&self) -> ReplayScope<'_> {
-        ReplayScope {
-            provider: PROVIDER,
-            model: &self.model,
-            connection: &self.connection,
-        }
+/// Build the exact wire body from settled history without credentials or requests.
+pub(crate) fn prepare(
+    model: &str,
+    connection: &str,
+    history: &[ModelItem],
+    options: &RequestOptions,
+    settings: &Settings,
+) -> Result<(ProviderBinding, String), Error> {
+    if model.trim().is_empty() || history.is_empty() {
+        return Err(Error::Invalid(
+            "a model and conversation input are required",
+        ));
     }
-
-    /// Build the exact wire body from settled history without credentials or requests.
-    pub(crate) fn from_history(
-        model: &str,
-        connection: &str,
-        history: &[ModelItem],
-        options: &RequestOptions,
-        settings: &Settings,
-    ) -> Result<Self, Error> {
-        if model.trim().is_empty() || history.is_empty() {
-            return Err(Error::Invalid(
-                "a model and conversation input are required",
-            ));
-        }
-        let mut request = Self {
-            body: String::new(),
-            model: model.to_owned(),
-            connection: connection.to_owned(),
-        };
-        let mut input = Vec::new();
-        if let Some(instructions) = &options.instructions {
-            input.push(text_message("developer", instructions));
-        }
-        for item in history {
-            match item {
-                ModelItem::Developer(text) => input.push(text_message("developer", text)),
-                ModelItem::User(parts) => input.push(json!({
-                    "type": "message", "role": "user",
-                    "content": content(parts, options.files.as_ref())?,
-                })),
-                ModelItem::Assistant { reply, results } => {
-                    if reply.replay.is_null() {
-                        if !reply.text.is_empty() {
-                            input.push(json!({"role":"assistant","content":reply.text}));
-                        }
-                        for call in &reply.calls {
-                            let arguments = match &call.input {
-                                ToolInput::Function { arguments } => arguments.clone(),
-                                ToolInput::Custom { input } => json!({"input":input}).to_string(),
-                            };
-                            input.push(json!({"type":"function_call","call_id":call.call_id,"name":call.name,"arguments":arguments}));
-                        }
-                    } else {
-                        input.extend(request.native_output(reply)?.iter().cloned());
+    let binding = ProviderBinding {
+        provider: PROVIDER.into(),
+        account: connection.into(),
+        model_id: model.into(),
+    };
+    let mut input = Vec::new();
+    if let Some(instructions) = &options.instructions {
+        input.push(text_message("developer", instructions));
+    }
+    for item in history {
+        match item {
+            ModelItem::Developer(text) => input.push(text_message("developer", text)),
+            ModelItem::User(parts) => input.push(json!({
+                "type": "message", "role": "user",
+                "content": content(parts, options.files.as_ref())?,
+            })),
+            ModelItem::Assistant { reply, results } => {
+                if reply.replay.is_null() {
+                    if !reply.text.is_empty() {
+                        input.push(json!({"role":"assistant","content":reply.text}));
                     }
-                    let pairs = settled_calls(reply, results)
-                        .map_err(|_| Error::Invalid("incomplete tool results in replay"))?;
-                    for (call, result) in pairs {
-                        let kind = match call.input {
-                            ToolInput::Function { .. } => "function_call_output",
-                            ToolInput::Custom { .. } if reply.replay.is_null() => {
-                                "function_call_output"
-                            }
-                            ToolInput::Custom { .. } => "custom_tool_call_output",
+                    for call in &reply.calls {
+                        let arguments = match &call.input {
+                            ToolInput::Function { arguments } => arguments.clone(),
+                            ToolInput::Custom { input } => json!({"input":input}).to_string(),
                         };
-                        let output = tool_output(&result.output, options.files.as_ref())?;
-                        input.push(json!({"type":kind, "call_id":call.call_id, "output":output}));
+                        input.push(json!({"type":"function_call","call_id":call.call_id,"name":call.name,"arguments":arguments}));
                     }
+                } else {
+                    input.extend(native_output(&binding, reply)?.iter().cloned());
+                }
+                let pairs = settled_calls(reply, results)
+                    .map_err(|_| Error::Invalid("incomplete tool results in replay"))?;
+                for (call, result) in pairs {
+                    let kind = match call.input {
+                        ToolInput::Function { .. } => "function_call_output",
+                        ToolInput::Custom { .. } if reply.replay.is_null() => {
+                            "function_call_output"
+                        }
+                        ToolInput::Custom { .. } => "custom_tool_call_output",
+                    };
+                    let output = tool_output(&result.output, options.files.as_ref())?;
+                    input.push(json!({"type":kind, "call_id":call.call_id, "output":output}));
                 }
             }
         }
-        request.body = serde_json::to_string(&encode(model, input, options, settings))
-            .map_err(|_| Error::Invalid("could not encode Responses request"))?;
-        Ok(request)
     }
+    let payload = serde_json::to_string(&encode(model, input, options, settings))
+        .map_err(|_| Error::Invalid("could not encode Responses request"))?;
+    Ok((binding, payload))
+}
 
-    /// The retained output items of a reply produced for this model and account.
-    fn native_output<'a>(&self, reply: &'a ModelReply) -> Result<&'a Vec<Value>, Error> {
-        let native = self.scope().open(&reply.replay).map_err(|error| {
-            Error::Invalid(match error.kind {
-                ErrorKind::Auth => "native Responses history belongs to another ChatGPT account",
-                _ => "native Responses history belongs to another provider or model",
-            })
-        })?;
-        let output = native
-            .get("output")
-            .and_then(Value::as_array)
-            .ok_or(Error::Invalid("invalid native Responses replay"))?;
-        if native.get("id").and_then(Value::as_str) != Some(reply.id.as_str())
-            || decode_calls(output)? != reply.calls
-        {
-            return Err(Error::Invalid(
-                "native Responses reply differs from retained history",
-            ));
-        }
-        Ok(output)
-    }
-
-    pub(crate) fn reply(
-        &self,
-        id: String,
-        output: Vec<Value>,
-        usage: Option<Value>,
-    ) -> Result<ModelReply, Error> {
-        let calls = decode_calls(&output)?;
-        let text = output_text(&output);
-        let counts = usage.as_ref().and_then(token_usage);
-        let native = Map::from_iter([
-            ("id".into(), json!(id)),
-            ("output".into(), Value::Array(output)),
-            ("usage".into(), usage.unwrap_or(Value::Null)),
-        ]);
-        Ok(ModelReply {
-            id,
-            calls,
-            text,
-            usage: counts.map(Box::new),
-            replay: self.scope().seal(native),
+/// The retained output items of a reply produced for this model and account.
+fn native_output<'a>(
+    binding: &ProviderBinding,
+    reply: &'a ModelReply,
+) -> Result<&'a Vec<Value>, Error> {
+    let native = scope(binding).open(&reply.replay).map_err(|error| {
+        Error::Invalid(match error.kind {
+            ErrorKind::Auth => "native Responses history belongs to another ChatGPT account",
+            _ => "native Responses history belongs to another provider or model",
         })
+    })?;
+    let output = native
+        .get("output")
+        .and_then(Value::as_array)
+        .ok_or(Error::Invalid("invalid native Responses replay"))?;
+    if native.get("id").and_then(Value::as_str) != Some(reply.id.as_str())
+        || decode_calls(output)? != reply.calls
+    {
+        return Err(Error::Invalid(
+            "native Responses reply differs from retained history",
+        ));
     }
+    Ok(output)
+}
+
+pub(crate) fn reply(
+    binding: &ProviderBinding,
+    id: String,
+    output: Vec<Value>,
+    usage: Option<Value>,
+) -> Result<ModelReply, Error> {
+    let calls = decode_calls(&output)?;
+    let text = output_text(&output);
+    let counts = usage.as_ref().and_then(token_usage);
+    let native = Map::from_iter([
+        ("id".into(), json!(id)),
+        ("output".into(), Value::Array(output)),
+        ("usage".into(), usage.unwrap_or(Value::Null)),
+    ]);
+    Ok(ModelReply {
+        id,
+        calls,
+        text,
+        usage: counts.map(Box::new),
+        replay: scope(binding).seal(native),
+    })
 }
 
 /// A tool's result as call output. Text alone is one string, as Codex sends

@@ -9,7 +9,8 @@ use syzygy_runtime_contracts::{
     model::{Frame, ModelReply, ProviderError},
 };
 
-use crate::{Error, PreparedRequest, error_code};
+use crate::{Error, error_code};
+use syzygy_runtime_contracts::model::ProviderBinding;
 
 const STREAM_LIMIT: usize = 32 * 1024 * 1024;
 /// Streamed item fields that the terminal output must repeat unchanged.
@@ -33,7 +34,7 @@ pub(crate) struct ResponseStream {
     size: usize,
     eof: bool,
     require_created: bool,
-    request: PreparedRequest,
+    binding: ProviderBinding,
     done: bool,
 }
 
@@ -53,7 +54,7 @@ impl Iterator for ResponseStream {
 impl ResponseStream {
     pub(crate) fn new(
         source: impl Read + Send + 'static,
-        request: PreparedRequest,
+        binding: ProviderBinding,
         require_created: bool,
     ) -> Self {
         Self {
@@ -65,7 +66,7 @@ impl ResponseStream {
             size: 0,
             eof: false,
             require_created,
-            request,
+            binding,
             done: false,
         }
     }
@@ -244,16 +245,15 @@ impl ResponseStream {
                 "completed Responses stream has invalid output or identity",
             ));
         }
-        self.request
-            .reply(id.to_owned(), output, self.usage.clone())
+        crate::wire::reply(&self.binding, id.to_owned(), output, self.usage.clone())
     }
 }
 
 #[cfg(test)]
-pub(crate) fn decode(source: &[u8], request: &PreparedRequest) -> ResponseStream {
+pub(crate) fn decode(source: &[u8], binding: &ProviderBinding) -> ResponseStream {
     ResponseStream::new(
         std::io::Cursor::new(source.to_vec()),
-        request.clone(),
+        binding.clone(),
         false,
     )
 }

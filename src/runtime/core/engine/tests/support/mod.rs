@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection, OutputChannel, OutputDelta,
     model::{
-        Capabilities, ChangeKind, CommandRun, FileChange, Frame, FrameStream, ModelItem,
-        ModelReply, Part, Provider, ProviderError, RequestOptions, ToolCall, ToolEffect, ToolInput,
+        ChangeKind, CommandRun, FileChange, Frame, ModelItem, ModelReply, Part, ProviderError,
+        RequestOptions, Support, ToolCall, ToolEffect, ToolInput, Transport,
     },
     session::{MessageContent, SessionMessage},
 };
@@ -218,12 +218,12 @@ pub struct Script {
     closed: Arc<AtomicUsize>,
     /// For each request, how many earlier streams were dropped by then.
     closed_before: Mutex<Vec<usize>>,
-    capabilities: Capabilities,
+    capabilities: Support,
 }
 
 impl Script {
     /// A provider with these features, such as free-form tools.
-    pub fn with_capabilities(capabilities: Capabilities) -> Self {
+    pub fn with_capabilities(capabilities: Support) -> Self {
         Self {
             capabilities,
             ..Self::default()
@@ -264,30 +264,32 @@ impl Script {
     }
 }
 
-impl Provider for Script {
+impl Transport for Script {
     fn connection(&self) -> &str {
         "test-connection"
     }
 
-    fn capabilities(&self) -> Capabilities {
-        self.capabilities
+    fn support(&self) -> Support {
+        self.capabilities.clone()
     }
 
-    fn stream(
+    fn send(
         &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
-        lock(&self.requests).push(history.to_vec());
-        lock(&self.options).push(options.clone());
-        lock(&self.closed_before).push(self.closed.load(Ordering::SeqCst));
-        let steps = lock(&self.responses)
-            .pop_front()
-            .expect("the provider got a request no response was scripted for");
-        if let Some(Step::Refuse(error)) = steps.first() {
-            return Err(error.clone());
-        }
-        Ok(Box::new(Frames(steps.into(), Arc::clone(&self.closed))))
+        body: syzygy_runtime_contracts::model::Body,
+        account: &syzygy_runtime_contracts::model::Account,
+    ) -> Result<syzygy_runtime_contracts::model::EventStream, ProviderError> {
+        body.frames(account, |history, options| {
+            lock(&self.requests).push(history.to_vec());
+            lock(&self.options).push(options.clone());
+            lock(&self.closed_before).push(self.closed.load(Ordering::SeqCst));
+            let steps = lock(&self.responses)
+                .pop_front()
+                .expect("the provider got a request no response was scripted for");
+            if let Some(Step::Refuse(error)) = steps.first() {
+                return Err(error.clone());
+            }
+            Ok(Box::new(Frames(steps.into(), Arc::clone(&self.closed))))
+        })
     }
 
     fn audit(&self, history: &[ModelItem], options: &RequestOptions) -> Option<Value> {
@@ -393,25 +395,27 @@ struct Tracked {
     conversation: String,
 }
 
-impl Provider for Tracked {
+impl Transport for Tracked {
     fn connection(&self) -> &str {
         self.script.connection()
     }
 
-    fn capabilities(&self) -> Capabilities {
-        self.script.capabilities()
+    fn support(&self) -> Support {
+        self.script.support()
     }
 
-    fn stream(
+    fn send(
         &self,
-        history: &[ModelItem],
-        options: &RequestOptions,
-    ) -> Result<FrameStream, ProviderError> {
-        let inside = self.overlap.enter(&self.conversation);
-        let frames = self.script.stream(history, options)?;
-        Ok(Box::new(frames.inspect(move |_| {
-            let _ = &inside;
-        })))
+        body: syzygy_runtime_contracts::model::Body,
+        account: &syzygy_runtime_contracts::model::Account,
+    ) -> Result<syzygy_runtime_contracts::model::EventStream, ProviderError> {
+        body.frames(account, |history, options| {
+            let inside = self.overlap.enter(&self.conversation);
+            let frames = self.script.request(history, options)?;
+            Ok(Box::new(frames.inspect(move |_| {
+                let _ = &inside;
+            })))
+        })
     }
 
     fn audit(&self, history: &[ModelItem], options: &RequestOptions) -> Option<Value> {
@@ -435,14 +439,19 @@ pub struct TestHost {
     pub catalog: Catalog,
 }
 
+#[path = "host.rs"]
+pub mod scripted;
+
 impl Host for TestHost {
-    fn register(
+    fn resources(
         &self,
         conversation: &Conversation,
-        tools: &ToolSet,
-        _: Option<&syzygy_runtime_engine::configuration::AgentConfig>,
-    ) -> Result<syzygy_runtime_engine::configuration::Registration, HostError> {
-        syzygy_plain::Plain::register(
+        _: Option<&syzygy_runtime_engine::configuration::Configuration>,
+    ) -> Result<syzygy_runtime_engine::configuration::Resources, HostError> {
+        if let Some(Some(failure)) = lock(&self.catalog).pop_front() {
+            return Err(Box::new(Interruption::new(failure)));
+        }
+        scripted::resources(
             conversation,
             Model {
                 provider: Arc::new(Tracked {
@@ -456,15 +465,9 @@ impl Host for TestHost {
                     ..RequestOptions::default()
                 },
             },
-            tools,
+            Arc::clone(&self.tools),
+            None,
         )
-    }
-
-    fn catalog(&self, _: &Conversation) -> Result<Arc<ToolSet>, HostError> {
-        if let Some(Some(failure)) = lock(&self.catalog).pop_front() {
-            return Err(Box::new(Interruption::new(failure)));
-        }
-        Ok(Arc::clone(&self.tools))
     }
 
     fn output(&self, conversation: &Conversation, invocation: &str, delta: &OutputDelta) {
@@ -860,6 +863,7 @@ pub fn plain_reply(log: Arc<dyn Log>) {
             "input-1",
             "model:3",
             "config.created:3",
+            "fact:3",
             "config.resolved:3",
             "output:3:1",
             "output:3:2",

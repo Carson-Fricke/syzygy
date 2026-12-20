@@ -61,7 +61,7 @@ fn a_restarted_host_continues_the_codex_exchange_from_the_log() {
     let home = tempdir().unwrap();
     let accounts = AccountStore::at(home.path().join("account")).unwrap();
     accounts.save(&session).unwrap();
-    let provider: Arc<dyn Provider> =
+    let provider: Arc<dyn Transport> =
         Arc::new(ResponsesProvider::new(client, accounts, "gpt-5.4", settings).unwrap());
     let runs = Arc::new(AtomicUsize::new(0));
     let log: Arc<dyn Log> = Arc::new(MemoryLog::default());

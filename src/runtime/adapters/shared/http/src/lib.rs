@@ -9,7 +9,8 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use reqwest::{RequestBuilder, StatusCode, Url, header::HeaderMap};
+use reqwest::{RequestBuilder, Url};
+pub use syzygy_runtime_contracts::model::Response;
 use syzygy_runtime_contracts::model::{Cancellation, ProviderError};
 use tokio::runtime::{Builder, Runtime};
 
@@ -162,30 +163,24 @@ pub fn send(
         .wait(async { request.send().await })
         .map_err(SendError::Local)?
         .map_err(SendError::Transport)?;
-    Ok(Response {
-        response,
-        buffer: Bytes::new(),
-        driver,
-    })
+    Ok(Response::new(
+        response.status(),
+        response.headers().clone(),
+        Reader {
+            response,
+            buffer: Bytes::new(),
+            driver,
+        },
+    ))
 }
 
-pub struct Response {
+struct Reader {
     response: reqwest::Response,
     buffer: Bytes,
     driver: Request,
 }
 
-impl Response {
-    pub fn status(&self) -> StatusCode {
-        self.response.status()
-    }
-
-    pub fn headers(&self) -> &HeaderMap {
-        self.response.headers()
-    }
-}
-
-impl Read for Response {
+impl Read for Reader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
             return Ok(0);

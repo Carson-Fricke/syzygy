@@ -23,6 +23,9 @@ fn granted(tools: &[NativeTool], caps: &CapabilitySet) -> Vec<NativeTool> {
 }
 struct Claude(Vec<NativeTool>);
 impl Profile for Claude {
+    fn summary(&self, model: &ModelFacts) -> Option<runtime::engine::Compaction> {
+        Some(syzygy_plain::summary(model))
+    }
     fn id(&self) -> String {
         "claude-code".into()
     }
@@ -88,6 +91,9 @@ impl Profile for Claude {
 }
 struct Codex(Vec<NativeTool>);
 impl Profile for Codex {
+    fn summary(&self, model: &ModelFacts) -> Option<runtime::engine::Compaction> {
+        Some(syzygy_plain::summary(model))
+    }
     fn id(&self) -> String {
         "codex".into()
     }
@@ -161,6 +167,9 @@ impl Profile for Codex {
 // DeepSeek Harness dsh-v0.3.0-rc.3, MIT. See third_party/dsh.
 struct Dsh(Vec<NativeTool>);
 impl Profile for Dsh {
+    fn summary(&self, model: &ModelFacts) -> Option<runtime::engine::Compaction> {
+        Some(syzygy_plain::summary(model))
+    }
     fn id(&self) -> String {
         "dsh".into()
     }
@@ -363,8 +372,8 @@ impl Local {
                 .into(),
             );
         }
-        r.plain = Plain.id();
-        r.harnesses.register(Arc::new(Plain))?;
+        r.plain = Plain::default().id();
+        r.harnesses.register(Arc::new(Plain::default()))?;
         r.harnesses.register(Arc::new(Claude(claude)))?;
         r.harnesses.register(Arc::new(Codex(codex)))?;
         r.harnesses.register(Arc::new(Dsh(dsh)))?;
@@ -378,6 +387,6 @@ pub fn names() -> [String; 4] {
         Claude(vec![]).id(),
         Codex(vec![]).id(),
         Dsh(vec![]).id(),
-        Plain.id(),
+        Plain::default().id(),
     ]
 }

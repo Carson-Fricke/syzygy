@@ -14,7 +14,7 @@ pub const FACT: &str = "fact";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Creation {
-    pub application: bool,
+    pub term: u64,
     pub by: String,
     pub spec: SpecHash,
     selections: Box<ParameterSelections>,
@@ -96,7 +96,7 @@ impl Engine {
         let initial = change(&facts, None);
         let effective = authority.validate(config, &[(3, ContextEvent::Facts(initial.clone()))])?;
         let created = Creation {
-            application: false,
+            term: 1,
             by: authority.actor.into(),
             spec: config.spec_hash.clone(),
             selections: config.selections.clone(),
@@ -261,7 +261,8 @@ impl Engine {
                 FACT => {
                     let change: FactChange = record(entry.body)?;
                     facts = Some(change.facts.clone());
-                    events.push((entry.position, ContextEvent::Facts(change)));
+                    let at = if events.is_empty() { 1 } else { entry.position };
+                    events.push((at, ContextEvent::Facts(change)));
                 }
                 RESOLVED => {
                     let resolution: Resolution = record(entry.body)?;
@@ -355,7 +356,7 @@ impl Engine {
     }
 }
 
-impl Registration {
+impl Resources {
     /// The embedding host may withdraw a member of its parameterized tool
     /// catalog between requests. Never extend an explicit selection, or
     /// silently drop a tool required by a fixed setting.
@@ -402,45 +403,77 @@ pub struct Resources {
     pub actor: String,
     pub registry: Arc<Registries>,
     pub policy: Arc<dyn HostPolicy>,
-    pub providers: Vec<Arc<dyn syzygy_runtime_contracts::model::Provider>>,
+    pub providers: BTreeMap<ProviderBinding, crate::Model>,
+    pub config: AgentConfig,
+    pub facts: Facts,
 }
-impl Configuration {
-    pub fn prepare(&self, resources: &Resources) -> Result<Prepared, ConfigError> {
+impl Resources {
+    pub(crate) fn compose(
+        &self,
+        previous: Option<&Configuration>,
+        through: u64,
+    ) -> Result<(Compilation, Option<FactChange>), ConfigError> {
+        let mut events = previous.map(|c| c.events.clone()).unwrap_or_default();
+        let delta = change(&self.facts, previous.map(|c| &c.facts));
+        let delta = (!delta.changed.is_empty()).then_some(delta);
+        if let Some(change) = &delta {
+            let at = if previous.is_none() { 1 } else { through + 1 };
+            events.push((at, ContextEvent::Facts(change.clone())));
+        }
         let compile = |events: &[_]| {
-            self.config.compile(
-                &resources.registry,
-                resources.policy.as_ref(),
-                events,
-                vec![],
-                false,
-            )
+            self.config
+                .compile(&self.registry, self.policy.as_ref(), events, vec![], false)
         };
-        let prepared = compile(&self.events)?;
-        resources
-            .policy
-            .check_actor(&resources.actor)
+        let mut prepared = compile(&events)?;
+        self.policy
+            .check_actor(&self.actor)
             .map_err(|s| Layer::Host.rejects(s))?;
-        if let Some(previous) = &self.last_request
+        if let Some(previous) = previous.and_then(|c| c.last_request.as_ref())
             && let Some(notice) = previous.notice(&prepared.snapshot)
         {
-            let mut events = self.events.clone();
-            events.push((self.position + 1, ContextEvent::Notice(notice)));
-            return compile(&events);
+            events.push((
+                through + 1 + u64::from(delta.is_some()),
+                ContextEvent::Notice(notice),
+            ));
+            prepared = compile(&events)?;
         }
-        Ok(prepared)
+        Ok((prepared, delta))
+    }
+}
+impl Configuration {
+    pub fn prepare(&self, resources: &Resources) -> Result<Compilation, ConfigError> {
+        if resources.config != self.config {
+            return Err(Layer::Host.rejects("configuration changed"));
+        }
+        resources.compose(Some(self), self.position).map(|(p, _)| p)
     }
     pub fn metadata(&self) -> &Value {
         &self.config.spec.metadata
     }
 }
 impl Engine {
+    /// A changed resolution follows the request in the same atomic claim.
+    /// Later configuration changes must never affect uncompleted calls.
+    fn request_configuration(&self, id: &str, through: u64) -> Result<Configuration, Error> {
+        let key = format!("{RESOLVED}:{}", through + 1);
+        let position = self
+            .log()
+            .read(
+                &syzygy_runtime_storage::Query::conversation(self.workspace(), id)
+                    .ids(&[&key])
+                    .kinds(&[RESOLVED]),
+            )?
+            .first()
+            .map_or(through, |e| e.position);
+        self.configuration_at(id, position)
+    }
     pub(crate) fn recover_tools(
         &self,
         conversation: &crate::Conversation,
         through: u64,
     ) -> Result<Arc<crate::ToolSet>, crate::HostError> {
-        let recorded = self.configuration_at(&conversation.id, through)?;
-        let resources = self.host().resources(conversation, &recorded)?;
+        let recorded = self.request_configuration(&conversation.id, through)?;
+        let resources = self.host().resources(conversation, Some(&recorded))?;
         resources.policy.check_actor(&resources.actor)?;
         let snapshot = recorded
             .last_request
@@ -485,7 +518,7 @@ impl crate::ToolContext {
             .ok_or_else(|| Error::NotFound(self.invocation.clone()))?;
         let request: crate::read::RequestStart = record(model.body)?;
         self.engine
-            .configuration_at(&self.conversation, request.through)
+            .request_configuration(&self.conversation, request.through)
     }
 }
 
@@ -524,7 +557,7 @@ impl Tool for DelegateTool {
             .map_err(agents::tool_error)?;
         let resources = engine
             .host()
-            .resources(&caller, &saved)
+            .resources(&caller, Some(&saved))
             .map_err(|e| format!("delegate resources: {e:?}"))?;
         resources.policy.check_actor(&resources.actor)?;
         let delegate = resources
@@ -562,7 +595,7 @@ impl Tool for DelegateTool {
             .map_err(|e| e.to_string())?
             .snapshot;
         let created = Creation {
-            application: false,
+            term: 1,
             by: resources.actor.clone(),
             spec: delegate.spec_hash.clone(),
             selections: delegate.selections.clone(),
@@ -631,23 +664,25 @@ pub(crate) struct Journal {
     pub entries: Vec<NewEntry>,
 }
 impl Engine {
-    pub(crate) fn journal_assignment(
+    pub(crate) fn journal_config(
         &self,
         position: u64,
-        config: &AgentConfig,
-        snapshot: &AssignmentSnapshot,
-        previous: Option<&AssignmentSnapshot>,
+        term: u64,
+        resources: &Resources,
+        snapshot: &Resolution,
+        previous: Option<&Configuration>,
         delta: Option<FactChange>,
     ) -> Result<Journal, Error> {
+        let config = &resources.config;
         let mut definitions = vec![];
         let mut entries = vec![];
-        if previous.is_none_or(|p| p.spec != snapshot.spec) {
+        if previous.is_none() {
             let start = NewEntry::conversation(
                 None,
                 Metadata::from([("kind".into(), "definitions".into())]),
             );
             let definition = NewEntry::new(
-                format!("spec:{}", snapshot.spec),
+                format!("spec:{}", config.spec_hash),
                 DEFINITION,
                 json!(config.spec),
             );
@@ -664,11 +699,11 @@ impl Engine {
                 }
             }
             let creation = Creation {
-                by: snapshot.actor.clone(),
-                application: true,
-                spec: snapshot.spec.clone(),
+                by: resources.actor.clone(),
+                term,
+                spec: config.spec_hash.clone(),
                 selections: config.selections.clone(),
-                effective: snapshot.effective.clone(),
+                effective: snapshot.clone(),
             };
             entries.push(NewEntry::new(
                 format!("{CREATED}:{position}"),
@@ -683,11 +718,11 @@ impl Engine {
                 json!(delta),
             ));
         }
-        if previous.is_none_or(|p| p.effective != snapshot.effective) {
+        if previous.and_then(|p| p.last_request.as_ref()) != Some(snapshot) {
             entries.push(NewEntry::new(
                 format!("{RESOLVED}:{position}"),
                 RESOLVED,
-                json!(snapshot.effective),
+                json!(snapshot),
             ));
         }
         Ok(Journal {
@@ -705,10 +740,10 @@ impl Engine {
         actor: &str,
     ) -> Result<(), Error> {
         let conversation = self.conversation(id)?;
-        let catalog = self.host().catalog(&conversation).map_err(Error::host)?;
-        let registration = self
+        let current = self.configuration_at(id, expected)?;
+        let resources = self
             .host()
-            .register(&conversation, &catalog, Some(candidate))
+            .resources(&conversation, Some(&current))
             .map_err(Error::host)?;
         self.change_config(
             id,
@@ -716,52 +751,13 @@ impl Engine {
             candidate,
             &Authority {
                 actor,
-                registries: &registration.registry,
-                policy: registration.policy.as_ref(),
+                registries: &resources.registry,
+                policy: resources.policy.as_ref(),
             },
         )
     }
     /// Reconstruct the immutable definition used by an embedded assignment.
     pub fn assignment_config(&self, id: &str, through: u64) -> Result<AgentConfig, Error> {
-        let mut history = self
-            .entries(
-                id,
-                Window {
-                    before: through.checked_add(1),
-                    kinds: &[CREATED, CHANGED],
-                    newest_first: true,
-                    ..Default::default()
-                },
-            )?
-            .into_iter();
-        let mut selections = None;
-        let creation: Creation = loop {
-            let e = history
-                .next()
-                .ok_or_else(|| Error::NotFound(id.to_string()))?;
-            if e.kind == CREATED {
-                break record(e.body)?;
-            }
-            if selections.is_none() {
-                selections = Some(record::<Change>(e.body)?.selections);
-            }
-        };
-        let hash = format!("spec:{}", creation.spec);
-        let definition = self
-            .log()
-            .read(
-                &syzygy_runtime_storage::Query::conversation(self.workspace(), DEFINITIONS)
-                    .ids(&[&hash]),
-            )?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::NotFound(hash.clone()))?;
-        let mut config = Arc::new(record::<AgentSpec>(definition.body)?).default_config();
-        if config.spec_hash != creation.spec {
-            return Err(Error::Invalid("spec content hash mismatch".into()));
-        }
-        config.selections = selections.unwrap_or(creation.selections);
-        config.validate()?;
-        Ok(config)
+        Ok(self.configuration_at(id, through)?.config)
     }
 }
