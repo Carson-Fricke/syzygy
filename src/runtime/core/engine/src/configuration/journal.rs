@@ -190,6 +190,31 @@ impl Engine {
             }
         }
     }
+    fn recorded_assignment(
+        &self,
+        spec: &SpecHash,
+        selections: Box<ParameterSelections>,
+    ) -> Result<AgentConfig, Error> {
+        let hash = format!("spec:{spec}");
+        let definition = self
+            .log()
+            .read(
+                &syzygy_runtime_storage::Query::conversation(self.workspace(), DEFINITIONS)
+                    .ids(&[&hash])
+                    .kinds(&[DEFINITION]),
+            )?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::NotFound(hash.clone()))?;
+        let mut config = Arc::new(record::<AgentSpec>(definition.body)?).default_config();
+        if &config.spec_hash != spec {
+            return Err(Error::Invalid("spec content hash mismatch".into()));
+        }
+        config.selections = selections;
+        config.validate()?;
+        Ok(config)
+    }
+
     pub fn configuration_at(&self, id: &str, through: u64) -> Result<Configuration, Error> {
         let entries = self.entries(
             id,
@@ -207,23 +232,7 @@ impl Engine {
                 .ok_or_else(|| Error::NotFound(format!("configuration for {id}")))?
                 .body,
         )?;
-        let hash = format!("spec:{}", creation.spec);
-        let definition = self
-            .log()
-            .read(
-                &syzygy_runtime_storage::Query::conversation(self.workspace(), DEFINITIONS)
-                    .ids(&[&hash])
-                    .kinds(&[DEFINITION]),
-            )?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::NotFound(hash.clone()))?;
-        let mut config = Arc::new(record::<AgentSpec>(definition.body)?).default_config();
-        if config.spec_hash != creation.spec {
-            return Err(Error::Invalid("spec content hash mismatch".into()));
-        }
-        config.selections = creation.selections;
-        config.validate()?;
+        let mut config = self.recorded_assignment(&creation.spec, creation.selections)?;
         let mut effective = creation.effective;
         let mut last_request: Option<Resolution> = None;
         let mut facts = None;
@@ -758,6 +767,33 @@ impl Engine {
     }
     /// Reconstruct the immutable definition used by an embedded assignment.
     pub fn assignment_config(&self, id: &str, through: u64) -> Result<AgentConfig, Error> {
-        Ok(self.configuration_at(id, through)?.config)
+        // Creation precedes the initial facts in the same append. This read is
+        // valid at that exact position, without reading beyond the caller’s cutoff.
+        let entries = self.entries(
+            id,
+            Window {
+                kinds: &[CREATED, CHANGED],
+                before: through.checked_add(1),
+                newest_first: true,
+                ..Default::default()
+            },
+        )?;
+        let mut events = entries.into_iter();
+        let latest = events
+            .next()
+            .ok_or_else(|| Error::NotFound(format!("configuration for {id}")))?;
+        let (created, changed) = if latest.kind == CREATED {
+            (latest, None)
+        } else {
+            let changed: Change = record(latest.body)?;
+            (
+                events
+                    .find(|e| e.kind == CREATED)
+                    .ok_or_else(|| Error::Invalid("selection without definition".into()))?,
+                Some(changed.selections),
+            )
+        };
+        let creation: Creation = record(created.body)?;
+        self.recorded_assignment(&creation.spec, changed.unwrap_or(creation.selections))
     }
 }

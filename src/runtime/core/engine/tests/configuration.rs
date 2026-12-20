@@ -406,6 +406,21 @@ fn context_changes_are_not_new_resolutions_or_persisted_renderings() {
     engine
         .create_configured("chat", &config(), facts(), &a)
         .unwrap();
+    let creation = engine
+        .entries(
+            "chat",
+            Window {
+                kinds: &[CREATED],
+                ..Default::default()
+            },
+        )
+        .unwrap()[0]
+        .position;
+    assert_eq!(
+        engine.assignment_config("chat", creation).unwrap(),
+        config()
+    );
+    assert!(engine.assignment_config("chat", creation - 1).is_err());
     for id in ["one", "two"] {
         script.reply(id, "ok", &[]);
         engine.send("chat", id, "hello", Value::Null).unwrap();
