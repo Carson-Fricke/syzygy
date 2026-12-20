@@ -119,7 +119,7 @@ impl Profile for Codex {
         Some(block(
             Role::BasePrompt,
             if v == "code-mode" {
-                include_str!("codex/vendor/gpt-5.6.md")
+                include!("codex/vendor/gpt-5.6.rs")
             } else {
                 codex::INSTRUCTIONS
             },

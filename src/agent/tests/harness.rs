@@ -91,28 +91,35 @@ fn model_families_and_explicit_choices_are_independent_of_the_endpoint() {
         assert_eq!(snapshot.snapshot.resolved.harness.profile, harness);
         assert_eq!(snapshot.snapshot.resolved.harness.variant, variant);
         let capture = match model {
-            "gpt-5.5" => Some(include_str!(
-                "../../harness/tests/fixtures/codex-rust-v0.179.0/gpt-5.5.json"
+            "gpt-5.5" => Some((
+                include_str!("../../harness/tests/fixtures/codex-rust-v0.179.0/gpt-5.5.json"),
+                "/input/0/content/0/text",
             )),
-            "gpt-5.6" => Some(include_str!(
-                "../../harness/tests/fixtures/codex-rust-v0.179.0/gpt-5.6.json"
+            "gpt-5.6" => Some((
+                include_str!("../../harness/tests/fixtures/codex-rust-v0.179.0/gpt-5.6.json"),
+                "/input/0/content/0/text",
+            )),
+            "claude-opus-5-5" => Some((
+                include_str!("../../harness/tests/fixtures/claude-2.1.347/claude-opus-5-5.json"),
+                "/system/0/text",
+            )),
+            "deepseek/deepseek-v4.1-flash" => Some((
+                include_str!("../../harness/tests/fixtures/dsh-v0.3.0-rc.3/deepseek-flash.json"),
+                "/system",
             )),
             _ => None,
         };
-        if let Some(capture) = capture {
-            let request: serde_json::Value = serde_json::from_str(capture).unwrap();
-            assert_eq!(request["input"][0]["role"], "developer");
+        if let Some((capture, pointer)) = capture {
+            let request: Value = serde_json::from_str(capture).unwrap();
+            if harness == "codex" {
+                assert_eq!(request["input"][0]["role"], "developer");
+            }
             assert_eq!(snapshot.blocks[0].block.role, Role::BasePrompt);
+            let expected = request.pointer(pointer).unwrap().as_str().unwrap();
             assert_eq!(
-                snapshot.blocks[0].block.text.trim_end(),
-                request["input"][0]["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .trim_end()
-                    .lines()
-                    .map(str::trim_end)
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                snapshot.blocks[0].block.text.as_bytes(),
+                expected.as_bytes(),
+                "{model}"
             );
         }
         let plain = compile(&r, &f, &config.with_harness(HarnessPick::Plain).unwrap());
