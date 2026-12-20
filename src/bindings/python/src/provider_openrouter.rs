@@ -491,7 +491,30 @@ struct Engine {
     model: String,
 }
 
+use runtime::contracts::model::{Account, Body, Codec, EventStream, Prepared, ProviderModel};
+
+impl Codec for &Engine {
+    fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
+        let (id, settings, options) = Python::attach(|py| self.prepared(py, request.options))
+            .map_err(|e| ProviderError::invalid(e.to_string()))?;
+        if id != model.id {
+            return Err(ProviderError::invalid("model changed before rendering"));
+        }
+        runtime::openrouter::Completions(&settings).render(
+            &Prepared {
+                options: &options,
+                ..*request
+            },
+            model,
+        )
+    }
+}
+
 impl Transport for Engine {
+    fn codec(&self, _: &Prepared<'_>) -> Result<Box<dyn Codec + '_>, ProviderError> {
+        Ok(Box::new(self))
+    }
+
     fn connection(&self) -> &str {
         &self.account
     }
@@ -507,29 +530,23 @@ impl Transport for Engine {
         runtime::openrouter::SUPPORT
     }
 
-    fn send(
-        &self,
-        body: runtime::contracts::model::Body,
-        account: &runtime::contracts::model::Account,
-    ) -> Result<runtime::contracts::model::EventStream, ProviderError> {
-        body.frames(account, |history, options| {
-            let prepared = Python::attach(|py| {
-                let prepared = (|| {
-                    let provider = self.provider.bind(py).borrow();
-                    let key = resolve_key(provider.routing()?.key_source.bind(py))?;
-                    let (model, settings, options) = self.prepared(py, options)?;
-                    Ok::<_, PyErr>((key, model, settings, options))
-                })();
-                prepared.map_err(|error| crate::provider_adapter::provider_error(py, error))
-            });
-            let (key, model, settings, options) = prepared?;
-            if runtime::openrouter::connection(&key) != self.account || model != self.model {
-                return Err(ProviderError::auth(
-                    "OpenRouter account or model changed after request admission",
-                ));
-            }
-            ChatCompletions::new(&key, &model, settings)?.request(history, &options)
-        })
+    fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError> {
+        let (key, model, settings) = Python::attach(|py| {
+            let load = || -> PyResult<_> {
+                let provider = self.provider.bind(py).borrow();
+                let route = provider.routing()?;
+                let key = resolve_key(route.key_source.bind(py))?;
+                let (model, settings) = route.settings(py)?;
+                Ok((key, model, settings))
+            };
+            load().map_err(|e| crate::provider_adapter::provider_error(py, e))
+        })?;
+        if runtime::openrouter::connection(&key) != self.account || model != self.model {
+            return Err(ProviderError::auth(
+                "OpenRouter account or model changed after request admission",
+            ));
+        }
+        ChatCompletions::new(&key, &model, settings)?.send(body, account)
     }
 
     /// The exact body the request sends, as the host audits it.

@@ -154,15 +154,19 @@ trying again. Send a message to continue the chat.
 ## Embed the runtime
 
 The terminal app lives in `src/app/`. The coding agent it runs lives in
-[`src/agent/`](src/agent/). It works in the harness its model was made for:
-Claude Code's tools and context for Claude models, Codex's for the rest. Both
-harnesses are in [`src/harness/`](src/harness/). The
-[runtime](src/runtime/core/) exposes the shared execution APIs and defines no
-agents or tools of its own. Its core groups the model contracts, agent
-configuration, turn engine, and workflow policies. Concrete model providers and
-PostgreSQL storage live in [`src/runtime/adapters/`](src/runtime/adapters/).
-Hosts with a PyO3 extension can register [Syzygy's Python bindings](src/bindings/python/)
-to use the same providers, message projection and accounting.
+[`src/agent/`](src/agent/). It uses the catalog's default harness unless you explicitly choose one. Claude,
+GPT, DeepSeek and unknown families default to Claude Code, Codex, DSH and
+Plain respectively. An agent can supply its own instructions with any harness.
+
+| Location | Responsibility |
+| --- | --- |
+| [src/agent](src/agent/) and [src/app](src/app/) | Coding agent definition, installed provider rows, account access and UI |
+| [src/harness](src/harness/) | Coding profiles, variants and shared tool implementations |
+| [src/harness/plain](src/harness/plain/) | Plain profile, host grants and summary instructions |
+| [engine/configuration](src/runtime/core/engine/src/configuration/) | Agent settings, validation, composition and log folding |
+| [contracts/model](src/runtime/core/contracts/src/model/) | Provider model rows, support, codec and transport boundary |
+| [adapters](src/runtime/adapters/) | Wire formats, shared HTTP delivery and PostgreSQL storage |
+| [bindings/python](src/bindings/python/) | PyO3 configuration and provider projection |
 
 The workflow callback contract supports Rust callables and local executable
 commands. See the [runtime documentation](src/runtime/core/README.md) for the JSON
@@ -173,9 +177,11 @@ Call `default_config()`, select parameters and pass the result and workspace
 facts to `Engine::create_configured`. Use `configuration_at` to inspect
 a historical resolution. Changes require the expected log position and
 operator authority. The CLI accepts `--harness` and `--permissions`.
-`runtime::contracts::model` defines the provider contract every adapter
-implements: a credential-free `connection`, its `capabilities`, and a `stream`
-of reasoning and text deltas that ends in one checked reply. Failures carry a
+`Host::resources` supplies the actor, grants, registries, policy and facts.
+The compiler resolves a `ProviderSpec` model row, including its `Support`
+and wire format. The engine selects a transport by the full `ProviderBinding`.
+The wire codec renders a `Prepared` request and reads the response as checked
+frames. The transport owns authentication and delivery. Failures carry a
 kind that says whether to retry, sign in again, or give up. Dropping a stream
 cancels the request. `runtime::storage::Log` is the append-only log every
 runtime record lives in: each conversation is a log of entries that never

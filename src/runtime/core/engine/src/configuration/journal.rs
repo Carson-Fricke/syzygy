@@ -398,7 +398,7 @@ impl Resources {
 }
 
 /// Registry objects bound to the actor and the workspace of the request.
-/// Providers are opened after composition and must match the selected account.
+/// Each transport is keyed by the provider, account fingerprint and wire model.
 pub struct Resources {
     pub actor: String,
     pub registry: Arc<Registries>,

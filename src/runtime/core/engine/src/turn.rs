@@ -394,6 +394,10 @@ impl Turn<'_> {
 
     /// A conversation or summary request covers exactly the state read.
     pub(crate) fn start_model(&mut self, start: &RequestStart) -> Result<bool, Error> {
+        self.engine
+            .host()
+            .reserve_request(&self.conversation)
+            .map_err(Error::host)?;
         if !self.try_claim(&entries::model_start(start))? {
             return Ok(false);
         }

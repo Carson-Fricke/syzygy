@@ -7,13 +7,14 @@ child that a call spawned, with a `spec` as its second entry) or a `workflow`
 (a child ledger, with a `launch` as its second entry).
 
 Each agent has a serializable `AgentSpec` and explicit `AgentConfig` selections.
-For configured conversations the host supplies `resources`. For embedded
-assignments it registers an account and the available application handlers
-through `register` and `catalog`. Both use the configuration compiler.
-The engine records definitions by hash, appends selection and resolution
-events, and admits the exact request under its workflow and conversation
-guards. `assignment_config` reads an embedded assignment. `configuration_at`
-folds a configured conversation through a position without provider access.
+Every host supplies `Host::resources` for the current conversation and assignment.
+A new phase can declare a different model or tool subset. Later turns use its
+recorded selections. The host supplies available accounts and handlers, and the
+compiler validates selections against that catalog. Summary instructions come
+from the profile. The engine records a definition by hash, appends changes in
+facts separately, and claims a request and its resolution atomically under the
+conversation and workflow guards. `configuration_at` folds historical rows
+without provider access. `assignment_config` reads the definition and selections.
 A restarted call checks its originating declarations before using any
 handler. Live text goes to `Host::output`.
 
@@ -42,7 +43,7 @@ an invocation is the position of its `model` entry, and its reply is
   acknowledgement never authorizes another external call. The store checks
   the turn hold in the same transaction that publishes a result.
   Each request's `model` entry lands exactly after the snapshot it covers,
-  with what the provider sends when it keeps an audit (`Provider::audit`).
+  with what the provider sends when it keeps an audit (`Transport::audit`).
   Streamed output becomes durable `output` entries, read on a thread of its
   own so output that waits is stored while the provider is idle, and the
   reply commits only if no operator input, stop or cancel landed meanwhile;

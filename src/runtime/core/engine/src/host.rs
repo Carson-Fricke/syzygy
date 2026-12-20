@@ -54,9 +54,7 @@ pub(crate) fn answer<T>(asked: Result<T, HostError>) -> Result<Result<T, Value>,
 /// An authenticated model session bound to a provider row.
 pub struct Model {
     pub provider: Arc<dyn Transport>,
-    /// The host's name for this provider and model. A reply's native replay
-    /// evidence is replayed only under the profile and connection that
-    /// recorded it; complete call groups survive a binding change.
+    /// The selected model key for display. Replay uses the full provider binding.
     pub profile: String,
     /// Instructions and reply settings. The engine sets `tools` from the
     /// conversation's tool set.
@@ -82,7 +80,7 @@ impl Denial {
 
 /// The host's ports. The engine asks for them on every model request and
 /// tool batch, so a host can change them while a conversation runs. A
-/// `model` or `tools` port that cannot answer now returns an
+/// resource lookup that cannot answer now returns an
 /// [`Interruption`]; any other error fails the turn.
 pub trait Host: Send + Sync {
     /// Rebind names to host resources for the specified configuration. A
@@ -93,6 +91,12 @@ pub trait Host: Send + Sync {
         _configuration: Option<&crate::configuration::Configuration>,
     ) -> Result<crate::configuration::Resources, HostError> {
         Err("missing agent registry".into())
+    }
+
+    /// Reserve budget immediately before claiming a model or summary request.
+    /// An unsuccessful claim may retry without consuming the reservation.
+    fn reserve_request(&self, _conversation: &Conversation) -> Result<(), HostError> {
+        Ok(())
     }
 
     /// Each fragment of a conversation's own reply as it streams, for a host

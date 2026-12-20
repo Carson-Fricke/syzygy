@@ -168,8 +168,13 @@ pub fn resources(
         reasoning,
     } in grants
     {
+        let selected = config.model() == &key;
         let provider = binding.provider.clone();
-        if model.provider.connection() != binding.account
+        if model
+            .provider
+            .model_id()
+            .is_some_and(|id| id != binding.model_id)
+            || model.provider.connection() != binding.account
             || bindings.insert(key.clone(), binding.clone()).is_some()
         {
             return Err("inconsistent model grant".into());
@@ -227,7 +232,13 @@ pub fn resources(
         registry
             .tool_calling
             .insert((provider, binding.model_id.clone()));
-        providers.entry(binding).or_insert(model);
+        // Two named profiles can use the same account and wire model with
+        // different output limits. Bind the selected profile independent of order.
+        if selected {
+            providers.insert(binding, model);
+        } else {
+            providers.entry(binding).or_insert(model);
+        }
     }
     registry.plain = plain.id();
     registry.harnesses.register(Arc::new(plain))?;

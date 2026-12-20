@@ -603,3 +603,35 @@ fn a_registered_delegate_gets_its_own_definition_assignment_and_budget() {
         )
     );
 }
+
+#[test]
+fn model_binding_uses_the_catalog_id_and_rejects_mislabeled_rows() {
+    let mut r = registry();
+    let mut provider = r.providers.remove("test").unwrap();
+    provider.id = "deployment".into();
+    for account in &mut r.accounts {
+        account.provider = provider.id.clone();
+    }
+    r.providers.insert(provider.id.clone(), provider);
+    r.tool_calling.insert(("deployment".into(), "a".into()));
+    let resolved = config().resolve(&r, &Policy).unwrap();
+    assert_eq!(resolved.binding.provider, "deployment");
+    assert_eq!(resolved.binding.account, "x");
+    r.providers.get_mut("deployment").unwrap().id = "unexpected".into();
+    assert!(config().resolve(&r, &Policy).is_err());
+}
+
+#[test]
+fn a_completion_in_the_application_catalog_has_exactly_one_authorized_handler() {
+    let mut r = registry();
+    let mut spec = config().spec().clone();
+    spec.completion = Some(syzygy_runtime_engine::CompletionMode::Explicit);
+    let config = Arc::new(spec).default_config();
+    let compile = |r: &Registries| config.compile(r, &Policy, &[], vec![], false);
+    assert!(compile(&r).is_err());
+    r.completion = Some(tool("check"));
+    assert!(compile(&r).is_err());
+    r.completion = Some(r.tools["check"].clone());
+    let result = compile(&r).unwrap();
+    assert_eq!(result.handlers.registered().count(), 1);
+}

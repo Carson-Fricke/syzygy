@@ -238,7 +238,26 @@ struct Engine {
     account: String,
 }
 
+use runtime::contracts::model::{Account, Body, Codec, EventStream, Prepared, ProviderModel};
+
+impl Codec for &Engine {
+    fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
+        let options = self.options(request.options);
+        runtime::responses::Responses(&Settings::default()).render(
+            &Prepared {
+                options: &options,
+                ..*request
+            },
+            model,
+        )
+    }
+}
+
 impl Transport for Engine {
+    fn codec(&self, _: &Prepared<'_>) -> Result<Box<dyn Codec + '_>, ProviderError> {
+        Ok(Box::new(self))
+    }
+
     fn wire(&self) -> runtime::contracts::model::WireKind {
         use runtime::contracts::model::WireKind;
         WireKind::OpenAiResponses
@@ -254,14 +273,11 @@ impl Transport for Engine {
         runtime::responses::SUPPORT
     }
 
-    fn send(
-        &self,
-        body: runtime::contracts::model::Body,
-        account: &runtime::contracts::model::Account,
-    ) -> Result<runtime::contracts::model::EventStream, ProviderError> {
-        body.frames(account, |history, options| {
-            start(&self.model, &self.account, history, &self.options(options))
-        })
+    fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError> {
+        let accounts =
+            AccountStore::default_location().map_err(|e| ProviderError::auth(e.to_string()))?;
+        ResponsesProvider::new(ChatGpt::new()?, accounts, &self.model, Settings::default())?
+            .send(body, account)
     }
 
     /// The exact body the request sends, as the host audits it.
