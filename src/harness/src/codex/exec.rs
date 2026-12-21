@@ -43,16 +43,57 @@ pub struct Exec {
     approve: Arc<dyn Approve>,
     /// The model's own output budget, in tokens.
     truncation: usize,
+    /// Whether a script reads the results rather than the model.
+    nested: bool,
 }
 
-fn max_output_tokens_schema() -> Value {
+fn max_output_tokens_schema(nested: bool) -> Value {
     json!({
         "type": "number",
-        "description": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."
+        "description": if nested {
+            "Output token budget. If omitted, return all captured output up to policy limits."
+        } else {
+            "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."
+        }
     })
 }
 
-pub(super) fn exec_command_spec(shell: &Shell) -> ToolSpec {
+/// What `exec_command` and `write_stdin` return to a script.
+pub(super) fn output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "chunk_id": {
+                "type": "string",
+                "description": "Chunk identifier included when the response reports one."
+            },
+            "wall_time_seconds": {
+                "type": "number",
+                "description": "Elapsed wall time spent waiting for output in seconds."
+            },
+            "exit_code": {
+                "type": "number",
+                "description": "Process exit code when the command finished during this call."
+            },
+            "session_id": {
+                "type": "number",
+                "description": "Session identifier to pass to write_stdin when the process is still running."
+            },
+            "original_token_count": {
+                "type": "number",
+                "description": "Approximate token count before output truncation."
+            },
+            "output": {
+                "type": "string",
+                "description": "Command output text, possibly truncated."
+            }
+        },
+        "required": ["wall_time_seconds", "output"],
+        "additionalProperties": false
+    })
+}
+
+pub(super) fn exec_command_spec(shell: &Shell, nested: bool) -> ToolSpec {
     let windows = cfg!(windows);
     let yield_time = if windows {
         "Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. For ordinary commands, omit this parameter to use the 10000 ms default. Effective range on Windows is 10000-30000 ms."
@@ -83,7 +124,7 @@ pub(super) fn exec_command_spec(shell: &Shell) -> ToolSpec {
                     "description": "User-facing approval question for `require_escalated`; omit otherwise."
                 },
                 "login": {"type": "boolean", "description": login},
-                "max_output_tokens": max_output_tokens_schema(),
+                "max_output_tokens": max_output_tokens_schema(nested),
                 "prefix_rule": {
                     "type": "array",
                     "description": "Reusable approval prefix for `cmd`, only with `sandbox_permissions: \"require_escalated\"`; for example [\"git\", \"pull\"].",
@@ -116,7 +157,7 @@ pub(super) fn exec_command_spec(shell: &Shell) -> ToolSpec {
     }
 }
 
-pub(super) fn write_stdin_spec() -> ToolSpec {
+pub(super) fn write_stdin_spec(nested: bool) -> ToolSpec {
     ToolSpec {
         name: "write_stdin".into(),
         description:
@@ -129,7 +170,7 @@ pub(super) fn write_stdin_spec() -> ToolSpec {
                     "type": "string",
                     "description": "Bytes to write to stdin. Defaults to empty, which polls without writing."
                 },
-                "max_output_tokens": max_output_tokens_schema(),
+                "max_output_tokens": max_output_tokens_schema(nested),
                 "session_id": {
                     "type": "number",
                     "description": "Identifier of the running unified exec session."
@@ -198,24 +239,32 @@ pub fn approx_token_count(text: &str) -> usize {
     text.len().div_ceil(APPROX_BYTES_PER_TOKEN)
 }
 
-/// `text` cut to `tokens` from its middle, with Codex's markers.
+/// `text` cut to `tokens` from its middle, with Codex's warning and marker.
 pub fn truncate(text: &str, tokens: usize) -> String {
+    if text.len() <= tokens.saturating_mul(APPROX_BYTES_PER_TOKEN) {
+        return text.to_owned();
+    }
+    format!(
+        "Warning: truncated output (original token count: {})\nTotal output lines: {}\n\n{}",
+        approx_token_count(text),
+        text.lines().count(),
+        truncate_middle(text, tokens)
+    )
+}
+
+/// `text` cut to `tokens` from its middle, with Codex's marker alone.
+pub(crate) fn truncate_middle(text: &str, tokens: usize) -> String {
     let max_bytes = tokens.saturating_mul(APPROX_BYTES_PER_TOKEN);
     if text.len() <= max_bytes {
         return text.to_owned();
     }
-    let header = format!(
-        "Warning: truncated output (original token count: {})\nTotal output lines: {}\n\n",
-        approx_token_count(text),
-        text.lines().count()
-    );
     let left = max_bytes / 2;
     let right = max_bytes - left;
     let start = text.floor_char_boundary(left);
     let end = text.ceil_char_boundary(text.len() - right);
     let removed = (text.len() - max_bytes).div_ceil(APPROX_BYTES_PER_TOKEN);
     format!(
-        "{header}{}…{removed} tokens truncated…{}",
+        "{}…{removed} tokens truncated…{}",
         &text[..start],
         &text[end..]
     )
@@ -249,8 +298,54 @@ fn render(polled: &Polled, session: Option<&str>, wall: Duration, tokens: usize)
     )
 }
 
+/// The result as a script reads it, in the shape of [`output_schema`]. The
+/// output is whole unless the call sets a budget.
+fn structured(
+    polled: &Polled,
+    session: Option<&str>,
+    wall: Duration,
+    tokens: Option<usize>,
+) -> Map<String, Value> {
+    let mut result = Map::from_iter([
+        ("chunk_id".into(), json!(chunk_id())),
+        ("wall_time_seconds".into(), json!(wall.as_secs_f64())),
+        (
+            "original_token_count".into(),
+            json!(approx_token_count(&polled.output)),
+        ),
+        (
+            "output".into(),
+            match tokens {
+                Some(tokens) => truncate(&polled.output, tokens),
+                None => polled.output.clone(),
+            }
+            .into(),
+        ),
+    ]);
+    if let Some(code) = polled.code.filter(|_| !polled.running) {
+        result.insert("exit_code".into(), json!(code));
+    }
+    if let Some(session) = session
+        .filter(|_| polled.running)
+        .and_then(|session| session.parse::<u64>().ok())
+    {
+        result.insert("session_id".into(), json!(session));
+    }
+    result
+}
+
 impl Exec {
     pub fn new(setup: &super::Setup) -> Self {
+        Self::with(setup, false)
+    }
+
+    /// The tools for a script to call: they return Codex's structured
+    /// results in place of its text.
+    pub(super) fn nested(setup: &super::Setup) -> Self {
+        Self::with(setup, true)
+    }
+
+    fn with(setup: &super::Setup, nested: bool) -> Self {
         Self {
             workspace: setup.workspace.clone(),
             shell: setup.shell.clone(),
@@ -258,6 +353,27 @@ impl Exec {
             permissions: setup.permissions,
             approve: Arc::clone(&setup.approve),
             truncation: super::TRUNCATION_TOKENS,
+            nested,
+        }
+    }
+
+    /// The call's result, for the model or for a script.
+    fn answer(
+        &self,
+        polled: &Polled,
+        session: Option<&str>,
+        wall: Duration,
+        arguments: &Map<String, Value>,
+    ) -> ToolOutcome {
+        let outcome = if self.nested {
+            let tokens = number(arguments, "max_output_tokens").map(|tokens| tokens as usize);
+            ToolOutcome::ok("").with_result(structured(polled, session, wall, tokens))
+        } else {
+            ToolOutcome::ok(render(polled, session, wall, self.tokens(arguments)))
+        };
+        match &polled.ran {
+            Some(ran) => outcome.with_effect(ran.effect()),
+            None => outcome,
         }
     }
 
@@ -326,13 +442,7 @@ impl Exec {
         let polled = started_session
             .initial
             .ok_or_else(|| ToolError::new("missing initial shell result"))?;
-        let text = render(
-            &polled,
-            session.as_deref(),
-            started.elapsed(),
-            self.tokens(arguments),
-        );
-        Ok(with_run(ToolOutcome::ok(text), &polled))
+        Ok(self.answer(&polled, session.as_deref(), started.elapsed(), arguments))
     }
 
     /// Write to a session and read what it printed since.
@@ -376,21 +486,7 @@ impl Exec {
                 Ok(polled) => polled,
                 Err(error) => return Ok(failed(format!("write_stdin failed: {error}"))),
             };
-        let text = render(
-            &polled,
-            Some(&session),
-            started.elapsed(),
-            self.tokens(arguments),
-        );
-        Ok(with_run(ToolOutcome::ok(text), &polled))
-    }
-}
-
-/// A finished run's record for the log.
-fn with_run(outcome: ToolOutcome, polled: &Polled) -> ToolOutcome {
-    match &polled.ran {
-        Some(ran) => outcome.with_effect(ran.effect()),
-        None => outcome,
+        Ok(self.answer(&polled, Some(&session), started.elapsed(), arguments))
     }
 }
 

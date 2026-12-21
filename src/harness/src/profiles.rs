@@ -89,7 +89,13 @@ impl Profile for Claude {
         block(Role::UserNote, text)
     }
 }
-struct Codex(Vec<NativeTool>);
+/// Codex, with its tools as the model calls them and as a code mode script
+/// does.
+#[derive(Default)]
+struct Codex {
+    tools: Vec<NativeTool>,
+    nested: Vec<NativeTool>,
+}
 impl Profile for Codex {
     fn summary(&self, model: &ModelFacts) -> Option<runtime::engine::Compaction> {
         Some(syzygy_plain::summary(model))
@@ -101,13 +107,7 @@ impl Profile for Codex {
         codex::VERSION
     }
     fn variant(&self, m: &ModelFacts) -> String {
-        let model = m.model.rsplit('/').next().unwrap_or_default();
-        if model.starts_with("gpt-5.6") || model.starts_with("gpt-6.") || model == "gpt-6" {
-            "code-mode"
-        } else {
-            "tools"
-        }
-        .into()
+        codex::models::variant(&m.model).into()
     }
     fn needs(&self, _: &Variant) -> WireNeeds {
         WireNeeds {
@@ -116,17 +116,14 @@ impl Profile for Codex {
         }
     }
     fn prompt(&self, v: &Variant) -> Option<Block> {
-        Some(block(
-            Role::BasePrompt,
-            if v == "code-mode" {
-                include!("codex/vendor/gpt-5.6.rs")
-            } else {
-                codex::INSTRUCTIONS
-            },
-        ))
+        Some(block(Role::BasePrompt, codex::models::instructions(v)))
     }
-    fn tools(&self, _: &Variant, c: &CapabilitySet, _: &Support) -> Vec<NativeTool> {
-        granted(&self.0, c)
+    fn tools(&self, v: &Variant, c: &CapabilitySet, _: &Support) -> Vec<NativeTool> {
+        if codex::models::code_mode(v) {
+            granted(&self.nested, c)
+        } else {
+            granted(&self.tools, c)
+        }
     }
     fn package(
         &self,
@@ -134,7 +131,11 @@ impl Profile for Codex {
         tools: &[Declaration],
         handlers: Arc<runtime::engine::ToolSet>,
     ) -> Option<Vec<RegisteredTool>> {
-        (v == "code-mode" && !tools.is_empty()).then(|| crate::code_mode::package(tools, handlers))
+        (codex::models::code_mode(v) && !tools.is_empty()).then(|| {
+            let own = || self.nested.iter().map(|tool| &tool.declaration);
+            let tools = tools.iter().map(|tool| codex::nested(tool, own()));
+            crate::code_mode::package(tools.collect(), handlers)
+        })
     }
     fn context(&self, f: &Facts, changed: &[FactKind]) -> Vec<Block> {
         let mut blocks = vec![];
@@ -239,14 +240,15 @@ impl Local {
             permissions: f.permissions,
             approve: approve.clone(),
         })?;
-        let xs = codex::tools(codex::Setup {
+        let setup = codex::Setup {
             workspace: workspace.clone(),
             processes: self.shell.clone(),
             permissions: f.permissions,
             approve: approve.clone(),
             shell: process::Shell::user(),
             custom_tools: true,
-        })?;
+        };
+        let xs = codex::tools(setup.clone())?;
         let mut claude = vec![];
         let mut codex = vec![];
         for tool in cs.registered().chain(xs.registered()) {
@@ -275,6 +277,17 @@ impl Local {
             }
             family.push(native);
         }
+        // The same tools, as a code mode script calls them.
+        let calls = codex::nested_tools(setup)?;
+        let mut nested: Vec<NativeTool> = codex
+            .iter()
+            .zip(calls.registered())
+            .map(|(tool, call)| NativeTool {
+                capability: tool.capability,
+                declaration: call.declaration,
+                handler: call.handler,
+            })
+            .collect();
         let mut dsh = vec![];
         let schemas: Vec<Value> =
             serde_json::from_str(include_str!("dsh/tools.json")).expect("pinned DSH declarations");
@@ -311,16 +324,20 @@ impl Local {
                 },
             ));
         }
-        let ask = serde_json::from_str(include_str!("codex/vendor/request_user_input.json"))
-            .expect("pinned request_user_input");
-        codex.push(function(
-            OperatorInput,
-            &ask,
-            |ctx: &ToolContext, args: &Map<String, Value>| {
-                let message = args["questions"].to_string();
-                AskTool.call(ctx, json!({"message":message}).as_object().unwrap())
-            },
-        ));
+        let mut ask: Value =
+            serde_json::from_str(include_str!("codex/vendor/request_user_input.json"))
+                .expect("pinned request_user_input");
+        let question = |ctx: &ToolContext, args: &Map<String, Value>| {
+            let message = args["questions"].to_string();
+            AskTool.call(ctx, json!({"message":message}).as_object().unwrap())
+        };
+        codex.push(function(OperatorInput, &ask, question));
+        // Syzygy has no Plan mode, so a script is not told to wait for one.
+        let description = ask["description"].as_str().unwrap_or_default();
+        ask["description"] = description
+            .replace(" This tool is only available in Plan mode.", "")
+            .into();
+        nested.push(function(OperatorInput, &ask, question));
         let agent =
             serde_json::from_str(include_str!("claude_code/agent.json")).expect("pinned Agent");
         claude.push(function(
@@ -375,7 +392,10 @@ impl Local {
         r.plain = Plain::default().id();
         r.harnesses.register(Arc::new(Plain::default()))?;
         r.harnesses.register(Arc::new(Claude(claude)))?;
-        r.harnesses.register(Arc::new(Codex(codex)))?;
+        r.harnesses.register(Arc::new(Codex {
+            tools: codex,
+            nested,
+        }))?;
         r.harnesses.register(Arc::new(Dsh(dsh)))?;
         Ok(())
     }
@@ -385,7 +405,7 @@ impl Local {
 pub fn names() -> [String; 4] {
     [
         Claude(vec![]).id(),
-        Codex(vec![]).id(),
+        Codex::default().id(),
         Dsh(vec![]).id(),
         Plain::default().id(),
     ]

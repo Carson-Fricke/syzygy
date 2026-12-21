@@ -1,0 +1,224 @@
+{
+ "codex": "codex-cli 0.167.0-alpha.3.2",
+ "model": "gpt-6.3-astra",
+ "declarations": {
+  "apply_patch": "### `apply_patch`\nThe `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.\n\nexec tool declaration:\n```ts\ndeclare const tools: { apply_patch(input: string): Promise<unknown>; };\n```",
+  "exec_command": "### `exec_command`\nRuns a command in a PTY, returning output or a session ID for ongoing interaction.\n\nWindows safety rules:\n- Do not compose destructive filesystem commands across shells. Do not enumerate paths in PowerShell and then pass them to `cmd /c`, batch builtins, or another shell for deletion or moving. Use one shell end-to-end, prefer native PowerShell cmdlets such as `Remove-Item` / `Move-Item` with `-LiteralPath`, and avoid string-built shell commands for file operations.\n- Before any recursive delete or move on Windows, verify the resolved absolute target paths stay within the intended workspace or explicitly named target directory. Never issue a recursive delete or move against a computed path if the final target has not been checked.\n- When using `Start-Process` to launch a background helper or service, pass `-WindowStyle Hidden` unless the user explicitly asked for a visible interactive window. Use visible windows only for interactive tools the user needs to see or control.\n\nexec tool declaration:\n```ts\ndeclare const tools: { exec_command(args: {\n  // Shell command to execute.\n  cmd: string;\n  // User-facing approval question for `require_escalated`; omit otherwise.\n  justification?: string;\n  // True runs the shell with -l/-i semantics; false disables them. Defaults to true.\n  login?: boolean;\n  // Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.\n  max_output_tokens?: number;\n  // Reusable approval prefix for `cmd`, only with `sandbox_permissions: \"require_escalated\"`; for example [\"git\", \"pull\"].\n  prefix_rule?: Array<string>;\n  // Per-command sandbox override. Defaults to `use_default`; use `require_escalated` for unsandboxed execution.\n  sandbox_permissions?: \"use_default\" | \"require_escalated\";\n  // Shell binary to launch. Defaults to the user's default shell.\n  shell?: string;\n  // True allocates a PTY for the command; false or omitted uses plain pipes.\n  tty?: boolean;\n  // Working directory for the command. Defaults to the turn cwd.\n  workdir?: string;\n  // Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. For ordinary commands, omit this parameter to use the 10000 ms default. Effective range on Windows is 10000-30000 ms.\n  yield_time_ms?: number;\n}): Promise<{\n  // Chunk identifier included when the response reports one.\n  chunk_id?: string;\n  // Process exit code when the command finished during this call.\n  exit_code?: number;\n  // Approximate token count before output truncation.\n  original_token_count?: number;\n  // Command output text, possibly truncated.\n  output: string;\n  // Session identifier to pass to write_stdin when the process is still running.\n  session_id?: number;\n  // Elapsed wall time spent waiting for output in seconds.\n  wall_time_seconds: number;\n}>; };\n```",
+  "view_image": "### `view_image`\nView a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.\n\nexec tool declaration:\n```ts\ndeclare const tools: { view_image(args: {\n  // Image detail level. Defaults to `high`; use `original` to preserve exact resolution.\n  detail?: \"high\" | \"original\";\n  // Local filesystem path to an image file.\n  path: string;\n}): Promise<{\n  // Image detail hint returned by view_image. Returns `high` for default resized behavior or `original` when original resolution is preserved.\n  detail: \"high\" | \"original\";\n  // Data URL for the loaded image.\n  image_url: string;\n}>; };\n```",
+  "write_stdin": "### `write_stdin`\nWrites characters to an existing unified exec session and returns recent output.\n\nexec tool declaration:\n```ts\ndeclare const tools: { write_stdin(args: {\n  // Bytes to write to stdin. Defaults to empty, which polls without writing.\n  chars?: string;\n  // Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.\n  max_output_tokens?: number;\n  // Identifier of the running unified exec session.\n  session_id: number;\n  // Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default.\n  yield_time_ms?: number;\n}): Promise<{\n  // Chunk identifier included when the response reports one.\n  chunk_id?: string;\n  // Process exit code when the command finished during this call.\n  exit_code?: number;\n  // Approximate token count before output truncation.\n  original_token_count?: number;\n  // Command output text, possibly truncated.\n  output: string;\n  // Session identifier to pass to write_stdin when the process is still running.\n  session_id?: number;\n  // Elapsed wall time spent waiting for output in seconds.\n  wall_time_seconds: number;\n}>; };\n```"
+ },
+ "exec_format": {
+  "type": "grammar",
+  "syntax": "lark",
+  "definition": "\nstart: pragma_source | plain_source\npragma_source: PRAGMA_LINE NEWLINE SOURCE\nplain_source: SOURCE\n\nPRAGMA_LINE: /[ \\t]*\\/\\/ @exec:[^\\r\\n]*/\nNEWLINE: /\\r?\\n/\nSOURCE: /[\\s\\S]+/\n"
+ },
+ "wait": {
+  "description": "Waits on a yielded `exec` cell and returns new output or completion.\n- Use `wait` only after `exec` returns `Script running with cell ID ...`.\n- `cell_id` identifies the running `exec` cell to resume.\n- `yield_time_ms` controls how long to wait for more output before yielding again. Defaults to 10000 ms.\n- `max_tokens` limits how much new output this wait call returns. Defaults to 10000 tokens.\n- `terminate: true` stops the running cell; false or omitted waits for output.\n- `wait` returns only the new output since the last yield, or the final completion or termination result for that cell.\n- If the cell is still running, `wait` may yield again with the same `cell_id`.\n- If the cell has already finished, `wait` returns the completed result and closes the cell.",
+  "strict": false,
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "cell_id": {
+     "type": "string",
+     "description": "Identifier of the running exec cell."
+    },
+    "max_tokens": {
+     "type": "number",
+     "description": "Output token budget for this wait call. Defaults to 10000 tokens."
+    },
+    "terminate": {
+     "type": "boolean",
+     "description": "True stops the running exec cell; false or omitted waits for output."
+    },
+    "yield_time_ms": {
+     "type": "number",
+     "description": "Wait before yielding more output. Defaults to 10000 ms."
+    }
+   },
+   "required": [
+    "cell_id"
+   ],
+   "additionalProperties": false
+  }
+ },
+ "calls": [
+  {
+   "tool": "exec",
+   "input": "text(\"a\"); text({b:1}); text(undefined); text(5n); text()",
+   "output": [
+    "Script completed\nWall time 0.1 seconds\nOutput:\n",
+    "a",
+    "{\"b\":1}",
+    "undefined",
+    "5",
+    "undefined"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "const r = await tools.exec_command({cmd:\"echo hi\"}); text(Object.keys(r).sort()); text(r.output)",
+   "output": [
+    "Script completed\nWall time 2.8 seconds\nOutput:\n",
+    "[\"chunk_id\",\"exit_code\",\"original_token_count\",\"output\",\"wall_time_seconds\"]",
+    "hi\r\n"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "try { await tools.exec_command({cmd:5}) } catch (e) { text(typeof e); text(e) }",
+   "output": [
+    "Script completed\nWall time 0.0 seconds\nOutput:\n",
+    "string",
+    "failed to parse function arguments: invalid type: integer `5`, expected a string at line 1 column 8"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "try { await tools.exec_command(\"x\") } catch (e) { text(typeof e); text(e) }",
+   "output": [
+    "Script completed\nWall time 0.0 seconds\nOutput:\n",
+    "string",
+    "tool `exec_command` expects a JSON object for arguments"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "text(\"before\"); image(await tools.view_image({path:\"pic.png\"})); text(\"after\")",
+   "output": [
+    "Script completed\nWall time 0.1 seconds\nOutput:\n",
+    "before",
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "after"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "text(\"kept\"); throw new Error(\"boom\")",
+   "output": [
+    "Script failed\nWall time 0.0 seconds\nOutput:\n",
+    "kept",
+    "Script error:\nError: boom\n    at exec_main.mjs:1:21"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "image(\"https://example.invalid/a.png\")",
+   "output": [
+    "Script failed\nWall time 0.0 seconds\nOutput:\n",
+    "Script error:\nTool call failed: remote image URLs are not supported in tool outputs. Pass a base64 data URI instead"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "text(\"one\"); yield_control(); await new Promise(r => setTimeout(r, 1500)); text(\"two\")",
+   "output": [
+    "Script running with cell ID 8\nWall time 0.0 seconds\nOutput:\n",
+    "one"
+   ]
+  },
+  {
+   "tool": "wait",
+   "input": {
+    "cell_id": "8"
+   },
+   "output": [
+    "Script completed\nWall time 1.4 seconds\nOutput:\n",
+    "two"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "store(\"k\", {n: 1}); text(load(\"k\")); text(\"x\"); exit(); text(\"y\")",
+   "output": [
+    "Script completed\nWall time 0.0 seconds\nOutput:\n",
+    "{\"n\":1}",
+    "x"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "text(load(\"k\")); text(load(\"missing\"))",
+   "output": [
+    "Script completed\nWall time 0.0 seconds\nOutput:\n",
+    "{\"n\":1}",
+    "undefined"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "await tools.apply_patch(\"bad\")",
+   "output": [
+    "Script failed\nWall time 0.0 seconds\nOutput:\n",
+    "Script error:\napply_patch verification failed: invalid patch: The first line of the patch must be '*** Begin Patch'"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "text(await tools.apply_patch(\"*** Begin Patch\\n*** Add File: added.txt\\n+one\\n*** End Patch\"))",
+   "output": [
+    "Script completed\nWall time 0.0 seconds\nOutput:\n",
+    "{}"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "text(ALL_TOOLS.map(t => t.name)); text(ALL_TOOLS.find(t => t.name === \"view_image\").description)",
+   "output": [
+    "Script completed\nWall time 0.0 seconds\nOutput:\n",
+    "[\"apply_patch\",\"clock__curr_time\",\"create_goal\",\"exec_command\",\"get_goal\",\"list_mcp_resource_templates\",\"list_mcp_resources\",\"read_mcp_resource\",\"update_goal\",\"view_image\",\"write_stdin\"]",
+    "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.\n\nexec tool declaration:\n```ts\ndeclare const tools: { view_image(args: {\n  // Image detail level. Defaults to `high`; use `original` to preserve exact resolution.\n  detail?: \"high\" | \"original\";\n  // Local filesystem path to an image file.\n  path: string;\n}): Promise<{\n  // Image detail hint returned by view_image. Returns `high` for default resized behavior or `original` when original resolution is preserved.\n  detail: \"high\" | \"original\";\n  // Data URL for the loaded image.\n  image_url: string;\n}>; };\n```"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "// @exec: {\"yield_time_ms\": 300}\ntext(\"p\"); await new Promise(() => {})",
+   "output": [
+    "Script running with cell ID 14\nWall time 0.3 seconds\nOutput:\n",
+    "p"
+   ]
+  },
+  {
+   "tool": "wait",
+   "input": {
+    "cell_id": "14",
+    "terminate": true
+   },
+   "output": [
+    "Script terminated\nWall time 0.0 seconds\nOutput:\n"
+   ]
+  },
+  {
+   "tool": "wait",
+   "input": {
+    "cell_id": "nope"
+   },
+   "output": [
+    "Script failed\nWall time 0.0 seconds\nOutput:\n",
+    "Script error:\nexec cell nope not found"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "// @exec: {\"max_output_tokens\": 12}\ntext(\"abcdef\".repeat(100))",
+   "output": [
+    "Script completed\nWall time 0.0 seconds\nOutput:\n",
+    "Warning: truncated output (original token count: 150)\nTotal output lines: 1\n\nabcdefabcdefabcdefabcdef…138 tokens truncated…abcdefabcdefabcdefabcdef"
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "",
+   "output": [
+    "exec expects raw JavaScript source text (non-empty). Provide JS only, optionally with first-line `// @exec: {\"yield_time_ms\": 10000, \"max_output_tokens\": 1000}`."
+   ]
+  },
+  {
+   "tool": "exec",
+   "input": "return 5",
+   "output": [
+    "Script failed\nWall time 0.0 seconds\nOutput:\n",
+    "Script error:\nSyntaxError: Illegal return statement"
+   ]
+  }
+ ]
+}

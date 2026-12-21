@@ -42,26 +42,63 @@ the wire.
 
 ## Codex
 
-`codex` offers `exec_command`, `write_stdin`, `apply_patch` and `view_image` at
-the top level. They use the specs Codex 0.179 sends to gpt-5.5 and answer in
-the formats the Codex CLI used when captured.
+`codex` offers `exec_command`, `write_stdin`, `apply_patch`, `view_image` and
+`request_user_input`. `codex/models.rs` says which instructions each model gets
+and how it reaches these tools, from the catalog in Codex `rust-v0.179.0`.
+
+| Models | Variant |
+| --- | --- |
+| gpt-6.3-astra | `code-mode/gpt-6.3-astra` |
+| gpt-6.2-sol, gpt-6.2-astra | `code-mode/gpt-6.2` |
+| gpt-6.1-sol | `code-mode/gpt-6.1-sol` |
+| gpt-6-astra, gpt-6.1-terra | `code-mode/gpt-6-astra` |
+| gpt-6-sol, and any gpt-6 name not listed | `code-mode/gpt-6-sol` |
+| gpt-6-luna | `code-mode/gpt-6-luna` |
+| gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, and any other gpt-5.6 name | `code-mode` |
+| gpt-5.5, and any model Codex does not know | `tools` |
+
+A longer name takes the row of the longest listed name it starts with, as in
+Codex. Two hidden models, gpt-daybreak-blue-latest and codex-auto-review, share
+the gpt-5.6 row.
+
+The `tools` variant offers the tools at the top level, with the specs Codex
+0.179 sends to gpt-5.5 and the result formats the Codex CLI used when captured.
 
 - A command still running at its yield becomes a numbered session.
 - Output is cut from the middle with Codex's token markers.
 - `apply_patch` is free-form with Codex's Lark grammar where the provider
   takes free-form tools. Elsewhere it is a function taking the patch as
   `input`.
-- gpt-5.5's instructions, the permission texts and the tool specs are vendored
+- The instructions, the permission texts and the tool specs are vendored
   from [openai/codex](https://github.com/openai/codex) at `rust-v0.179.0`
   under the Apache License 2.0. See `third_party/codex/LICENSE` and `NOTICE`;
   the ported files say where they came from.
 - The environment context follows the layout the CLI sent on the wire.
 
-The profile adds request_user_input for operator questions. The gpt-5.6
-and gpt-6.x variants package the checked catalog behind exec and wait.
-The QuickJS worker has a bounded lifetime, memory and stack. JavaScript
-can call the granted tools and yield with yield_control(). Suspended
-workers belong to one workspace and conversation and expire after two minutes.
+### Code mode
+
+The `code-mode` variants offer two tools, `exec` and `wait`. The model writes
+JavaScript for `exec`, and the script calls the granted tools as
+`tools.<name>()`. The descriptions, tool declarations, helpers and result
+layout follow Codex. `tests/fixtures/PROVENANCE.md` lists the changes.
+
+- Codex's own tools return objects to a script, as their declarations say. Any
+  other tool returns its text. A tool that fails rejects with its message.
+- `text`, `image`, `store`, `load`, `setTimeout`, `clearTimeout`,
+  `yield_control`, `exit` and `ALL_TOOLS` work as Codex documents them.
+- A script that yields, or outlasts its call, runs on. `wait` reads what it did
+  since, or stops it.
+- A script runs in a QuickJS runtime of its own, with no file system, network
+  or modules. It can live two minutes, use 32 MiB of memory and call 128 tools,
+  one after another.
+- Yielded scripts and stored values belong to one workspace and conversation,
+  and are lost when the process ends.
+- A tool that asks the user or answers later ends the script.
+
+These parts of Codex's code mode are missing: audio, generated images,
+`notify`, deferred tools, and an image's `detail`. The model is not told of
+them. Codex's collaboration mode text is not sent either, as it describes a
+Plan mode that Syzygy does not have.
 
 ## DSH and Plain
 
@@ -77,6 +114,7 @@ the granted system capabilities with the agent's application and engine tools.
 See `tests/fixtures/PROVENANCE.md` for pinned releases and capture scope.
 The original captures are frozen. The versioned Claude fixture supplies
 the working prompt and the seven declarations, including field descriptions.
-The versioned Codex requests verify the developer prompt on both variants.
+The Codex tests compare every model's instructions with the hashes in the
+pinned catalog, and code mode with the pinned source and a labelled capture.
 The DSH test compares core declarations and replays captured calls locally.
 Capture is separate from automated tests and from runtime dispatch.

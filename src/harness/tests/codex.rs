@@ -1,15 +1,17 @@
 //! Codex's tools answer as the Codex CLI did when captured
 //! (`fixtures/codex_results.json`), and its context reads as Codex's.
 
+mod support;
+
 use std::{fs, path::Path, sync::Arc};
 
 use regex::Regex;
 use runtime::{
     contracts::model::Part,
-    engine::{Engine, Host, Kind, Settings, ToolContext, ToolOutcome, ToolSet},
-    storage::MemoryLog,
+    engine::{ToolContext, ToolOutcome},
 };
 use serde_json::{Map, Value, json};
+use support::context;
 use syzygy_harness::{
     Approval, Workspace,
     codex::{self, Environment, Exec, PermissionMode, Setup},
@@ -17,38 +19,6 @@ use syzygy_harness::{
     workspace::plain,
 };
 use tempfile::tempdir;
-
-struct Quiet;
-
-impl Host for Quiet {}
-
-fn context() -> ToolContext {
-    let engine = Engine::new(
-        Arc::new(MemoryLog::default()),
-        "tests",
-        Arc::new(Quiet),
-        Settings::default(),
-    )
-    .unwrap();
-    engine
-        .create_chat("chat", Default::default(), Map::new())
-        .unwrap();
-    ToolContext {
-        engine,
-        workspace: "tests".into(),
-        chat: "chat".into(),
-        conversation: "chat".into(),
-        kind: Kind::Chat,
-        agent: None,
-        workflow: None,
-        actor: None,
-        invocation: "request".into(),
-        request_message: "message".into(),
-        call_id: "call".into(),
-        tool: "tool".into(),
-        idempotency_key: "key".into(),
-    }
-}
 
 fn setup(root: &Path, shell: Shell) -> Setup {
     Setup {
@@ -110,12 +80,6 @@ fn the_environment_context_reads_as_codex_sent_it() {
         text,
         "<environment_context>\n  <cwd>C:\\work</cwd>\n  <shell>powershell</shell>\n  <current_date>2026-12-17</current_date>\n  <timezone>America/Los_Angeles</timezone>\n  <filesystem><workspace_roots><root>C:\\work</root></workspace_roots><permission_profile type=\"disabled\"><file_system type=\"unrestricted\" /></permission_profile></filesystem>\n</environment_context>"
     );
-}
-
-#[test]
-fn the_instructions_are_gpt_5_5s() {
-    assert!(codex::INSTRUCTIONS.starts_with("You are Codex, a coding agent based on GPT-5."));
-    assert!(!codex::INSTRUCTIONS.contains('\r'));
 }
 
 #[test]
@@ -301,75 +265,4 @@ fn the_tools_go_out_as_the_codex_cli_sent_them() {
         }
         assert_eq!(ours, &captured, "{name}");
     }
-}
-
-#[test]
-fn code_mode_executes_checked_tools_and_resumes_only_in_its_own_conversation() {
-    use runtime::engine::configuration::{Facts, Registries};
-    use syzygy_harness::profiles::Local;
-    let tmp = tempdir().unwrap();
-    let facts = Facts {
-        workspace: tmp.path().into(),
-        platform: "test".into(),
-        shell: "sh".into(),
-        date: "2026-01-01".parse().unwrap(),
-        timezone: "UTC".into(),
-        git: false,
-        permissions: PermissionMode::ReadOnly,
-    };
-    let mut r = Registries::default();
-    Local {
-        tasks: tmp.path().join("tasks"),
-        shell: Arc::new(LocalShell::default()),
-        approve: Arc::new(|_: Approval<'_>| Ok(false)),
-    }
-    .register(&mut r, &facts)
-    .unwrap();
-    let profile = r.harnesses.get("codex").unwrap();
-    let mut tools = ToolSet::top_level();
-    tools.add(runtime::engine::ToolSpec{name:"answer".into(),description:"Echo n".into(),parameters:json!({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}),operation:runtime::engine::Operation::Read,strict:false},|_:&ToolContext,a:&Map<String,Value>|Ok(ToolOutcome::ok(a["n"].to_string()))).unwrap();
-    let declarations = tools
-        .registered()
-        .map(|t| t.declaration)
-        .collect::<Vec<_>>();
-    let exposed = profile
-        .package(&"code-mode".into(), &declarations, Arc::new(tools))
-        .unwrap();
-    assert_eq!(
-        exposed
-            .iter()
-            .map(|t| t.declaration.name())
-            .collect::<Vec<_>>(),
-        ["exec", "wait"]
-    );
-    let ctx = context();
-    let exec = |source: &str| {
-        exposed[0]
-            .handler
-            .call(&ctx, json!({"input":source}).as_object().unwrap())
-            .unwrap()
-    };
-    let first = exec(
-        "text((await tools.answer({n:6*7})).output);await yield_control();text(typeof process);",
-    );
-    assert!(first.ok && first.text.starts_with("42\n"), "{first:?}");
-    let id = first.text.split_whitespace().last().unwrap();
-    let args = json!({"cell_id":id});
-    let wait = |ctx: &ToolContext| exposed[1].handler.call(ctx, args.as_object().unwrap());
-    let mut other = ctx.clone();
-    other.conversation.push('x');
-    assert!(wait(&other).is_err());
-    assert_eq!(wait(&ctx).unwrap().text, "undefined\n");
-    assert!(wait(&ctx).is_err());
-    assert!(!exec("await tools.answer({n:'invalid'})").ok);
-    assert!(!exec("await tools.unknown()").ok);
-    let more = exec("// @exec: {\"max_output_tokens\":12}\ntext('abcdef'.repeat(2000))");
-    assert!(more.ok && more.text.len() < 256);
-    let pause = exec("await yield_control();text('should never run')");
-    let cancel = json!({"cell_id":pause.text.split_whitespace().last().unwrap(),"terminate":true});
-    let stopped = exposed[1]
-        .handler
-        .call(&ctx, cancel.as_object().unwrap())
-        .unwrap();
-    assert_eq!(stopped.text, "Cell terminated");
 }

@@ -1,36 +1,42 @@
-//! Codex's harness for OpenAI models: its instructions, the context it
-//! sends before the first prompt, and its native tools, as the Codex CLI
-//! offers them to gpt-5.5.
+//! Codex's harness for OpenAI models: each model's instructions, the
+//! context it sends before the first prompt, and its native tools, as the
+//! Codex CLI offers them. [`models`] says which model gets which.
 //!
 //! The instructions, permission texts and tool descriptions are vendored
 //! from openai/codex at `rust-v0.179.0` under the Apache License 2.0; see
-//! `third_party/codex` at the repository root. The environment context
+//! `third_party/codex` in this crate. The environment context
 //! follows the layout the Codex CLI sent on the wire when captured.
 //! The profile adds the operator input declaration from the pinned capture.
 
 mod edit;
 mod exec;
+pub mod models;
 
 use std::{path::Path, sync::Arc};
 
 use base64::Engine as _;
 use runtime::{
     contracts::model::Part,
-    engine::{Error, ToolContext, ToolFailure, ToolOutcome, ToolSet, ToolSpec},
+    engine::{
+        Error, ToolContext, ToolFailure, ToolOutcome, ToolSet, ToolSpec, configuration::Declaration,
+    },
     tools::Operation,
 };
 use serde_json::{Map, Value, json};
 
 pub use edit::apply_patch;
+pub(crate) use exec::truncate_middle;
 pub use exec::{Exec, approx_token_count, truncate};
 
-use crate::{Approve, Workspace, process::Shell, workspace::plain};
+use crate::{
+    Approve, Workspace,
+    code_mode::{Nested, Returns},
+    process::Shell,
+    workspace::plain,
+};
 
 /// The Codex release the vendored texts come from.
 pub const VERSION: &str = "rust-v0.179.0";
-
-/// gpt-5.5's instructions, sent as the first developer message.
-pub const INSTRUCTIONS: &str = include_str!("vendor/gpt-5.5.md");
 
 /// How many tokens of a command's output the model reads, at most.
 pub const TRUNCATION_TOKENS: usize = 10_000;
@@ -99,14 +105,56 @@ pub struct Setup {
 
 /// Codex's tools, offered at the top level by their own names.
 pub fn tools(setup: Setup) -> Result<ToolSet, Error> {
-    let exec = Exec::new(&setup);
+    build(setup, false)
+}
+
+/// Codex's tools as a code mode script calls them. They return objects,
+/// as [`nested`] declares.
+pub fn nested_tools(setup: Setup) -> Result<ToolSet, Error> {
+    build(setup, true)
+}
+
+/// `declaration` as a script sees it. `own` are the declarations of
+/// [`nested_tools`]: only those return objects, whatever another tool is
+/// called.
+pub(crate) fn nested<'a>(
+    declaration: &Declaration,
+    mut own: impl Iterator<Item = &'a Declaration>,
+) -> Nested {
+    let returns = match declaration.name() {
+        _ if !own.any(|own| own == declaration) => Returns::Text,
+        "exec_command" | "write_stdin" => Returns::Object(Some(exec::output_schema())),
+        "view_image" => Returns::Object(Some(json!({
+            "type": "object",
+            "properties": {
+                "image_url": {"type": "string", "description": "Data URL for the loaded image."}
+            },
+            "required": ["image_url"],
+            "additionalProperties": false
+        }))),
+        // Codex gives a script an empty object once a patch is applied.
+        crate::patch::NAME => Returns::Object(None),
+        _ => Returns::Text,
+    };
+    Nested {
+        declaration: declaration.clone(),
+        returns,
+    }
+}
+
+fn build(setup: Setup, nested: bool) -> Result<ToolSet, Error> {
+    let exec = if nested {
+        Exec::nested(&setup)
+    } else {
+        Exec::new(&setup)
+    };
     let mut tools = ToolSet::top_level();
     tools.add(
-        exec::exec_command_spec(&setup.shell),
+        exec::exec_command_spec(&setup.shell, nested),
         exec::tool(&exec, Exec::exec_command),
     )?;
     tools.add(
-        exec::write_stdin_spec(),
+        exec::write_stdin_spec(nested),
         exec::tool(&exec, Exec::write_stdin),
     )?;
     let (workspace, approve) = (setup.workspace.clone(), Arc::clone(&setup.approve));
@@ -135,16 +183,33 @@ pub fn tools(setup: Setup) -> Result<ToolSet, Error> {
     }
     let workspace = setup.workspace.clone();
     tools.add(
-        view_image_spec(),
+        view_image_spec(nested),
         move |_: &ToolContext, arguments: &Map<String, Value>| {
-            Ok(view_image(&workspace, arguments))
+            let outcome = view_image(&workspace, arguments);
+            Ok(if nested { as_url(outcome) } else { outcome })
         },
     )?;
     Ok(tools)
 }
 
-fn view_image_spec() -> ToolSpec {
-    ToolSpec {
+/// An image result as a script reads it: an object with the image's data URL.
+fn as_url(mut outcome: ToolOutcome) -> ToolOutcome {
+    if let Some(Part::Image { media_type, data }) = outcome.parts.pop() {
+        outcome
+            .result
+            .insert("image_url".into(), image_url(&media_type, &data).into());
+    }
+    outcome
+}
+
+/// Base64 `data` as a data URL.
+pub(crate) fn image_url(media_type: &str, data: &str) -> String {
+    format!("data:{media_type};base64,{data}")
+}
+
+/// Codex leaves `detail` out for the models it gives code mode.
+fn view_image_spec(nested: bool) -> ToolSpec {
+    let mut spec = ToolSpec {
         name: "view_image".into(),
         description: "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.".into(),
         parameters: json!({
@@ -162,11 +227,15 @@ fn view_image_spec() -> ToolSpec {
         }),
         operation: Operation::Read,
         strict: false,
+    };
+    if nested && let Some(properties) = spec.parameters["properties"].as_object_mut() {
+        properties.remove("detail");
     }
+    spec
 }
 
 /// The image's media type, from its leading bytes.
-fn image_type(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn image_type(bytes: &[u8]) -> Option<&'static str> {
     match bytes {
         [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
         [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
