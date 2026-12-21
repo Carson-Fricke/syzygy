@@ -67,6 +67,10 @@ messages, calls and results. Other input accounts for any excess the provider
 reported. Window percentages use the local tokenizer's model estimates and
 are omitted for unknown models.
 
+A chat that no longer fits its model is summarized and continues. Use
+`syzygy configure CHAT --compaction off` to stop that, or `on` for a chat
+created before this was the default.
+
 Choose a configured agent below the input on the right before sending the
 first message. Saved chats keep their original provider and model.
 

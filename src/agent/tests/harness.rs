@@ -214,6 +214,10 @@ fn discovery_and_coding_share_the_compiler_and_do_not_leak_metadata() {
             .contains(" - Git repository: no")
     );
     assert!(claude.snapshot.needs.context_management);
+    assert!(matches!(
+        claude.snapshot.resolved.compaction,
+        Compaction::Summary { .. }
+    ));
     let mut spec = coding.spec().clone();
     spec.name = "discovery".into();
     spec.instructions = Instructions::Own("Discover evidence".into());

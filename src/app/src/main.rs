@@ -19,7 +19,7 @@ use chats::{Chats, tool_output};
 use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser};
 use providers::Profile;
 use runtime::engine::configuration::{
-    Account, AgentConfig, Facts, HarnessPick, PermissionMode, ProviderPick,
+    Account, AgentConfig, Compaction, Facts, HarnessPick, PermissionMode, ProviderPick,
 };
 use runtime::{
     contracts::model::{RequestOptions, Transport},
@@ -100,6 +100,9 @@ enum Action {
         harness: Option<String>,
         #[arg(long,value_parser=["ask","accept-edits","autonomous","read-only"])]
         permissions: Option<String>,
+        /// Summarize the chat when it no longer fits the model.
+        #[arg(long,value_parser=["on","off"])]
+        compaction: Option<String>,
     },
 }
 
@@ -261,6 +264,7 @@ fn entry(cli: Cli) -> Result<()> {
             reasoning,
             harness,
             permissions,
+            compaction,
         } => {
             let chats = open_chats()?;
             Change {
@@ -269,6 +273,7 @@ fn entry(cli: Cli) -> Result<()> {
                 reasoning,
                 harness,
                 permissions,
+                compaction,
             }
             .apply(&chats, &accounts, &chat)?;
             let saved = chats.settings(&chat)?;
@@ -290,6 +295,7 @@ struct Change {
     reasoning: Option<String>,
     harness: Option<String>,
     permissions: Option<String>,
+    compaction: Option<String>,
 }
 
 impl Change {
@@ -300,6 +306,7 @@ impl Change {
             reasoning,
             harness,
             permissions,
+            compaction,
         } = self;
         let saved = chats.settings(chat)?;
         let mut config = saved.config.clone();
@@ -323,6 +330,12 @@ impl Change {
         if let Some(mode) = permissions {
             facts.permissions = permission_mode(Some(&mode));
             config = config.with_permissions(facts.permissions)?
+        }
+        if let Some(value) = compaction {
+            config = config.with_compaction(match value.as_str() {
+                "on" => syzygy_agent::summaries(),
+                _ => Compaction::None,
+            })?
         }
         if config != saved.config {
             let provider = match config.provider_pick()? {

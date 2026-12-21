@@ -133,10 +133,16 @@ fn every_request_is_cached_and_keeps_replayed_thinking_usable() {
         body["system"][0]["cache_control"],
         json!({"type":"ephemeral"})
     );
-    assert_eq!(
-        body["thinking"]["block_binding"]["prefix_mismatch_behavior"],
-        "drop_block"
-    );
+    let mut claude_code = options();
+    claude_code.context_management = true;
+    let claude_code = prepare(&[opening()], &claude_code).unwrap();
+    assert_eq!(claude_code["thinking"]["display"], "omitted");
+    for request in [&body, &claude_code] {
+        assert_eq!(
+            request["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block"
+        );
+    }
     assert_eq!(body["max_tokens"], DEFAULT_MAX_TOKENS);
     for absent in ["temperature", "top_p", "top_k", "tool_choice"] {
         assert!(body.get(absent).is_none(), "{absent}");
@@ -1218,7 +1224,13 @@ fn profile_request_defaults_match_the_pinned_messages_capture() {
         instructions: Some(captured["system"][0]["text"].as_str().unwrap().to_owned()),
         ..Default::default()
     };
-    let body = prepare(&[opening()], &options).unwrap();
+    let mut body = prepare(&[opening()], &options).unwrap();
+    // The one deliberate difference: a changed prefix must not fail the chat.
+    let binding = body["thinking"].as_object_mut().unwrap();
+    assert_eq!(
+        binding.remove("block_binding"),
+        Some(json!({"prefix_mismatch_behavior":"drop_block"}))
+    );
     for field in [
         "system",
         "stream",

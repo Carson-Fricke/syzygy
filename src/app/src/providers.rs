@@ -209,13 +209,15 @@ pub fn registry(
                 support.reasoning = ["low", "medium", "high", "xhigh", "max"]
                     .map(String::from)
                     .to_vec();
-                (0, 0)
+                // Every Claude model with adaptive thinking has these limits.
+                (1_000_000, 128_000)
             }
             WireKind::OpenAiResponses => {
                 support.reasoning = ["minimal", "low", "medium", "high", "xhigh"]
                     .map(String::from)
                     .to_vec();
-                (0, 0)
+                // The smallest window Codex rust-v0.179.0 lists for ChatGPT.
+                (272_000, 0)
             }
             WireKind::ChatCompletions(Dialect::Plain) => (0, 0),
         };

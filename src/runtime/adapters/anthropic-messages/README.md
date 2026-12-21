@@ -11,10 +11,11 @@ Requests carry what Claude's own harness sends: adaptive thinking whose
 progress updates between tool calls stream as reasoning, the profile's effort
 as `output_config.effort`, and the tools as plain JSON schemas. The adapter
 identifies itself as `Syzygy/<version>`, sends `anthropic-version: 2026-10-21`,
-and opts into two betas: `thinking-display-updates-2026-08-18` for the progress
-updates and `thinking-binding-controls-2026-08-01`, so a thinking block whose
-conversation changed, as after a compaction that keeps recent turns, is dropped
-instead of failing the request.
+and opts into three betas: `thinking-display-updates-2026-08-18` for the
+progress updates, `context-management-2025-06-27` for the Claude Code profile's
+context edits, and `thinking-binding-controls-2026-08-01`. The last lets every
+request drop a thinking block whose conversation changed, as after a compaction
+that keeps recent turns or a harness change, instead of failing.
 
 The instructions and the developer messages before the conversation are the
 system prompt. A later developer message becomes a `<system-reminder>` text

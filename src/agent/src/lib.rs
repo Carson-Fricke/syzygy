@@ -56,7 +56,7 @@ pub fn coding(model: String, name: Option<String>) -> AgentConfig {
             },
             overrides: Default::default(),
         },
-        compaction: Setting::parameter(Compaction::None),
+        compaction: Setting::parameter(summaries()),
         permissions: Setting::parameter(PermissionMode::Ask),
         capabilities: Setting::parameter(CapabilitySet::new([
             Capability::Shell,
@@ -74,6 +74,12 @@ pub fn coding(model: String, name: Option<String>) -> AgentConfig {
         metadata: serde_json::json!({"label":name}),
     })
     .default_config()
+}
+/// Summarize a chat once its next request would no longer fit the model.
+pub fn summaries() -> Compaction {
+    Compaction::Summary {
+        threshold: Setting::parameter(1.0),
+    }
 }
 /// Classify catalog rows independently of the provider that discovered them.
 pub fn catalog(

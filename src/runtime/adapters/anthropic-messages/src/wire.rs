@@ -128,11 +128,15 @@ pub(crate) fn prepare(
             }
         }
     }
-    body["thinking"] = if options.context_management {
-        json!({"type":"adaptive","display":"omitted"})
+    // A changed prompt, tool or earlier message invalidates the thinking after
+    // it. Claude drops those blocks instead of rejecting every later request.
+    let display = if options.context_management {
+        "omitted"
     } else {
-        json!({"type":"adaptive","display":"updates","block_binding":{"prefix_mismatch_behavior":"drop_block"}})
+        "updates"
     };
+    body["thinking"] = json!({"type":"adaptive","display":display,
+        "block_binding":{"prefix_mismatch_behavior":"drop_block"}});
     let mut output = Map::new();
     if let Some(effort) = &options.reasoning_effort {
         output.insert("effort".into(), effort.as_str().into());
