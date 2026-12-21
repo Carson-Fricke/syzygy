@@ -130,6 +130,45 @@ fn a_run_streams_output_runs_tools_and_gives_the_agent_plain_text() {
 }
 
 #[test]
+fn a_chat_that_outgrows_its_model_is_summarized_and_continues() {
+    let workspace = tempdir().unwrap();
+    let chats = support::chats();
+    let binding = support::binding(workspace.path());
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    script.reply("r1", "Read the first half.", &[]);
+    script.reply("r2", "The first half says yes.", &[]);
+    script.reply("r3", "Read both halves.", &[]);
+    let seen = Arc::new(Seen::default());
+    // Each half fits a Claude model alone; both together do not.
+    for half in ["first", "second"] {
+        let run = support::run(&binding, &script, &seen, false);
+        let text = format!("{half} {}", "x".repeat(1_500_000));
+        assert_eq!(
+            chats.drive("chat", run, input(half, &text)).unwrap(),
+            Finish::Done
+        );
+    }
+
+    let requests = script.requests();
+    assert_eq!(requests.len(), 3);
+    let summary = requests[1].1.instructions.as_deref().unwrap();
+    assert!(
+        summary.starts_with("Summarize the conversation"),
+        "{summary}"
+    );
+    // The summary replaces the first half; the harness context stays, and a
+    // notice of the context's use may follow.
+    let resumed = texts(&requests[2].0);
+    let [summary, environment, second, ..] = &resumed[..] else {
+        panic!("{} items", resumed.len());
+    };
+    assert_eq!(summary, "The first half says yes.");
+    assert!(environment.contains("# Environment"));
+    assert!(second.starts_with("second x"));
+}
+
+#[test]
 fn operator_input_steers_the_running_turn() {
     let workspace = tempdir().unwrap();
     let chats = Arc::new(support::chats());
