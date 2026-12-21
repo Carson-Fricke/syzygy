@@ -12,7 +12,9 @@ use std::{
 
 use postgres::{Client, NoTls};
 use runtime::{
-    contracts::model::{Frame, ModelReply, ProviderError, Support, ToolCall, ToolInput, Transport},
+    contracts::model::{
+        Frame, ModelReply, ProviderError, ServedModel, Support, ToolCall, ToolInput, Transport,
+    },
     engine::{
         Conversation, Engine, Host, HostError, Operation, Settings, ToolContext, ToolError,
         ToolOutcome, ToolSet, ToolSpec, Window, configuration::*,
@@ -164,7 +166,16 @@ fn registry(binding: &ProviderBinding, tools: &ToolSet) -> Registries {
         .unwrap();
     r.models.insert(
         binding.model_id.clone(),
-        syzygy_agent::catalog(&binding.model_id, 10000, 512, vec![]),
+        syzygy_agent::catalog(&ServedModel {
+            id: binding.model_id.clone(),
+            name: binding.model_id.clone(),
+            context_window: 10_000,
+            max_context_window: None,
+            output_limit: 512,
+            default_reasoning: None,
+            default_fast: false,
+            support: Support::default(),
+        }),
     );
     r.accounts.push(Account {
         provider: binding.provider.clone(),
@@ -187,6 +198,7 @@ fn registry(binding: &ProviderBinding, tools: &ToolSet) -> Registries {
             media: vec![],
             prompt: Placement::Instructions,
             context_management: false,
+            ..Support::default()
         },
     };
     r.providers.insert(
@@ -337,7 +349,7 @@ fn claude_profile_needs_an_api_key_before_starting_or_resuming_work() {
     };
     let needs_key = |output: &std::process::Output| {
         !output.status.success()
-            && String::from_utf8_lossy(&output.stderr).contains("requires ANTHROPIC_API_KEY")
+            && String::from_utf8_lossy(&output.stderr).contains("set ANTHROPIC_API_KEY")
     };
     let start = keyless(&[
         "chat",

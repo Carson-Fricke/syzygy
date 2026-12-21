@@ -366,6 +366,7 @@ fn request_bodies_carry_each_requests_options() {
             strict: Some(true),
         }),
         reasoning_effort: Some("high".into()),
+        fast: false,
         cancellation: None,
         files: None,
     };
@@ -783,15 +784,32 @@ fn account_discovery_uses_user_preferences_and_records_model_support() {
             .unwrap();
         assert_eq!(req.url(), "/api/v1/models/user");
         assert_eq!(header(&req, "authorization"), Some("Bearer fixture-key"));
-        req.respond(Response::from_string(json!({"data":[{"id":"test","architecture":{"input_modalities":["text","image"]},"context_length":512,"supported_parameters":["tools"],"top_provider":{"max_completion_tokens":64}}]}).to_string())).unwrap();
+        req.respond(Response::from_string(json!({"data":[{"id":"test","architecture":{"input_modalities":["text","image"]},"context_length":512,"supported_parameters":["tools","reasoning"],"top_provider":{"max_completion_tokens":64}},{"id":"chat-only","supported_parameters":[]}]}).to_string())).unwrap();
     });
-    let list = client.discover().unwrap();
+    let list = client.models().unwrap();
     worker.join().unwrap();
     assert_eq!(list[0].id, "test");
-    assert_eq!(list[0].input, ["text", "image"]);
-    assert_eq!(list[0].parameters, ["tools"]);
-    assert_eq!(list[0].context_window, 512);
-    assert_eq!(list[0].output_limit, Some(64));
+    assert_eq!(list.len(), 1, "a model without tools is left out");
+    assert_eq!(
+        list[0].support.media,
+        [syzygy_runtime_contracts::model::MediaKind::Image]
+    );
+    assert_eq!(
+        list[0].support.reasoning,
+        ["minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!((list[0].context_window, list[0].output_limit), (512, 64));
+}
+#[test]
+fn only_one_reasoning_effort_fits_a_chat_completion() {
+    let settings = Settings::deepseek();
+    let history = [
+        ModelItem::user("hello"),
+        ModelItem::Reasoning("max".into()),
+        ModelItem::user("again"),
+    ];
+    let body = request_body("deepseek-flash", "key", &settings, &history, &options());
+    assert_eq!(body.unwrap_err().kind, ErrorKind::Invalid);
 }
 #[test]
 fn deepseek_uses_the_chat_codec_without_router_options() {

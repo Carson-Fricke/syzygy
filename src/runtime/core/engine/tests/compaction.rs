@@ -24,7 +24,8 @@ use support::{Gate, ManualClock, Script, Step, incoming, lock, reply, texts_of};
 use syzygy_runtime_contracts::{
     MessageDirection,
     model::{
-        ModelItem, Part, ProviderError, RequestOptions, Support, TokenUsage, ToolChoice, Transport,
+        Increment, ModelItem, Part, ProviderError, RequestOptions, Support, TokenUsage, ToolChoice,
+        Transport,
     },
     session::{MessageContent, SessionMessage, ToolRequest, correlation},
 };
@@ -67,6 +68,8 @@ impl Transport for Capable {
             tool_choice: true,
             max_output_tokens: true,
             json_output: true,
+            reasoning: vec!["low".into(), "high".into()],
+            incremental: vec![Increment::Reasoning],
             ..Support::basic()
         }
     }
@@ -754,6 +757,35 @@ fn the_capacity_backstop_summarises_consumed_history_and_keeps_late_input() {
         .unwrap();
     assert!(f.consumed("chat") >= late.position);
     assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+}
+
+#[test]
+fn a_summary_starts_over_with_the_settings_in_force() {
+    let f = fixture();
+    f.seed("chat", 0, 3, 1_000);
+    let now = f.engine.configuration_at("chat", u64::MAX).unwrap();
+    let high = now.config.with_reasoning("high".into()).unwrap();
+    f.engine
+        .change_assignment("chat", now.position, &high, "chat")
+        .unwrap();
+    f.seed("chat", 3, 3, 1_000);
+    let appended = |request: &[ModelItem]| {
+        let efforts = request.iter();
+        efforts
+            .filter(|item| matches!(item, ModelItem::Reasoning(_)))
+            .count()
+    };
+    let effort = || f.script.options().pop().unwrap().reasoning_effort;
+    assert_eq!(appended(&f.requests().pop().unwrap()), 1);
+    assert_ne!(effort().as_deref(), Some("high"));
+
+    f.send("chat", "continue", "Continue with the constraint.");
+    f.say("summary-1", SUMMARY);
+    f.script.reply("final", "Done", &[]);
+    f.turn("chat");
+    assert_eq!(f.engine.checkpoints("chat").unwrap().len(), 1);
+    assert_eq!(appended(&f.requests().pop().unwrap()), 0);
+    assert_eq!(effort().as_deref(), Some("high"));
 }
 
 #[test]

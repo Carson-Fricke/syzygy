@@ -83,25 +83,16 @@ impl<'s> Order<'s> {
 }
 
 /// The model's history: every message at or before `through`, each reply
-/// placed right after the input its request covered, as the newest
-/// checkpoint leaves it.
-pub(crate) fn assemble(
-    state: &State,
-    through: u64,
-    origin: Origin<'_>,
-    host: &dyn Host,
-) -> Result<Vec<ModelItem>, Error> {
-    assemble_view(state, state.checkpoints.last(), through, origin, host, &[])
-}
-
-/// The model's history as `checkpoint` would leave it.
+/// placed right after the input its request covered, as `checkpoint` would
+/// leave it. Each `added` item goes right before the first message after its
+/// position.
 pub(crate) fn assemble_view(
     state: &State,
     checkpoint: Option<&Checkpoint>,
     through: u64,
     origin: Origin<'_>,
     host: &dyn Host,
-    blocks: &[crate::configuration::PositionedBlock],
+    added: &[(u64, ModelItem)],
 ) -> Result<Vec<ModelItem>, Error> {
     let order = Order::new(state);
     let mut scope: Vec<&StoredMessage> = state
@@ -143,19 +134,15 @@ pub(crate) fn assemble_view(
     let shape: Vec<Message> = scope.iter().map(|message| planned(message)).collect();
     let plan = project(&shape).map_err(|error| Error::Invalid(error.to_string()))?;
     items.reserve(plan.len());
-    let mut blocks = blocks.iter().peekable();
-    let render = |positioned: &crate::configuration::PositionedBlock| match positioned.block.role {
-        crate::configuration::Role::UserNote => ModelItem::user(positioned.block.text.clone()),
-        _ => ModelItem::Developer(positioned.block.text.clone()),
-    };
+    let mut added = added.iter().peekable();
     for item in plan {
         let index = match &item {
             Item::Ordinary { index }
             | Item::Incomplete { index, .. }
             | Item::Group { index, .. } => *index,
         };
-        while let Some(block) = blocks.next_if(|b| b.position <= order.key(scope[index]).0) {
-            items.push(render(block));
+        while let Some((_, item)) = added.next_if(|(at, _)| *at <= order.key(scope[index]).0) {
+            items.push(item.clone());
         }
         items.push(match item {
             Item::Ordinary { index } => ordinary(scope[index], origin, host),
@@ -163,7 +150,7 @@ pub(crate) fn assemble_view(
             Item::Group { index, results } => group(&scope, index, &results, origin, host),
         });
     }
-    items.extend(blocks.map(render));
+    items.extend(added.map(|(_, item)| item.clone()));
     Ok(items)
 }
 
@@ -449,6 +436,7 @@ fn request(history: &[ModelItem], options: &RequestOptions, bytes: bool) -> (Str
         .iter()
         .map(|item| match item {
             ModelItem::Developer(text) => json!({"developer": text}),
+            ModelItem::Reasoning(effort) => json!({"reasoning": effort}),
             ModelItem::User(parts) => {
                 let mut parts = json!(parts);
                 media += elide(parts.as_array_mut(), bytes);
@@ -464,7 +452,7 @@ fn request(history: &[ModelItem], options: &RequestOptions, bytes: bool) -> (Str
             }
         })
         .collect();
-    let request = json!({
+    let mut request = json!({
         "items": items,
         "instructions": options.instructions,
         "tools": options.tools,
@@ -475,6 +463,9 @@ fn request(history: &[ModelItem], options: &RequestOptions, bytes: bool) -> (Str
         "provider_tools":options.provider_tools,
         "context_management":options.context_management,
     });
+    if options.fast {
+        request["fast"] = true.into();
+    }
     (request.to_string(), media)
 }
 

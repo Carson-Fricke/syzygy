@@ -11,6 +11,7 @@
 //! `Settings::file_lifetime`, and requests refer to it by its id while the
 //! upload lasts; a file that could not be uploaded goes inline.
 
+pub mod catalog;
 mod stream;
 mod wire;
 
@@ -28,8 +29,8 @@ use syzygy_provider_projection::{
     Kind, SseDecoder, http_failure, is_event_stream, kind, retry_after,
 };
 use syzygy_runtime_contracts::model::{
-    ErrorKind, FileRef, Files, Frame, ModelItem, Part, ProviderError, RequestOptions, Support,
-    Transport, Uploaded,
+    ErrorKind, FileRef, Files, Frame, ModelItem, Part, ProviderError, RequestOptions, ServedModel,
+    Support, Transport, Uploaded,
 };
 
 use stream::{Assembler, Step};
@@ -41,10 +42,10 @@ const PROVIDER: &str = "anthropic-messages";
 const LABEL: &str = "Anthropic";
 /// The API version every request is written for.
 const VERSION: &str = "2026-10-21";
-/// Progress updates between tool calls come back as readable thinking, and
-/// a thinking block whose conversation changed is dropped instead of failing
-/// the request.
-const BETAS: &str = "context-management-2025-06-27,thinking-display-updates-2026-08-18,thinking-binding-controls-2026-08-01";
+/// Progress updates between tool calls come back as readable thinking, a
+/// thinking block whose conversation changed is dropped instead of failing
+/// the request, and a conversation can change its effort partway.
+const BETAS: &str = "context-management-2025-06-27,thinking-display-updates-2026-08-18,thinking-binding-controls-2026-08-01,mid-conversation-output-config-2026-07-01";
 const CLIENT_NAME: &str = concat!("Syzygy/", env!("CARGO_PKG_VERSION"));
 const STREAM_LIMIT: usize = 64 * 1024 * 1024;
 /// The longest reply a request allows when it sets no limit.
@@ -126,7 +127,7 @@ pub fn request_body(
     history: &[ModelItem],
     options: &RequestOptions,
 ) -> Result<Value, ProviderError> {
-    SUPPORT.check(options)?;
+    catalog::model(model).support.check(options)?;
     let sources = Sources {
         files: options.files.as_ref(),
         connection,
@@ -166,7 +167,7 @@ fn stored_files(history: &[ModelItem]) -> Vec<&FileRef> {
             .iter()
             .flat_map(|result| &result.output.parts)
             .collect(),
-        ModelItem::Developer(_) => Vec::new(),
+        ModelItem::Developer(_) | ModelItem::Reasoning(_) => Vec::new(),
     });
     parts
         .filter_map(|part| match part {
@@ -245,6 +246,23 @@ impl Claude {
             connection,
             settings,
         })
+    }
+
+    /// The models this key's account can use, newest first, that the adapter
+    /// can run.
+    pub fn models(&self) -> Result<Vec<ServedModel>, ProviderError> {
+        let url = endpoint(&self.settings.base_url, "models", LABEL)?;
+        let get = || self.uploads.get(url.clone()).query(&[("limit", "1000")]);
+        let response = deliver(get, None, LABEL)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(refused(status.as_u16(), response));
+        }
+        let invalid = || ProviderError::invalid("invalid Claude model list");
+        let list: Value =
+            serde_json::from_reader(response.take(16 * 1024 * 1024)).map_err(|_| invalid())?;
+        let rows = list["data"].as_array().ok_or_else(invalid)?;
+        Ok(rows.iter().filter_map(catalog::listed).collect())
     }
 
     /// Upload each stored file the history refers to that has no upload

@@ -73,6 +73,7 @@ fn headless_calls_match_the_pinned_declarations_and_results() {
         media: vec![],
         prompt: Placement::Instructions,
         context_management: false,
+        ..Support::default()
     };
     let caps = CapabilitySet::new([
         Capability::Shell,

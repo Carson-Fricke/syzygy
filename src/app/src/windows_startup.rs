@@ -1,5 +1,5 @@
 //! Direct launches of the Windows app installed by scripts/install-desktop.ps1.
-use super::{AccountStore, ChatOptions, Chats, Result, connect_chats, desktop};
+use super::{AccountStore, ChatOptions, Chats, Home, Result, connect_chats, desktop};
 use std::{
     fs, os::windows::process::CommandExt, path::Path, process::Command, thread, time::Duration,
 };
@@ -29,21 +29,22 @@ fn open() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;
+    let home = Home::new(AccountStore::default_location()?, None);
     let store = match std::env::var("SYZYGY_DATABASE_URL") {
-        Ok(url) => connect_chats(&url)?,
+        Ok(url) => connect_chats(&url, &home)?,
         Err(_) => {
             let settings = fs::read_to_string(root.join(".env"))
                 .map_err(|_| "Cannot read the local database settings. Run scripts/postgres.ps1 in the Syzygy checkout.")?;
             let url = database_url(&settings)
                 .ok_or("Missing SYZYGY_DATABASE_URL in the Syzygy .env file.")?;
-            local_chats(url)?
+            local_chats(url, &home)?
         }
     };
     let options = ChatOptions {
         workspace: root,
         ..Default::default()
     };
-    desktop::open(AccountStore::default_location()?, options, None, store)
+    desktop::open(home, options, None, store)
 }
 
 fn database_url(settings: &str) -> Option<&str> {
@@ -65,8 +66,8 @@ fn docker(args: &[&str]) -> Result<bool> {
         .success())
 }
 
-fn local_chats(url: &str) -> Result<Chats> {
-    match connect_chats(url) {
+fn local_chats(url: &str, home: &Home) -> Result<Chats> {
+    match connect_chats(url, home) {
         Ok(store) => return Ok(store),
         Err(error) if !url.ends_with("@127.0.0.1:5434/syzygy") => return Err(error),
         Err(_) => {}
@@ -95,7 +96,7 @@ fn local_chats(url: &str) -> Result<Chats> {
             "-d",
             "syzygy",
         ])? {
-            return connect_chats(url);
+            return connect_chats(url, home);
         }
         thread::sleep(Duration::from_millis(500));
     }

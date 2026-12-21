@@ -71,8 +71,13 @@ impl Terminal {
 
     /// A run of the chat's turns in this terminal, with its provider opened
     /// and checked before any work starts.
-    fn run(self: &Arc<Self>, binding: &Session, accounts: &AccountStore) -> Result<Run> {
-        let provider = binding.open(accounts)?;
+    fn run(
+        self: &Arc<Self>,
+        binding: &Session,
+        accounts: &AccountStore,
+        chat: &str,
+    ) -> Result<Run> {
+        let provider = binding.open(accounts, chat)?;
         let (output, approve, observe) = (Arc::clone(self), Arc::clone(self), Arc::clone(self));
         Ok(Run::new(
             binding,
@@ -105,7 +110,7 @@ pub(super) fn chat_loop(
     loop {
         let input = prompt.take().map(|text| (Uuid::new_v4().to_string(), text));
         if input.is_some() || chats.resumable(chat)? {
-            let run = terminal.run(binding, accounts)?;
+            let run = terminal.run(binding, accounts, chat)?;
             if input.is_none()
                 && let Some(at) = chats.continues_at(chat)?
             {

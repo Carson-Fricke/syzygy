@@ -16,6 +16,27 @@ pub struct Settings {
     pub parallel_tool_calls: bool,
     pub reasoning_summary: Option<String>,
     pub prompt_cache_key: Option<String>,
+    /// Return reasoning in the encrypted form a later request can replay,
+    /// since nothing is stored with the provider.
+    pub encrypted_reasoning: bool,
+    /// How much the model writes: `low`, `medium` or `high`.
+    pub verbosity: Option<String>,
+    /// Restate the effort before the first reply, as Codex does for models
+    /// whose effort can change within a conversation.
+    pub opening_effort: bool,
+}
+
+impl Settings {
+    /// What Codex rust-v0.179.0 sends for `model`.
+    pub fn codex(model: &str) -> Self {
+        Self {
+            parallel_tool_calls: true,
+            encrypted_reasoning: true,
+            verbosity: crate::catalog::verbosity(model),
+            opening_effort: crate::catalog::updates_effort(model),
+            ..Self::default()
+        }
+    }
 }
 
 use syzygy_runtime_contracts::model::ProviderBinding;
@@ -50,14 +71,23 @@ pub(crate) fn prepare(
     if let Some(instructions) = &options.instructions {
         input.push(text_message("developer", instructions));
     }
+    let mut opening = options.reasoning_effort.as_deref();
+    opening = opening.filter(|_| settings.opening_effort);
     for item in history {
         match item {
             ModelItem::Developer(text) => input.push(text_message("developer", text)),
+            ModelItem::Reasoning(effort) => {
+                // Of several changes in a row only the newest matters.
+                input.pop_if(|last| last["type"] == "configuration_update");
+                input.push(effort_update(effort));
+                opening = None;
+            }
             ModelItem::User(parts) => input.push(json!({
                 "type": "message", "role": "user",
                 "content": content(parts, options.files.as_ref())?,
             })),
             ModelItem::Assistant { reply, results } => {
+                input.extend(opening.take().map(effort_update));
                 if reply.replay.is_null() {
                     if !reply.text.is_empty() {
                         input.push(json!({"role":"assistant","content":reply.text}));
@@ -88,9 +118,14 @@ pub(crate) fn prepare(
             }
         }
     }
+    input.extend(opening.map(effort_update));
     let payload = serde_json::to_string(&encode(model, input, options, settings))
         .map_err(|_| Error::Invalid("could not encode Responses request"))?;
     Ok((binding, payload))
+}
+
+fn effort_update(effort: &str) -> Value {
+    json!({"type":"configuration_update","reasoning":{"effort":effort}})
 }
 
 /// The retained output items of a reply produced for this model and account.
@@ -215,8 +250,17 @@ fn encode(model: &str, input: Vec<Value>, options: &RequestOptions, settings: &S
     if let Some(summary) = &settings.reasoning_summary {
         request["reasoning"]["summary"] = json!(summary);
     }
+    if options.fast {
+        request["service_tier"] = json!(crate::catalog::FAST);
+    }
+    if settings.encrypted_reasoning {
+        request["include"] = json!(["reasoning.encrypted_content"]);
+    }
+    if let Some(verbosity) = &settings.verbosity {
+        request["text"]["verbosity"] = json!(verbosity);
+    }
     if let Some(format) = &options.output_format {
-        request["text"] = json!({"format": text_format(format)});
+        request["text"]["format"] = text_format(format);
     }
     if let Some(key) = &settings.prompt_cache_key {
         request["prompt_cache_key"] = json!(key);

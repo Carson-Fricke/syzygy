@@ -118,6 +118,11 @@ fn provider_messages<'py>(
     for item in history {
         match item {
             ModelItem::Developer(text) => messages.push(message.call1(("system", text))?),
+            ModelItem::Reasoning(_) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "a Python provider takes one reasoning effort per request",
+                ));
+            }
             // A provider message takes text alone: media as notes naming it.
             ModelItem::User(parts) => {
                 let text: Vec<String> = parts.iter().map(Part::to_text).collect();

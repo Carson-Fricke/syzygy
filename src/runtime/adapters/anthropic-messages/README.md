@@ -5,17 +5,24 @@ over the streaming [Messages API](https://platform.claude.com/docs/en/api/messag
 with an Anthropic API key. Embedders enable the runtime's `anthropic` feature
 and construct `runtime::anthropic::Claude` with the key, a model ID such as
 `claude-opus-5-5`, and `Settings`. The terminal app reads the key from
-`ANTHROPIC_API_KEY`; agent profiles select it with `provider: "claude"`.
+`ANTHROPIC_API_KEY`; agents select it with `provider: "claude"`.
 
 Requests carry what Claude's own harness sends: adaptive thinking whose
-progress updates between tool calls stream as reasoning, the profile's effort
+progress updates between tool calls stream as reasoning, the agent's effort
 as `output_config.effort`, and the tools as plain JSON schemas. The adapter
 identifies itself as `Syzygy/<version>`, sends `anthropic-version: 2026-10-21`,
-and opts into three betas: `thinking-display-updates-2026-08-18` for the
+and opts into four betas: `thinking-display-updates-2026-08-18` for the
 progress updates, `context-management-2025-06-27` for the Claude Code profile's
-context edits, and `thinking-binding-controls-2026-08-01`. The last lets every
-request drop a thinking block whose conversation changed, as after a compaction
+context edits, `mid-conversation-output-config-2026-07-01` for a change of effort
+within a conversation, and `thinking-binding-controls-2026-08-01`. The last lets
+every request drop a thinking block whose conversation changed, as after a compaction
 that keeps recent turns or a harness change, instead of failing.
+
+`catalog` holds what the documentation says of each model: its context window,
+effort levels, fast mode and the tools Anthropic runs. An account's own list adds
+the models it can use. `RequestOptions::fast` sends `speed: "fast"`. A change
+of effort goes into the conversation where it happened, for models that take
+one there, so the cached prompt before it stays valid.
 
 The instructions and the developer messages before the conversation are the
 system prompt. A later developer message becomes a `<system-reminder>` text

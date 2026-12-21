@@ -648,6 +648,7 @@ fn the_tree_view_shows_every_agent_and_run_with_its_spec_and_status() {
             harness: HarnessPick::Plain.into(),
             provider_tools: vec![].into(),
             reasoning: String::new().into(),
+            ..Default::default()
         },
     };
     let lead = Agent::bind(Arc::new(lead).default_config());

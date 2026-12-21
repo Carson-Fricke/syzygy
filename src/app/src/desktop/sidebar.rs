@@ -116,8 +116,6 @@ pub(super) fn load(store: &Chats, initial: &Path) -> Result<(Vec<Workspace>, Vec
             workspace: workspace(&mut groups, &binding.facts.workspace),
             id,
             title,
-            profile: binding.label(),
-            model: Some(binding.config.model().clone()),
             ..Chat::default()
         });
     }
@@ -365,7 +363,7 @@ impl Desktop {
             .when(active, |el| el.bg(rgb(0x2e2f30)))
             .hover(|el| el.bg(rgb(if active { 0x2e2f30 } else { HOVER })))
             .when(chat.busy || depth > 0, |el| {
-                let symbol = if chat.approval.is_some() {
+                let symbol = if !chat.approvals.is_empty() {
                     IconName::Bell
                 } else if chat.busy {
                     IconName::LoaderCircle

@@ -20,7 +20,7 @@ fn research_settings() -> Settings {
     Settings {
         parallel_tool_calls: true,
         reasoning_summary: Some("auto".into()),
-        prompt_cache_key: None,
+        ..Settings::default()
     }
 }
 
@@ -105,7 +105,7 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
     session = serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
     client.refresh(&mut session).unwrap();
     assert!(!session.needs_refresh());
-    assert_eq!(client.models(&session).unwrap()[0].slug, "gpt-5.4");
+    assert_eq!(client.models(&session).unwrap()[0].id, "gpt-5.4");
 
     let scope = session.replay_scope();
     let options = research_options();
@@ -601,4 +601,88 @@ fn top_level_tools_go_by_their_own_names() {
              "format": grammar},
         ])
     );
+}
+
+/// The body Codex rust-v0.179.0 sends for gpt-5.5, apart from the prompt,
+/// tools and conversation the harness supplies.
+#[test]
+fn codex_settings_match_the_pinned_capture() {
+    let mut captured: Value = serde_json::from_str(include_str!(
+        "../../../../../harness/tests/fixtures/codex-rust-v0.179.0/gpt-5.5.json"
+    ))
+    .unwrap();
+    let options = RequestOptions {
+        reasoning_effort: Some("medium".into()),
+        ..RequestOptions::default()
+    };
+    let settings = Settings::codex("gpt-5.5");
+    let history = [ModelItem::user("Hi")];
+    let request = crate::wire::prepare("gpt-5.5", "scope", &history, &options, &settings).unwrap();
+    let mut body: Value = serde_json::from_str(&request.1).unwrap();
+    for sent in [&mut captured, &mut body] {
+        let sent = sent.as_object_mut().unwrap();
+        for supplied in ["input", "tools", "tool_choice"] {
+            sent.remove(supplied);
+        }
+    }
+    assert_eq!(body, captured);
+}
+
+/// Codex rust-v0.179.0's own test of this order is
+/// `reasoning_effort_override_preserves_prefix_and_only_appends_on_change`.
+#[test]
+fn effort_changes_follow_the_message_they_apply_to() {
+    let update =
+        |effort: &str| json!({"type":"configuration_update","reasoning":{"effort":effort}});
+    let options = RequestOptions {
+        reasoning_effort: Some("medium".into()),
+        ..RequestOptions::default()
+    };
+    let body = |model: &str, history: &[ModelItem]| -> Value {
+        let settings = Settings::codex(model);
+        let request = crate::wire::prepare(model, "scope", history, &options, &settings).unwrap();
+        serde_json::from_str(&request.1).unwrap()
+    };
+    let said = |text: &str| ModelItem::Assistant {
+        reply: ModelReply {
+            id: "reply".into(),
+            text: text.into(),
+            calls: vec![],
+            usage: None,
+            replay: Value::Null,
+        },
+        results: vec![],
+    };
+    let model = "gpt-6.3-astra";
+    let mut history = vec![ModelItem::user("first")];
+    let first = body(model, &history);
+    assert_eq!(first["input"][1], update("medium"));
+    history.extend([
+        said("One."),
+        ModelItem::user("second"),
+        ModelItem::Reasoning("low".into()),
+        ModelItem::Reasoning("high".into()),
+    ]);
+    let second = body(model, &history);
+    assert_eq!(second["reasoning"]["effort"], "medium");
+    let (before, after) = (&first["input"], second["input"].as_array().unwrap());
+    assert_eq!(&after[..2], before.as_array().unwrap());
+    assert_eq!((after.len(), &after[4]), (5, &update("high")));
+
+    let other = body("gpt-5.5", &[ModelItem::user("first")]);
+    assert_eq!(other["input"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn fast_requests_use_the_priority_tier() {
+    let options = RequestOptions {
+        fast: true,
+        ..RequestOptions::default()
+    };
+    let history = [ModelItem::user("Hi")];
+    let settings = Settings::default();
+    let request =
+        crate::wire::prepare("gpt-6-sol", "scope", &history, &options, &settings).unwrap();
+    let body: Value = serde_json::from_str(&request.1).unwrap();
+    assert_eq!(body["service_tier"], "priority");
 }

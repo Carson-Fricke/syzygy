@@ -91,6 +91,7 @@ pub enum Constraints<T> {
 // for the model, then host policy. An error names the layer that refused.
 
 /// Which models an agent may run on.
+#[allow(clippy::large_enum_variant)] // An agent has one, so its size costs nothing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ModelSetting {
@@ -121,6 +122,52 @@ pub struct ModelConfig {
     pub provider: Setting<ProviderPick>,
     pub harness: Setting<HarnessPick>,
     pub provider_tools: Setting<Vec<ProviderTool>>,
+    // Left out while they keep their first values, so a definition stored
+    // before they existed keeps its hash.
+    #[serde(default, skip_serializing_if = "unset")]
+    pub speed: Setting<Speed>,
+    #[serde(default, skip_serializing_if = "unset")]
+    pub context: Setting<ContextSize>,
+}
+impl Default for ModelConfig {
+    /// Every setting open, starting from the model's and host's own choices.
+    fn default() -> Self {
+        Self {
+            reasoning: Setting::parameter(String::new()),
+            provider: Setting::parameter(ProviderPick::HostPreferred),
+            harness: Setting::parameter(HarnessPick::ModelDefault),
+            provider_tools: Setting::parameter(vec![]),
+            speed: Setting::default(),
+            context: Setting::default(),
+        }
+    }
+}
+fn unset<T: Default + PartialEq>(setting: &Setting<T>) -> bool {
+    *setting == Setting::default()
+}
+impl<T: Default> Default for Setting<T> {
+    fn default() -> Self {
+        Self::parameter(T::default())
+    }
+}
+
+/// Whether requests use the model's faster service tier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Speed {
+    #[default]
+    ModelDefault,
+    Standard,
+    Fast,
+}
+
+/// How much of the model's context window a conversation may fill.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ContextSize {
+    #[default]
+    ModelDefault,
+    Tokens(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -232,6 +279,24 @@ pub struct AgentConfig {
     selections: Box<ParameterSelections>, // only explicit overrides
 }
 
+/// The value of each setting, before a provider or host has a say. The
+/// model, provider and delegates have accessors of their own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Values {
+    /// Empty for the model's default.
+    pub reasoning: ReasoningEffort,
+    pub harness: HarnessPick,
+    pub provider_tools: Vec<ProviderTool>,
+    pub speed: Speed,
+    pub context: ContextSize,
+    /// The share of the context window a chat fills before it is summarized,
+    /// or `None` when it never is.
+    pub compaction: Option<f32>,
+    pub permissions: PermissionMode,
+    pub capabilities: CapabilitySet,
+    pub skills: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct ParameterSelections {
@@ -253,6 +318,10 @@ struct ModelSelections {
     provider: Option<ProviderPick>,
     harness: Option<HarnessPick>,
     provider_tools: Option<Vec<ProviderTool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speed: Option<Speed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<ContextSize>,
 }
 
 /// Everything one request runs under. Logged whenever it changes.
@@ -263,6 +332,11 @@ pub struct Resolved {
     pub binding: ProviderBinding,
     pub harness: HarnessBinding,
     pub reasoning: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast: bool,
+    /// The chosen context window, when it isn't the model's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
     pub permissions: PermissionMode,
     pub compaction: Compaction,
     pub capabilities: CapabilitySet,
@@ -427,6 +501,11 @@ pub enum Notice {
         from: HarnessRef,
         to: HarnessRef,
     },
+    /// The author's instructions changed. The earlier ones stay where the
+    /// model first read them; `text` is what applies from here on.
+    InstructionsChanged {
+        text: String,
+    },
 }
 
 /// The model catalog: what a model is, wherever it is served.
@@ -437,8 +516,17 @@ pub struct ModelFacts {
     pub family: Family,
     pub default_harness: HarnessRef, // Claude → claude-code, Gpt → codex, DeepSeek → dsh
     pub context_window: u32,
+    /// The largest window the model accepts, when that exceeds its default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_window: Option<u32>,
     pub output_limit: u32,
     pub reasoning: Vec<ReasoningEffort>,
+    /// The effort the model uses when a request names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning: Option<ReasoningEffort>,
+    /// Whether the model starts in fast mode where a provider offers it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_fast: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -477,5 +565,5 @@ pub enum ModelSource {
 }
 
 pub use syzygy_runtime_contracts::model::{
-    Account, Dialect, MediaKind, Placement, ProviderModel, Support, WireKind,
+    Account, Dialect, Increment, MediaKind, Placement, ProviderModel, Support, WireKind,
 };

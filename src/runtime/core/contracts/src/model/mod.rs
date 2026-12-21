@@ -64,6 +64,9 @@ pub enum ModelItem {
     Developer(String),
     /// Input the model answers: text, and images, documents and files.
     User(Vec<Part>),
+    /// The reasoning effort from here on. The request keeps the effort it
+    /// began with, so everything before this stays as it was sent.
+    Reasoning(String),
     Assistant {
         reply: ModelReply,
         results: Vec<ToolResult>,
@@ -171,7 +174,7 @@ pub enum WireKind {
     OpenAiResponses,
     ChatCompletions(Dialect),
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Dialect {
     Plain,
@@ -190,7 +193,7 @@ pub enum Placement {
     FirstMessage,
 }
 /// Credentials stay outside the log; the log keeps the fingerprint.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Account {
     pub provider: String,
@@ -220,6 +223,38 @@ pub struct Support {
     pub media: Vec<MediaKind>,
     pub prompt: Placement,        // an instructions field or the first message
     pub context_management: bool, // Claude Code's clear-thinking setting
+    /// A faster service tier for the same model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast: bool,
+    /// Changes a running conversation can append instead of sending its
+    /// context again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incremental: Vec<Increment>,
+}
+
+/// What a provider's adapter knows about one model an account can use.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServedModel {
+    pub id: String,
+    pub name: String,
+    pub context_window: u32,
+    /// The largest window the model accepts, when that exceeds its default.
+    pub max_context_window: Option<u32>,
+    /// The longest reply, or 0 when the provider names no limit.
+    pub output_limit: u32,
+    /// The effort a request gets when nobody chose one.
+    pub default_reasoning: Option<String>,
+    /// Whether the provider's own client starts the model in fast mode.
+    pub default_fast: bool,
+    pub support: Support,
+}
+
+/// A setting that can change partway through a conversation while the
+/// provider keeps what it already processed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Increment {
+    Reasoning,
+    Instructions,
 }
 
 impl Support {
@@ -235,6 +270,8 @@ impl Support {
             media: Vec::new(),
             prompt: Placement::Instructions,
             context_management: false,
+            fast: false,
+            incremental: Vec::new(),
         }
     }
 }

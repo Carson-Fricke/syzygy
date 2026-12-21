@@ -1,9 +1,11 @@
 # OpenRouter adapter
 
 `syzygy-adapter-openrouter` implements the Syzygy conversation provider over
-streaming OpenRouter chat completions. Construct it with the selected profile's model,
-an API key, the host's tool catalog, instructions, and optional reasoning effort.
-The terminal app reads the key from `OPENROUTER_API_KEY`.
+streaming OpenRouter chat completions, and over DeepSeek's own. `catalog`
+describes the models: DeepSeek's from its documentation, OpenRouter's from the
+account's list. Construct the provider with a model, an API key, the host's
+tool catalog, instructions, and optional reasoning effort. The terminal app
+reads the key from `OPENROUTER_API_KEY` or `DEEPSEEK_API_KEY`.
 
 The adapter advertises JSON function tools with names scoped to their original
 namespace. It uses the shared SSE and completion assemblers, retains native

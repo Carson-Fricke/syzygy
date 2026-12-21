@@ -5,7 +5,7 @@ use runtime::{
         ToolCorrelation,
         model::{ModelItem, Part, ProviderError, ToolOutput, ToolResult},
     },
-    engine::{Action, Control},
+    engine::{Action, Control, configuration::PermissionMode},
 };
 use serde_json::{Value, json};
 use std::{
@@ -27,6 +27,7 @@ fn texts(history: &[ModelItem]) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join("\n"),
             ModelItem::Assistant { reply, .. } => reply.text.clone(),
+            ModelItem::Reasoning(effort) => format!("effort {effort}"),
         })
         .collect()
 }
@@ -404,4 +405,109 @@ fn the_agent_reads_a_tool_result_as_what_the_tool_reported() {
     )
     .unwrap();
     assert_eq!(render(&message), "Hello");
+}
+
+/// A chat whose agent hands work to `helper`, a saved agent on the same model.
+fn delegating(directory: &std::path::Path, permissions: &str) -> (Chats, Session) {
+    let home = support::home(directory);
+    let agents = json!({"agents": {
+        "primary": {"provider": "claude", "model": "claude-scripted", "delegates": ["helper"]},
+        "helper": {
+            "provider": "claude",
+            "model": "claude-scripted",
+            "permissions": permissions,
+            "instructions": "Report in one line.",
+        },
+    }});
+    fs::write(&home.catalog, agents.to_string()).unwrap();
+    let saved = crate::agents::Agents::load(&home.catalog).unwrap().unwrap();
+    let chats = support::chats_with(&home);
+    let binding = Session {
+        config: saved.get("primary").definition(Some("primary")).unwrap(),
+        ..support::binding(directory)
+    };
+    chats.create("chat", &binding).unwrap();
+    (chats, binding)
+}
+
+const TASK: &str =
+    r#"{"description":"Count files","prompt":"Count the files.","subagent_type":"helper"}"#;
+
+#[test]
+fn a_delegate_works_in_its_own_chat_and_its_report_continues_the_turn() {
+    let directory = tempdir().unwrap();
+    // It may not do more than the chat that asked.
+    let (chats, binding) = delegating(directory.path(), "autonomous");
+    let script = Arc::new(Script::default());
+    script.reply("r1", "I'll ask.", &[("c1", "Agent", TASK)]);
+    script.reply("r2", "Waiting for the count.", &[]);
+    script.reply("r3", "Four files.", &[]);
+    script.reply("r4", "There are four files.", &[]);
+    let seen = Arc::new(Seen::default());
+    let run = support::run(&binding, &script, &seen, false);
+    let finish = chats.drive("chat", run, input("input", "How many files?"));
+    assert_eq!(finish.unwrap(), Finish::Done);
+
+    let requests = script.requests();
+    assert_eq!(requests.len(), 4);
+    let task = texts(&requests[2].0);
+    assert!(task.contains(&"Count the files.".to_owned()), "{task:?}");
+    assert!(!task.contains(&"How many files?".to_owned()));
+    let report = texts(&requests[3].0).join("\n");
+    assert!(report.contains("helper"), "{report}");
+    // Only the chat's own words reach its window.
+    assert!(!seen.text().contains("Four files."));
+
+    let agents = chats.engine().agents("chat").unwrap();
+    let [helper] = agents.as_slice() else {
+        panic!("{} agents", agents.len());
+    };
+    let settings = chats.settings(helper.id()).unwrap();
+    assert_eq!(settings.facts.permissions, PermissionMode::Ask);
+    assert!(!chats.resumable("chat").unwrap());
+}
+
+#[test]
+fn a_delegate_that_fails_tells_the_agent_that_asked() {
+    let directory = tempdir().unwrap();
+    let (chats, binding) = delegating(directory.path(), "ask");
+    let script = Arc::new(Script::default());
+    script.reply("r1", "I'll ask.", &[("c1", "Agent", TASK)]);
+    script.reply("r2", "Waiting for the count.", &[]);
+    script.then(vec![Step::Refuse(
+        ProviderError::invalid("bad request").with_status(400),
+    )]);
+    script.reply("r3", "The helper failed.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    let finish = chats.drive("chat", run, input("input", "How many files?"));
+    assert_eq!(finish.unwrap(), Finish::Done);
+    let requests = script.requests();
+    let report = format!("{:?}", requests.last().unwrap().0);
+    assert!(report.contains("failed"), "{report}");
+}
+
+#[test]
+fn a_stop_also_ends_the_work_handed_out() {
+    let directory = tempdir().unwrap();
+    let (chats, binding) = delegating(directory.path(), "ask");
+    let chats = Arc::new(chats);
+    let script = Arc::new(Script::default());
+    let gate = Gate::new();
+    script.reply("r1", "I'll ask.", &[("c1", "Agent", TASK)]);
+    script.reply("r2", "Waiting for the count.", &[]);
+    script.then(vec![
+        Step::Gate(Arc::clone(&gate)),
+        Step::Complete(support::reply("r3", "Four files.", &[])),
+    ]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    let driving = {
+        let chats = Arc::clone(&chats);
+        thread::spawn(move || chats.drive("chat", run, input("input", "How many files?")))
+    };
+    gate.reached();
+    chats.stop("chat").unwrap();
+    gate.open();
+    driving.join().unwrap().unwrap();
+    assert_eq!(script.requests().len(), 3);
+    assert!(!chats.resumable("chat").unwrap());
 }

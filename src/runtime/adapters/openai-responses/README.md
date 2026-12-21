@@ -25,6 +25,15 @@ enable the `responses` feature and use `runtime::responses`.
   is a candidate for admission against that host's current snapshot, and
   deltas can be displayed while the response is in progress. Failures carry a
   kind and any `Retry-After` delay, so the host can decide whether to retry.
+- `catalog` holds what the pinned Codex release (rust-v0.179.0) says of each
+  model: context windows, reasoning levels, Fast mode and media. An account's
+  own list overrides it field by field, and `catalog::listed` answers when that
+  list is out of reach. The levels `ultra` and `persistent` are left out: they
+  also change how Codex itself works.
+- `RequestOptions::fast` asks for the `priority` service tier. A change of
+  reasoning level goes into the input as a `configuration_update` item after the
+  message it applies to, for models that take one, so earlier input stays as
+  it was sent. `Settings::prompt_cache_key` names the conversation.
 - User input and a tool's result carry their parts in order: text as
   `input_text`, an image as `input_image` and a PDF as `input_file`, each
   inline as a data URL, a text document as its text, and any other file as

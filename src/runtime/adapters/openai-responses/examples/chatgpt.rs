@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     let Some(prompt) = prompt else {
         for model in client.models(&accounts.session(&client)?)? {
-            println!("{}\t{}", model.slug, model.display_name);
+            println!("{}\t{}", model.id, model.name);
         }
         return Ok(());
     };
@@ -154,6 +154,7 @@ impl Host for Sample {
                     harness: cfg::HarnessPick::Plain.into(),
                     reasoning: effort.clone().into(),
                     provider_tools: vec![].into(),
+                    ..Default::default()
                 },
             },
             instructions: cfg::Instructions::Own(

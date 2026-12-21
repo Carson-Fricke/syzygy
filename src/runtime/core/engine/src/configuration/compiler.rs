@@ -23,6 +23,10 @@ pub struct Resolution {
     pub prompt_version: String,
     pub prompt_bytes: usize,
     pub declaration_bytes: usize,
+    /// The instructions that apply when they were added after the head, by
+    /// content. The head then keeps the ones the conversation began with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appended: Option<String>,
 }
 
 fn digest(value: &impl Serialize) -> String {
@@ -38,6 +42,10 @@ pub struct Compilation {
     pub snapshot: Resolution,
     pub history: Vec<ModelItem>,
     pub handlers: Arc<ToolSet>,
+    /// The effort the request names, and the changes the conversation reads
+    /// at their positions.
+    pub reasoning: Option<ReasoningEffort>,
+    pub efforts: Vec<(u64, ReasoningEffort)>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FactChange {
@@ -48,6 +56,29 @@ pub struct FactChange {
 pub enum ContextEvent {
     Facts(FactChange),
     Notice(Notice),
+    /// The reasoning effort changed and the provider keeps the context.
+    Reasoning {
+        from: Option<ReasoningEffort>,
+        to: ReasoningEffort,
+    },
+    /// The author's instructions changed and the provider keeps the context.
+    Guidance {
+        from: Arc<AgentConfig>,
+        to: Arc<AgentConfig>,
+    },
+}
+
+/// What makes the next request process the conversation again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Reprocess {
+    /// Another provider or account receives the conversation.
+    Destination,
+    Model,
+    Harness,
+    Instructions,
+    Tools,
+    Reasoning,
+    Speed,
 }
 
 impl Compilation {
@@ -159,6 +190,23 @@ impl RegisteredTool {
     }
 }
 
+/// The instructions and skills of `config`, in the order the model reads them.
+fn guidance(config: &AgentConfig, registry: &Registries) -> Result<Vec<String>, ConfigError> {
+    let (instructions, skills) = config.guidance();
+    let (Instructions::OnHarness(text) | Instructions::Own(text)) = instructions;
+    let mut texts = vec![text.clone()];
+    for name in skills {
+        let skill = registry.skills.get(name);
+        texts.push(
+            skill
+                .ok_or_else(|| Layer::Host.rejects(format!("missing skill {name}")))?
+                .clone(),
+        );
+    }
+    texts.retain(|text| !text.is_empty());
+    Ok(texts)
+}
+
 impl AgentConfig {
     pub fn compile(
         &self,
@@ -178,38 +226,51 @@ impl AgentConfig {
         let needs = profile.needs(variant);
         let mut blocks = vec![];
         let mut add = |position, block| blocks.push(PositionedBlock { position, block });
-        let instruction = match &self.spec.instructions {
-            Instructions::OnHarness(text) => {
-                if let Some(prompt) = profile.prompt(variant) {
-                    add(0, prompt)
-                }
-                text
-            }
-            Instructions::Own(text) => text,
+        if let Instructions::OnHarness(_) = &self.spec.instructions
+            && let Some(prompt) = profile.prompt(variant)
+        {
+            add(0, prompt)
+        }
+        // Instructions added later leave the head as the model first read it.
+        let head = events.iter().find_map(|(_, event)| match event {
+            ContextEvent::Guidance { from, .. } => Some(from.as_ref()),
+            _ => None,
+        });
+        for text in guidance(head.unwrap_or(self), registry)? {
+            add(
+                0,
+                Block {
+                    role: Role::Instruction,
+                    text,
+                },
+            )
+        }
+        let appended = match head {
+            Some(_) => Some(digest(&guidance(self, registry)?)),
+            None => None,
         };
-        if !instruction.is_empty() {
-            add(
-                0,
-                Block {
-                    role: Role::Instruction,
-                    text: instruction.clone(),
-                },
-            )
-        }
-        for name in &resolved.skills {
-            add(
-                0,
-                Block {
-                    role: Role::Instruction,
-                    text: registry.skills[name].clone(),
-                },
-            )
-        }
         let prompt_version = digest(&blocks);
         let prompt_bytes = blocks.iter().map(|b| b.block.text.len()).sum();
         let mut add = |position, block| blocks.push(PositionedBlock { position, block });
+        // A model with a known default is asked for it by name.
+        let catalog = registry.models[&resolved.model].clone();
+        let mut reasoning = resolved.reasoning.clone();
+        reasoning = reasoning.or(catalog.default_reasoning.clone());
+        let mut efforts = vec![];
         for (position, event) in events {
             match event {
+                ContextEvent::Reasoning { from, to } => {
+                    if efforts.is_empty() {
+                        reasoning = from.clone();
+                    }
+                    efforts.push((*position, to.clone()))
+                }
+                ContextEvent::Guidance { to, .. } => add(
+                    *position,
+                    profile.notice(&Notice::InstructionsChanged {
+                        text: guidance(to, registry)?.join("\n\n"),
+                    }),
+                ),
                 ContextEvent::Facts(change) => {
                     for block in profile.context(&change.facts, &change.changed) {
                         add(*position, block)
@@ -307,7 +368,7 @@ impl AgentConfig {
         }
         let snapshot = Resolution {
             namespace: handlers.identity(),
-            catalog: registry.models[&resolved.model].clone(),
+            catalog,
             resolved,
             provider_model,
             needs,
@@ -324,6 +385,7 @@ impl AgentConfig {
                 .collect(),
             prompt_version,
             prompt_bytes,
+            appended,
             declaration_bytes: serde_json::to_vec(&tools).expect("tool declarations").len(),
         };
         Ok(Compilation {
@@ -332,16 +394,133 @@ impl AgentConfig {
             snapshot,
             history,
             handlers,
+            reasoning,
+            efforts,
         })
     }
 }
 
 impl Resolution {
-    pub(crate) fn notice(&self, next: &Self) -> Option<Notice> {
-        (self.tool_versions != next.tool_versions || self.resolved.harness != next.resolved.harness)
-            .then(|| Notice::ToolsChanged {
-                from: self.resolved.harness.profile.clone(),
-                to: next.resolved.harness.profile.clone(),
-            })
+    /// The model's facts with the context window this request chose.
+    pub fn facts(&self) -> ModelFacts {
+        let mut facts = self.catalog.clone();
+        if let Some(window) = self.resolved.context_window {
+            facts.context_window = window;
+        }
+        facts
+    }
+    /// Whether the same model at the same account reads the conversation
+    /// through the same harness.
+    fn continues(&self, next: &Self) -> bool {
+        let (a, b) = (&self.resolved, &next.resolved);
+        a.model == b.model && a.binding == b.binding && a.harness == b.harness
+    }
+    fn appends(&self, next: &Self, change: Increment) -> bool {
+        self.continues(next) && next.provider_model.support.incremental.contains(&change)
+    }
+    /// The effort requests ask for: the chosen one or the model's default.
+    pub fn effort(&self) -> Option<&ReasoningEffort> {
+        let chosen = self.resolved.reasoning.as_ref();
+        chosen.or(self.catalog.default_reasoning.as_ref())
+    }
+    /// The effort `next` changes to where the provider can append the change.
+    fn appended_effort(&self, next: &Self) -> Option<ReasoningEffort> {
+        next.effort()
+            .filter(|_| self.appends(next, Increment::Reasoning))
+            .cloned()
+    }
+    /// Whether the provider can append `next`'s instructions. The harness's
+    /// own prompt cannot be added or taken away later.
+    fn appends_guidance(&self, was: &AgentConfig, next: &Self, now: &AgentConfig) -> bool {
+        std::mem::discriminant(was.guidance().0) == std::mem::discriminant(now.guidance().0)
+            && self.appends(next, Increment::Instructions)
+    }
+    fn changes_tools(&self, next: &Self) -> bool {
+        self.tool_versions != next.tool_versions
+            || self.resolved.provider_tools != next.resolved.provider_tools
+    }
+
+    /// Record at `position` what a request under `next` changes after one
+    /// under `self`. A change the provider can append leaves the context as
+    /// it was sent. Any other starts over from the current settings.
+    pub(crate) fn follow(
+        &self,
+        was: &AgentConfig,
+        next: &Self,
+        now: &AgentConfig,
+        position: u64,
+        events: &mut Vec<(u64, ContextEvent)>,
+    ) {
+        if self.tool_versions != next.tool_versions
+            || self.resolved.harness != next.resolved.harness
+        {
+            events.push((
+                position,
+                ContextEvent::Notice(Notice::ToolsChanged {
+                    from: self.resolved.harness.profile.clone(),
+                    to: next.resolved.harness.profile.clone(),
+                }),
+            ));
+        }
+        let continues = self.continues(next);
+        let changed = self.effort() != next.effort();
+        match self.appended_effort(next) {
+            Some(to) if changed => events.push((
+                position,
+                ContextEvent::Reasoning {
+                    from: self.effort().cloned(),
+                    to,
+                },
+            )),
+            _ if changed || !continues => {
+                events.retain(|(_, event)| !matches!(event, ContextEvent::Reasoning { .. }))
+            }
+            _ => {}
+        }
+        let changed = was.guidance() != now.guidance();
+        if changed && self.appends_guidance(was, next, now) {
+            events.push((
+                position,
+                ContextEvent::Guidance {
+                    from: Arc::new(was.clone()),
+                    to: Arc::new(now.clone()),
+                },
+            ))
+        } else if changed || !continues {
+            events.retain(|(_, event)| !matches!(event, ContextEvent::Guidance { .. }))
+        }
+    }
+
+    /// Why a request under `next` would process the conversation again after
+    /// one under `self`. Empty when the provider keeps what it has.
+    pub fn reprocessing(
+        &self,
+        was: &AgentConfig,
+        next: &Self,
+        now: &AgentConfig,
+    ) -> Vec<Reprocess> {
+        let (a, b) = (&self.resolved, &next.resolved);
+        let causes = [
+            (
+                Reprocess::Destination,
+                a.binding.provider != b.binding.provider || a.binding.account != b.binding.account,
+            ),
+            (Reprocess::Model, a.model != b.model),
+            (Reprocess::Harness, a.harness != b.harness),
+            (
+                Reprocess::Instructions,
+                was.guidance() != now.guidance() && !self.appends_guidance(was, next, now),
+            ),
+            (Reprocess::Tools, self.changes_tools(next)),
+            (
+                Reprocess::Reasoning,
+                self.effort() != next.effort() && self.appended_effort(next).is_none(),
+            ),
+            (Reprocess::Speed, a.fast != b.fast),
+        ];
+        causes
+            .into_iter()
+            .filter_map(|(cause, applies)| applies.then_some(cause))
+            .collect()
     }
 }

@@ -294,3 +294,28 @@ fn a_turn_a_stopped_process_cut_off_ends_as_interrupted() {
     assert_eq!(turn.summary.as_deref(), Some("Half an ans"));
     assert_eq!(labels(turn), ["Notice"]);
 }
+
+#[test]
+fn a_settings_change_is_noted_after_the_turn_it_follows() {
+    use runtime::engine::configuration::PermissionMode;
+    let f = fixture();
+    let home = support::home(f._workspace.path());
+    let change = |edit| {
+        let plan = crate::settings::plan(&f.chats, &home, "chat", vec![edit]).unwrap();
+        plan.unwrap().save(&f.chats, "chat").unwrap();
+    };
+    f.script.reply("r1", "Done.", &[]);
+    f.script.reply("r2", "Done again.", &[]);
+    f.drive("first", "One");
+    change(crate::settings::Edit::Permissions(PermissionMode::ReadOnly));
+    f.drive("second", "Two");
+    let mut transcript = Transcript::default();
+    for event in f.events() {
+        transcript.apply(&event);
+    }
+    let notes = transcript.turns.iter().map(|turn| turn.notes.clone());
+    assert_eq!(
+        notes.collect::<Vec<_>>(),
+        [vec!["Permissions: Ask → Read only".to_owned()], vec![]]
+    );
+}

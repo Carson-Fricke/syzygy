@@ -1,6 +1,9 @@
 //! GPUI host for the same conversations and provider bindings as the CLI.
 mod composer;
 mod context_usage;
+mod editor;
+mod options;
+mod panel;
 mod sidebar;
 mod transcript;
 mod turn_selector;
@@ -8,22 +11,28 @@ mod view;
 mod worker;
 
 use super::{
-    AccountStore, ChatOptions, DEFAULT_AGENT, Result,
+    ChatOptions, Result,
+    agents::Home,
     chats::{Chats, Finish, PAUSED, blocked_message},
+    providers,
+    settings::{self, Edit},
 };
+use editor::Editor;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Root, Theme, ThemeMode, TitleBar,
     input::{Enter, InputEvent, InputState},
 };
+use panel::{Listing, Panel};
 use runtime::{
-    contracts::OutputChannel,
-    engine::{Action, Control},
+    contracts::{OutputChannel, model::ServedModel},
+    engine::configuration::AgentConfig,
 };
 use serde_json::Value;
 use sidebar::Workspace;
 use std::{
     cell::RefCell,
+    collections::{BTreeMap, VecDeque},
     rc::Rc,
     sync::{Arc, mpsc},
 };
@@ -32,18 +41,20 @@ use turn_selector::TurnSelector;
 use uuid::Uuid;
 use worker::{Request, Update};
 
-actions!(syzygy, [SendPrompt, NewChat]);
+actions!(syzygy, [SendPrompt, NewChat, Dismiss]);
 
-fn shortcuts() -> [KeyBinding; 4] {
+fn shortcuts() -> [KeyBinding; 6] {
     [
-        KeyBinding::new("enter", SendPrompt, Some("Syzygy > Input")),
+        KeyBinding::new("enter", SendPrompt, Some("Composer > Input")),
         KeyBinding::new(
             "shift-enter",
             Enter { secondary: false },
-            Some("Syzygy > Input"),
+            Some("Composer > Input"),
         ),
-        KeyBinding::new("secondary-enter", SendPrompt, Some("Syzygy > Input")),
+        KeyBinding::new("secondary-enter", SendPrompt, Some("Composer > Input")),
         KeyBinding::new("secondary-n", NewChat, Some("Syzygy")),
+        KeyBinding::new("escape", Dismiss, Some("Syzygy")),
+        KeyBinding::new("escape", Dismiss, Some("Syzygy > Input")),
     ]
 }
 
@@ -53,34 +64,105 @@ struct Chat {
     parent: Option<usize>,
     children: Vec<usize>,
     expanded: bool,
-    /// A draft owns its selections until the first message binds the chat.
+    /// How a draft starts, until its first message saves the chat.
     options: Option<ChatOptions>,
     id: String,
     title: String,
-    profile: String,
-    model: Option<String>,
+    /// A subagent's state.
+    status: String,
+    /// The settings in effect. A draft has none while its account's first
+    /// model is unknown.
+    config: Option<AgentConfig>,
+    /// The operator changed the draft's settings.
+    chosen: bool,
+    /// The provider that serves a saved chat.
+    served_by: String,
+    served: Option<ServedModel>,
     transcript: Transcript,
     draft: String,
     busy: bool,
+    /// A settings change is being checked.
+    configuring: bool,
     stopping: bool,
     /// A run can continue the chat without a new message.
     resumable: bool,
     /// The id of the message a starting run sends first.
     submitted: Option<String>,
-    approval: Option<(String, mpsc::Sender<bool>)>,
+    /// Actions waiting for the operator, oldest first.
+    approvals: VecDeque<(String, mpsc::Sender<bool>)>,
     error: Option<String>,
 }
 
 impl Chat {
-    fn resolve_draft_model(&mut self, accounts: &AccountStore) {
-        if let Some(options) = &self.options {
-            // A missing catalog uses model discovery on first send. Never
-            // make network requests just to paint the context meter.
-            self.model = options
-                .profile(accounts.directory(), || Ok(Vec::new()))
-                .ok()
-                .map(|profile| profile.model);
+    /// Settle what an untouched draft would run. Nothing is asked over the
+    /// network: a missing catalog leaves the model open until the account's
+    /// list has been read.
+    fn prepare(&mut self, home: &Home) {
+        let Some(options) = &self.options else {
+            return;
+        };
+        if !self.chosen {
+            let mut open = false;
+            let listed = || {
+                let models = providers::last_listed("chatgpt", &home.accounts);
+                open = models.is_empty();
+                Ok(models)
+            };
+            let agent = options.agent(&home.catalog, listed);
+            let config = agent.and_then(|(name, agent)| options.choose(name.as_deref(), &agent));
+            self.config = match config {
+                Ok(config) => Some(config),
+                Err(error) => {
+                    if !open {
+                        self.error = Some(error.to_string());
+                    }
+                    None
+                }
+            };
         }
+        let shown = self.shown();
+        self.served = providers::known(&self.provider(), shown.model(), &home.accounts);
+    }
+
+    /// Change a draft. Nothing is saved, so nothing can cost anything.
+    fn redraft(&mut self, edits: Vec<Edit>, home: &Home) -> Result<()> {
+        let mut config = self.shown();
+        for edit in edits {
+            config = edit.apply(&config, &self.provider())?;
+        }
+        (self.config, self.chosen) = (Some(config), true);
+        self.prepare(home);
+        Ok(())
+    }
+
+    /// Read a saved chat's settings.
+    fn load(&mut self, chats: &Chats) -> Result<()> {
+        let saved = chats.settings(&self.id)?;
+        self.served_by = saved.effective.resolved.binding.provider.clone();
+        self.served = Some(providers::recorded(&saved.effective));
+        self.config = Some(saved.config);
+        Ok(())
+    }
+
+    /// What the chat runs with. While a draft's model is open, the first one
+    /// Codex lists stands in for it.
+    fn shown(&self) -> AgentConfig {
+        self.config.clone().unwrap_or_else(|| {
+            let mut listed = runtime::responses::catalog::listed().into_iter();
+            let first = listed.next().map(|served| served.id).unwrap_or_default();
+            syzygy_agent::coding(first, None)
+        })
+    }
+
+    fn provider(&self) -> String {
+        let now = if self.options.is_some() {
+            "chatgpt"
+        } else {
+            &self.served_by
+        };
+        let config = self.config.as_ref();
+        let named = config.and_then(|config| settings::provider(config, now).ok());
+        named.unwrap_or_else(|| now.to_owned())
     }
 
     fn draft(workspace: usize, options: ChatOptions) -> Self {
@@ -93,17 +175,6 @@ impl Chat {
         }
     }
 
-    fn agent_label(&self) -> &str {
-        match &self.options {
-            Some(options) => options
-                .model
-                .as_deref()
-                .or(options.agent.as_deref())
-                .unwrap_or(DEFAULT_AGENT),
-            None => &self.profile,
-        }
-    }
-
     /// Apply what landed in the chat's log since the transcript last looked.
     /// While no run is going, also look whether one could continue the chat.
     fn refresh(&mut self, chats: &Chats) -> Result<()> {
@@ -112,7 +183,7 @@ impl Chat {
             self.transcript.apply(&event);
         }
         if self.parent.is_some() {
-            self.profile = chats
+            self.status = chats
                 .engine()
                 .agent(&self.id)?
                 .status
@@ -161,7 +232,7 @@ struct Desktop {
     history: History,
     sidebar_width: Option<Pixels>,
     sidebar_drag: Option<sidebar::ResizeSidebar>,
-    accounts: AccountStore,
+    home: Home,
     options: ChatOptions,
     store: Arc<Chats>,
     workspaces: Vec<Workspace>,
@@ -172,10 +243,18 @@ struct Desktop {
     scroll: ScrollHandle,
     jumped_to: Option<usize>,
     selector: Entity<TurnSelector>,
+    panel: Option<Panel>,
+    /// Each provider's models, as last read.
+    lists: BTreeMap<&'static str, Listing>,
+    /// Narrows the model list.
+    filter: Entity<InputState>,
+    editor: Option<Editor>,
+    /// The agent editor is in place of the chat.
+    editing: bool,
 }
 
 pub(super) fn open(
-    accounts: AccountStore,
+    home: Home,
     mut options: ChatOptions,
     chat: Option<String>,
     store: Chats,
@@ -193,8 +272,9 @@ pub(super) fn open(
             .ok_or("unknown chat")?,
         None => sidebar::draft(&mut chats, 0, options.clone()),
     };
-    chats[active].resolve_draft_model(&accounts);
+    chats[active].prepare(&home);
     if chats[active].options.is_none() {
+        chats[active].load(&store)?;
         chats[active].refresh(&store)?;
     }
     let failure = Rc::new(RefCell::new(None));
@@ -248,6 +328,12 @@ pub(super) fn open(
                         .detach();
                         let scroll = ScrollHandle::new();
                         scroll.scroll_to_bottom();
+                        let filter =
+                            cx.new(|cx| InputState::new(window, cx).placeholder("Find a model"));
+                        cx.subscribe(&filter, |_: &mut Desktop, _, _: &InputEvent, cx| {
+                            cx.notify();
+                        })
+                        .detach();
                         let parent = cx.weak_entity();
                         let selector = cx.new(|cx| TurnSelector::new(parent, window, cx));
                         Desktop {
@@ -255,7 +341,7 @@ pub(super) fn open(
                             sidebar_width: None,
                             sidebar_drag: None,
                             selector,
-                            accounts,
+                            home,
                             options,
                             store,
                             workspaces,
@@ -265,6 +351,11 @@ pub(super) fn open(
                             draft_tokens: 0,
                             scroll,
                             jumped_to: None,
+                            panel: None,
+                            lists: BTreeMap::new(),
+                            filter,
+                            editor: None,
+                            editing: false,
                         }
                     });
                     cx.new(|cx| Root::new(desktop, window, cx))
@@ -316,11 +407,14 @@ impl Desktop {
             ancestor = self.chats[parent].parent;
         }
         self.active = index;
+        (self.panel, self.editing) = (None, false);
         let chat = &mut self.chats[index];
-        chat.resolve_draft_model(&self.accounts);
+        chat.prepare(&self.home);
         if chat.options.is_none()
             && !chat.busy
-            && let Err(error) = chat.refresh(&self.store)
+            && let Err(error) = chat
+                .load(&self.store)
+                .and_then(|()| chat.refresh(&self.store))
         {
             chat.error = Some(error.to_string());
         }
@@ -345,6 +439,18 @@ impl Desktop {
         self.select(index, window, cx);
     }
 
+    /// Close what lies over the chat.
+    fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.is_some() {
+            self.close_panel(window, cx);
+        } else if self.editing {
+            self.editing = false;
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
+    }
+
     /// Send the composed message. While a turn runs, the message steers it:
     /// the running request ends at its next boundary and the turn goes on
     /// with the new message. Without a message, resume unfinished work.
@@ -352,7 +458,8 @@ impl Desktop {
         let index = self.active;
         let text = self.input.read(cx).value().to_string();
         let chat = &mut self.chats[index];
-        if chat.parent.is_some() || (chat.busy && chat.options.is_some()) {
+        let starting = chat.busy && chat.options.is_some();
+        if chat.parent.is_some() || chat.configuring || starting {
             return;
         }
         if chat.busy {
@@ -388,14 +495,10 @@ impl Desktop {
     fn stop(&mut self, cx: &mut Context<Self>) {
         let chat = &mut self.chats[self.active];
         if chat.busy && !chat.stopping {
-            match self
-                .store
-                .engine()
-                .control(&chat.id, Control::new(Action::Stop))
-            {
+            match self.store.stop(&chat.id) {
                 Ok(()) => {
                     chat.stopping = true;
-                    if let Some((_, answer)) = chat.approval.take() {
+                    for (_, answer) in chat.approvals.drain(..) {
                         let _ = answer.send(false);
                     }
                 }
@@ -424,9 +527,12 @@ impl Desktop {
         chat.submitted = prompt.as_ref().map(|(id, _)| id.clone());
         let request = Request {
             chats: Arc::clone(&self.store),
-            accounts: self.accounts.clone(),
+            home: self.home.clone(),
             chat: chat.id.clone(),
-            options: chat.options.clone(),
+            draft: chat
+                .options
+                .clone()
+                .map(|options| (options, chat.config.clone())),
             prompt,
         };
         let (updates, receiver) = async_channel::unbounded();
@@ -481,12 +587,27 @@ impl Desktop {
     ) {
         let chat = &mut self.chats[index];
         match event {
-            Update::Created { profile, model } => {
+            Update::Created => {
                 chat.options = None;
-                chat.profile = profile;
-                chat.model = Some(model);
+                if let Err(error) = chat.load(&self.store) {
+                    chat.error = Some(error.to_string());
+                }
             }
-            Update::Changed => {
+            Update::Changed(id) if id != chat.id => {
+                let find = |chats: &[Chat]| chats.iter().position(|chat| chat.id == id);
+                let mut agent = find(&self.chats);
+                if agent.is_none() && sidebar::sync_children(&self.store, &mut self.chats).is_ok() {
+                    agent = find(&self.chats);
+                }
+                // One that isn't open is read when it is selected.
+                if let Some(agent) = agent.filter(|agent| *agent == self.active) {
+                    let agent = &mut self.chats[agent];
+                    if let Err(error) = agent.refresh(&self.store) {
+                        agent.error = Some(error.to_string());
+                    }
+                }
+            }
+            Update::Changed(_) => {
                 if let Err(error) = chat.refresh(&self.store) {
                     chat.error = Some(error.to_string());
                 }
@@ -511,11 +632,11 @@ impl Desktop {
                     }
                 }
             }
-            Update::Approval { preview, answer } => chat.approval = Some((preview, answer)),
+            Update::Approval { preview, answer } => chat.approvals.push_back((preview, answer)),
             Update::Finished(result) => {
                 chat.busy = false;
                 chat.stopping = false;
-                chat.approval = None;
+                chat.approvals.clear();
                 chat.submitted = None;
                 let refreshed = if chat.options.is_none() {
                     chat.refresh(&self.store).map_err(|e| e.to_string())

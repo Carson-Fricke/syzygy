@@ -34,6 +34,8 @@ pub enum Field {
     Provider,
     Harness,
     ProviderTools,
+    Speed,
+    Context,
     Compaction,
     Threshold,
     Permissions,
@@ -177,17 +179,7 @@ impl ModelSetting {
                 .get(model)
                 .cloned()
                 .ok_or_else(|| Layer::Spec.rejects(format!("unlisted model {model}"))),
-            Self::Any { overrides, .. } => {
-                Ok(overrides
-                    .get(model)
-                    .cloned()
-                    .unwrap_or_else(|| ModelConfig {
-                        reasoning: Setting::parameter(String::new()),
-                        provider: Setting::parameter(ProviderPick::HostPreferred),
-                        harness: Setting::parameter(HarnessPick::ModelDefault),
-                        provider_tools: Setting::parameter(vec![]),
-                    }))
-            }
+            Self::Any { overrides, .. } => Ok(overrides.get(model).cloned().unwrap_or_default()),
             _ => Err(Layer::Spec.rejects("fixed model")),
         }
     }
@@ -219,6 +211,9 @@ fn check_model(m: &ModelConfig, s: &ModelSelections) -> Result<(), ConfigError> 
         .check(Field::Harness, s.harness.as_ref(), no_range)?;
     m.provider_tools
         .check(Field::ProviderTools, s.provider_tools.as_ref(), no_range)?;
+    m.speed.check(Field::Speed, s.speed.as_ref(), no_range)?;
+    m.context
+        .check(Field::Context, s.context.as_ref(), no_range)?;
     let mut seen = vec![];
     for tool in m.provider_tools.value(s.provider_tools.as_ref()) {
         if seen.contains(&tool.kind()) {
@@ -282,6 +277,34 @@ impl AgentConfig {
             .spec
             .delegation_budget
             .value(self.selections.delegation_budget.as_ref())
+    }
+    /// Every setting's value: what was chosen, or else the definition's own.
+    pub fn values(&self) -> Result<Values, ConfigError> {
+        let settings = self.settings()?;
+        let (model, s, spec) = (self.selected(), &self.selections, &self.spec);
+        Ok(Values {
+            reasoning: settings.reasoning.value(model.reasoning.as_ref()).clone(),
+            harness: settings.harness.value(model.harness.as_ref()).clone(),
+            provider_tools: settings
+                .provider_tools
+                .value(model.provider_tools.as_ref())
+                .clone(),
+            speed: *settings.speed.value(model.speed.as_ref()),
+            context: *settings.context.value(model.context.as_ref()),
+            compaction: match self.compaction() {
+                Compaction::None => None,
+                Compaction::Summary { threshold } => Some(*threshold.value(self.threshold())),
+            },
+            permissions: *spec.permissions.value(s.permissions.as_ref()),
+            capabilities: spec.capabilities.value(s.capabilities.as_ref()).clone(),
+            skills: spec.skills.value(s.skills.as_ref()).0.clone(),
+        })
+    }
+    /// What the author wrote for the model to follow, whatever the harness
+    /// adds: the instructions and the names of the selected skills.
+    pub(super) fn guidance(&self) -> (&Instructions, &[String]) {
+        let skills = self.spec.skills.value(self.selections.skills.as_ref());
+        (&self.spec.instructions, &skills.0)
     }
     pub(super) fn settings(&self) -> Result<ModelConfig, ConfigError> {
         self.spec.model.settings(self.model())
@@ -404,6 +427,12 @@ impl AgentConfig {
     pub fn with_provider_tools(&self, value: Vec<ProviderTool>) -> Result<Self, ConfigError> {
         self.update(|c| c.current().provider_tools = Some(value))
     }
+    pub fn with_speed(&self, value: Speed) -> Result<Self, ConfigError> {
+        self.update(|c| c.current().speed = Some(value))
+    }
+    pub fn with_context(&self, value: ContextSize) -> Result<Self, ConfigError> {
+        self.update(|c| c.current().context = Some(value))
+    }
     pub fn with_compaction(&self, value: Compaction) -> Result<Self, ConfigError> {
         self.update(|c| {
             c.selections.compaction = Some(CompactionSelections {
@@ -440,6 +469,8 @@ impl AgentConfig {
             Field::Provider => c.current().provider = None,
             Field::Harness => c.current().harness = None,
             Field::ProviderTools => c.current().provider_tools = None,
+            Field::Speed => c.current().speed = None,
+            Field::Context => c.current().context = None,
             Field::Compaction => c.selections.compaction = None,
             Field::Threshold => c.selections.compaction.get_or_insert_default().threshold = None,
             Field::Permissions => c.selections.permissions = None,
@@ -478,6 +509,8 @@ impl AgentConfig {
                 m.provider_tools
                     .view(Field::ProviderTools, selected.provider_tools.as_ref()),
             );
+            views.push(m.speed.view(Field::Speed, selected.speed.as_ref()));
+            views.push(m.context.view(Field::Context, selected.context.as_ref()));
         }
         views.push(spec.compaction.view(
             Field::Compaction,

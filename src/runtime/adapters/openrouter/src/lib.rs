@@ -1,5 +1,6 @@
 //! Shared Chat Completions transport and codec for API-key providers.
 
+pub mod catalog;
 mod family;
 mod wire;
 
@@ -12,33 +13,12 @@ use syzygy_provider_projection::{
     CompletionStream, SseDecoder, http_failure, http_failure_usage, is_event_stream, retry_after,
 };
 use syzygy_runtime_contracts::model::{
-    Frame, ModelItem, ProviderError, RequestOptions, Support, Transport,
+    Frame, ModelItem, ProviderError, RequestOptions, ServedModel, Support, Transport, WireKind,
 };
 
 pub use syzygy_provider_projection::ToolNames;
+pub use syzygy_runtime_contracts::model::Dialect;
 use wire::Catalog;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Dialect {
-    OpenRouter,
-    DeepSeek,
-}
-impl Dialect {
-    pub fn provider(self) -> &'static str {
-        match self {
-            Self::OpenRouter => "openrouter",
-            Self::DeepSeek => "deepseek",
-        }
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiscoveredModel {
-    pub id: String,
-    pub context_window: u32,
-    pub output_limit: Option<u32>,
-    pub parameters: Vec<String>,
-    pub input: Vec<String>,
-}
 
 const STREAM_LIMIT: usize = 32 * 1024 * 1024;
 /// Options the OpenRouter adapter can honor before a client is opened.
@@ -88,6 +68,17 @@ impl Default for Settings {
             connection: None,
             connect_timeout: Duration::from_secs(15),
             timeout: Duration::from_secs(600),
+        }
+    }
+}
+
+impl Settings {
+    /// DeepSeek's own API.
+    pub fn deepseek() -> Self {
+        Self {
+            dialect: Dialect::DeepSeek,
+            base_url: "https://api.deepseek.com/".into(),
+            ..Self::default()
         }
     }
 }
@@ -184,11 +175,14 @@ impl ChatCompletions {
         })
     }
 
-    /// Account-filtered catalog. Never follow redirects with a credential.
-    pub fn discover(&self) -> Result<Vec<DiscoveredModel>, ProviderError> {
+    /// The models this account can use that can call tools. Never follow
+    /// redirects with a credential.
+    pub fn models(&self) -> Result<Vec<ServedModel>, ProviderError> {
         use serde_json::Value;
-        if self.settings.dialect != Dialect::OpenRouter {
-            return Err(ProviderError::invalid("model discovery is not configured"));
+        match self.settings.dialect {
+            Dialect::OpenRouter => {}
+            Dialect::DeepSeek => return Ok(catalog::deepseek()),
+            Dialect::Plain => return Err(ProviderError::invalid("this provider lists no models")),
         }
         let url = endpoint(&self.settings.base_url, "models/user", "OpenRouter")?;
         let response = deliver(
@@ -212,31 +206,10 @@ impl ChatCompletions {
             serde_json::from_reader(response.take(16 * 1024 * 1024)).map_err(|_| invalid())?;
         let mut rows = std::collections::BTreeMap::new();
         for row in body["data"].as_array().ok_or_else(invalid)? {
-            let id = row["id"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.trim() == *s)
-                .ok_or_else(invalid)?
-                .to_string();
-            let names = |v: &Value| {
-                v.as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|s| s.as_str().map(String::from))
-                    .collect::<Vec<_>>()
-            };
-            let limit = |v: &Value| {
-                v.as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|&n| n > 0)
-            };
-            let info = DiscoveredModel {
-                id: id.clone(),
-                context_window: limit(&row["context_length"]).unwrap_or_default(),
-                output_limit: limit(&row["top_provider"]["max_completion_tokens"]),
-                parameters: names(&row["supported_parameters"]),
-                input: names(&row["architecture"]["input_modalities"]),
-            };
-            if rows.insert(id, info).is_some() {
+            let model = catalog::listed(row).map_err(ProviderError::invalid)?;
+            if let Some(model) = model
+                && rows.insert(model.id.clone(), model).is_some()
+            {
                 return Err(invalid());
             }
         }
@@ -299,12 +272,8 @@ impl Codec for Completions<'_> {
 }
 
 impl Transport for ChatCompletions {
-    fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
-        use syzygy_runtime_contracts::model::WireKind;
-        WireKind::ChatCompletions(match self.settings.dialect {
-            Dialect::OpenRouter => syzygy_runtime_contracts::model::Dialect::OpenRouter,
-            Dialect::DeepSeek => syzygy_runtime_contracts::model::Dialect::DeepSeek,
-        })
+    fn wire(&self) -> WireKind {
+        WireKind::ChatCompletions(self.settings.dialect)
     }
 
     fn model_id(&self) -> Option<&str> {
@@ -329,6 +298,7 @@ impl Transport for ChatCompletions {
             label: match self.settings.dialect {
                 Dialect::DeepSeek => "DeepSeek",
                 Dialect::OpenRouter => "OpenRouter",
+                Dialect::Plain => "The provider",
             },
             fingerprint: &self.connection,
         };

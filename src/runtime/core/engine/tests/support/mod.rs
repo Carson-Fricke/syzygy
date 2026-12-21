@@ -826,7 +826,7 @@ pub fn texts_of(history: &[ModelItem]) -> Vec<String> {
     history
         .iter()
         .map(|item| match item {
-            ModelItem::Developer(text) => text.clone(),
+            ModelItem::Developer(text) | ModelItem::Reasoning(text) => text.clone(),
             ModelItem::User(parts) => parts
                 .iter()
                 .map(Part::to_text)

@@ -1242,3 +1242,41 @@ fn profile_request_defaults_match_the_pinned_messages_capture() {
         assert_eq!(body[field], captured[field], "{field}");
     }
 }
+
+#[test]
+fn an_effort_change_is_a_message_after_what_was_sent() {
+    let (reply, results) = first_turn();
+    let sent = [opening(), ModelItem::Assistant { reply, results }];
+    let before = prepare(&sent, &options()).unwrap();
+    let mut history = sent.to_vec();
+    history.extend([
+        ModelItem::Reasoning("low".into()),
+        ModelItem::Reasoning("high".into()),
+    ]);
+    // Tool results still wait for an answer, whatever the effort.
+    let changed = prepare(&history, &options()).unwrap();
+    history.push(ModelItem::user("Go on."));
+    let after = prepare(&history, &options()).unwrap();
+    let update = json!({"role":"system","content":[],"output_config":{"effort":"high"}});
+    for body in [&changed, &after] {
+        assert_eq!(body["output_config"], before["output_config"]);
+        assert_eq!(body["messages"][3], update);
+        assert_eq!(body["messages"][0], before["messages"][0]);
+        assert_eq!(body["messages"][1], before["messages"][1]);
+    }
+    assert_eq!(changed["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(after["messages"][4]["role"], "user");
+}
+
+#[test]
+fn fast_requests_ask_for_the_faster_speed() {
+    let mut options = options();
+    let standard = prepare(&[opening()], &options).unwrap();
+    assert!(standard.get("speed").is_none());
+    options.fast = true;
+    assert_eq!(prepare(&[opening()], &options).unwrap()["speed"], "fast");
+    let settings = Settings::default();
+    let model = "claude-sonnet-5-6";
+    let refused = request_body(model, "fixture", &settings, &[opening()], &options);
+    assert_eq!(refused.unwrap_err().kind, ErrorKind::Invalid);
+}

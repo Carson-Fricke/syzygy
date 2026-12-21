@@ -1,9 +1,24 @@
 //! Exercise both application designs through the same compiler.
-use runtime::engine::{Operation, ToolContext, ToolOutcome, configuration::*};
+use runtime::{
+    contracts::model::ServedModel,
+    engine::{Operation, ToolContext, ToolOutcome, configuration::*},
+};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use syzygy_agent::{Approval, Local, LocalShell, Operator, catalog, coding, facts};
 
+fn served(model: &str) -> ServedModel {
+    ServedModel {
+        id: model.into(),
+        name: model.into(),
+        context_window: 32_000,
+        max_context_window: None,
+        output_limit: 4096,
+        default_reasoning: None,
+        default_fast: false,
+        support: Support::default(),
+    }
+}
 fn registry(f: &Facts, model: &str, freeform: bool) -> Registries {
     let mut r = Registries::default();
     Local {
@@ -13,8 +28,7 @@ fn registry(f: &Facts, model: &str, freeform: bool) -> Registries {
     }
     .register(&mut r, f)
     .unwrap();
-    r.models
-        .insert(model.into(), catalog(model, 32000, 4096, vec![]));
+    r.models.insert(model.into(), catalog(&served(model)));
     r.accounts.push(Account {
         provider: "local".into(),
         fingerprint: "acct".into(),
@@ -31,6 +45,7 @@ fn registry(f: &Facts, model: &str, freeform: bool) -> Registries {
         media: vec![MediaKind::Image],
         prompt: Placement::FirstMessage,
         context_management: true,
+        ..Support::default()
     };
     r.providers.insert(
         "local".into(),
@@ -81,7 +96,7 @@ fn model_families_and_explicit_choices_are_independent_of_the_endpoint() {
         ("gpt-5.5", "codex", "tools"),
         ("openai/gpt-5.5", "codex", "tools"),
         ("gpt-5.6", "codex", "code-mode"),
-        ("gpt-6.1", "codex", "code-mode"),
+        ("gpt-6.1", "codex", "code-mode/gpt-6-sol"),
         ("deepseek/deepseek-v4.1-flash", "dsh", "headless"),
         ("qwen/qwen3-coder", "plain", "plain"),
     ] {
@@ -93,10 +108,6 @@ fn model_families_and_explicit_choices_are_independent_of_the_endpoint() {
         let capture = match model {
             "gpt-5.5" => Some((
                 include_str!("../../harness/tests/fixtures/codex-rust-v0.179.0/gpt-5.5.json"),
-                "/input/0/content/0/text",
-            )),
-            "gpt-5.6" => Some((
-                include_str!("../../harness/tests/fixtures/codex-rust-v0.179.0/gpt-5.6.json"),
                 "/input/0/content/0/text",
             )),
             "claude-opus-5-5" => Some((
@@ -120,6 +131,13 @@ fn model_families_and_explicit_choices_are_independent_of_the_endpoint() {
                 snapshot.blocks[0].block.text.as_bytes(),
                 expected.as_bytes(),
                 "{model}"
+            );
+        }
+        // Codex's capture of this model holds its fallback prompt.
+        if model == "gpt-5.6" {
+            assert_eq!(
+                snapshot.blocks[0].block.text,
+                include_str!("../../harness/src/codex/vendor/gpt-5.6.md")
             );
         }
         let plain = compile(&r, &f, &config.with_harness(HarnessPick::Plain).unwrap());

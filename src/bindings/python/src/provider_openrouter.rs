@@ -125,6 +125,7 @@ impl Routing {
             max_output_tokens: limit.extract()?,
             output_format: output_format(response_format)?,
             reasoning_effort: profile.getattr("reasoning_effort")?.extract()?,
+            fast: false,
             files: None,
         };
         let (model, settings) = self.settings(py)?;

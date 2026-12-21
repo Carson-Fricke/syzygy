@@ -27,6 +27,7 @@ use syzygy_session_policy::OutputBuffer;
 
 use crate::{
     Error,
+    configuration::{PositionedBlock, Role},
     context::{self, Origin},
     entries,
     host::answer,
@@ -148,7 +149,7 @@ impl Turn<'_> {
             crate::configuration::Compaction::None => None,
             crate::configuration::Compaction::Summary { ref threshold } => {
                 let policy = profile
-                    .summary(&snapshot.catalog)
+                    .summary(&snapshot.facts())
                     .ok_or_else(|| Error::Invalid("missing summary instructions".into()))?;
                 policy.policy.validate()?;
                 Some((policy, *threshold.initial(), &binding))
@@ -166,6 +167,7 @@ impl Turn<'_> {
         let tools = prepared.handlers;
         let mut blocks = prepared.blocks;
         model.options.reasoning_effort = resolved.reasoning.clone();
+        model.options.fast = resolved.fast;
         model.options.provider_tools = resolved.provider_tools.clone();
         model.options.typed_tools = typed_tools;
         model.options.provider_model = Some(Arc::new(snapshot.provider_model.clone()));
@@ -191,19 +193,24 @@ impl Turn<'_> {
                 .join("\n\n")
         });
         let origin = Origin(&binding);
-        let history = if blocks.is_empty() {
-            context::assemble(state, through, origin, host)?
-        } else {
-            context::assemble_view(
-                state,
-                state.checkpoints.last(),
-                through,
-                origin,
-                host,
-                &blocks,
-            )?
-        };
+        let mut added: Vec<_> = blocks
+            .into_iter()
+            .map(|PositionedBlock { position, block }| {
+                let item = match block.role {
+                    Role::UserNote => ModelItem::user(block.text),
+                    _ => ModelItem::Developer(block.text),
+                };
+                (position, item)
+            })
+            .collect();
+        let efforts = prepared.efforts.into_iter();
+        added.extend(efforts.map(|(position, effort)| (position, ModelItem::Reasoning(effort))));
+        added.sort_by_key(|(position, _)| *position);
+        let checkpoint = state.checkpoints.last();
+        let history = context::assemble_view(state, checkpoint, through, origin, host, &added)?;
         let mut options = model.options.clone();
+        // The conversation reads any later effort where it changed.
+        options.reasoning_effort = prepared.reasoning;
         options.tools = tools.advertised();
         options.files = engine.request_files();
         // A checkpoint, a failure to fit or a usage notice comes first; the

@@ -1,4 +1,8 @@
 use super::*;
+use crate::agents::{GRANTS, Grant};
+use runtime::engine::configuration::{
+    Capability, HarnessPick, Instructions, PermissionMode, ProviderPick,
+};
 use std::fs;
 use tempfile::tempdir;
 
@@ -13,18 +17,17 @@ fn options(args: &[&str]) -> ChatOptions {
 #[test]
 fn without_a_catalog_a_new_chat_uses_the_first_listed_chatgpt_model() {
     let home = tempdir().unwrap();
+    let catalog = home.path().join("agents.json");
     let chat = options(&[]);
-    let models = serde_json::from_str(
-        r#"[{"slug":"first","display_name":"First"},{"slug":"second","display_name":"Second"}]"#,
-    )
-    .unwrap();
-    let profile = chat.profile(home.path(), || Ok(models)).unwrap();
-    assert_eq!(profile.provider, "chatgpt");
-    assert_eq!(profile.model, "first");
-    assert_eq!(profile.reasoning_effort, None);
-    assert!(!home.path().join("agents.json").exists());
+    let models = ["gpt-6.3-astra", "gpt-6-sol"].map(runtime::responses::catalog::model);
+    let (name, agent) = chat.agent(&catalog, || Ok(models.into())).unwrap();
+    assert_eq!(
+        (name, agent),
+        (None, Agent::plain("chatgpt", "gpt-6.3-astra"))
+    );
+    assert!(!catalog.exists());
 
-    let error = chat.profile(home.path(), || Ok(vec![])).unwrap_err();
+    let error = chat.agent(&catalog, || Ok(vec![])).unwrap_err();
     assert!(error.to_string().contains("no models"));
 }
 
@@ -39,7 +42,8 @@ fn new_chats_know_how_much_their_model_holds() {
             provider: provider.into(),
             fingerprint: "account".into(),
         };
-        let registry = providers::registry(&account, model, None).unwrap();
+        let mut registry = Default::default();
+        providers::add(&mut registry, &account, model, None).unwrap();
         assert_eq!(registry.models[model].context_window, window, "{model}");
     }
 }
@@ -48,8 +52,10 @@ fn new_chats_know_how_much_their_model_holds() {
 fn explicit_selections_and_existing_catalogs_never_trigger_model_discovery() {
     let home = tempdir().unwrap();
     let catalog = home.path().join("agents.json");
-    let resolve =
-        |args: &[&str]| options(args).profile(home.path(), || panic!("unexpected model lookup"));
+    let resolve = |args: &[&str]| {
+        let found = options(args).agent(&catalog, || panic!("unexpected model lookup"));
+        found.map(|(_, agent)| agent)
+    };
     for args in [
         ["--agent", "primary"],
         ["--config", catalog.to_str().unwrap()],
@@ -67,8 +73,7 @@ fn explicit_selections_and_existing_catalogs_never_trigger_model_discovery() {
     let error = resolve(&[]).unwrap_err();
     assert!(error.to_string().contains("invalid agent catalog"));
     let ad_hoc = resolve(&["--provider", "claude", "--model", "claude-sonnet-5-5"]).unwrap();
-    assert_eq!(ad_hoc.provider, "claude");
-    assert_eq!(ad_hoc.model, "claude-sonnet-5-5");
+    assert_eq!(ad_hoc, Agent::plain("claude", "claude-sonnet-5-5"));
 
     fs::write(
         &catalog,
@@ -78,8 +83,7 @@ fn explicit_selections_and_existing_catalogs_never_trigger_model_discovery() {
     )
     .unwrap();
     let configured = resolve(&[]).unwrap();
-    assert_eq!(configured.provider, "openrouter");
-    assert_eq!(configured.model, "vendor/model");
+    assert_eq!(configured, Agent::plain("openrouter", "vendor/model"));
 }
 
 #[test]
@@ -87,7 +91,8 @@ fn agent_selections_are_checked_as_a_whole_and_primary_serves_unmapped_roles() {
     let home = tempdir().unwrap();
     let config = home.path().join("agents.json");
     let resolve = |name: &str| {
-        options(&["--agent", name]).profile(home.path(), || panic!("unexpected lookup"))
+        let found = options(&["--agent", name]).agent(&config, || panic!("unexpected lookup"));
+        found.map(|(_, agent)| agent)
     };
     let mut data = serde_json::json!({"agents":{"primary":{"provider":"chatgpt","model":"a","reasoning_effort":"medium"},"research":{"provider":"openrouter","model":"b"}}});
     fs::write(&config, data.to_string()).unwrap();
@@ -104,4 +109,123 @@ fn agent_selections_are_checked_as_a_whole_and_primary_serves_unmapped_roles() {
     data["agents"].as_object_mut().unwrap().remove("primary");
     fs::write(&config, data.to_string()).unwrap();
     assert!(resolve("research").is_err());
+}
+
+#[test]
+fn an_agent_starts_chats_from_its_own_settings() {
+    let agent: Agent = serde_json::from_value(serde_json::json!({
+        "provider": "claude",
+        "model": "claude-opus-5-5",
+        "reasoning_effort": "high",
+        "fast": true,
+        "context_window": 200_000,
+        "harness": "codex",
+        "compaction": "80%",
+        "instructions": "Answer in one line.",
+        "replace_prompt": true,
+        "permissions": "accept-edits",
+        "tools": ["read-files", "search", "web-search"],
+        "skills": ["release"],
+        "delegates": ["research"],
+    }))
+    .unwrap();
+    let config = agent.definition(Some("coding")).unwrap();
+    let values = config.values().unwrap();
+    assert_eq!(config.model(), "claude-opus-5-5");
+    assert_eq!(
+        config.provider_pick().unwrap(),
+        ProviderPick::Named("claude".into())
+    );
+    assert_eq!(values.reasoning, "high");
+    assert_eq!(values.speed, Speed::Fast);
+    assert_eq!(values.context, ContextSize::Tokens(200_000));
+    assert_eq!(values.harness, HarnessPick::Named("codex".into()));
+    assert_eq!(values.compaction, Some(0.8));
+    assert_eq!(values.permissions, PermissionMode::AcceptEdits);
+    assert_eq!(values.skills, ["release"]);
+    let granted = GRANTS.iter().filter(|(g, ..)| agents::granted(&values, *g));
+    let granted: Vec<_> = granted.map(|(_, id, _)| *id).collect();
+    assert_eq!(granted, ["read-files", "search", "web-search"]);
+    assert_eq!(config.delegates(), ["research"]);
+    assert_eq!(config.delegation_budget(), 16);
+    assert_eq!(
+        config.spec().instructions,
+        Instructions::Own("Answer in one line.".into())
+    );
+    // They are defaults, so a chat can change one and return to it.
+    assert!(config.inspect().iter().all(|view| !view.explicit));
+    let changed = config.with_reasoning("low".into()).unwrap();
+    assert_eq!(changed.reset(Field::Reasoning).unwrap(), config);
+
+    // An agent that names only a model is the plain coding definition.
+    let plain = Agent::plain("claude", "claude-opus-5-5");
+    let values = plain.definition(None).unwrap().values().unwrap();
+    assert!(agents::granted(&values, Grant::Local(Capability::Shell)));
+    assert_eq!(values.compaction, Some(1.0));
+    assert_eq!(values.permissions, PermissionMode::Ask);
+}
+
+#[test]
+fn saved_agents_are_checked_and_written_whole() {
+    let home = tempdir().unwrap();
+    let path = home.path().join("nested").join("agents.json");
+    let mut agents = Agents::default();
+    assert!(agents.save(&path).is_err());
+    let primary = Agent::plain("claude", "claude-opus-5-5");
+    agents.agents.insert("primary".into(), primary.clone());
+    agents.save(&path).unwrap();
+    assert_eq!(Agents::load(&path).unwrap(), Some(agents.clone()));
+    // What an agent leaves out stays out of the file.
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved["agents"]["primary"],
+        serde_json::json!({"provider": "claude", "model": "claude-opus-5-5"})
+    );
+
+    for (field, value, problem) in [
+        ("delegates", serde_json::json!(["gone"]), "is not saved"),
+        ("tools", serde_json::json!(["fly"]), "unknown tool"),
+        ("compaction", "0%".into(), "compaction is on, off"),
+        ("permissions", "root".into(), "unknown permissions"),
+        ("replace_prompt", true.into(), "replaces the harness prompt"),
+    ] {
+        let mut entry = serde_json::to_value(&primary).unwrap();
+        entry[field] = value;
+        let mut refused = agents.clone();
+        let agent = serde_json::from_value(entry).unwrap();
+        refused.agents.insert("other".into(), agent);
+        let error = refused.save(&path).unwrap_err().to_string();
+        assert!(error.contains(problem), "{field}: {error}");
+        assert_eq!(Agents::load(&path).unwrap(), Some(agents.clone()));
+    }
+}
+
+#[test]
+fn renaming_an_agent_keeps_its_place_with_others() {
+    let mut agents = Agents::default();
+    let plain = Agent::plain("claude", "claude-opus-5-5");
+    // The first agent saved brings the primary one every catalog needs.
+    agents.put(None, "research", plain.clone(), &plain).unwrap();
+    assert_eq!(
+        agents.agents.keys().collect::<Vec<_>>(),
+        ["primary", "research"]
+    );
+    let lead = Agent {
+        delegates: vec!["research".into()],
+        ..plain.clone()
+    };
+    agents
+        .put(Some("primary"), "primary", lead, &plain)
+        .unwrap();
+    agents
+        .put(Some("research"), "reader", plain.clone(), &plain)
+        .unwrap();
+    assert_eq!(agents.agents["primary"].delegates, ["reader"]);
+    assert_eq!(agents.agents.len(), 2);
+
+    let taken = agents.clone().put(None, "reader", plain.clone(), &plain);
+    assert!(taken.unwrap_err().to_string().contains("already saved"));
+    let renamed = agents.put(Some("primary"), "lead", plain.clone(), &plain);
+    assert!(renamed.unwrap_err().to_string().contains("named primary"));
 }

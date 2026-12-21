@@ -69,6 +69,9 @@ impl HostPolicy for Policy {
         }
         Ok(())
     }
+    fn replace(&self, actor: &str, _: &AgentConfig, _: &AgentConfig) -> Result<(), String> {
+        self.check_actor(actor)
+    }
 }
 struct Simulated {
     script: Arc<support::Script>,
@@ -169,8 +172,11 @@ fn registry() -> Registries {
                 family: Family::Other("test".into()),
                 default_harness: name.into(),
                 context_window: 128_000,
+                max_context_window: Some(400_000),
                 output_limit: 128,
-                reasoning: vec!["high".into()],
+                reasoning: vec!["high".into(), "low".into()],
+                default_reasoning: None,
+                default_fast: false,
             },
         );
         rows.push(ProviderModel {
@@ -181,13 +187,10 @@ fn registry() -> Registries {
                 tool_choice: true,
                 max_output_tokens: false,
                 json_output: true,
-                reasoning: vec!["high".into()],
-                provider_tools: vec![],
+                reasoning: vec!["high".into(), "low".into()],
                 freeform_tools: true,
-                provider_typed_tools: vec![],
-                media: vec![],
                 prompt: Placement::FirstMessage,
-                context_management: false,
+                ..Support::default()
             },
         });
         r.tool_calling.insert(("test".into(), name.into()));
@@ -649,4 +652,246 @@ fn a_completion_in_the_application_catalog_has_exactly_one_authorized_handler() 
     r.completion = Some(r.tools["check"].clone());
     let result = compile(&r).unwrap();
     assert_eq!(result.handlers.registered().count(), 1);
+}
+
+/// A chat whose provider appends what `incremental` names, one turn in.
+struct Changing {
+    engine: Engine,
+    script: Arc<support::Script>,
+    registry: Arc<Registries>,
+}
+impl Changing {
+    fn new(incremental: &[Increment], start: &AgentConfig) -> Self {
+        let mut r = registry();
+        let ModelSource::Listed(rows) = &mut r.providers.get_mut("test").unwrap().models else {
+            unreachable!()
+        };
+        for row in rows {
+            row.support.incremental = incremental.to_vec();
+            row.support.fast = row.id == "a";
+        }
+        for model in r.models.values_mut() {
+            model.default_reasoning = Some("low".into());
+        }
+        let registry = Arc::new(r);
+        let script = Arc::new(support::Script::with_capabilities(Support {
+            fast: true,
+            incremental: incremental.to_vec(),
+            reasoning: vec!["high".into(), "low".into()],
+            ..support::Script::default().support()
+        }));
+        let chat = Self {
+            engine: engine(&registry, &script),
+            script,
+            registry,
+        };
+        let created =
+            chat.engine
+                .create_configured("chat", start, facts(), &chat.authority(&Policy));
+        created.unwrap();
+        chat.say("one");
+        chat
+    }
+    fn authority<'a>(&'a self, policy: &'a dyn HostPolicy) -> Authority<'a> {
+        Authority {
+            actor: "operator",
+            registries: &self.registry,
+            policy,
+        }
+    }
+    fn say(&self, id: &str) -> Vec<ModelItem> {
+        self.script.reply(id, "ok", &[]);
+        self.engine.send("chat", id, id, Value::Null).unwrap();
+        self.engine.turn("chat").unwrap();
+        self.script.requests().pop().unwrap()
+    }
+    fn effort(&self) -> Option<String> {
+        self.script.options().pop().unwrap().reasoning_effort
+    }
+    fn now(&self) -> Configuration {
+        self.engine.configuration_at("chat", u64::MAX).unwrap()
+    }
+    fn change(&self, next: &AgentConfig) -> Vec<Reprocess> {
+        let authority = self.authority(&Policy);
+        let causes = self.engine.reprocessing("chat", next, &authority);
+        let position = self.now().position;
+        self.engine
+            .change_config("chat", position, next, &authority)
+            .unwrap();
+        causes.unwrap()
+    }
+}
+fn with_instructions(config: &AgentConfig, text: &str) -> AgentConfig {
+    let mut spec = config.spec().clone();
+    spec.instructions = Instructions::Own(text.into());
+    Arc::new(spec).default_config()
+}
+
+#[test]
+fn an_appended_effort_leaves_the_context_as_it_was_sent() {
+    let chat = Changing::new(&[Increment::Reasoning], &config());
+    let before = chat.script.requests().pop().unwrap();
+    assert_eq!(chat.effort().as_deref(), Some("low"));
+    let high = chat.now().config.with_reasoning("high".into()).unwrap();
+    assert_eq!(chat.change(&high), []);
+    for id in ["two", "three"] {
+        let request = chat.say(id);
+        assert_eq!(request[..before.len()], before[..]);
+        let efforts = request
+            .iter()
+            .filter(|item| matches!(item, ModelItem::Reasoning(effort) if effort == "high"));
+        assert_eq!(efforts.count(), 1);
+        let new = request.iter().position(|i| *i == ModelItem::user("two"));
+        let change = request
+            .iter()
+            .position(|i| matches!(i, ModelItem::Reasoning(_)));
+        assert!(new < change, "the change follows its message");
+        assert_eq!(chat.effort().as_deref(), Some("low"));
+    }
+    // Asking for the default by name is not a change.
+    let chat = Changing::new(&[Increment::Reasoning], &config());
+    let low = chat.now().config.with_reasoning("low".into()).unwrap();
+    assert_eq!(chat.change(&low), []);
+    assert!(!format!("{:?}", chat.say("two")).contains("Reasoning("));
+}
+
+#[test]
+fn an_effort_the_provider_cannot_append_changes_the_request() {
+    let chat = Changing::new(&[], &config());
+    let high = chat.now().config.with_reasoning("high".into()).unwrap();
+    assert_eq!(chat.change(&high), [Reprocess::Reasoning]);
+    let request = chat.say("two");
+    assert!(!request.iter().any(|i| matches!(i, ModelItem::Reasoning(_))));
+    assert_eq!(chat.effort().as_deref(), Some("high"));
+}
+
+#[test]
+fn another_model_starts_from_the_settings_in_force() {
+    let chat = Changing::new(&[Increment::Reasoning, Increment::Instructions], &config());
+    let changed = with_instructions(&config(), "new")
+        .with_reasoning("high".into())
+        .unwrap();
+    assert_eq!(chat.change(&changed), []);
+    chat.say("two");
+    let other = chat.now().config.with_model("b".into()).unwrap();
+    let causes = chat.change(&other);
+    assert!(causes.contains(&Reprocess::Model), "{causes:?}");
+    let request = chat.say("three");
+    assert!(matches!(&request[0], ModelItem::Developer(text) if text == "new"));
+    assert!(!request.iter().any(|i| matches!(i, ModelItem::Reasoning(_))));
+    assert_eq!(chat.effort().as_deref(), Some("low"));
+}
+
+#[test]
+fn a_replaced_definition_is_appended_or_starts_the_context_over() {
+    for incremental in [&[Increment::Instructions][..], &[]] {
+        let chat = Changing::new(incremental, &config());
+        let before = chat.script.requests().pop().unwrap();
+        let next = with_instructions(&config(), "new");
+        let causes = chat.change(&next);
+        let request = chat.say("two");
+        if incremental.is_empty() {
+            assert_eq!(causes, [Reprocess::Instructions]);
+            assert!(matches!(&request[0], ModelItem::Developer(text) if text == "new"));
+        } else {
+            assert_eq!(causes, []);
+            assert_eq!(request[..before.len()], before[..]);
+            assert!(chat.now().effective.appended.is_some());
+        }
+        assert_eq!(chat.now().config, next);
+        let end = chat.now().position;
+        assert_eq!(chat.engine.assignment_config("chat", end).unwrap(), next);
+        // The log still says what the conversation ran under before.
+        let created = chat.engine.configuration_at("chat", 5).unwrap();
+        assert_eq!(created.config, config());
+    }
+}
+
+#[test]
+fn a_definition_is_replaced_only_where_the_host_and_conversation_allow_it() {
+    struct Keeps;
+    impl HostPolicy for Keeps {
+        fn check_actor(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn authorize(&self, _: &AgentConfig, _: &Resolved) -> Result<(), String> {
+            Ok(())
+        }
+        fn change(&self, _: &str, _: &AgentConfig, _: &AgentConfig) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let chat = Changing::new(&[], &config());
+    let now = chat.now();
+    let next = with_instructions(&config(), "new");
+    let refused = |next: &AgentConfig, policy: &dyn HostPolicy| {
+        let authority = chat.authority(policy);
+        chat.engine
+            .change_config("chat", now.position, next, &authority)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(refused(&next, &Keeps).contains("definition a conversation began with"));
+    let mut spec = config().spec().clone();
+    spec.completion = Some(CompletionMode::Text);
+    let one_shot = Arc::new(spec).default_config();
+    assert!(refused(&one_shot, &Policy).contains("keeps its input"));
+    assert_eq!(chat.now().position, now.position);
+}
+
+#[test]
+fn speed_and_context_size_follow_what_the_model_offers() {
+    let chat = Changing::new(&[], &config());
+    assert!(!chat.script.options()[0].fast);
+    let fast = chat.now().config.with_speed(Speed::Fast).unwrap();
+    assert_eq!(chat.change(&fast), [Reprocess::Speed]);
+    chat.say("two");
+    assert!(chat.script.options()[1].fast);
+
+    let resolve = |c: &AgentConfig| c.resolve(&chat.registry, &Policy);
+    let elsewhere = config()
+        .with_model("b".into())
+        .and_then(|c| c.with_speed(Speed::Fast))
+        .unwrap();
+    assert!(
+        resolve(&elsewhere)
+            .unwrap_err()
+            .to_string()
+            .contains("fast mode")
+    );
+    let sized = |tokens| config().with_context(ContextSize::Tokens(tokens)).unwrap();
+    assert_eq!(
+        resolve(&sized(300_000)).unwrap().context_window,
+        Some(300_000)
+    );
+    assert_eq!(resolve(&sized(128_000)).unwrap().context_window, None);
+    assert!(resolve(&sized(400_001)).is_err());
+    // A larger window sends nothing different.
+    let larger = chat
+        .now()
+        .config
+        .with_context(ContextSize::Tokens(300_000))
+        .unwrap();
+    assert_eq!(chat.change(&larger), []);
+    assert_eq!(chat.now().effective.facts().context_window, 300_000);
+}
+
+/// Saved definitions and choices are found by the hash of their JSON, so a
+/// new setting must not appear in one that never used it.
+#[test]
+fn unused_settings_leave_saved_definitions_unchanged() {
+    let model = serde_json::to_value(ModelConfig::default()).unwrap();
+    let names: Vec<&String> = model.as_object().unwrap().keys().collect();
+    assert_eq!(
+        names,
+        ["reasoning", "provider", "harness", "provider_tools"]
+    );
+    let read: ModelConfig = serde_json::from_value(model).unwrap();
+    assert_eq!(read, ModelConfig::default());
+
+    let resolved = config().resolve(&registry(), &Policy).unwrap();
+    let resolved = serde_json::to_value(resolved).unwrap();
+    assert!(resolved.get("fast").is_none() && resolved.get("context_window").is_none());
+    let support = serde_json::to_value(Support::default()).unwrap();
+    assert!(support.get("fast").is_none() && support.get("incremental").is_none());
 }

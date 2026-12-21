@@ -732,6 +732,7 @@ impl Turn<'_> {
                 .then(|| u32::try_from(policy.summary_tokens).unwrap_or(u32::MAX)),
             output_format: None,
             reasoning_effort: model.options.reasoning_effort.clone(),
+            fast: model.options.fast,
             files: None,
         };
         let limit = policy.window_tokens.saturating_sub(policy.summary_tokens);

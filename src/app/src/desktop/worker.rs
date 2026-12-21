@@ -2,13 +2,18 @@
 //! while they run.
 
 use super::super::{
-    AccountStore, ChatOptions, Result, approval_preview,
+    ChatOptions, Result, Session,
+    agents::Home,
+    approval_preview,
     chats::{Chats, Finish, Run},
 };
 use async_channel::Sender;
 use runtime::{
     contracts::OutputDelta,
-    engine::read::{Event, Fact},
+    engine::{
+        configuration::AgentConfig,
+        read::{Event, Fact},
+    },
 };
 use std::{
     io,
@@ -17,13 +22,11 @@ use std::{
 use syzygy_agent::Approval;
 
 pub(super) enum Update {
-    /// The new chat was saved with this model.
-    Created {
-        profile: String,
-        model: String,
-    },
-    /// Entries landed in the chat: read them from the log.
-    Changed,
+    /// The new chat was saved.
+    Created,
+    /// Entries landed in this chat, or in one it handed work to: read them
+    /// from the log.
+    Changed(String),
     /// Provisional output from the running model request.
     Output(OutputDelta),
     Approval {
@@ -35,10 +38,11 @@ pub(super) enum Update {
 
 pub(super) struct Request {
     pub chats: Arc<Chats>,
-    pub accounts: AccountStore,
+    pub home: Home,
     pub chat: String,
-    /// Present for a chat that is not saved yet.
-    pub options: Option<ChatOptions>,
+    /// For a chat that is not saved yet, how it starts, and its settings
+    /// unless its account's first model is still to be found.
+    pub draft: Option<(ChatOptions, Option<AgentConfig>)>,
     /// The operator's message and its id, if any.
     pub prompt: Option<(String, String)>,
 }
@@ -47,20 +51,19 @@ impl Request {
     /// Save the chat if it is new, then run its turns, with the prompt
     /// first. The provider is opened and checked before anything is sent.
     pub fn run(self, updates: &Sender<Update>) -> Result<Finish> {
-        let binding = match self.options {
-            Some(options) => {
-                let binding = options.binding(&self.accounts)?;
+        let binding = match self.draft {
+            Some((options, config)) => {
+                let binding = match config {
+                    Some(config) => Session::new(config, options.workspace_path()?, &self.home)?,
+                    None => options.binding(&self.home)?,
+                };
                 self.chats.create(&self.chat, &binding)?;
-                let profile = binding.label();
-                let _ = updates.send_blocking(Update::Created {
-                    profile,
-                    model: binding.config.model().clone(),
-                });
+                let _ = updates.send_blocking(Update::Created);
                 binding
             }
             None => self.chats.binding(&self.chat)?,
         };
-        let provider = binding.open(&self.accounts)?;
+        let provider = binding.open(&self.home.accounts, &self.chat)?;
         let output = updates.clone();
         let approvals = updates.clone();
         let observer = updates.clone();
@@ -84,7 +87,7 @@ impl Request {
             // back from the log in order.
             move |event: &Event| {
                 if !matches!(event.fact, Fact::Output(_)) {
-                    let _ = observer.send_blocking(Update::Changed);
+                    let _ = observer.send_blocking(Update::Changed(event.conversation.clone()));
                 }
             },
         )?;

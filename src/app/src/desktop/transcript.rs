@@ -1,9 +1,15 @@
 //! A chat's turns as the window shows them, from the engine's fold of the
 //! chat's log.
 
-use runtime::engine::read::{self, Cause, Event, Fact, failures};
+use runtime::engine::{
+    configuration::Resolution,
+    read::{self, Cause, Event, Fact, failures},
+};
 
-use super::super::chats::{retrying, tool_output};
+use super::super::{
+    chats::{retrying, tool_output},
+    settings::describe,
+};
 
 #[derive(Default)]
 pub(super) struct Transcript {
@@ -14,6 +20,8 @@ pub(super) struct Transcript {
     /// What an automatic retry waits for, while one does.
     pub retry: Option<String>,
     read: read::Transcript,
+    /// The settings in effect at `position`.
+    settings: Option<Box<Resolution>>,
 }
 
 pub(super) struct Turn {
@@ -26,6 +34,8 @@ pub(super) struct Turn {
     pub expanded: bool,
     pub partial: String,
     pub thinking: String,
+    /// Settings that changed after the turn, before the next.
+    pub notes: Vec<String>,
 }
 
 pub(super) struct Work {
@@ -64,9 +74,14 @@ impl Transcript {
             self.usage.message(message);
         }
         match &event.fact {
-            Fact::ConfigCreated(c) => self.usage.resolve(&c.effective),
-            Fact::ConfigChanged(c) => self.usage.resolve(&c.effective),
-            Fact::ConfigResolved(c) => self.usage.resolve(c),
+            Fact::ConfigCreated(c) => self.resolve(&c.effective),
+            Fact::ConfigChanged(c) => {
+                if let (Some(last), Some(turn)) = (&self.settings, self.turns.last_mut()) {
+                    turn.notes.extend(describe(last, &c.effective));
+                }
+                self.resolve(&c.effective);
+            }
+            Fact::ConfigResolved(c) => self.resolve(c),
             Fact::RequestStarted(start) => self.usage.begin(start),
             Fact::RequestEnded(end) => self.usage.finish(end),
             _ => {}
@@ -82,6 +97,7 @@ impl Transcript {
                 expanded: true,
                 partial: String::new(),
                 thinking: String::new(),
+                notes: Vec::new(),
             });
         }
         if self.read.retry.is_none() {
@@ -91,6 +107,11 @@ impl Transcript {
             self.work(index, &event.fact);
         }
         self.settle(touched);
+    }
+
+    fn resolve(&mut self, settings: &Resolution) {
+        self.usage.resolve(settings);
+        self.settings = Some(Box::new(settings.clone()));
     }
 
     /// The turn that streamed output from the running request belongs to.

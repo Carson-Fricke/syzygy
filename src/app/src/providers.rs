@@ -1,47 +1,56 @@
 //! The one place the app names its model providers and how to open them. A
 //! provider serves any agent: each request carries the agent's instructions
-//! and tools.
+//! and tools. What each model can do comes from the provider's adapter.
 
-use runtime::{
-    anthropic::{Claude, Settings as ClaudeSettings},
-    contracts::model::{ProviderError, Transport},
-    openrouter::{ChatCompletions, Settings as OpenRouterSettings},
-    responses::{AccountStore, ChatGpt, ResponsesProvider, Settings},
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
-/// A provider selection, as an agent profile or a chat binding names it.
-pub(crate) struct Profile<'a> {
-    pub(crate) provider: &'a str,
-    pub(crate) model: &'a str,
-}
+use runtime::{
+    anthropic::{self, Claude},
+    contracts::model::{ProviderError, ServedModel, Transport},
+    engine::configuration::*,
+    openrouter::{self, ChatCompletions},
+    responses::{self, AccountStore, ChatGpt, ResponsesProvider},
+};
 
-use runtime::engine::configuration::*;
-
-const IDS: [&str; 4] = ["chatgpt", "claude", "deepseek", "openrouter"];
+const PROVIDERS: [(&str, &str); 4] = [
+    ("chatgpt", "ChatGPT"),
+    ("claude", "Claude"),
+    ("deepseek", "DeepSeek"),
+    ("openrouter", "OpenRouter"),
+];
 pub(crate) fn names() -> impl Iterator<Item = &'static str> {
-    IDS.into_iter()
+    PROVIDERS.into_iter().map(|(id, _)| id)
+}
+/// The provider's name as people write it.
+pub(crate) fn label(id: &str) -> &str {
+    let known = PROVIDERS.into_iter().find(|(known, _)| *known == id);
+    known.map_or(id, |(_, label)| label)
 }
 
 fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
     let api = |env: &str| AuthKind::ApiKey { env: env.into() };
     let (endpoint, auth, wire) = match id {
         "chatgpt" => (
-            "https://chatgpt.com/backend-api/codex/",
+            responses::API.to_owned(),
             AuthKind::ChatGptAccount,
             WireKind::OpenAiResponses,
         ),
         "claude" => (
-            "https://api.anthropic.com/v1/",
+            anthropic::Settings::default().base_url,
             api("ANTHROPIC_API_KEY"),
             WireKind::AnthropicMessages,
         ),
         "deepseek" => (
-            "https://api.deepseek.com/",
+            openrouter::Settings::deepseek().base_url,
             api("DEEPSEEK_API_KEY"),
             WireKind::ChatCompletions(Dialect::DeepSeek),
         ),
         "openrouter" => (
-            "https://openrouter.ai/api/v1/",
+            openrouter::Settings::default().base_url,
             api("OPENROUTER_API_KEY"),
             WireKind::ChatCompletions(Dialect::OpenRouter),
         ),
@@ -51,207 +60,253 @@ fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
             )));
         }
     };
-    let models = if matches!(wire, WireKind::ChatCompletions(Dialect::OpenRouter)) {
-        ModelSource::Discovered {
-            list: format!("{endpoint}models/user")
-                .parse()
-                .expect("registered path"),
-        }
-    } else {
-        ModelSource::Listed(vec![])
-    };
     Ok((
         ProviderSpec {
             id: id.into(),
             endpoint: endpoint.parse().expect("registered endpoint"),
             auth,
-            models,
+            models: ModelSource::Listed(vec![]),
         },
         wire,
     ))
 }
 
-fn chat_transport(
+/// The API key the provider's environment variable holds.
+fn api_key(spec: &ProviderSpec) -> Result<String, ProviderError> {
+    let AuthKind::ApiKey { env } = &spec.auth else {
+        return Err(ProviderError::invalid("missing API key source"));
+    };
+    std::env::var(env)
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| ProviderError::auth(format!("set {env} to use this provider")))
+}
+
+fn claude(spec: &ProviderSpec, model: &str) -> Result<Claude, ProviderError> {
+    Claude::new(&api_key(spec)?, model, Default::default())
+}
+fn completions(
     spec: &ProviderSpec,
     dialect: Dialect,
     model: &str,
 ) -> Result<ChatCompletions, ProviderError> {
-    let AuthKind::ApiKey { env } = &spec.auth else {
-        return Err(ProviderError::invalid("missing API key source"));
+    let settings = match dialect {
+        Dialect::DeepSeek => openrouter::Settings::deepseek(),
+        Dialect::OpenRouter | Dialect::Plain => openrouter::Settings::default(),
     };
-    let dialect = match dialect {
-        Dialect::OpenRouter => runtime::openrouter::Dialect::OpenRouter,
-        Dialect::DeepSeek => runtime::openrouter::Dialect::DeepSeek,
-        Dialect::Plain => return Err(ProviderError::invalid("missing chat dialect")),
-    };
-    ChatCompletions::new(
-        &api_key(env)?,
-        model,
-        OpenRouterSettings {
-            base_url: spec.endpoint.to_string(),
-            dialect,
-            ..Default::default()
-        },
-    )
+    ChatCompletions::new(&api_key(spec)?, model, settings)
 }
 
+/// Open `provider` for the requests `chat` makes of `model`.
 pub(crate) fn open(
-    profile: &Profile<'_>,
+    provider: &str,
+    model: &str,
+    chat: &str,
     accounts: &AccountStore,
-) -> Result<Box<dyn Transport>, ProviderError> {
-    let (spec, wire) = definition(profile.provider)?;
-    let model = profile.model;
-    match (wire, &spec.auth) {
-        (WireKind::OpenAiResponses, AuthKind::ChatGptAccount) => {
-            Ok(Box::new(ResponsesProvider::new(
-                ChatGpt::new()?,
+) -> Result<Arc<dyn Transport>, ProviderError> {
+    let (spec, wire) = definition(provider)?;
+    Ok(match wire {
+        WireKind::OpenAiResponses => {
+            let settings = responses::Settings {
+                prompt_cache_key: Some(chat.into()),
+                ..responses::Settings::codex(model)
+            };
+            let client = ChatGpt::new()?;
+            Arc::new(ResponsesProvider::new(
+                client,
                 accounts.clone(),
                 model,
-                Settings::default(),
-            )?))
+                settings,
+            )?)
         }
-        (WireKind::AnthropicMessages, AuthKind::ApiKey { env }) => Ok(Box::new(Claude::new(
-            &api_key(env)?,
-            model,
-            ClaudeSettings {
-                base_url: spec.endpoint.to_string(),
-                ..Default::default()
-            },
-        )?)),
-        (WireKind::ChatCompletions(dialect), _) => {
-            Ok(Box::new(chat_transport(&spec, dialect, model)?))
-        }
-        _ => Err(ProviderError::invalid(
-            "unsupported wire and account combination",
-        )),
+        WireKind::AnthropicMessages => Arc::new(claude(&spec, model)?),
+        WireKind::ChatCompletions(dialect) => Arc::new(completions(&spec, dialect, model)?),
+    })
+}
+
+/// How long an account's model list is used before it is asked for again.
+const FRESH: Duration = Duration::from_secs(600);
+type Lists = HashMap<Account, (Instant, Vec<ServedModel>)>;
+/// The model lists this process has read, by the account that sees them.
+static LISTS: Mutex<Option<Lists>> = Mutex::new(None);
+
+fn listed(account: &Account, newest: Duration) -> Option<Vec<ServedModel>> {
+    let lists = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (read, models) = lists.as_ref()?.get(account)?;
+    (read.elapsed() < newest).then(|| models.clone())
+}
+fn remember(account: Account, models: &[ServedModel]) {
+    let mut lists = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let read = (Instant::now(), models.to_vec());
+    lists.get_or_insert_default().insert(account, read);
+}
+
+/// Ask the account about a model its adapter does not describe. When that
+/// fails, the model runs with the adapter's careful defaults.
+pub(crate) fn learn(provider: &str, model: &str, accounts: &AccountStore) {
+    let known = match provider {
+        "chatgpt" => responses::catalog::knows(model),
+        "claude" => anthropic::catalog::knows(model),
+        _ => true,
+    };
+    if !known {
+        let _ = models(provider, accounts);
     }
 }
-pub fn registry(
+
+/// The models the signed-in account or key can use with `provider`.
+pub(crate) fn models(
+    provider: &str,
+    accounts: &AccountStore,
+) -> Result<Vec<ServedModel>, ProviderError> {
+    let (spec, wire) = definition(provider)?;
+    let account = account(provider, accounts)?;
+    if let Some(models) = listed(&account, FRESH) {
+        return Ok(models);
+    }
+    // A client is made for one model. Listing them asks for none.
+    let any = "models";
+    let models = match wire {
+        WireKind::OpenAiResponses => {
+            let client = ChatGpt::new()?;
+            let session = accounts.session(&client);
+            client.models(&session.map_err(|error| ProviderError::auth(error.to_string()))?)?
+        }
+        WireKind::AnthropicMessages => claude(&spec, any)?.models()?,
+        WireKind::ChatCompletions(dialect) => completions(&spec, dialect, any)?.models()?,
+    };
+    remember(account, &models);
+    Ok(models)
+}
+
+/// What the adapter itself says of a model. OpenRouter must be asked.
+fn described(wire: WireKind, model: &str) -> Option<ServedModel> {
+    match wire {
+        WireKind::OpenAiResponses => Some(responses::catalog::model(model)),
+        WireKind::AnthropicMessages => Some(anthropic::catalog::model(model)),
+        WireKind::ChatCompletions(Dialect::DeepSeek) => {
+            let mut models = openrouter::catalog::deepseek().into_iter();
+            models.find(|served| served.id == model)
+        }
+        WireKind::ChatCompletions(_) => None,
+    }
+}
+
+/// The models `provider` listed when this process last asked. Nobody is
+/// asked now.
+#[cfg(feature = "desktop")]
+pub(crate) fn last_listed(provider: &str, accounts: &AccountStore) -> Vec<ServedModel> {
+    let account = account(provider, accounts).ok();
+    let listed = account.and_then(|account| listed(&account, Duration::MAX));
+    listed.unwrap_or_default()
+}
+
+/// What is known of a model without asking.
+#[cfg(feature = "desktop")]
+pub(crate) fn known(provider: &str, model: &str, accounts: &AccountStore) -> Option<ServedModel> {
+    let mut listed = last_listed(provider, accounts).into_iter();
+    let (_, wire) = definition(provider).ok()?;
+    listed
+        .find(|served| served.id == model)
+        .or_else(|| described(wire, model))
+}
+
+/// What a chat recorded about the model it runs.
+#[cfg(feature = "desktop")]
+pub(crate) fn recorded(saved: &Resolution) -> ServedModel {
+    let facts = &saved.catalog;
+    let wire = definition(&saved.resolved.binding.provider).ok();
+    let known = wire.and_then(|(_, wire)| described(wire, &facts.model));
+    let name = known.map(|known| known.name);
+    ServedModel {
+        id: facts.model.clone(),
+        name: name.unwrap_or_else(|| facts.model.clone()),
+        context_window: facts.context_window,
+        max_context_window: facts.max_context_window,
+        output_limit: facts.output_limit,
+        default_reasoning: facts.default_reasoning.clone(),
+        default_fast: facts.default_fast,
+        support: saved.provider_model.support.clone(),
+    }
+}
+
+/// What is known of one model: from the account's list when this process has
+/// read it, or else from the adapter. Only OpenRouter must be asked.
+fn served(account: &Account, model: &str) -> Result<ServedModel, ProviderError> {
+    let (spec, wire) = definition(&account.provider)?;
+    let find = |models: Vec<ServedModel>| models.into_iter().find(|served| served.id == model);
+    if let Some(served) = listed(account, Duration::MAX).and_then(find) {
+        return Ok(served);
+    }
+    let unavailable = || ProviderError::invalid(format!("{model} is unavailable to this account"));
+    match wire {
+        WireKind::ChatCompletions(dialect) if dialect != Dialect::DeepSeek => {
+            let client = completions(&spec, dialect, model)?;
+            if client.connection() != account.fingerprint {
+                return Err(ProviderError::auth(
+                    "this chat belongs to a different API key",
+                ));
+            }
+            let models = client.models()?;
+            remember(account.clone(), &models);
+            find(models).ok_or_else(unavailable)
+        }
+        _ => described(wire, model).ok_or_else(unavailable),
+    }
+}
+
+/// The account that `provider` would use now. Nothing is sent.
+pub(crate) fn account(provider: &str, accounts: &AccountStore) -> Result<Account, ProviderError> {
+    let (spec, wire) = definition(provider)?;
+    let fingerprint = match wire {
+        WireKind::OpenAiResponses => accounts
+            .replay_scope()
+            .map_err(|error| ProviderError::auth(error.to_string()))?,
+        WireKind::AnthropicMessages => anthropic::connection(&api_key(&spec)?),
+        WireKind::ChatCompletions(_) => openrouter::connection(&api_key(&spec)?),
+    };
+    Ok(Account {
+        provider: provider.into(),
+        fingerprint,
+    })
+}
+
+/// Let `registry` run `model` at `account`. A chat that ran before keeps the
+/// facts it recorded.
+pub(crate) fn add(
+    registry: &mut Registries,
     account: &Account,
     model: &str,
     recorded: Option<&Resolution>,
-) -> Result<Registries, runtime::engine::Error> {
-    use runtime::engine::Error;
-    let invalid = |e: ProviderError| Error::Invalid(e.to_string());
-    let (mut spec, wire) = definition(&account.provider).map_err(invalid)?;
-    let mut registry = Registries::default();
-    let (catalog, row) = if let Some(s) = recorded {
-        (s.catalog.clone(), s.provider_model.clone())
-    } else {
-        let mut support = Support {
-            tool_choice: true,
-            max_output_tokens: wire != WireKind::OpenAiResponses,
-            json_output: wire != WireKind::AnthropicMessages,
-            reasoning: vec![],
-            provider_tools: vec![],
-            provider_typed_tools: vec![],
-            media: vec![MediaKind::Image],
-            freeform_tools: wire == WireKind::OpenAiResponses,
-            context_management: wire == WireKind::AnthropicMessages,
-            prompt: if wire == WireKind::OpenAiResponses {
-                Placement::FirstMessage
-            } else {
-                Placement::Instructions
-            },
-        };
-        let (window, limit) = match wire {
-            WireKind::ChatCompletions(Dialect::OpenRouter) => {
-                let provider =
-                    chat_transport(&spec, Dialect::OpenRouter, model).map_err(invalid)?;
-                if provider.connection() != account.fingerprint {
-                    return Err(Error::Invalid("account changed during discovery".into()));
-                }
-                let info = provider
-                    .discover()
-                    .map_err(invalid)?
-                    .into_iter()
-                    .find(|m| m.id == model)
-                    .ok_or_else(|| Error::Invalid("model unavailable to this account".into()))?;
-                if !info.parameters.iter().any(|p| p == "tools") {
-                    return Err(Error::Invalid(
-                        "provider does not support tool calls".into(),
-                    ));
-                }
-                if info.parameters.iter().any(|p| p == "reasoning") {
-                    support.reasoning = ["minimal", "low", "medium", "high", "xhigh", "max"]
-                        .map(String::from)
-                        .to_vec();
-                }
-                support.media = info
-                    .input
-                    .iter()
-                    .filter_map(|v| match v.as_str() {
-                        "image" => Some(MediaKind::Image),
-                        "file" => Some(MediaKind::Document),
-                        _ => None,
-                    })
-                    .collect();
-                (info.context_window, info.output_limit.unwrap_or_default())
-            }
-            WireKind::ChatCompletions(Dialect::DeepSeek) => {
-                if !matches!(model, "deepseek-flash" | "deepseek-v4-pro") {
-                    return Err(Error::Invalid("unknown direct DeepSeek model".into()));
-                }
-                support.reasoning = vec!["high".into(), "max".into()];
-                if model == "deepseek-v4-pro" {
-                    support.media.clear()
-                }
-                (1_000_000, 384_000)
-            }
-            WireKind::AnthropicMessages => {
-                support.provider_typed_tools = vec!["bash_20250124".into()];
-                support.provider_tools = vec![
-                    ProviderToolKind::WebSearch,
-                    ProviderToolKind::WebFetch,
-                    ProviderToolKind::CodeExecution,
-                ];
-                support.media.push(MediaKind::Document);
-                support.reasoning = ["low", "medium", "high", "xhigh", "max"]
-                    .map(String::from)
-                    .to_vec();
-                // Every Claude model with adaptive thinking has these limits.
-                (1_000_000, 128_000)
-            }
-            WireKind::OpenAiResponses => {
-                support.reasoning = ["minimal", "low", "medium", "high", "xhigh"]
-                    .map(String::from)
-                    .to_vec();
-                // The smallest window Codex rust-v0.179.0 lists for ChatGPT.
-                (272_000, 0)
-            }
-            WireKind::ChatCompletions(Dialect::Plain) => (0, 0),
-        };
-        (
-            syzygy_agent::catalog(model, window, limit, support.reasoning.clone()),
-            ProviderModel {
+) -> Result<(), runtime::engine::Error> {
+    let invalid = |e: ProviderError| runtime::engine::Error::Invalid(e.to_string());
+    let (spec, wire) = definition(&account.provider).map_err(invalid)?;
+    let id = spec.id.clone();
+    let provider = registry.providers.entry(id.clone()).or_insert(spec);
+    let ModelSource::Listed(rows) = &mut provider.models else {
+        unreachable!("the app lists every provider's models")
+    };
+    if rows.iter().any(|row| row.model == model) {
+        return Ok(());
+    }
+    let (facts, row) = match recorded {
+        Some(recorded) => (recorded.catalog.clone(), recorded.provider_model.clone()),
+        None => {
+            let served = served(account, model).map_err(invalid)?;
+            let row = ProviderModel {
                 model: model.into(),
                 id: model.into(),
                 wire,
-                support,
-            },
-        )
-    };
-    registry.models.insert(model.into(), catalog);
-    match &mut spec.models {
-        ModelSource::Listed(rows) => rows.push(row),
-        ModelSource::Discovered { .. } => {
-            registry
-                .discovered
-                .insert((spec.id.clone(), account.fingerprint.clone()), vec![row]);
+                support: served.support.clone(),
+            };
+            (syzygy_agent::catalog(&served), row)
         }
+    };
+    rows.push(row);
+    registry.models.insert(model.into(), facts);
+    registry.tool_calling.insert((id, model.into()));
+    if !registry.accounts.contains(account) {
+        registry.accounts.push(account.clone());
     }
-    registry.accounts.push(account.clone());
-    registry
-        .tool_calling
-        .insert((spec.id.clone(), model.into()));
-    registry.providers.insert(spec.id.clone(), spec);
-    Ok(registry)
-}
-
-/// The API key in the environment variable `name`.
-fn api_key(name: &str) -> Result<String, ProviderError> {
-    std::env::var(name)
-        .ok()
-        .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| ProviderError::auth(format!("this agent profile requires {name}")))
+    Ok(())
 }

@@ -23,6 +23,9 @@ pub struct Creation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
+    /// The definition that replaces the conversation's, when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<SpecHash>,
     selections: Box<ParameterSelections>,
     pub by: String,
     pub effective: Resolution,
@@ -34,6 +37,8 @@ pub struct Configuration {
     pub config: AgentConfig,
     pub effective: Resolution,
     pub last_request: Option<Resolution>,
+    /// The configuration `last_request` ran under.
+    requested: Option<AgentConfig>,
     pub facts: Facts,
     pub events: Vec<(u64, ContextEvent)>,
 }
@@ -235,6 +240,7 @@ impl Engine {
         let mut config = self.recorded_assignment(&creation.spec, creation.selections)?;
         let mut effective = creation.effective;
         let mut last_request: Option<Resolution> = None;
+        let mut requested: Option<AgentConfig> = None;
         let mut facts = None;
         let mut events = vec![];
         let mut outputs = BTreeMap::new();
@@ -263,8 +269,12 @@ impl Engine {
                 }
                 CHANGED => {
                     let change: Change = record(entry.body)?;
-                    config.selections = change.selections;
-                    config.validate()?;
+                    if let Some(spec) = &change.spec {
+                        config = self.recorded_assignment(spec, change.selections)?;
+                    } else {
+                        config.selections = change.selections;
+                        config.validate()?;
+                    }
                     effective = change.effective;
                 }
                 FACT => {
@@ -275,14 +285,21 @@ impl Engine {
                 }
                 RESOLVED => {
                     let resolution: Resolution = record(entry.body)?;
-                    if let Some(old) = &last_request
-                        && let Some(notice) = old.notice(&resolution)
-                    {
-                        events.push((entry.position, ContextEvent::Notice(notice)));
+                    if let (Some(old), Some(was)) = (&last_request, &requested) {
+                        old.follow(was, &resolution, &config, entry.position, &mut events);
                     }
                     effective = resolution.clone();
                     last_request = Some(resolution);
+                    requested = Some(config.clone());
                 }
+                // The context starts over from the checkpoint, so later
+                // requests begin with the settings in force.
+                crate::entries::kinds::CHECKPOINT => events.retain(|(_, event)| {
+                    !matches!(
+                        event,
+                        ContextEvent::Reasoning { .. } | ContextEvent::Guidance { .. }
+                    )
+                }),
                 _ => {}
             }
         }
@@ -291,6 +308,7 @@ impl Engine {
             config,
             effective,
             last_request,
+            requested,
             events,
             facts: facts.ok_or_else(|| Error::Invalid("missing initial facts".into()))?,
         })
@@ -304,8 +322,24 @@ impl Engine {
         authority: &Authority<'_>,
     ) -> Result<(), Error> {
         let mut current = self.configuration_at(id, expected)?;
-        if expected != current.position || candidate.spec_hash != current.config.spec_hash {
-            return Err(Error::Conflict("stale configuration or wrong spec".into()));
+        if expected != current.position {
+            return Err(Error::Conflict("stale configuration".into()));
+        }
+        let replaced = candidate.spec_hash != current.config.spec_hash;
+        if replaced {
+            let (old, new) = (&current.config.spec, &candidate.spec);
+            if old.input != new.input
+                || old.completion != new.completion
+                || old.contract != new.contract
+            {
+                return Err(Error::Invalid(
+                    "a running conversation keeps its input, completion and contract".into(),
+                ));
+            }
+            authority
+                .policy
+                .replace(authority.actor, &current.config, candidate)
+                .map_err(|s| Layer::Host.rejects(s))?;
         }
         let mut facts = current.facts.clone();
         facts.permissions = *candidate
@@ -324,6 +358,7 @@ impl Engine {
             .change(authority.actor, &current.config, candidate)
             .map_err(|s| Layer::Host.rejects(s))?;
         let event = Change {
+            spec: replaced.then(|| candidate.spec_hash.clone()),
             by: authority.actor.into(),
             selections: candidate.selections.clone(),
             effective,
@@ -341,6 +376,21 @@ impl Engine {
             ))
         }
         self.append_config(id, expected, &entries, candidate, authority)
+    }
+    /// Why the next request would process the conversation again if it
+    /// changed to `candidate`. Nothing is saved.
+    pub fn reprocessing(
+        &self,
+        id: &str,
+        candidate: &AgentConfig,
+        authority: &Authority<'_>,
+    ) -> Result<Vec<Reprocess>, Error> {
+        let current = self.configuration_at(id, u64::MAX)?;
+        let next = authority.validate(candidate, &current.events)?;
+        Ok(match (&current.last_request, &current.requested) {
+            (Some(last), Some(was)) => last.reprocessing(was, &next, candidate),
+            _ => vec![],
+        })
     }
     pub fn record_facts(&self, id: &str, expected: u64, facts: Facts) -> Result<(), Error> {
         let current = self.configuration_at(id, expected)?;
@@ -394,6 +444,7 @@ impl Resources {
             .change(&self.actor, old, &next)
             .map_err(|s| Layer::Host.rejects(s))?;
         let change = Change {
+            spec: None,
             by: self.actor.clone(),
             selections: next.selections,
             effective,
@@ -437,14 +488,15 @@ impl Resources {
         self.policy
             .check_actor(&self.actor)
             .map_err(|s| Layer::Host.rejects(s))?;
-        if let Some(previous) = previous.and_then(|c| c.last_request.as_ref())
-            && let Some(notice) = previous.notice(&prepared.snapshot)
+        if let Some((last, was)) =
+            previous.and_then(|c| Some((c.last_request.as_ref()?, c.requested.as_ref()?)))
         {
-            events.push((
-                through + 1 + u64::from(delta.is_some()),
-                ContextEvent::Notice(notice),
-            ));
-            prepared = compile(&events)?;
+            let position = through + 1 + u64::from(delta.is_some());
+            let mut next = events.clone();
+            last.follow(was, &prepared.snapshot, &self.config, position, &mut next);
+            if next != events {
+                prepared = compile(&next)?;
+            }
         }
         Ok((prepared, delta))
     }
@@ -778,22 +830,23 @@ impl Engine {
                 ..Default::default()
             },
         )?;
-        let mut events = entries.into_iter();
-        let latest = events
-            .next()
-            .ok_or_else(|| Error::NotFound(format!("configuration for {id}")))?;
-        let (created, changed) = if latest.kind == CREATED {
-            (latest, None)
-        } else {
-            let changed: Change = record(latest.body)?;
-            (
-                events
-                    .find(|e| e.kind == CREATED)
-                    .ok_or_else(|| Error::Invalid("selection without definition".into()))?,
-                Some(changed.selections),
-            )
-        };
-        let creation: Creation = record(created.body)?;
-        self.recorded_assignment(&creation.spec, changed.unwrap_or(creation.selections))
+        // The newest selections, on the newest definition.
+        let mut selections = None;
+        for entry in entries {
+            let spec = if entry.kind == CREATED {
+                let creation: Creation = record(entry.body)?;
+                selections.get_or_insert(creation.selections);
+                Some(creation.spec)
+            } else {
+                let change: Change = record(entry.body)?;
+                selections.get_or_insert(change.selections);
+                change.spec
+            };
+            if let Some(spec) = spec {
+                let selections = selections.unwrap_or_default();
+                return self.recorded_assignment(&spec, selections);
+            }
+        }
+        Err(Error::NotFound(format!("configuration for {id}")))
     }
 }

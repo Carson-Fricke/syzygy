@@ -56,7 +56,7 @@ fn a_restarted_host_continues_the_codex_exchange_from_the_log() {
     let settings = Settings {
         parallel_tool_calls: true,
         reasoning_summary: Some("auto".into()),
-        prompt_cache_key: None,
+        ..Settings::default()
     };
     let home = tempdir().unwrap();
     let accounts = AccountStore::at(home.path().join("account")).unwrap();

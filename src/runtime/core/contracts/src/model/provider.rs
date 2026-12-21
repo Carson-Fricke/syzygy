@@ -68,8 +68,11 @@ pub struct RequestOptions {
     pub max_output_tokens: Option<u32>,
     /// The shape the reply's text must take. `None` leaves it to the provider.
     pub output_format: Option<OutputFormat>,
-    /// How hard the model should reason, in the provider's own terms.
+    /// How hard the model should reason, in the provider's own terms. A
+    /// later [`ModelItem::Reasoning`] replaces it from there on.
     pub reasoning_effort: Option<String>,
+    /// Use the provider's faster service tier.
+    pub fast: bool,
     /// The host's files, which file parts refer to.
     pub files: Option<Files>,
 }
@@ -119,6 +122,8 @@ impl super::Support {
         ) && !self.json_output
         {
             Some("this provider cannot hold the reply to a JSON format")
+        } else if options.fast && !self.fast {
+            Some("this model has no fast mode")
         } else {
             None
         };
@@ -332,7 +337,7 @@ pub fn checked_stream(
         .iter()
         .filter_map(|item| match item {
             ModelItem::Assistant { reply, .. } => Some(&reply.calls),
-            ModelItem::Developer(_) | ModelItem::User(_) => None,
+            ModelItem::Developer(_) | ModelItem::User(_) | ModelItem::Reasoning(_) => None,
         })
         .flatten()
         .map(|call| call.call_id.clone())

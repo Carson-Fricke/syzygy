@@ -24,6 +24,12 @@ pub fn notice(n: &Notice) -> String {
         Notice::ToolsChanged { from, to } => {
             format!("Available tools changed from {from} to {to}. Use the current declarations.")
         }
+        Notice::InstructionsChanged { text } if text.is_empty() => {
+            "The additional instructions given earlier in this conversation no longer apply.".into()
+        }
+        Notice::InstructionsChanged { text } => format!(
+            "The additional instructions for this conversation changed. Follow these from now on, in place of the earlier ones:\n\n{text}"
+        ),
     }
 }
 pub fn permissions(mode: PermissionMode) -> &'static str {
@@ -202,8 +208,11 @@ pub fn resources(
                 family: Family::Other(provider.clone()),
                 default_harness: plain.id(),
                 context_window,
+                max_context_window: None,
                 output_limit: model.options.max_output_tokens.unwrap_or_default(),
                 reasoning,
+                default_reasoning: None,
+                default_fast: false,
             },
         );
         let account = Account {

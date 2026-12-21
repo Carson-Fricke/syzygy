@@ -138,10 +138,7 @@ fn enter_sends_and_shift_enter_edits_only_in_the_composer() {
         Some("Input"),
     )]);
     keys.add_bindings(shortcuts());
-    let contexts = [
-        KeyContext::try_from("Syzygy").unwrap(),
-        KeyContext::try_from("Input").unwrap(),
-    ];
+    let contexts = ["Syzygy", "Composer", "Input"].map(|name| KeyContext::try_from(name).unwrap());
     let first = |key: &str, context: &[KeyContext]| {
         keys.bindings_for_input(&[Keystroke::parse(key).unwrap()], context)
             .0[0]
@@ -153,7 +150,9 @@ fn enter_sends_and_shift_enter_edits_only_in_the_composer() {
             .action()
             .partial_eq(&newline)
     );
-    assert!(first("enter", &contexts[1..]).action().partial_eq(&newline));
+    // Other text, such as an agent's instructions, keeps its line breaks.
+    let elsewhere = [contexts[0].clone(), contexts[2].clone()];
+    assert!(first("enter", &elsewhere).action().partial_eq(&newline));
 }
 
 #[test]

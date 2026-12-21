@@ -16,6 +16,7 @@ use runtime::{
         },
     },
     engine::read::Event,
+    responses::AccountStore,
     storage::{MemoryFiles, MemoryLog},
 };
 use serde_json::Value;
@@ -23,6 +24,7 @@ use syzygy_agent::Approval;
 
 use crate::{
     Session,
+    agents::Home,
     chats::{Chats, Run},
 };
 
@@ -82,11 +84,20 @@ pub(crate) enum Step {
 /// A model that plays queued responses and records every request.
 #[derive(Default)]
 pub(crate) struct Script {
+    /// The model it serves, when not the one `binding` names.
+    model: Option<String>,
     responses: Mutex<VecDeque<Vec<Step>>>,
     requests: Mutex<Vec<(Vec<ModelItem>, RequestOptions)>>,
 }
 
 impl Script {
+    pub(crate) fn serving(model: &str) -> Self {
+        Self {
+            model: Some(model.to_owned()),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn then(&self, steps: Vec<Step>) {
         lock(&self.responses).push_back(steps);
     }
@@ -109,7 +120,7 @@ impl Transport for Script {
         runtime::contracts::model::WireKind::AnthropicMessages
     }
     fn model_id(&self) -> Option<&str> {
-        Some("claude-scripted")
+        Some(self.model.as_deref().unwrap_or("claude-scripted"))
     }
     fn connection(&self) -> &str {
         "test-connection"
@@ -175,12 +186,19 @@ pub(crate) fn reply(id: &str, text: &str, calls: &[(&str, &str, &str)]) -> Model
     }
 }
 
+/// What the operator keeps in `directory`.
+pub(crate) fn home(directory: &Path) -> Home {
+    Home::new(AccountStore::at(directory).unwrap(), None)
+}
+
+/// Chats of an operator who has saved nothing.
 pub(crate) fn chats() -> Chats {
-    Chats::new(
-        Arc::new(MemoryLog::default()),
-        Arc::new(MemoryFiles::default()),
-    )
-    .unwrap()
+    chats_with(&home(&std::env::temp_dir().join("syzygy-tests")))
+}
+
+pub(crate) fn chats_with(home: &Home) -> Chats {
+    let (log, files) = (MemoryLog::default(), MemoryFiles::default());
+    Chats::new(Arc::new(log), Arc::new(files), home.clone()).unwrap()
 }
 
 /// A chat bound to the scripted model in `workspace`. Its name makes it a

@@ -1,6 +1,7 @@
 //! A terminal coding harness backed by the portable conversation runtime.
 #![cfg_attr(syzygy_windows_app, windows_subsystem = "windows")]
 
+mod agents;
 mod chats;
 #[cfg(feature = "desktop")]
 mod desktop;
@@ -8,6 +9,7 @@ mod desktop;
 #[path = "../tests/unit/profiles.rs"]
 mod profiles;
 mod providers;
+mod settings;
 #[cfg(test)]
 #[path = "../tests/unit/support.rs"]
 mod support;
@@ -15,21 +17,22 @@ mod terminal;
 #[cfg(all(windows, feature = "desktop"))]
 mod windows_startup;
 
+use agents::{Agent, Agents, DEFAULT_AGENT, Home};
 use chats::{Chats, tool_output};
 use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser};
-use providers::Profile;
 use runtime::engine::configuration::{
-    Account, AgentConfig, Compaction, Facts, HarnessPick, PermissionMode, ProviderPick,
+    Account, AgentConfig, Configuration, ContextSize, Facts, Field, Speed,
 };
 use runtime::{
-    contracts::model::{RequestOptions, Transport},
+    contracts::model::{ServedModel, Transport},
     engine::{
         read::{ControlAction, Event, Fact},
         sources,
     },
     postgres::PostgresLog,
-    responses::{AccountStore, ChatGpt, Model},
+    responses::{AccountStore, ChatGpt},
 };
+use settings::Edit;
 use std::{
     error::Error,
     io,
@@ -40,10 +43,6 @@ use syzygy_agent::Approval;
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-/// The catalog agent a chat runs when none is named. Its profile also serves
-/// any agent the catalog does not map.
-const DEFAULT_AGENT: &str = "primary";
 
 #[derive(Parser)]
 #[command(
@@ -61,8 +60,12 @@ enum Action {
     Login,
     /// Forget the local authorization grant. Chat history is retained.
     Logout,
-    /// List models available to this ChatGPT account.
-    Models,
+    /// List the models an account or key can use.
+    Models {
+        #[arg(long, default_value = "chatgpt",
+            value_parser=PossibleValuesParser::new(providers::names()))]
+        provider: String,
+    },
     /// Start a chat in a workspace; omit the prompt for interactive mode.
     Chat {
         #[command(flatten)]
@@ -87,22 +90,11 @@ enum Action {
     List,
     /// Show the recorded messages, calls, and results.
     Show { chat: String },
-    /// Inspect the recorded resolution, or change settings for the next request.
+    /// Show a chat's settings, or change them for its next message.
     Configure {
         chat: String,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long,value_parser=PossibleValuesParser::new(providers::names()))]
-        provider: Option<String>,
-        #[arg(long)]
-        reasoning: Option<String>,
-        #[arg(long)]
-        harness: Option<String>,
-        #[arg(long,value_parser=["ask","accept-edits","autonomous","read-only"])]
-        permissions: Option<String>,
-        /// Summarize the chat when it no longer fits the model.
-        #[arg(long,value_parser=["on","off"])]
-        compaction: Option<String>,
+        #[command(flatten)]
+        changes: Changes,
     },
 }
 
@@ -135,6 +127,91 @@ struct ChatOptions {
     permissions: Option<String>,
 }
 
+/// Changes to a saved chat. Each stays until it is changed again or reset.
+#[derive(Args, Clone, Default)]
+struct Changes {
+    /// Use a saved agent's definition and settings, as they are now.
+    #[arg(long)]
+    agent: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long,value_parser=PossibleValuesParser::new(providers::names()))]
+    provider: Option<String>,
+    #[arg(long)]
+    reasoning: Option<String>,
+    /// Ask for the model's faster service, where it has one.
+    #[arg(long,value_parser=["on","off"])]
+    fast: Option<String>,
+    /// Tokens the conversation may fill, up to the model's limit.
+    #[arg(long)]
+    context_window: Option<u32>,
+    /// A harness name, or "default" for the model's own.
+    #[arg(long)]
+    harness: Option<String>,
+    #[arg(long,value_parser=["ask","accept-edits","autonomous","read-only"])]
+    permissions: Option<String>,
+    /// Summarize the chat when it no longer fits ("on"), at a share of the
+    /// context window ("80%"), or never ("off").
+    #[arg(long)]
+    compaction: Option<String>,
+    /// Return a setting to the agent's own. Can be repeated.
+    #[arg(long,value_parser=PossibleValuesParser::new(RESETS.map(|(name, _)| name)))]
+    reset: Vec<String>,
+}
+
+const RESETS: [(&str, Field); 10] = [
+    ("model", Field::Model),
+    ("reasoning", Field::Reasoning),
+    ("provider", Field::Provider),
+    ("harness", Field::Harness),
+    ("fast", Field::Speed),
+    ("context-window", Field::Context),
+    ("permissions", Field::Permissions),
+    ("compaction", Field::Compaction),
+    ("tools", Field::Capabilities),
+    ("provider-tools", Field::ProviderTools),
+];
+
+impl Changes {
+    fn edits(self, home: &Home) -> Result<Vec<Edit>> {
+        let mut edits = vec![];
+        if let Some(name) = self.agent {
+            let saved = Agents::load(&home.catalog)?.unwrap_or_default();
+            let agent = saved.agents.get(&name);
+            let agent = agent.ok_or_else(|| format!("the agent {name} is not saved"))?;
+            edits.push(Edit::Agent(Box::new(agent.definition(Some(&name))?)));
+        }
+        let fields = RESETS
+            .iter()
+            .filter(|(name, _)| self.reset.iter().any(|r| r == name));
+        edits.extend(fields.map(|(_, field)| Edit::Reset(*field)));
+        if self.model.is_some() || self.provider.is_some() {
+            edits.push(Edit::Model {
+                provider: self.provider,
+                model: self.model,
+            });
+        }
+        edits.extend(self.reasoning.map(Edit::Reasoning));
+        edits.extend(self.fast.map(|fast| {
+            Edit::Speed(if fast == "on" {
+                Speed::Fast
+            } else {
+                Speed::Standard
+            })
+        }));
+        let size = self.context_window.map(ContextSize::Tokens);
+        edits.extend(size.map(Edit::Context));
+        edits.extend(self.harness.map(|id| Edit::Harness(agents::harness(&id))));
+        if let Some(mode) = self.permissions {
+            edits.push(Edit::Permissions(agents::permission_mode(&mode)?));
+        }
+        if let Some(when) = self.compaction {
+            edits.push(Edit::Compaction(agents::summaries(&when)?));
+        }
+        Ok(edits)
+    }
+}
+
 /// A projection of the definition, facts and selected account.
 #[derive(Clone, Debug, PartialEq)]
 struct Session {
@@ -142,42 +219,35 @@ struct Session {
     facts: Facts,
     account: Account,
 }
-/// Open a provider that can serve every request the agent makes. The
-/// harness's tools take the forms the provider supports.
-fn open_provider(
-    profile: &Profile<'_>,
-    reasoning_effort: Option<&str>,
-    accounts: &AccountStore,
-) -> Result<Arc<dyn Transport>> {
-    let provider = providers::open(profile, accounts)?;
-    provider.support().check(&RequestOptions {
-        reasoning_effort: reasoning_effort.map(str::to_owned),
-        ..Default::default()
-    })?;
-    Ok(provider.into())
-}
-
 impl Session {
-    #[cfg(feature = "desktop")]
-    fn label(&self) -> String {
-        self.config.spec().metadata["label"]
-            .as_str()
-            .unwrap_or(self.config.model())
-            .into()
+    fn of(saved: &Configuration) -> Self {
+        let binding = &saved.effective.resolved.binding;
+        Self {
+            config: saved.config.clone(),
+            facts: saved.facts.clone(),
+            account: Account {
+                provider: binding.provider.clone(),
+                fingerprint: binding.account.clone(),
+            },
+        }
     }
-    /// Open this chat's provider, still signed in as the account or key it was bound to.
-    fn open(&self, accounts: &AccountStore) -> Result<Arc<dyn Transport>> {
-        let profile = Profile {
-            provider: &self.account.provider,
-            model: self.config.model(),
-        };
-        let provider = open_provider(&profile, None, accounts)?;
+    /// Open the provider for `chat`, still signed in as the account or key
+    /// it was bound to.
+    fn open(&self, accounts: &AccountStore, chat: &str) -> Result<Arc<dyn Transport>> {
+        let name = &self.account.provider;
+        let provider = providers::open(name, self.config.model(), chat, accounts)?;
         if provider.connection() != self.account.fingerprint {
-            let name = &self.account.provider;
             return Err(format!("this chat belongs to a different {name} account or key").into());
         }
         Ok(provider)
     }
+}
+
+/// The agent a definition was saved as, or its model for an ad hoc one.
+#[cfg(feature = "desktop")]
+fn label(config: &AgentConfig) -> String {
+    let saved = config.spec().metadata["label"].as_str();
+    saved.unwrap_or(config.model()).into()
 }
 
 fn main() {
@@ -194,12 +264,6 @@ fn main() {
 
 fn auth_error(error: Box<dyn Error + Send + Sync>) -> Box<dyn Error> {
     error
-}
-
-fn chatgpt_models(accounts: &AccountStore) -> Result<Vec<Model>> {
-    let client = ChatGpt::new()?;
-    let session = accounts.session(&client).map_err(auth_error)?;
-    Ok(client.models(&session)?)
 }
 
 fn entry(cli: Cli) -> Result<()> {
@@ -220,33 +284,35 @@ fn entry(cli: Cli) -> Result<()> {
             println!("Local grant removed.");
             Ok(())
         }
-        Action::Models => {
-            for model in chatgpt_models(&accounts)? {
-                println!(
-                    "{}\t{}",
-                    printable(&model.slug),
-                    printable(&model.display_name)
-                );
+        Action::Models { provider } => {
+            for model in providers::models(&provider, &accounts)? {
+                println!("{}\t{}", printable(&model.id), printable(&model.name));
             }
             Ok(())
         }
         #[cfg(feature = "desktop")]
-        Action::Ui { options, chat } => desktop::open(accounts, options, chat, open_chats()?),
+        Action::Ui { options, chat } => {
+            let home = Home::new(accounts, options.config.clone());
+            let chats = open_chats(&home)?;
+            desktop::open(home, options, chat, chats)
+        }
         Action::Chat { options, prompt } => {
-            let chats = open_chats()?;
-            let binding = options.binding(&accounts)?;
+            let home = Home::new(accounts, options.config.clone());
+            let chats = open_chats(&home)?;
+            let binding = options.binding(&home)?;
             let chat = Uuid::new_v4().to_string();
             chats.create(&chat, &binding)?;
             eprintln!("Chat {chat}");
-            terminal::chat_loop(&chats, &accounts, &chat, &binding, prompt)
+            terminal::chat_loop(&chats, &home.accounts, &chat, &binding, prompt)
         }
         Action::Resume { chat, prompt } => {
-            let chats = open_chats()?;
+            let home = Home::new(accounts, None);
+            let chats = open_chats(&home)?;
             let binding = chats.binding(&chat)?;
-            terminal::chat_loop(&chats, &accounts, &chat, &binding, prompt)
+            terminal::chat_loop(&chats, &home.accounts, &chat, &binding, prompt)
         }
         Action::List => {
-            for (id, binding) in open_chats()?.list()? {
+            for (id, binding) in open_chats(&Home::new(accounts, None))?.list()? {
                 println!(
                     "{}\t{}\t{}",
                     printable(&id),
@@ -256,26 +322,17 @@ fn entry(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Action::Show { chat } => show(&open_chats()?, &chat),
-        Action::Configure {
-            chat,
-            model,
-            provider,
-            reasoning,
-            harness,
-            permissions,
-            compaction,
-        } => {
-            let chats = open_chats()?;
-            Change {
-                model,
-                provider,
-                reasoning,
-                harness,
-                permissions,
-                compaction,
+        Action::Show { chat } => show(&open_chats(&Home::new(accounts, None))?, &chat),
+        Action::Configure { chat, changes } => {
+            let home = Home::new(accounts, None);
+            let chats = open_chats(&home)?;
+            let edits = changes.edits(&home)?;
+            if let Some(plan) = settings::plan(&chats, &home, &chat, edits)? {
+                plan.save(&chats, &chat)?;
+                if let Some(warning) = plan.warning(chats.input_tokens(&chat)?) {
+                    eprintln!("Syzygy: {warning}");
+                }
             }
-            .apply(&chats, &accounts, &chat)?;
             let saved = chats.settings(&chat)?;
             println!(
                 "{}",
@@ -285,90 +342,6 @@ fn entry(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
-    }
-}
-
-#[derive(Clone, Default)]
-struct Change {
-    provider: Option<String>,
-    model: Option<String>,
-    reasoning: Option<String>,
-    harness: Option<String>,
-    permissions: Option<String>,
-    compaction: Option<String>,
-}
-
-impl Change {
-    fn apply(self, chats: &Chats, accounts: &AccountStore, chat: &str) -> Result<()> {
-        let Self {
-            model,
-            provider,
-            reasoning,
-            harness,
-            permissions,
-            compaction,
-        } = self;
-        let saved = chats.settings(chat)?;
-        let mut config = saved.config.clone();
-        let mut facts = saved.facts.clone();
-        if let Some(id) = model {
-            config = config.with_model(id)?
-        }
-        if let Some(id) = provider {
-            config = config.with_provider(ProviderPick::Named(id))?
-        }
-        if let Some(value) = reasoning {
-            config = config.with_reasoning(value)?
-        }
-        if let Some(value) = harness {
-            config = config.with_harness(if value == "default" {
-                HarnessPick::ModelDefault
-            } else {
-                HarnessPick::Named(value)
-            })?
-        }
-        if let Some(mode) = permissions {
-            facts.permissions = permission_mode(Some(&mode));
-            config = config.with_permissions(facts.permissions)?
-        }
-        if let Some(value) = compaction {
-            config = config.with_compaction(match value.as_str() {
-                "on" => syzygy_agent::summaries(),
-                _ => Compaction::None,
-            })?
-        }
-        if config != saved.config {
-            let provider = match config.provider_pick()? {
-                ProviderPick::HostPreferred => saved.effective.resolved.binding.provider.clone(),
-                ProviderPick::Named(id) => id,
-            };
-            let handle = providers::open(
-                &Profile {
-                    provider: &provider,
-                    model: config.model(),
-                },
-                accounts,
-            )?;
-            let fingerprint = handle.connection().to_owned();
-            if provider == saved.effective.resolved.binding.provider
-                && fingerprint != saved.effective.resolved.binding.account
-            {
-                return Err("account mismatch".into());
-            }
-            chats.change(
-                chat,
-                saved.position,
-                &Session {
-                    config,
-                    facts,
-                    account: Account {
-                        provider,
-                        fingerprint,
-                    },
-                },
-            )?;
-        }
-        Ok(())
     }
 }
 
@@ -422,53 +395,6 @@ fn show_event(event: &Event) -> Result<()> {
     Ok(())
 }
 
-/// A startup selection for the coding definition. It is never stored as chat metadata.
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Selection {
-    provider: String,
-    model: String,
-    reasoning_effort: Option<String>,
-}
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Choices {
-    agents: std::collections::BTreeMap<String, Selection>,
-}
-impl Choices {
-    fn parse(encoded: &str) -> Result<Self> {
-        let choices: Self =
-            serde_json::from_str(encoded).map_err(|e| format!("invalid agent catalog: {e}"))?;
-        if !choices.agents.contains_key(DEFAULT_AGENT) {
-            return Err("missing primary agent".into());
-        }
-        for (name, choice) in &choices.agents {
-            for value in [name, &choice.provider, &choice.model]
-                .into_iter()
-                .chain(choice.reasoning_effort.iter())
-            {
-                if value.trim().is_empty()
-                    || value.trim() != value
-                    || value.chars().any(char::is_control)
-                {
-                    return Err("invalid agent setting".into());
-                }
-            }
-            if !providers::names().any(|p| p == choice.provider) {
-                return Err(format!("unknown provider {}", choice.provider).into());
-            }
-        }
-        Ok(choices)
-    }
-}
-fn permission_mode(mode: Option<&str>) -> PermissionMode {
-    match mode {
-        Some("read-only") => PermissionMode::ReadOnly,
-        Some("accept-edits") => PermissionMode::AcceptEdits,
-        Some("autonomous") => PermissionMode::Autonomous,
-        _ => PermissionMode::Ask,
-    }
-}
 impl ChatOptions {
     fn workspace_path(&self) -> Result<PathBuf> {
         let path = self.workspace.canonicalize()?;
@@ -478,99 +404,80 @@ impl ChatOptions {
         Ok(path)
     }
 
-    /// Look up the account's models only when the default catalog is absent
-    /// and the caller didn't select an agent, catalog, or model.
-    fn profile(
+    /// The agent the options name, and the name it is saved under. The
+    /// account's models are looked up only when there is no catalog and no
+    /// agent, catalog or model was named.
+    fn agent(
         &self,
-        home: &Path,
-        models: impl FnOnce() -> Result<Vec<Model>>,
-    ) -> Result<Selection> {
+        catalog: &Path,
+        models: impl FnOnce() -> Result<Vec<ServedModel>>,
+    ) -> Result<(Option<String>, Agent)> {
         if let Some(model) = &self.model {
-            return Ok(Selection {
-                provider: self.provider.clone().unwrap_or_else(|| "chatgpt".into()),
-                model: model.clone(),
-                reasoning_effort: None,
-            });
+            let provider = self.provider.as_deref().unwrap_or("chatgpt");
+            return Ok((None, Agent::plain(provider, model)));
         }
-        if let Some(catalog) = self.catalog(home)? {
+        if let Some(saved) = Agents::load(catalog)? {
             let chosen = self.agent.as_deref().unwrap_or(DEFAULT_AGENT);
-            return Ok(catalog
-                .agents
-                .get(chosen)
-                .unwrap_or(&catalog.agents[DEFAULT_AGENT])
-                .clone());
+            return Ok((Some(chosen.into()), saved.get(chosen).clone()));
+        }
+        if self.config.is_some() || self.agent.is_some() {
+            let missing = io::Error::from(io::ErrorKind::NotFound);
+            return Err(agents::unreadable(catalog, &missing));
         }
         let model = models()?
             .into_iter()
             .next()
             .ok_or("ChatGPT listed no models for this account. Specify --provider and --model.")?;
-        Ok(Selection {
-            provider: "chatgpt".into(),
-            model: model.slug,
-            reasoning_effort: None,
-        })
+        Ok((None, Agent::plain("chatgpt", &model.id)))
     }
 
-    fn catalog(&self, home: &Path) -> Result<Option<Choices>> {
-        let required = self.config.is_some() || self.agent.is_some();
-        let path = self
-            .config
-            .clone()
-            .unwrap_or_else(|| home.join("agents.json"));
-        match std::fs::read_to_string(&path) {
-            Ok(encoded) => Ok(Some(Choices::parse(&encoded)?)),
-            Err(e) if !required && e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io::Error::new(
-                e.kind(),
-                format!("could not read agent catalog {}: {e}", path.display()),
-            )
-            .into()),
+    /// The definition to run, with the settings the options choose.
+    fn choose(&self, name: Option<&str>, agent: &Agent) -> Result<AgentConfig> {
+        let mut config = agent.definition(name)?;
+        if let Some(mode) = &self.permissions {
+            config = config.with_permissions(agents::permission_mode(mode)?)?;
         }
+        if let Some(id) = &self.harness {
+            config = config.with_harness(agents::harness(id))?;
+        }
+        Ok(config)
     }
 
-    fn binding(self, accounts: &AccountStore) -> Result<Session> {
-        let path = self.workspace_path()?;
-        let profile = self.profile(accounts.directory(), || chatgpt_models(accounts))?;
-        let selected = Profile {
-            provider: &profile.provider,
-            model: &profile.model,
-        };
-        let connection = open_provider(&selected, profile.reasoning_effort.as_deref(), accounts)?
-            .connection()
-            .to_owned();
-        let permissions = permission_mode(self.permissions.as_deref());
-        let mut config = syzygy_agent::coding(profile.model, self.agent)
-            .with_provider(ProviderPick::Named(profile.provider.clone()))?
-            .with_permissions(permissions)?;
-        if let Some(e) = profile.reasoning_effort {
-            config = config.with_reasoning(e)?
-        }
-        if let Some(h) = self.harness {
-            config = config.with_harness(HarnessPick::Named(h))?
-        }
-        Ok(Session {
+    fn binding(&self, home: &Home) -> Result<Session> {
+        let workspace = self.workspace_path()?;
+        let (name, agent) = self.agent(&home.catalog, || {
+            Ok(providers::models("chatgpt", &home.accounts)?)
+        })?;
+        Session::new(self.choose(name.as_deref(), &agent)?, workspace, home)
+    }
+}
+
+impl Session {
+    /// A new chat with `config` in `workspace`, at the account its provider
+    /// uses now.
+    fn new(config: AgentConfig, workspace: PathBuf, home: &Home) -> Result<Self> {
+        let provider = settings::provider(&config, "chatgpt")?;
+        providers::learn(&provider, config.model(), &home.accounts);
+        Ok(Self {
+            account: providers::account(&provider, &home.accounts)?,
+            facts: syzygy_agent::facts(workspace, config.values()?.permissions),
             config,
-            facts: syzygy_agent::facts(path, permissions),
-            account: Account {
-                provider: profile.provider,
-                fingerprint: connection,
-            },
         })
     }
 }
 
 /// The chats in the PostgreSQL database `SYZYGY_DATABASE_URL` names.
-fn open_chats() -> Result<Chats> {
+fn open_chats(home: &Home) -> Result<Chats> {
     let url = std::env::var("SYZYGY_DATABASE_URL").map_err(|_| {
         "set SYZYGY_DATABASE_URL to Syzygy's PostgreSQL database; ./scripts/postgres.ps1 starts one"
     })?;
-    connect_chats(&url)
+    connect_chats(&url, home)
 }
 
-fn connect_chats(url: &str) -> Result<Chats> {
+fn connect_chats(url: &str, home: &Home) -> Result<Chats> {
     let log = PostgresLog::connect(url)?;
     let files = Arc::new(log.files());
-    Ok(Chats::new(Arc::new(log), files)?)
+    Ok(Chats::new(Arc::new(log), files, home.clone())?)
 }
 
 fn printable(input: &str) -> String {

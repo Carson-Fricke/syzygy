@@ -10,15 +10,16 @@
 //! a chat running at a time, across processes.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error as StdError,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, PoisonError},
+    thread,
     time::{Duration, Instant, SystemTime},
 };
 
 use runtime::engine::configuration::{
-    Account, Authority, Configuration, Facts, Registries, Resources,
+    Authority, Configuration, Registries, Reprocess, Resolution, Resources,
 };
 use runtime::{
     contracts::{
@@ -28,31 +29,44 @@ use runtime::{
     },
     engine::{
         Activity, Conversation, Ended, Engine, Error, Host, HostError, Settings, Turned, Window,
-        read::{Event, Failure, Notice, NoticeKind, Status, failures},
+        read::{Event, Fact, Failure, Notice, NoticeKind, Status, failures},
     },
     storage::{Appended, Entry, FileStore, Hold, Log, LogError, Query, Watch, Write},
 };
 use serde_json::Value;
 use syzygy_agent::{Approval, Approve, Local, LocalShell, Operator};
 
+use crate::{Session, agents::Home, providers};
+
+/// What a chat's requests can use: its model, tools, skills and delegates.
 fn registry(
-    account: &Account,
-    model: &str,
-    facts: &Facts,
+    home: &Home,
+    session: &Session,
     approve: Arc<dyn Approve>,
-    recorded: Option<&runtime::engine::configuration::Resolution>,
+    recorded: Option<&Resolution>,
 ) -> Result<Registries, Error> {
-    let mut registry = crate::providers::registry(account, model, recorded)?;
+    let Session {
+        config,
+        facts,
+        account,
+    } = session;
+    let mut registry = Registries::default();
+    providers::add(&mut registry, account, config.model(), recorded)?;
     Local {
         tasks: tasks(),
         shell: Arc::new(processes().clone()),
         approve,
     }
     .register(&mut registry, facts)?;
+    home.supply(&mut registry, config, account, facts.permissions)
+        .map_err(|error| Error::Invalid(error.to_string()))?;
     Ok(registry)
 }
 
-use crate::Session;
+/// Settings are checked without running a tool, so nothing asks.
+fn unasked() -> Arc<dyn Approve> {
+    Arc::new(|_: Approval<'_>| Ok(false))
+}
 
 /// The log workspace that holds the app's chats.
 pub(crate) const WORKSPACE: &str = "syzygy";
@@ -96,11 +110,12 @@ fn tasks() -> PathBuf {
 }
 
 /// What a chat's turns run with while this process drives it.
+#[derive(Clone)]
 pub(crate) struct Run {
     provider: Arc<dyn Transport>,
     approve: Arc<dyn Approve>,
-    output: Box<dyn Fn(OutputDelta) + Send + Sync>,
-    observe: Box<dyn Fn(&Event) + Send + Sync>,
+    output: Arc<dyn Fn(OutputDelta) + Send + Sync>,
+    observe: Arc<dyn Fn(&Event) + Send + Sync>,
 }
 
 impl Run {
@@ -121,8 +136,8 @@ impl Run {
         Ok(Self {
             provider,
             approve: Arc::new(approve),
-            output: Box::new(output),
-            observe: Box::new(observe),
+            output: Arc::new(output),
+            observe: Arc::new(observe),
         })
     }
 }
@@ -172,11 +187,14 @@ impl Drop for Open<'_> {
 }
 
 /// The engine's view of the app: each running chat's model and tools.
-struct AppHost(Arc<Runs>);
+struct AppHost {
+    runs: Arc<Runs>,
+    home: Home,
+}
 
 impl AppHost {
     fn run(&self, conversation: &Conversation) -> Result<Arc<Run>, HostError> {
-        self.0
+        self.runs
             .get(&conversation.id)
             .ok_or_else(|| format!("chat {} is not open in this process", conversation.id).into())
     }
@@ -191,17 +209,9 @@ impl Host for AppHost {
         let config = config.ok_or("missing configured chat")?;
         let run = self.run(conversation)?;
         let binding = &config.effective.resolved.binding;
-        let account = Account {
-            provider: binding.provider.clone(),
-            fingerprint: binding.account.clone(),
-        };
-        let registry = registry(
-            &account,
-            config.config.model(),
-            &config.facts,
-            run.approve.clone(),
-            Some(&config.effective),
-        )?;
+        let session = Session::of(config);
+        let recorded = Some(&config.effective);
+        let registry = registry(&self.home, &session, run.approve.clone(), recorded)?;
         Ok(Resources {
             actor: "operator".into(),
             registry: Arc::new(registry),
@@ -225,7 +235,7 @@ impl Host for AppHost {
     }
 
     fn output(&self, conversation: &Conversation, _: &str, delta: &OutputDelta) {
-        if let Some(run) = self.0.get(&conversation.id) {
+        if let Some(run) = self.runs.get(&conversation.id) {
             (run.output)(delta.clone());
         }
     }
@@ -381,17 +391,26 @@ impl Log for Observed {
 pub(crate) struct Chats {
     engine: Engine,
     runs: Arc<Runs>,
+    home: Home,
 }
 
 impl Chats {
-    /// Chats in `log`, with their files in `files`.
-    pub(crate) fn new(log: Arc<dyn Log>, files: Arc<dyn FileStore>) -> Result<Self, Error> {
+    /// Chats in `log`, with their files in `files`, using the accounts,
+    /// agents and skills in `home`.
+    pub(crate) fn new(
+        log: Arc<dyn Log>,
+        files: Arc<dyn FileStore>,
+        home: Home,
+    ) -> Result<Self, Error> {
         let runs = Arc::new(Runs::default());
         let log = Arc::new(Observed {
             log,
             runs: Arc::clone(&runs),
         });
-        let host = Arc::new(AppHost(Arc::clone(&runs)));
+        let host = Arc::new(AppHost {
+            runs: Arc::clone(&runs),
+            home: home.clone(),
+        });
         let settings = Settings {
             max_iterations: STEP_LIMIT,
             ..Settings::default()
@@ -400,7 +419,7 @@ impl Chats {
         // Commands a stopped or crashed app left running have no one to
         // record how they end.
         LocalShell::sweep(&engine)?;
-        Ok(Self { engine, runs })
+        Ok(Self { engine, runs, home })
     }
 
     /// The engine, for steering and stopping a chat that runs elsewhere in
@@ -411,13 +430,7 @@ impl Chats {
     }
 
     pub(crate) fn create(&self, chat: &str, binding: &Session) -> Result<(), Box<dyn StdError>> {
-        let registry = registry(
-            &binding.account,
-            binding.config.model(),
-            &binding.facts,
-            Arc::new(|_: Approval<'_>| Ok(false)),
-            None,
-        )?;
+        let registry = registry(&self.home, binding, unasked(), None)?;
         self.engine.create_configured(
             chat,
             &binding.config,
@@ -434,13 +447,7 @@ impl Chats {
         self.engine.configuration_at(chat, u64::MAX)
     }
     pub fn change(&self, chat: &str, position: u64, next: &Session) -> Result<(), Error> {
-        let registry = registry(
-            &next.account,
-            next.config.model(),
-            &next.facts,
-            Arc::new(|_: Approval<'_>| Ok(false)),
-            None,
-        )?;
+        let registry = registry(&self.home, next, unasked(), None)?;
         self.engine.change_config(
             chat,
             position,
@@ -452,20 +459,26 @@ impl Chats {
             },
         )
     }
+    /// Why the next request would process the chat again under `next`, and
+    /// the tokens a conversation can fill then. Nothing is saved.
+    pub fn review(&self, chat: &str, next: &Session) -> Result<(Vec<Reprocess>, u32), Error> {
+        let registry = registry(&self.home, next, unasked(), None)?;
+        let authority = Authority {
+            registries: &registry,
+            policy: &Operator,
+            actor: "operator",
+        };
+        let causes = self.engine.reprocessing(chat, &next.config, &authority)?;
+        let resolved = next.config.resolve(&registry, &Operator)?;
+        let model = &registry.models[&resolved.model];
+        Ok((
+            causes,
+            resolved.context_window.unwrap_or(model.context_window),
+        ))
+    }
     pub(crate) fn binding(&self, chat: &str) -> Result<Session, Box<dyn StdError>> {
-        let config = self
-            .engine
-            .configuration_at(chat, u64::MAX)
-            .map_err(unknown)?;
-        let binding = config.effective.resolved.binding;
-        Ok(Session {
-            account: Account {
-                provider: binding.provider,
-                fingerprint: binding.account,
-            },
-            config: config.config,
-            facts: config.facts,
-        })
+        let config = self.settings(chat).map_err(unknown)?;
+        Ok(Session::of(&config))
     }
     pub(crate) fn list(&self) -> Result<Vec<(String, Session)>, Box<dyn StdError>> {
         self.engine
@@ -516,13 +529,76 @@ impl Chats {
         }
     }
 
+    /// The tokens of the newest request that carried the conversation, as the
+    /// provider counted them.
+    pub(crate) fn input_tokens(&self, chat: &str) -> Result<usize, Error> {
+        let mut started = None;
+        let mut tokens = 0;
+        for event in self.events(chat, 0)? {
+            match event.fact {
+                Fact::RequestStarted(start) if start.own() => started = Some(start.invocation),
+                Fact::RequestEnded(end) if started.as_ref() == Some(&end.invocation) => {
+                    let input = end.usage.and_then(|usage| usage.input_tokens);
+                    tokens = input.map_or(tokens, |input| input as usize);
+                }
+                _ => {}
+            }
+        }
+        Ok(tokens)
+    }
+
     /// Whether the chat has work a run can do without new input: a turn to
-    /// recover, calls or a model request that are due, or a continuation.
+    /// recover, calls or a model request that are due, a continuation, or a
+    /// delegate with any of these.
     pub(crate) fn resumable(&self, chat: &str) -> Result<bool, Error> {
-        Ok(matches!(
-            self.engine.activity(chat)?,
-            Activity::Runnable | Activity::InFlight | Activity::Scheduled(_)
-        ))
+        Ok(match self.engine.activity(chat)? {
+            Activity::Runnable | Activity::InFlight | Activity::Scheduled(_) => true,
+            Activity::Waiting => !self.due(chat)?.is_empty(),
+            _ => false,
+        })
+    }
+
+    /// The agents under `chat` that a run can take further now. Running one
+    /// also runs what it delegates, so nothing under it is listed.
+    fn due(&self, chat: &str) -> Result<Vec<String>, Error> {
+        let (mut due, mut covered) = (vec![], HashSet::new());
+        // Parents come before their children.
+        for entry in self.engine.agents(chat)? {
+            let id = entry.id();
+            let under = entry.parent.as_ref();
+            if under.is_some_and(|parent| covered.contains(parent)) {
+                covered.insert(id.to_owned());
+                continue;
+            }
+            let activity = self.engine.activity(id)?;
+            if matches!(
+                activity,
+                Activity::Runnable | Activity::InFlight | Activity::Scheduled(_)
+            ) {
+                due.push(id.to_owned());
+                covered.insert(id.to_owned());
+            }
+        }
+        Ok(due)
+    }
+
+    /// Stop the running turn and what it handed to other agents.
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn stop(&self, chat: &str) -> Result<(), Error> {
+        use runtime::engine::{Action, Control};
+        self.engine.control(chat, Control::new(Action::Stop))?;
+        let mut ended = false;
+        for entry in self.engine.agents(chat)? {
+            if entry.parent.as_deref() == Some(chat) {
+                ended |= !self.engine.cancel_tree(entry.id())?.is_empty();
+            }
+        }
+        if ended {
+            // Each one's end reached the chat as news to act on. Only what
+            // comes after a stop is.
+            self.engine.control(chat, Control::new(Action::Stop))?;
+        }
+        Ok(())
     }
 
     /// When the engine continues the chat by itself, if it waits to after a
@@ -552,10 +628,14 @@ impl Chats {
         run: Run,
         input: Option<(String, String)>,
     ) -> Result<Finish, Error> {
-        let _open = Open::new(&self.runs, chat, run);
+        let open = Open::new(&self.runs, chat, run);
         if let Some((id, text)) = input {
             self.engine.send(chat, &id, &text, Value::Null)?;
         }
+        self.advance(chat, &open.run)
+    }
+
+    fn advance(&self, chat: &str, run: &Run) -> Result<Finish, Error> {
         loop {
             match self.engine.activity(chat)? {
                 Activity::Runnable | Activity::InFlight => match self.engine.turn(chat)? {
@@ -577,9 +657,62 @@ impl Chats {
                 },
                 Activity::Scheduled(_) => self.wait(chat)?,
                 Activity::Blocked => return Ok(Finish::Blocked(self.failure(chat)?.0)),
+                Activity::Waiting => {
+                    let due = self.due(chat)?;
+                    if due.is_empty() {
+                        return Ok(Finish::Done);
+                    }
+                    for finish in self.delegate(&due, run) {
+                        let finish = finish?;
+                        if finish != Finish::Done {
+                            return Ok(finish);
+                        }
+                    }
+                }
                 _ => return Ok(Finish::Done),
             }
         }
+    }
+
+    /// Run each agent in `due` side by side, with `run`'s approvals. An agent
+    /// uses the model of its own definition.
+    fn delegate(&self, due: &[String], run: &Run) -> Vec<Result<Finish, Error>> {
+        let work = |agent: &str| {
+            let session = Session::of(&self.settings(agent)?);
+            let same = run.provider.connection() == session.account.fingerprint
+                && run.provider.model_id() == Some(session.config.model());
+            let provider = if same {
+                run.provider.clone()
+            } else {
+                let opened = session.open(&self.home.accounts, agent);
+                opened.map_err(|error| Error::Invalid(error.to_string()))?
+            };
+            let quiet = Run {
+                provider,
+                output: Arc::new(|_| {}),
+                ..run.clone()
+            };
+            let open = Open::new(&self.runs, agent, quiet);
+            let finish = self.advance(agent, &open.run)?;
+            let (Finish::Blocked(reason) | Finish::Failed(reason)) = &finish else {
+                return Ok(finish);
+            };
+            // The operator can't answer for it, so whoever asked hears why.
+            let failure = serde_json::json!({"error": reason});
+            self.engine.end_agent(agent, false, failure)?;
+            Ok(Finish::Done)
+        };
+        thread::scope(|scope| {
+            let running: Vec<_> = due
+                .iter()
+                .map(|agent| scope.spawn(|| work(agent)))
+                .collect();
+            let stopped = |_| Err(Error::Invalid("an agent's turn panicked".into()));
+            let finished = running.into_iter().map(|agent| agent.join());
+            finished
+                .map(|agent| agent.unwrap_or_else(stopped))
+                .collect()
+        })
     }
 
     /// The failure the chat's newest status records, and whether automatic

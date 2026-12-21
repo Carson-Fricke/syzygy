@@ -31,6 +31,10 @@ pub fn resources(
         }
     }
     let effort = model.options.reasoning_effort.clone().unwrap_or_default();
+    let mut levels = model.provider.support().reasoning;
+    if !effort.is_empty() && !levels.contains(&effort) {
+        levels.push(effort.clone());
+    }
     let assignment = syzygy_runtime_engine::Agent::assignment(conversation);
     let config = Arc::new(cfg::AgentSpec {
         name: assignment
@@ -48,8 +52,9 @@ pub fn resources(
             config: cfg::ModelConfig {
                 provider: cfg::ProviderPick::Named(binding.provider.clone()).into(),
                 harness: cfg::HarnessPick::Plain.into(),
-                reasoning: effort.clone().into(),
+                reasoning: cfg::Setting::parameter(effort.clone()),
                 provider_tools: vec![].into(),
+                ..Default::default()
             },
         },
         instructions: cfg::Instructions::Own(
@@ -90,11 +95,7 @@ pub fn resources(
             key,
             model,
             summary,
-            reasoning: if effort.is_empty() {
-                vec![]
-            } else {
-                vec![effort]
-            },
+            reasoning: levels,
         }],
     )
 }

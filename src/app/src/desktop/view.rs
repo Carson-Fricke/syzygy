@@ -1,7 +1,7 @@
 use super::Desktop;
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable, TitleBar,
+    ActiveTheme, Disableable, Icon, IconName, Root, Sizable, TitleBar,
     button::{Button, ButtonVariants},
     scroll::Scrollbar,
     text::TextView,
@@ -379,6 +379,15 @@ impl Desktop {
                 );
             }
         }
+        if !turn.notes.is_empty() {
+            let notes = turn.notes.iter().map(|note| {
+                row()
+                    .gap_2()
+                    .child(icon(IconName::Settings2, 13.).text_color(rgb(MUTED)))
+                    .child(label(note.clone(), MUTED))
+            });
+            body = body.child(stack().gap_1().children(notes));
+        }
         stack()
             .w_full()
             .flex_none()
@@ -419,7 +428,10 @@ impl Render for Desktop {
         // Give Markdown and the composer the same definite width on every drag frame.
         let column = column_width(viewport - sidebar_width);
         let chat = &self.chats[self.active];
-        let pane = if chat.transcript.turns.is_empty() && chat.parent.is_some() {
+        let editor = self.editor.as_ref().filter(|_| self.editing);
+        let pane = if let Some(editor) = editor {
+            self.editor_pane(editor, column, cx).into_any_element()
+        } else if chat.transcript.turns.is_empty() && chat.parent.is_some() {
             stack()
                 .flex_1()
                 .items_center()
@@ -431,10 +443,17 @@ impl Render for Desktop {
         } else {
             self.transcript(column, window, cx).into_any_element()
         };
+        // Over the agent button, which ends where the column does.
+        let edge = (viewport - sidebar_width - column) / 2.;
+        let panel = self.panel.as_ref();
+        let panel = panel.map(|panel| self.panel_layer(panel, edge, cx));
+        let dialogs = Root::render_dialog_layer(window, cx);
         stack()
             .key_context("Syzygy")
             .on_action(cx.listener(Self::send))
             .on_action(cx.listener(Self::new_chat))
+            .on_action(cx.listener(Self::dismiss))
+            .relative()
             .size_full()
             .bg(rgb(SURFACE))
             .text_color(rgb(TEXT))
@@ -455,10 +474,12 @@ impl Render for Desktop {
                             .min_w_0()
                             .h_full()
                             .child(pane)
-                            .child(self.composer(column, cx)),
+                            .when(editor.is_none(), |el| el.child(self.composer(column, cx))),
                     )
                     .child(self.divider(sidebar_width, cx)),
             )
+            .children(panel)
+            .children(dialogs)
     }
 }
 

@@ -1,4 +1,5 @@
-use super::{Usage, number, percent};
+use super::{Usage, percent};
+use crate::settings::number;
 use runtime::{
     contracts::model::TokenUsage,
     engine::read::{RequestEnd, RequestOutcome, RequestStart},

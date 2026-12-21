@@ -80,6 +80,7 @@ pub(crate) fn prepare(
             ModelItem::Developer(text) => {
                 transcript.text(&format!("<system-reminder>\n{text}\n</system-reminder>"))
             }
+            ModelItem::Reasoning(effort) => transcript.effort(effort),
             ModelItem::User(parts) => {
                 for block in sources.blocks(parts)? {
                     transcript.user(block);
@@ -110,6 +111,9 @@ pub(crate) fn prepare(
         }
         body["context_management"] =
             json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]});
+    }
+    if options.fast {
+        body["speed"] = "fast".into();
     }
     if !system.is_empty() {
         body["system"] = system.into();
@@ -192,6 +196,14 @@ impl Transcript {
         self.messages.push(json!({"role":"user","content":[block]}));
     }
 
+    /// Change the effort from here on. Of several changes in a row only the
+    /// newest matters.
+    fn effort(&mut self, effort: &str) {
+        self.messages.pop_if(|last| last["role"] == "system");
+        self.messages
+            .push(json!({"role":"system","content":[],"output_config":{"effort":effort}}));
+    }
+
     fn assistant(&mut self, content: Vec<Value>) {
         self.messages
             .push(json!({"role":"assistant","content":content}));
@@ -199,7 +211,8 @@ impl Transcript {
 
     /// Claude answers the conversation's last user message or tool results.
     fn finish(self) -> Result<Vec<Value>, ProviderError> {
-        match self.messages.last() {
+        let mut spoken = self.messages.iter().rev();
+        match spoken.find(|message| message["role"] != "system") {
             Some(message) if message["role"] == "user" => Ok(self.messages),
             Some(_) => Err(invalid(
                 "Claude needs a user message or tool results to answer",

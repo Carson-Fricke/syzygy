@@ -66,6 +66,11 @@ pub(crate) fn prepare(
     for item in history {
         match item {
             ModelItem::Developer(text) => messages.push(json!({"role":"system","content":text})),
+            ModelItem::Reasoning(_) => {
+                return Err(ProviderError::invalid(
+                    "chat completions keep one reasoning effort per request",
+                ));
+            }
             ModelItem::User(parts) => messages.push(json!({"role":"user",
                 "content":content(parts, options.files.as_ref())?})),
             ModelItem::Assistant { reply, results } => {
@@ -86,12 +91,15 @@ pub(crate) fn prepare(
     if let Some(format) = &options.output_format {
         body["response_format"] = response_format(format);
     }
-    if settings.dialect == Dialect::DeepSeek {
+    if settings.dialect != Dialect::OpenRouter {
         if settings.upstream.is_some() {
-            return Err(ProviderError::invalid("DeepSeek has no upstream selection"));
+            return Err(ProviderError::invalid(
+                "only OpenRouter selects an upstream",
+            ));
         }
         if let Some(effort) = &options.reasoning_effort {
-            if !matches!(effort.as_str(), "high" | "max") {
+            let deepseek = settings.dialect == Dialect::DeepSeek;
+            if deepseek && !matches!(effort.as_str(), "high" | "max") {
                 return Err(ProviderError::invalid(
                     "unsupported DeepSeek reasoning effort",
                 ));
@@ -172,7 +180,11 @@ fn response_format(format: &OutputFormat) -> Value {
 impl Catalog {
     fn scope(&self) -> ReplayScope<'_> {
         ReplayScope {
-            provider: self.dialect.provider(),
+            provider: match self.dialect {
+                Dialect::OpenRouter => "openrouter",
+                Dialect::DeepSeek => "deepseek",
+                Dialect::Plain => "chat-completions",
+            },
             model: &self.model,
             connection: &self.connection,
         }

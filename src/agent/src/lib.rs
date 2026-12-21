@@ -1,5 +1,5 @@
 //! Syzygy's coding agent and local host policy.
-use runtime::engine::configuration::*;
+use runtime::{contracts::model::ServedModel, engine::configuration::*};
 use std::{path::PathBuf, sync::Arc};
 use syzygy_harness::process::Shell;
 pub use syzygy_harness::{
@@ -16,6 +16,9 @@ impl HostPolicy for Operator {
         } else {
             Err("only the operator may change coding settings".into())
         }
+    }
+    fn replace(&self, actor: &str, _: &AgentConfig, _: &AgentConfig) -> Result<(), String> {
+        self.check_actor(actor)
     }
     fn check_actor(&self, actor: &str) -> Result<(), String> {
         if actor == "operator" {
@@ -81,14 +84,11 @@ pub fn summaries() -> Compaction {
         threshold: Setting::parameter(1.0),
     }
 }
-/// Classify catalog rows independently of the provider that discovered them.
-pub fn catalog(
-    model: &str,
-    context_window: u32,
-    output_limit: u32,
-    reasoning: Vec<String>,
-) -> ModelFacts {
-    let id = model
+/// A model's facts and the harness it was made for, whichever provider
+/// serves it.
+pub fn catalog(served: &ServedModel) -> ModelFacts {
+    let id = served
+        .id
         .rsplit('/')
         .next()
         .unwrap_or_default()
@@ -103,11 +103,14 @@ pub fn catalog(
         (Family::Other(id), "plain")
     };
     ModelFacts {
-        model: model.into(),
+        model: served.id.clone(),
         family,
         default_harness: profile.into(),
-        context_window,
-        output_limit,
-        reasoning,
+        context_window: served.context_window,
+        max_context_window: served.max_context_window,
+        output_limit: served.output_limit,
+        reasoning: served.support.reasoning.clone(),
+        default_reasoning: served.default_reasoning.clone(),
+        default_fast: served.default_fast,
     }
 }

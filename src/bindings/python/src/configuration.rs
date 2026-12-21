@@ -145,7 +145,8 @@ impl Configuration {
         select!(Model=>with_model,Reasoning=>with_reasoning,Provider=>with_provider,Harness=>with_harness,
             ProviderTools=>with_provider_tools,Compaction=>with_compaction,Threshold=>with_threshold,
             Permissions=>with_permissions,Capabilities=>with_capabilities,Tools=>with_tools,
-            Skills=>with_skills,Delegates=>with_delegates,DelegationBudget=>with_delegation_budget)
+            Skills=>with_skills,Delegates=>with_delegates,DelegationBudget=>with_delegation_budget,
+            Speed=>with_speed,Context=>with_context)
             .map(Self).map_err(invalid_input)
     }
 }

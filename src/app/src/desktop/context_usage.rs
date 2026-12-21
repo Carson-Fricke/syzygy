@@ -1,8 +1,9 @@
 //! Estimate the next input, using the most recent measured input as a baseline.
 use super::{
-    Desktop,
+    Desktop, options,
     view::{HOVER, LINE, MUTED, TEXT, label, row, stack},
 };
+use crate::settings::number;
 use gpui::{prelude::*, *};
 use gpui_component::{
     plot::shape::{Arc, ArcData},
@@ -24,6 +25,7 @@ pub(super) fn tokens(text: &str) -> usize {
 
 #[derive(Default)]
 pub(super) struct Usage {
+    model: String,
     base: [usize; 2],
     messages: usize,
     calls: usize,
@@ -46,11 +48,18 @@ impl Usage {
     }
 
     pub fn resolve(&mut self, snapshot: &Resolution) {
-        self.base = [
+        let base = [
             // Estimate static overhead until the first measured input is available.
             snapshot.prompt_bytes.div_ceil(4),
             snapshot.declaration_bytes.div_ceil(4),
         ];
+        let model = &snapshot.resolved.model;
+        // Other settings leave what was measured as it is.
+        if base == self.base && *model == self.model {
+            return;
+        }
+        self.base = base;
+        self.model.clone_from(model);
         self.measured = None;
         self.pending = None;
     }
@@ -113,18 +122,6 @@ const CATEGORIES: [(&str, u32); 7] = [
     ("Unsent draft", 0xe7a3c5),
 ];
 
-fn number(n: usize) -> String {
-    let digits = n.to_string();
-    let mut result = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i != 0 && (digits.len() - i).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(digit);
-    }
-    result
-}
-
 fn percent(used: usize, limit: usize) -> String {
     if limit == 0 {
         return "—".into();
@@ -185,10 +182,11 @@ impl Desktop {
         let counts = usage.breakdown(self.draft_tokens);
         let measured = usage.measured.map(|(_, n)| n);
         let used = counts.iter().sum::<usize>();
-        let model = chat.model.clone().unwrap_or_default();
-        let limit =
-            tiktoken_rs::model::get_context_size(model.strip_prefix("openai/").unwrap_or(&model))
-                .filter(|n| *n > 0);
+        let config = chat.shown();
+        let model = config.model().clone();
+        let size = config.values().map(|values| values.context);
+        let limit = options::window(chat.served.as_ref(), size.unwrap_or_default());
+        let limit = limit.map(|n| n as usize);
         let color = match limit {
             Some(n) if used >= n => 0xf0aaa2,
             Some(n) if used >= n * 4 / 5 => 0xe9bc79,

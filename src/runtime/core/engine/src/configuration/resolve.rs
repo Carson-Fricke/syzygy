@@ -5,6 +5,11 @@ pub trait HostPolicy: Send + Sync {
     fn check_actor(&self, actor: &str) -> Result<(), String>;
     fn change(&self, actor: &str, previous: &AgentConfig, next: &AgentConfig)
     -> Result<(), String>;
+    /// Whether `next` may bring another agent definition into a running
+    /// conversation. A host allows it explicitly.
+    fn replace(&self, _actor: &str, _: &AgentConfig, _: &AgentConfig) -> Result<(), String> {
+        Err("this host keeps the definition a conversation began with".into())
+    }
     /// The implementation is bound to a trusted actor by the host.
     fn authorize(&self, config: &AgentConfig, resolved: &Resolved) -> Result<(), String>;
     fn preference(&self, _: &ProviderBinding) -> i32 {
@@ -135,6 +140,20 @@ impl AgentConfig {
         let tools = config
             .provider_tools
             .value(selected.provider_tools.as_ref());
+        let speed = *config.speed.value(selected.speed.as_ref());
+        let context_window = match config.context.value(selected.context.as_ref()) {
+            ContextSize::ModelDefault => None,
+            ContextSize::Tokens(size) if *size == facts.context_window => None,
+            ContextSize::Tokens(size) => {
+                let most = facts.max_context_window.unwrap_or(facts.context_window);
+                if *size == 0 || *size > most {
+                    return Err(Layer::Provider
+                        .rejects(format!("{model} accepts a context of up to {most} tokens")));
+                }
+                Some(*size)
+            }
+        };
+        let window = context_window.unwrap_or(facts.context_window);
         let mut capabilities = spec.capabilities.value(s.capabilities.as_ref()).clone();
         if !self.delegates().is_empty() {
             capabilities.0.insert(Capability::SubAgents);
@@ -168,9 +187,7 @@ impl AgentConfig {
                 || spec.completion == Some(CompletionMode::Explicit);
             if let ModelSetting::Any { requires, .. } = &spec.model {
                 calls |= requires.tool_calling;
-                if requires
-                    .min_context
-                    .is_some_and(|n| n > facts.context_window)
+                if requires.min_context.is_some_and(|n| n > window)
                     || !requires.media.iter().all(|m| support.media.contains(m))
                     || !requires
                         .provider_tools
@@ -202,6 +219,10 @@ impl AgentConfig {
                 failures.push("provider tools");
                 continue;
             }
+            if speed == Speed::Fast && !support.fast {
+                failures.push("fast mode");
+                continue;
+            }
             let compaction = match self.compaction() {
                 Compaction::None => Compaction::None,
                 Compaction::Summary { threshold } => Compaction::Summary {
@@ -217,6 +238,9 @@ impl AgentConfig {
                     variant: variant.clone(),
                 },
                 reasoning: reasoning.clone(),
+                fast: speed == Speed::Fast
+                    || speed == Speed::ModelDefault && facts.default_fast && support.fast,
+                context_window,
                 permissions: spec.permissions.value(s.permissions.as_ref()).to_owned(),
                 compaction,
                 capabilities: capabilities.clone(),

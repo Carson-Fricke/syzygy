@@ -5,6 +5,7 @@
 
 mod account;
 mod auth;
+pub mod catalog;
 mod stream;
 mod wire;
 
@@ -13,7 +14,7 @@ use std::{error::Error as StdError, fmt, io::Read, time::Duration};
 use reqwest::{Url, blocking::Client, header};
 use serde::de::DeserializeOwned;
 use syzygy_provider_projection::{http_failure, http_failure_usage, is_event_stream, retry_after};
-use syzygy_runtime_contracts::model::{ModelItem, ProviderError, Support, Transport};
+use syzygy_runtime_contracts::model::{ModelItem, ProviderError, ServedModel, Support, Transport};
 
 pub use account::AccountStore;
 pub use auth::{HostId, Session};
@@ -130,7 +131,7 @@ pub fn request_body(
     options: &RequestOptions,
     settings: &Settings,
 ) -> Result<String, ProviderError> {
-    SUPPORT.check(options)?;
+    catalog::model(model).support.check(options)?;
     let (_, body) = wire::prepare(model, connection, history, options, settings)?;
     Ok(body)
 }
@@ -143,7 +144,8 @@ fn account_error(error: Box<dyn StdError + Send + Sync>) -> ProviderError {
     }
 }
 
-const API: &str = "https://api.openai.com/v1";
+/// The API root every request goes to.
+pub const API: &str = "https://api.openai.com/v1";
 const CLIENT_NAME: &str = concat!("Syzygy/", env!("CARGO_PKG_VERSION"));
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
 
@@ -272,10 +274,12 @@ impl ChatGpt {
     }
 
     /// Return the models this account can select, in the order OpenAI returns.
-    pub fn models(&self, session: &Session) -> Result<Vec<Model>, Error> {
+    /// The account decides which there are; the pinned catalog fills in what
+    /// its list leaves out.
+    pub fn models(&self, session: &Session) -> Result<Vec<ServedModel>, Error> {
         #[derive(serde::Deserialize)]
         struct Models {
-            models: Vec<Model>,
+            models: Vec<catalog::Entry>,
         }
         let list: Models = read_json(checked(
             self.http
@@ -288,7 +292,8 @@ impl ChatGpt {
         Ok(list
             .models
             .into_iter()
-            .filter(|model| model.visibility == "list")
+            .filter(catalog::Entry::listed)
+            .map(|entry| entry.completed().served())
             .collect())
     }
 
@@ -339,14 +344,6 @@ impl ChatGpt {
     ) -> Result<ResponseStream, Error> {
         Self::decode(self.post(session, body, cancellation)?, binding)
     }
-}
-
-#[derive(Debug, serde::Deserialize)]
-pub struct Model {
-    pub slug: String,
-    pub display_name: String,
-    #[serde(default)]
-    visibility: String,
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(response: impl Read) -> Result<T, Error> {

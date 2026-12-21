@@ -2,7 +2,7 @@
 
 Syzygy is a Rust coding harness and an embeddable agent runtime. The terminal
 app keeps chats in PostgreSQL and supports ChatGPT subscriptions as well as
-Anthropic and OpenRouter API keys. FCA embeds the same runtime and supplies its
+Anthropic, DeepSeek and OpenRouter API keys. FCA embeds the same runtime and supplies its
 application persistence.
 
 ## Start the database
@@ -24,7 +24,7 @@ loopback or otherwise trusted server.
 ## Open the desktop app
 
 The GPUI desktop app groups saved chats by workspace and uses the same
-history, agent profiles, and provider sign-ins as the terminal. The workspace
+history, agents, and provider sign-ins as the terminal. The workspace
 you open appears first.
 
 ```text
@@ -61,18 +61,39 @@ to go back.
 
 Hover over the ring to the right of the agent selector to see the estimated
 next request, including the current draft. A dashed ring means the model's
-context limit is unknown. The meter uses the last reported input count when available
+context window is unknown. The meter uses the last reported input count when available
 and estimates the breakdown locally from the system prompt, tool schemas,
 messages, calls and results. Other input accounts for any excess the provider
-reported. Window percentages use the local tokenizer's model estimates and
-are omitted for unknown models.
+reported. The window is the one chosen for the chat, or the model's own.
 
 A chat that no longer fits its model is summarized and continues. Use
 `syzygy configure CHAT --compaction off` to stop that, or `on` for a chat
 created before this was the default.
 
-Choose a configured agent below the input on the right before sending the
-first message. Saved chats keep their original provider and model.
+### Change a chat's settings
+
+The button below the input shows the chat's agent, model and reasoning level.
+Click it to change the agent, model, reasoning, Fast mode or permissions.
+**More** adds the context window, harness, summaries and tools. The panel
+offers only what the model supports. A dot marks a setting that differs from
+the agent's own, and the arrow beside it returns to that.
+
+A change is saved at once, noted in the conversation, and sent with your next
+message. Until then nothing goes to the provider. Syzygy asks first when that
+message would make the provider process the conversation again, and says about
+how many tokens: when the conversation goes to another provider or account,
+or when the change can't be added to the end of what was already sent. It
+also asks before a context window too small for the chat, which is then
+summarized. The settings can't be changed while a turn runs.
+
+**Edit agent** opens the saved agents, each with three tabs. **General** has the
+name, model, reasoning, Fast mode, context window, harness and summaries.
+**Instructions** adds to the harness's prompt or replaces it. **Access** has
+the permissions, tools, skills, and the agents it can hand tasks to. Saving
+changes the agent for new chats. **Save and use in this chat** also gives the
+open chat the agent's saved settings.
+
+### Follow a turn
 
 While a turn runs, its prompt, assistant text, and tool activity stay visible.
 On completion the turn folds to its final reply. Use the copy icon beside
@@ -103,7 +124,8 @@ syzygy chat --model MODEL_SLUG --workspace .
 ```
 
 Open the link from `syzygy login` in your browser, then pick a slug from
-`syzygy models`. The terminal prints a chat ID. Use `syzygy list`, `syzygy show ID`,
+`syzygy models`. Add `--provider claude`, `deepseek` or `openrouter` to list
+another provider's models. The terminal prints a chat ID. Use `syzygy list`, `syzygy show ID`,
 and `syzygy resume ID` to return to it. Enter `/quit` to leave an interactive
 chat. Workspace reads are available automatically. Edits show an exact
 replacement preview. Edits and commands require approval in an interactive
@@ -116,39 +138,77 @@ To use Claude, set `ANTHROPIC_API_KEY` to an API key from the
 syzygy chat --provider claude --model claude-opus-5-5 --workspace .
 ```
 
-Syzygy calls the Messages API directly. The key belongs to the chat: resume it
+Syzygy calls the Messages API directly. DeepSeek reads `DEEPSEEK_API_KEY` and
+OpenRouter reads `OPENROUTER_API_KEY`. The key belongs to the chat: resume it
 with the same key. The [adapter documentation](src/runtime/adapters/anthropic-messages/README.md)
 describes the requests and the comparison with Claude Code's.
 
 The default data directory is `~/.syzygy`. Set `SYZYGY_HOME` to use another
-private directory. It contains the optional agent catalog and a separately locked
-ChatGPT account grant; chats live in the database. Windows protects the grant with current-user DPAPI. Unix uses
+private directory. It contains the optional agent catalog, a `skills` folder and
+a separately locked ChatGPT account grant; chats live in the database. Windows protects the grant with current-user DPAPI. Unix uses
 an owner-only directory and file. `syzygy logout` forgets the ChatGPT grant.
 
 ## Configure agents
 
-Save agent descriptions in `SYZYGY_HOME/agents.json` or pass
-`--config PATH`. In this example the primary agent uses a ChatGPT subscription
-and the research agent uses OpenRouter. The coding agent uses Claude.
+Edit agents in the desktop app, or write them in `SYZYGY_HOME/agents.json` or a
+file passed with `--config PATH`. In this example the primary agent uses a
+ChatGPT subscription and can hand tasks to the research agent, which uses
+OpenRouter. The coding agent uses Claude.
 
 ```json
 {
   "agents": {
-    "primary": {"provider": "chatgpt", "model": "gpt-5.4", "reasoning_effort": "medium"},
-    "coding": {"provider": "claude", "model": "claude-opus-5-5", "reasoning_effort": "high"},
-    "research": {"provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash"}
+    "primary": {
+      "provider": "chatgpt", "model": "gpt-6.1-sol", "reasoning_effort": "medium",
+      "delegates": ["research"]
+    },
+    "coding": {
+      "provider": "claude", "model": "claude-opus-5-5", "reasoning_effort": "high",
+      "fast": true, "instructions": "Run the tests before you finish."
+    },
+    "research": {
+      "provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash",
+      "permissions": "read-only", "tools": ["read-files", "search"]
+    }
   }
 }
 ```
 
-Use model slugs available to your account. Start the selected agent with
-`syzygy chat --agent research --workspace .`. Both `--agent` and `--config`
-require a readable catalog. With a catalog, the primary agent's profile is
-the default for chats without `--agent` and for unlisted agents. OpenRouter
-profiles read `OPENROUTER_API_KEY` from the environment. A new chat records its provider,
-model, and workspace. A resumed chat checks its original subscription account or
-OpenRouter key before executing pending work. After rotating an OpenRouter key,
-start a new chat.
+| Setting | Value |
+| --- | --- |
+| `provider`, `model` | Required. A provider's models are in `syzygy models --provider NAME` |
+| `reasoning_effort` | A level the model has. Its default when left out |
+| `fast` | `true` or `false`, for a model with a faster service. Its default when left out |
+| `context_window` | Tokens the conversation may fill, up to the model's limit |
+| `harness` | `claude-code`, `codex`, `dsh` or `plain`. The model's own when left out |
+| `compaction` | `on` summarizes a chat that no longer fits, `80%` does so at that share of the window, `off` never does |
+| `instructions` | Added to the harness's prompt, or used alone with `"replace_prompt": true` |
+| `permissions` | `read-only`, `ask`, `accept-edits` or `autonomous` |
+| `tools` | What the agent may use. A coding agent's tools when left out |
+| `skills` | Names of Markdown files in `SYZYGY_HOME/skills`, without `.md` |
+| `delegates` | Saved agents it can hand tasks to |
+| `delegation_budget` | How many tasks it can hand out in one chat, 16 when left out |
+
+`tools` takes `shell`, `read-files`, `write-files`, `search`, `view-images`, `ask-operator`, and the provider's own
+`web-search`, `web-fetch` and `code-execution` for a model that has them.
+
+One agent must be named `primary`: it is the default for chats without
+`--agent`. Start another with `syzygy chat --agent research --workspace .`. A
+delegate never has more permission than the chat that hands it a task. A new
+chat records the agent as it is then, so later edits don't change it.
+
+Change a saved chat with `syzygy configure`. The change goes out with the
+chat's next message, and `--reset` returns a setting to the agent's own.
+
+```text
+syzygy configure CHAT --reasoning high --fast on
+syzygy configure CHAT --provider claude --model claude-opus-5-5
+syzygy configure CHAT --agent coding
+syzygy configure CHAT --reset reasoning
+```
+
+A resumed chat checks its original subscription account or API key before
+executing pending work. After rotating a key, start a new chat.
 
 If the app stops in the middle of a turn, the chat's next run records the
 model reply or tool call it cut off as interrupted and never repeats it. The
@@ -180,7 +240,8 @@ Create an immutable definition with `runtime::engine::configuration::AgentSpec`.
 Call `default_config()`, select parameters and pass the result and workspace
 facts to `Engine::create_configured`. Use `configuration_at` to inspect
 a historical resolution. Changes require the expected log position and
-operator authority. The CLI accepts `--harness` and `--permissions`.
+operator authority. `Engine::reprocessing` tells why a change would make the
+next request process the conversation again. The CLI accepts `--harness` and `--permissions`.
 `Host::resources` supplies the actor, grants, registries, policy and facts.
 The compiler resolves a `ProviderSpec` model row, including its `Support`
 and wire format. The engine selects a transport by the full `ProviderBinding`.

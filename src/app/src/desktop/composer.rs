@@ -1,5 +1,5 @@
 use super::{
-    Desktop, SendPrompt,
+    Desktop, SendPrompt, options,
     view::{LINE, MUTED, PANEL, TEXT, icon, label, row, stack},
 };
 use gpui::{prelude::*, *};
@@ -7,7 +7,6 @@ use gpui_component::{
     ActiveTheme, Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
     input::Input,
-    menu::{DropdownMenu, PopupMenuItem},
 };
 
 impl Desktop {
@@ -25,7 +24,7 @@ impl Desktop {
                 panel.child(
                     row()
                         .gap_2()
-                        .child(label(format!("Subagent · {}", chat.profile), MUTED).flex_1())
+                        .child(label(format!("Subagent · {}", chat.status), MUTED).flex_1())
                         .child(
                             Button::new("refresh-agent")
                                 .small()
@@ -50,7 +49,7 @@ impl Desktop {
         if let Some(status) = retry {
             panel = panel.child(notice("chat-retry", status, MUTED));
         }
-        if let Some((preview, _)) = &chat.approval {
+        if let Some((preview, _)) = chat.approvals.front() {
             panel = panel.child(self.approval(preview, cx));
         }
         let action = if chat.busy {
@@ -76,6 +75,7 @@ impl Desktop {
         .size(px(28.))
         .p_0();
         let box_ = row()
+            .key_context("Composer")
             .w_full()
             .items_end()
             .gap_2()
@@ -103,15 +103,27 @@ impl Desktop {
         container.py_2().child(panel.child(box_).child(footer))
     }
 
+    /// What the chat runs, and the way to its settings. A turn keeps the
+    /// settings it started with, so they open once it ends.
     fn agent_picker(&self, cx: &mut Context<Self>) -> AnyElement {
-        let index = self.active;
-        let chat = &self.chats[index];
-        let current = chat.agent_label().to_owned();
-        let name = label(current.clone(), TEXT)
+        let chat = &self.chats[self.active];
+        let config = chat.shown();
+        let agent = crate::label(&config);
+        let mut words = vec![agent.clone()];
+        if agent != *config.model() {
+            words.push(config.model().clone());
+        }
+        let chosen = config.values().map(|values| values.reasoning);
+        let chosen = chosen.unwrap_or_default();
+        let effort = options::effort(chat.served.as_ref(), &chosen);
+        if !effort.is_empty() {
+            words.push(options::effort_name(effort));
+        }
+        let name = label(words.join(" · "), TEXT)
             .text_size(px(13.))
             .line_height(px(18.))
             .h(px(18.))
-            .max_w(px(135.))
+            .max_w(px(320.))
             .truncate();
         if chat.busy || chat.parent.is_some() {
             return row()
@@ -120,173 +132,15 @@ impl Desktop {
                 .child(name)
                 .into_any_element();
         }
-        let saved = chat.options.is_none();
-        let desktop = cx.weak_entity();
-        let initial = self.options.clone();
-        let home = self.accounts.directory().to_owned();
-        Button::new(("agent", index))
+        Button::new("agent")
             .small()
             .ghost()
-            .tooltip("Choose agent")
+            .tooltip("Agent and settings")
+            .disabled(chat.configuring)
             .child(name)
-            .child(icon(IconName::ChevronDown, 14.))
-            .dropdown_menu_with_anchor(Corner::BottomRight, move |menu, _, _| {
-                let mut menu = menu.scrollable(true).min_w(px(200.)).label("Choose agent");
-                let mut choices = vec![];
-                if let Some(model) = &initial.model {
-                    choices.push((model.clone(), model.clone(), None));
-                }
-                match initial.catalog(&home) {
-                    Ok(Some(catalog)) => {
-                        for (name, profile) in &catalog.agents {
-                            choices.push((
-                                name.to_owned(),
-                                format!("{} · {}", name, profile.model),
-                                Some(name.to_owned()),
-                            ));
-                        }
-                    }
-                    Ok(None) if initial.model.is_none() => {
-                        choices.push((
-                            super::DEFAULT_AGENT.into(),
-                            "primary · ChatGPT".into(),
-                            None,
-                        ));
-                    }
-                    Err(error) => return menu.label(error.to_string()),
-                    _ => {}
-                }
-                if saved {
-                    let mut settings = vec![];
-                    for (_, label, agent) in choices {
-                        let mut option = initial.clone();
-                        if agent.is_some() {
-                            option.agent = agent;
-                            option.model = None;
-                            option.provider = None;
-                        }
-                        if let Ok(selection) = option.profile(&home, || Ok(Vec::new())) {
-                            settings.push((
-                                label,
-                                crate::Change {
-                                    provider: Some(selection.provider),
-                                    model: Some(selection.model),
-                                    reasoning: selection.reasoning_effort,
-                                    ..Default::default()
-                                },
-                            ));
-                        }
-                    }
-                    for id in std::iter::once(String::from("default"))
-                        .chain(syzygy_harness::profiles::names())
-                    {
-                        settings.push((
-                            format!("Harness · {id}"),
-                            crate::Change {
-                                harness: Some(id),
-                                ..Default::default()
-                            },
-                        ));
-                    }
-                    for mode in ["read-only", "ask", "accept-edits", "autonomous"] {
-                        settings.push((
-                            format!("Permissions · {mode}"),
-                            crate::Change {
-                                permissions: Some(mode.into()),
-                                ..Default::default()
-                            },
-                        ));
-                    }
-                    for (label, change) in settings {
-                        let desktop = desktop.clone();
-                        menu =
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                let _ = desktop.update(cx, |this, cx| {
-                                    this.configure(index, change.clone(), window, cx)
-                                });
-                            }));
-                    }
-                    return menu;
-                }
-                for (name, label, agent) in choices {
-                    let desktop = desktop.clone();
-                    let mut selection = initial.clone();
-                    if agent.is_some() {
-                        selection.model = None;
-                        selection.provider = None;
-                        selection.agent = agent;
-                    }
-                    menu = menu.item(PopupMenuItem::new(label).checked(current == name).on_click(
-                        move |_, window, cx| {
-                            let _ = desktop.update(cx, |this, cx| {
-                                let chat = &mut this.chats[index];
-                                if chat.busy || this.active != index {
-                                    return;
-                                }
-                                let Some(options) = &mut chat.options else {
-                                    return;
-                                };
-                                *options = super::ChatOptions {
-                                    workspace: options.workspace.clone(),
-                                    ..selection.clone()
-                                };
-                                chat.resolve_draft_model(&this.accounts);
-                                chat.error = None;
-                                this.input.update(cx, |state, cx| state.focus(window, cx));
-                                cx.notify();
-                            });
-                        },
-                    ));
-                }
-                menu
-            })
+            .child(icon(IconName::ChevronUp, 14.))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx)))
             .into_any_element()
-    }
-
-    fn configure(
-        &mut self,
-        index: usize,
-        change: crate::Change,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let chat = &mut self.chats[index];
-        if self.active != index || chat.busy || chat.options.is_some() || chat.parent.is_some() {
-            return;
-        }
-        let id = chat.id.clone();
-        let accounts = self.accounts.clone();
-        let store = self.store.clone();
-        chat.busy = true;
-        chat.error = None;
-        let task = cx.background_executor().spawn(async move {
-            change
-                .apply(&store, &accounts, &id)
-                .and_then(|()| store.settings(&id).map_err(Into::into))
-                .map(|s| s.effective.resolved)
-                .map_err(|e| e.to_string())
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            let _ = this.update_in(cx, |this, _, cx| {
-                let chat = &mut this.chats[index];
-                chat.busy = false;
-                match result {
-                    Ok(r) => {
-                        chat.profile =
-                            format!("{} · {} · {:?}", r.model, r.harness.profile, r.permissions);
-                        chat.model = Some(r.model);
-                        if let Err(err) = chat.refresh(&this.store) {
-                            chat.error = Some(err.to_string());
-                        }
-                    }
-                    Err(err) => chat.error = Some(err),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
     }
 
     fn approval(&self, preview: &str, cx: &mut Context<Self>) -> Div {
@@ -294,7 +148,7 @@ impl Desktop {
         for (name, allow) in [("Deny", false), ("Allow once", true)] {
             choices = choices.child(Button::new(name).small().label(name).on_click(cx.listener(
                 move |this, _, _, cx| {
-                    if let Some((_, answer)) = this.chats[this.active].approval.take() {
+                    if let Some((_, answer)) = this.chats[this.active].approvals.pop_front() {
                         let _ = answer.send(allow);
                     }
                     cx.notify();
