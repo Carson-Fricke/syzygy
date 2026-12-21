@@ -72,11 +72,4 @@ impl AsyncReturns {
     pub fn finished(&mut self, kind: ReturnKind, id: String) {
         self.progress(kind).finished.insert(id);
     }
-
-    /// The full scoped log can contain a result before its retained receipt.
-    pub fn has_outstanding(&self) -> bool {
-        [&self.jobs, &self.children, &self.workflows]
-            .iter()
-            .any(|progress| !progress.started.is_subset(&progress.finished))
-    }
 }

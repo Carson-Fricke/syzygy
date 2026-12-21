@@ -350,8 +350,11 @@ its bytes and any other document as a tenth.
   return, gives requests their files and forgets files nothing refers to.
 - `src/agents.rs` spawns, completes, asks, cancels, messages and views
   sub-agents, and holds the control tools.
-- `src/workflows.rs` holds definitions, launches, the driver, controls and
-  views of workflow runs, and the launch and phase completion tools.
+- `src/workflows/` holds workflow runs: `definitions.rs` what a host declares,
+  `ledger.rs` the fold of a run's entries and its views, `launch.rs` launches,
+  `driver.rs` the planner, phase entry and completion, and the start, stop and
+  finish controls, `steering.rs` steering, and `tools.rs` the launch and phase
+  completion tools.
 - `src/worker.rs` runs turns as work arrives.
 - `tests/` runs the engine on `MemoryLog` with a scripted provider and test
   tools (`tests/control` registers the control tools and a test workflow

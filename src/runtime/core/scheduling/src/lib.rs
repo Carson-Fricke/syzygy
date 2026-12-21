@@ -7,15 +7,6 @@ use std::{collections::HashSet, hash::Hash};
 
 use indexmap::IndexMap;
 
-/// An expired running attempt can retain interruption evidence but cannot run again.
-pub fn attempt_action(state: &str) -> AttemptAction {
-    match state {
-        "pending" => AttemptAction::Run,
-        "running" => AttemptAction::Interrupt,
-        _ => AttemptAction::LeaveRetained,
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttemptAction {
     Run,

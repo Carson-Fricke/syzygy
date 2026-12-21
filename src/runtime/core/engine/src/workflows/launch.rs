@@ -1,0 +1,135 @@
+//! Launching a run: checking what a caller asks for, and landing it.
+
+use serde_json::json;
+use syzygy_runtime_storage::{NewEntry, Write};
+
+use super::{
+    definitions::{Launch, Launched},
+    ledger::LaunchBody,
+};
+use crate::{
+    Append, Conversation, Denial, Engine, Error, Kind,
+    agents::{ancestors, check_limits, creation, fresh, lifecycle, valid_id},
+    entries::{self, kinds::LAUNCH},
+    read::Awaiting,
+};
+
+/// The launch a caller asks for, checked and ready to land.
+pub(super) struct LaunchPlan {
+    pub id: String,
+    pub definition: String,
+    pub entry: String,
+    pub creation: Append,
+}
+
+pub(super) fn prepare_launch(
+    engine: &Engine,
+    caller: &Conversation,
+    id: String,
+    mut launch: Launch,
+    call: Option<String>,
+) -> Result<Result<LaunchPlan, Denial>, Error> {
+    if lifecycle(engine, caller)?.terminal() {
+        let message = format!("{} has ended and cannot launch a workflow", caller.id);
+        return Ok(Err(Denial::new("ended", message)));
+    }
+    let Some(definition) = engine
+        .host()
+        .workflow(&launch.definition)
+        .map_err(Error::host)?
+    else {
+        let message = format!("unknown workflow: {}", launch.definition);
+        return Ok(Err(Denial::new("unknown_workflow", message)));
+    };
+    if let Err(error) = definition.validate() {
+        return Ok(Err(Denial::new("invalid_workflow", error.to_string())));
+    }
+    if launch.input.is_null() {
+        launch.input = json!({});
+    }
+    if !launch.input.is_object() {
+        return Ok(Err(Denial::new(
+            "input",
+            "workflow input must be an object",
+        )));
+    }
+    if let Err(reason) = definition.extension.validate_launch(&mut launch) {
+        return Ok(Err(Denial::new("rejected", reason)));
+    }
+    let entry = launch
+        .entry
+        .clone()
+        .unwrap_or_else(|| definition.initial.clone());
+    if entry != definition.initial && !definition.entries.contains(&entry) {
+        let message = format!("workflow {} cannot start at phase {entry:?}", definition.id);
+        return Ok(Err(Denial::new("entry", message)));
+    }
+    if let Some(denial) = check_limits(engine, caller, launch.budget)? {
+        return Ok(Err(denial));
+    }
+    let body = LaunchBody {
+        definition: definition.id.clone(),
+        version: definition.version.clone(),
+        input: launch.input,
+        entry: entry.clone(),
+        chat: ancestors(engine, caller)?
+            .pop()
+            .unwrap_or_else(|| caller.id.clone()),
+        returns_to: caller.id.clone(),
+        budget: launch.budget,
+        start: launch.start,
+        call,
+        data: launch.data,
+    };
+    let body = serde_json::to_value(&body)
+        .map_err(|error| Error::Invalid(format!("unserializable launch: {error}")))?;
+    let creation = creation(
+        &id,
+        caller,
+        Kind::Workflow,
+        NewEntry::new(LAUNCH, LAUNCH, body),
+        Vec::new(),
+    );
+    Ok(Ok(LaunchPlan {
+        id,
+        definition: definition.id.clone(),
+        entry,
+        creation,
+    }))
+}
+
+impl Engine {
+    /// Launch a workflow run under `caller`, which awaits `pending:<run>`
+    /// and is woken by its outcome. The definition comes from
+    /// `Host::workflow`; its extension checks the launch; the depth,
+    /// children and budget limits apply as to a spawn.
+    pub fn launch(&self, caller: &str, launch: Launch) -> Result<Launched, Error> {
+        let caller = self.conversation(caller)?;
+        let id = launch.id.clone().unwrap_or_else(|| fresh("run"));
+        valid_id(&id)?;
+        let prepared = prepare_launch(self, &caller, id, launch, None)?
+            .map_err(|denial| Error::Invalid(denial.message))?;
+        let pending = entries::pending(&Awaiting {
+            detail: json!({"workflow": prepared.definition, "entry": prepared.entry}),
+            ..Awaiting::new(prepared.id.clone(), Kind::Workflow.as_str())
+        });
+        let writes = [
+            Write {
+                conversation: &prepared.id,
+                after: None,
+                entries: &prepared.creation.entries,
+            },
+            Write {
+                conversation: &caller.id,
+                after: None,
+                entries: std::slice::from_ref(&pending),
+            },
+        ];
+        let appended = self.log().append(self.workspace(), &writes)?;
+        Ok(Launched {
+            new: appended.first().is_some_and(|appended| appended.new),
+            id: prepared.id,
+            entry: prepared.entry,
+        })
+    }
+}
