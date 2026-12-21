@@ -721,26 +721,6 @@ impl SessionMessage {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn load_canonical<'py>(
-    data: &Bound<'py, PyAny>,
-    expected: MessageDirection,
-    error: &'static str,
-) -> PyResult<Option<Bound<'py, SessionMessage>>> {
-    if !data.contains("sessionMessage")? {
-        return Ok(None);
-    }
-    let input = data.get_item("sessionMessage")?;
-    if !is_mapping(&input)? {
-        return Err(PyValueError::new_err("sessionMessage must be a mapping"));
-    }
-    let message = schema::decode(&input)?;
-    if message.get().value.direction() != expected {
-        return Err(PyValueError::new_err(error));
-    }
-    Ok(Some(message))
-}
-
 fn canonical_value<'py>(record: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
     let data = record.getattr("data")?;
     if !data.is_truthy()? {

@@ -7,13 +7,6 @@ use std::{collections::HashSet, hash::Hash};
 
 use indexmap::IndexMap;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AttemptAction {
-    Run,
-    Interrupt,
-    LeaveRetained,
-}
-
 pub struct Candidate<K, R, T> {
     /// Stable host key shared by every notification and retry for this item.
     pub key: K,

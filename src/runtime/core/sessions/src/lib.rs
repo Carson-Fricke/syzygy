@@ -46,40 +46,6 @@ pub fn run_slice<T, E>(
     Ok(None)
 }
 
-/// The invocation's durable output commit precedes any input acknowledgement.
-/// A sealed interruption retains its evidence and leaves the inputs pending.
-pub fn seal_output<E>(
-    interrupted: bool,
-    persist: impl FnOnce() -> Result<(), E>,
-    acknowledge: impl FnOnce() -> Result<(), E>,
-) -> Result<bool, E> {
-    persist()?;
-    if interrupted {
-        return Ok(false);
-    }
-    acknowledge()?;
-    Ok(true)
-}
-
-/// Every requested call receives a receipt, even after completion or
-/// cancellation disables dispatch. Accepted completion survives later
-/// cancellation while the host is pairing the remaining requests.
-pub fn pair_tool_results<R, T, E>(
-    calls: impl IntoIterator<Item = R>,
-    mut cancelled: bool,
-    mut pair: impl FnMut(R, bool, bool) -> Result<(bool, Option<T>), E>,
-) -> Result<(bool, Option<T>), E> {
-    let mut completion = None;
-    for request in calls {
-        let (stopped, accepted) = pair(request, completion.is_some(), cancelled)?;
-        cancelled |= stopped;
-        if !cancelled && let Some(accepted) = accepted {
-            completion = Some(accepted);
-        }
-    }
-    Ok((cancelled, completion))
-}
-
 const RECOVERY_DELAYS: [f64; 3] = [1.0, 2.0, 4.0];
 const MAX_RECOVERY_DELAY: f64 = 60.0;
 const MAX_IDENTICAL_FAILURES: usize = 3;

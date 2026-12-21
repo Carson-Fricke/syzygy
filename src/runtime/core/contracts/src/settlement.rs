@@ -1,6 +1,4 @@
-//! Derive pending tool requests and asynchronous returns from neutral identities.
-
-use std::collections::HashSet;
+//! Derive pending tool requests from neutral identities.
 
 use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
@@ -33,43 +31,5 @@ impl PendingRequests {
 
     pub fn outstanding(self) -> impl ExactSizeIterator<Item = ToolCorrelation> {
         self.0.into_iter()
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum ReturnKind {
-    Job,
-    Child,
-    Workflow,
-}
-
-#[derive(Default)]
-struct Progress {
-    started: HashSet<String>,
-    finished: HashSet<String>,
-}
-
-#[derive(Default)]
-pub struct AsyncReturns {
-    jobs: Progress,
-    children: Progress,
-    workflows: Progress,
-}
-
-impl AsyncReturns {
-    fn progress(&mut self, kind: ReturnKind) -> &mut Progress {
-        match kind {
-            ReturnKind::Job => &mut self.jobs,
-            ReturnKind::Child => &mut self.children,
-            ReturnKind::Workflow => &mut self.workflows,
-        }
-    }
-
-    pub fn started(&mut self, kind: ReturnKind, id: String) {
-        self.progress(kind).started.insert(id);
-    }
-
-    pub fn finished(&mut self, kind: ReturnKind, id: String) {
-        self.progress(kind).finished.insert(id);
     }
 }

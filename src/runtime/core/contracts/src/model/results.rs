@@ -75,13 +75,6 @@ pub struct FileRef {
     pub name: Option<String>,
 }
 
-impl FileRef {
-    /// Whether the file is an image, which providers take as one.
-    pub fn is_image(&self) -> bool {
-        self.media_type.starts_with("image/")
-    }
-}
-
 /// What a call returned, as every provider receives it: its parts in order,
 /// and whether the call failed.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -652,14 +652,6 @@ impl LocalShell {
         Ok(polled)
     }
 
-    /// Stop every session this host runs, as when it shuts down.
-    pub fn stop_all(&self) {
-        let sessions: Vec<_> = lock(&self.live).drain().map(|(_, live)| live).collect();
-        for live in sessions {
-            stop(&mut lock(&live.child));
-        }
-    }
-
     /// Record as failed every started process job of the workspace whose
     /// runner is gone: no host holds its job. Returns their ids.
     pub fn sweep(engine: &Engine) -> Result<Vec<String>, Error> {

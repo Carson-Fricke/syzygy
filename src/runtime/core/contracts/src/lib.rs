@@ -5,7 +5,7 @@ pub mod session;
 mod settlement;
 
 pub use session::MessageDirection;
-pub use settlement::{AsyncReturns, PendingRequests, ReturnKind, ToolCorrelation};
+pub use settlement::{PendingRequests, ToolCorrelation};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum OutputChannel {
