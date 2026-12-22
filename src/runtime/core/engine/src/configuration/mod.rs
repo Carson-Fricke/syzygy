@@ -368,6 +368,10 @@ pub struct Agent {
     pub returns_to: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<CallId>,
+    /// A task the caller handed to one of its delegates, which counts
+    /// against the caller's delegation budget for good.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

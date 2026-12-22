@@ -1,7 +1,7 @@
 //! Workspace-bound profiles over the shared tool implementations.
 //! Sources and capture procedure in tests/fixtures/PROVENANCE.md.
 use crate::{Approve, Shell, Workspace, approve, claude_code, codex, process};
-use runtime::engine::{AskTool, Error, Tool, ToolContext, configuration::*};
+use runtime::engine::{AskTool, DelegateTool, Error, Tool, ToolContext, configuration::*};
 use serde_json::{Map, Value, json};
 use std::{path::PathBuf, sync::Arc};
 
@@ -245,7 +245,7 @@ impl Local {
             processes: self.shell.clone(),
             permissions: f.permissions,
             approve: approve.clone(),
-            shell: process::Shell::user(),
+            shell: process::Interpreter::user(),
             custom_tools: true,
         };
         let xs = codex::tools(setup.clone())?;

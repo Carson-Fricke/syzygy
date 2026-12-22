@@ -181,18 +181,25 @@ Each root, phase or delegated conversation has an `Agent`. Its immutable `AgentC
 holds the definition and explicit choices. Return addresses, call identity,
 workflow attempts, owners and message targets belong to the agent. A phase
 supplies one config, an assignment and a reuse policy. The host registers the engine's control tools
-under names and descriptions it chooses: `SpawnTool`, `CompleteTool`,
-`AskTool`, `MessageTool`; each offers its argument schema.
+under names and descriptions it chooses: `SpawnTool`, `DelegateTool`,
+`CompleteTool`, `AskTool`, `MessageTool`; each offers its argument schema.
 
 - Spawning (the tool, or `Engine::spawn`) runs the host's `authorize_spawn`,
   narrows the tools to what the caller may use, and checks the limits in
-  `Settings`: depth (`max_depth`, a chat's children at depth zero), pending
-  or running children (`max_children`), and a budget no more than the caller
-  has left after its unfinished children. The child, its assignment and the
-  caller's `pending:<child>` land with the call's result; the call is
-  answered at once with the handle. `Engine::spawn` under the id of an agent
-  that completed or failed binds it again for a new term, as a workflow
-  revisit does, awaited as `pending:<child>#<term>`.
+  `Settings`: depth (`max_depth`, a chat's children at depth zero), pending or
+  running children (`max_children`), and the caller's delegation budget. The
+  child, its assignment and the caller's `pending:<child>` land with the
+  call's result; the call is answered at once with the handle. `Engine::spawn`
+  under the id of an agent that completed or failed binds it again for a new
+  term, as a workflow revisit does, awaited as `pending:<child>#<term>`.
+- `DelegateTool` hands a task to one of the delegates the caller's
+  configuration names. The child gets the delegate's own definition, and the
+  same limits apply.
+- One count, what a conversation's children took, decides what is left of its
+  budget and is what `Engine::agent` reports as spent. A spawned child or a
+  run takes the budget it was granted and gives it back when it ends. A task
+  handed to a delegate takes one more than its grant and keeps it, since the
+  budget says how many tasks may be handed out.
 - A child ends with one `status:end` entry, and `return:<child>` tells the
   conversation it returns to how it ended, answering its pending entry and
   waking it. A text-mode agent completes when its turn ends in a text reply
@@ -215,11 +222,13 @@ under names and descriptions it chooses: `SpawnTool`, `CompleteTool`,
 - Model, summary, evidence and tool claims use the same phase checks.
   A completed attempt cannot issue new work while its agents await cleanup.
   Already claimed work can finish.
-- `Engine::cancel_tree` cancels a conversation and its descendants and
-  answers each pending entry awaiting them. `Engine::message_agent` delivers
-  an agent message (`agent-message:<digest>`) within FCA's rules: declared
-  targets, the same parent and phase attempt, the same phase owner for
-  participants, a current attempt and steering epoch.
+- `Engine::cancel_tree` cancels a conversation and its descendants and answers
+  each pending entry awaiting them. A turn that finds its agent cancelled
+  cancels the descendants again, for a child whose creation landed after the
+  cancel. `Engine::message_agent` delivers an agent message
+  (`agent-message:<digest>`) within FCA's rules: declared targets, the same
+  parent and phase attempt, the same phase owner for participants, a current
+  attempt and steering epoch.
 - `subtree_order` supplies the parent-first order for listing a tree. Deletion
   reverses this order so a partial deletion leaves descendants discoverable.
 - `Engine::agent` reconstructs identity, configuration, lifecycle, relationships

@@ -45,8 +45,8 @@ mod workflows;
 
 pub use admission::PhaseTarget;
 pub use agents::{
-    AgentMessage, AskTool, Binding, CompleteTool, CompletionMode, InputKind, Lifecycle,
-    MessageTool, Participant, Spawn, SpawnTool, Spawned, TreeEntry,
+    AgentMessage, AskTool, Binding, CompleteTool, CompletionMode, DelegateTool, InputKind,
+    Lifecycle, MessageTool, Participant, Spawn, SpawnTool, Spawned, TreeEntry,
 };
 pub use compaction::{
     Checkpoint, Compaction, ContextPolicy, EvidenceRanker, estimate_tokens, retiring_prefix,

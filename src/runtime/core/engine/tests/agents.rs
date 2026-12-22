@@ -895,3 +895,48 @@ fn an_old_turn_cannot_claim_work_under_a_replacement_spec() {
     assert_eq!(f.script.count(), 0);
     assert_eq!(f.turn(&agent).requests, 1);
 }
+
+#[test]
+fn a_child_recorded_after_its_parent_was_cancelled_is_cancelled_too() {
+    let log = Arc::new(support::InterruptedLog::default());
+    let f = fixture(log.clone());
+    f.chat("chat");
+    f.script.reply(
+        "r1",
+        "Delegating.",
+        &[(
+            "c1",
+            "spawn",
+            r#"{"role": "researcher", "task": "Find it.", "kind": "one_shot"}"#,
+        )],
+    );
+    f.script.reply("r2", "The child worked.", &[]);
+    f.engine
+        .send("chat", "input-1", "Research it", Value::Null)
+        .unwrap();
+    let other = f.restarted();
+    log.before_append("message", Some("result:c1"), move || {
+        assert_eq!(other.cancel_tree("chat").unwrap(), ["chat"]);
+    });
+    assert_eq!(f.turn("chat").ended, Ended::Cancelled);
+    let child = f.handle("chat", "c1");
+    assert_eq!(f.engine.agent(&child).unwrap().status, Lifecycle::Cancelled);
+    f.turn(&child);
+    assert_eq!(f.script.count(), 1, "the child never asks the model");
+}
+
+#[test]
+fn a_spawned_child_gives_back_its_grant_when_it_ends() {
+    let f = fixture(memory());
+    f.chat("chat");
+    let lead = spawn(&f, "chat", "lead", one_shot("lead", 2)).unwrap();
+    let spent = || f.engine.agent(&lead).unwrap().budget_spent;
+    for (id, granted) in [("free", 0), ("costly", 2)] {
+        spawn(&f, &lead, id, one_shot("helper", granted)).unwrap();
+        assert_eq!(spent(), granted);
+        f.engine
+            .end_agent(id, true, json!({"summary": "done"}))
+            .unwrap();
+        assert_eq!(spent(), 0);
+    }
+}

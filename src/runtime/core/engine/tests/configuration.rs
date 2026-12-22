@@ -4,8 +4,8 @@ use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use syzygy_runtime_contracts::model::{ModelItem, ProviderError, RequestOptions, Transport};
 use syzygy_runtime_engine::{
-    Conversation, Engine, Host, HostError, Operation, Settings, ToolContext, ToolOutcome, Turned,
-    Window, configuration::*,
+    Conversation, DelegateTool, Engine, Host, HostError, Lifecycle, Operation, Settings,
+    ToolContext, ToolOutcome, Turned, Window, configuration::*,
 };
 use syzygy_runtime_storage::MemoryLog;
 
@@ -619,6 +619,13 @@ fn a_registered_delegate_gets_its_own_definition_assignment_and_budget() {
         script.requests().iter().any(
             |h| matches!(h.first(),Some(ModelItem::Developer(text)) if text=="Review findings")
         )
+    );
+    // The budget says how many tasks may be handed out, so one that has
+    // ended still counts.
+    assert_eq!(engine.agent(id).unwrap().status, Lifecycle::Completed);
+    assert_eq!(
+        engine.agent("chat").unwrap().budget_spent,
+        1 + delegate.delegation_budget()
     );
 }
 

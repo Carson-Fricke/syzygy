@@ -853,3 +853,35 @@ fn deepseek_uses_the_chat_codec_without_router_options() {
     assert!(body.get("provider").is_none() && body.get("reasoning").is_none());
     assert_eq!(body["tools"][0]["type"], "function");
 }
+
+#[test]
+fn a_reply_may_take_longer_than_the_wait_for_each_part() {
+    use std::io::{Read as _, Write as _};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 65_536]).unwrap();
+        let head =
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        stream.write_all(head.as_bytes()).unwrap();
+        for n in 0..8 {
+            let choice = json!({"index": 0, "delta": {"content": n.to_string()}});
+            let part = json!({"id": "r", "choices": [choice]});
+            write!(stream, "data: {part}\n\n").unwrap();
+            thread::sleep(Duration::from_millis(250));
+        }
+        let choice = json!({"index": 0, "delta": {}, "finish_reason": "stop"});
+        let end = json!({"id": "r", "choices": [choice]});
+        write!(stream, "data: {end}\n\ndata: [DONE]\n\n").unwrap();
+    });
+    let settings = Settings {
+        base_url,
+        timeout: Duration::from_secs(1),
+        ..Settings::default()
+    };
+    let provider = ChatCompletions::new("fixture-key", "provider/model", settings).unwrap();
+    let (_, text) = complete(&provider, &[ModelItem::user("go")]).unwrap();
+    assert_eq!(text, "01234567");
+    server.join().unwrap();
+}

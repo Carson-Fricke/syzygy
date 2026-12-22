@@ -239,6 +239,8 @@ pub struct ChatGpt {
     http: Client,
     api: String,
     oauth: auth::Endpoints,
+    /// How long to wait for a reply to start, and then for each part of it.
+    idle: Duration,
 }
 
 impl ChatGpt {
@@ -252,6 +254,7 @@ impl ChatGpt {
                 .map_err(transport)?,
             api: API.into(),
             oauth: auth::Endpoints::openai(),
+            idle: Duration::from_secs(300),
         })
     }
 
@@ -307,11 +310,12 @@ impl ChatGpt {
             .user_agent(CLIENT_NAME)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
+            // Each wait, not the reply: a long one may take any time.
+            .read_timeout(self.idle)
             .build()
             .map_err(transport)?;
         let response = syzygy_provider_http::send(
             http.post(format!("{}/responses", self.api))
-                .timeout(Duration::from_secs(600))
                 .bearer_auth(session.bearer()?)
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::ACCEPT, "text/event-stream")

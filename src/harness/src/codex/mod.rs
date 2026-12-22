@@ -29,9 +29,9 @@ pub(crate) use exec::truncate_middle;
 pub use exec::{Exec, approx_token_count, truncate};
 
 use crate::{
-    Approve, Workspace,
+    Approve, Shell, Workspace,
     code_mode::{Nested, Returns},
-    process::Shell,
+    process::Interpreter,
     workspace::plain,
 };
 
@@ -96,10 +96,10 @@ pub fn environment_context(environment: &Environment<'_>) -> String {
 #[derive(Clone)]
 pub struct Setup {
     pub workspace: Workspace,
-    /// The user's shell, as [`Shell::user`] finds it.
-    pub shell: Shell,
+    /// The user's shell, as [`Interpreter::user`] finds it.
+    pub shell: Interpreter,
     /// The host's running processes, shared by every conversation.
-    pub processes: Arc<dyn crate::Shell>,
+    pub processes: Arc<dyn Shell>,
     pub permissions: runtime::engine::configuration::PermissionMode,
     pub approve: Arc<dyn Approve>,
     /// Whether the provider takes free-form tools. Codex's `apply_patch`

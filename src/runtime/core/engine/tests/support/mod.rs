@@ -43,6 +43,8 @@ pub struct InterruptedLog {
     log: MemoryLog,
     pub join: Mutex<Option<&'static str>>,
     pub disconnected: Arc<AtomicBool>,
+    /// How many entries reads have returned.
+    pub rows: AtomicUsize,
     before: Mutex<Option<BeforeAppend>>,
 }
 
@@ -100,7 +102,9 @@ impl Log for InterruptedLog {
     }
 
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {
-        self.log.read(query)
+        let found = self.log.read(query)?;
+        self.rows.fetch_add(found.len(), Ordering::SeqCst);
+        Ok(found)
     }
 
     fn hold(&self, key: &str) -> Result<Option<Hold>, LogError> {

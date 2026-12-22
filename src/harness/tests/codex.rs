@@ -15,12 +15,12 @@ use support::context;
 use syzygy_harness::{
     Approval, Workspace,
     codex::{self, Environment, Exec, PermissionMode, Setup},
-    process::{LocalShell, Shell},
+    process::{Interpreter, LocalShell},
     workspace::plain,
 };
 use tempfile::tempdir;
 
-fn setup(root: &Path, shell: Shell) -> Setup {
+fn setup(root: &Path, shell: Interpreter) -> Setup {
     Setup {
         workspace: Workspace::new(root).unwrap(),
         shell,
@@ -100,7 +100,7 @@ fn long_output_is_cut_from_its_middle_as_codex_cuts_it() {
 #[test]
 fn the_tools_are_codexs() {
     let dir = tempdir().unwrap();
-    let tools = codex::tools(setup(dir.path(), Shell::user())).unwrap();
+    let tools = codex::tools(setup(dir.path(), Interpreter::user())).unwrap();
     let advertised = tools.advertised();
     let names: Vec<_> = advertised[0]
         .tools
@@ -170,7 +170,7 @@ fn run(exec: &Exec, context: &ToolContext, call: &Value, session: Option<&str>) 
 #[test]
 fn commands_answer_as_codex_answered() {
     let dir = tempdir().unwrap();
-    let exec = Exec::new(&setup(dir.path(), Shell::user()));
+    let exec = Exec::new(&setup(dir.path(), Interpreter::user()));
     let context = context();
     let calls = captured();
     for call in &calls[..2] {
@@ -186,7 +186,7 @@ fn commands_answer_as_codex_answered() {
 #[test]
 fn a_session_answers_as_codexs_did() {
     let dir = tempdir().unwrap();
-    let exec = Exec::new(&setup(dir.path(), Shell::user()));
+    let exec = Exec::new(&setup(dir.path(), Interpreter::user()));
     let context = context();
     let calls = captured();
     let mut start = calls[2].clone();
@@ -211,7 +211,7 @@ fn a_session_answers_as_codexs_did() {
 #[test]
 fn a_refused_command_does_not_run() {
     let dir = tempdir().unwrap();
-    let mut setup = setup(dir.path(), Shell::user());
+    let mut setup = setup(dir.path(), Interpreter::user());
     setup.approve = Arc::new(|_: Approval<'_>| Ok(false));
     let outcome = Exec::new(&setup)
         .exec_command(&context(), &arguments(json!({"cmd": "echo hi > ran.txt"})))
@@ -241,7 +241,7 @@ fn the_tools_go_out_as_codex_sent_them_to_gpt_5_5() {
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/codex-rust-v0.179.0/gpt-5.5.json")).unwrap();
     let dir = tempdir().unwrap();
-    let shell = Shell::PowerShell("powershell.exe".into());
+    let shell = Interpreter::PowerShell("powershell.exe".into());
     let tools = codex::tools(setup(dir.path(), shell)).unwrap();
     let ours: Vec<Value> = tools.advertised()[0]
         .tools

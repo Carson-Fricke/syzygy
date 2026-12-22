@@ -163,7 +163,7 @@ impl ChatCompletions {
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(0)
             .connect_timeout(settings.connect_timeout)
-            .timeout(settings.timeout)
+            .read_timeout(settings.timeout)
             .build()
             .map_err(|_| ProviderError::invalid("could not build the OpenRouter client"))?;
         Ok(Self {

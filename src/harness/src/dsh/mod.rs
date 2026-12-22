@@ -163,46 +163,42 @@ impl Tool for PowerShell {
                 "Command denied",
             )));
         }
-        let argv = process::Shell::PowerShell("pwsh".into()).argv(command, false);
+        let argv = process::Interpreter::PowerShell("pwsh".into()).argv(command, false);
         let duration = Duration::from_millis(
             args.get("timeoutMs")
                 .and_then(Value::as_u64)
                 .unwrap_or(120000)
                 .clamp(1, 3600000),
         );
-        let limit = || shell::Limit {
-            duration,
-            bytes: 512 * 1024,
-        };
-        let mut cmd = shell::Command {
+        let cmd = shell::Command {
             argv,
             cwd,
             permissions: self.permissions,
-            limit: limit(),
-            background: None,
+            limit: shell::Limit {
+                duration,
+                bytes: 512 * 1024,
+            },
         };
         if args.get("run_in_background") == Some(&Value::Bool(true)) {
             let job = process::random_id(16, b"0123456789abcdef");
             std::fs::create_dir_all(&self.tasks).map_err(|e| e.to_string())?;
             let output = self.tasks.join(format!("{job}.output"));
-            cmd.background = Some(shell::Background {
+            let owner = shell::Owner {
+                engine: ctx.engine.clone(),
+                conversation: ctx.conversation.clone(),
+            };
+            let task = shell::Background {
                 job: job.clone(),
                 output: output.clone(),
-                ended: Arc::new(|_| {}),
-            });
-            self.shell.start(
-                &cmd,
-                shell::Owner {
-                    engine: ctx.engine.clone(),
-                    conversation: ctx.conversation.clone(),
-                },
-            )?;
+                ended: Box::new(|_| {}),
+            };
+            self.shell.background(&cmd, owner, task)?;
             return Ok(ToolOutcome::ok(format!(
                 "Background job {job}\nOutput: {}",
                 output.display()
             )));
         }
-        let ran = self.shell.run(&cmd, limit()).map_err(|e| e.to_string())?;
+        let ran = self.shell.run(&cmd)?;
         let mut text = ran.stdout.clone();
         if !ran.stderr.is_empty() {
             text.push_str(&format!("[stderr]\n{}", ran.stderr))

@@ -28,7 +28,7 @@ use support::context;
 use syzygy_harness::{
     Approval, Workspace,
     codex::{self, Setup},
-    process::{LocalShell, Shell},
+    process::{Interpreter, LocalShell},
 };
 use tempfile::{TempDir, tempdir};
 
@@ -70,7 +70,7 @@ impl Session {
         let dir = tempdir().unwrap();
         let mut tools = codex::nested_tools(Setup {
             workspace: Workspace::new(dir.path()).unwrap(),
-            shell: Shell::user(),
+            shell: Interpreter::user(),
             processes: Arc::new(LocalShell::default()),
             permissions: PermissionMode::Autonomous,
             approve: Arc::new(|_: Approval<'_>| Ok(true)),

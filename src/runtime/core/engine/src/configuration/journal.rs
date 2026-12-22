@@ -1,8 +1,11 @@
 //! Configuration events are append-only. Reads need only the log and never a live registry.
 use super::*;
-use crate::{Engine, Error, Window};
+use crate::{
+    Engine, Error, Window,
+    entries::kinds::{CHECKPOINT, JOB, JOB_FINISHED, MODEL},
+};
 use serde_json::json;
-use syzygy_runtime_storage::{Metadata, NewEntry, Write};
+use syzygy_runtime_storage::{Entry, LogError, Metadata, NewEntry, Query, Write};
 
 pub const DEFINITIONS: &str = "syzygy:specs";
 pub const DEFINITION: &str = "agent.spec";
@@ -41,7 +44,31 @@ pub struct Configuration {
     requested: Option<AgentConfig>,
     pub facts: Facts,
     pub events: Vec<(u64, ContextEvent)>,
+    /// Where each job writes its output, for the notice when it ends.
+    outputs: BTreeMap<String, PathBuf>,
+    /// The newest request, while the entries right behind it are read.
+    request: Option<Landed>,
 }
+
+/// A request lands with the changes it carries right behind it. They belong
+/// where it starts, before its reply.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Landed {
+    start: u64,
+    next: u64,
+}
+
+/// The entries a configuration is read from.
+const FOLDED: &[&str] = &[
+    CREATED,
+    CHANGED,
+    FACT,
+    RESOLVED,
+    MODEL,
+    JOB,
+    JOB_FINISHED,
+    CHECKPOINT,
+];
 
 impl From<ConfigError> for Error {
     fn from(err: ConfigError) -> Self {
@@ -56,6 +83,19 @@ fn change(facts: &Facts, old: Option<&Facts>) -> FactChange {
         facts: facts.clone(),
         changed: facts.changes(old),
     }
+}
+
+/// The entries that save `configs` in the shared ledger.
+fn definitions(configs: &[&AgentConfig]) -> Vec<NewEntry> {
+    let kind = Metadata::from([("kind".into(), "definitions".into())]);
+    let mut entries = vec![NewEntry::conversation(None, kind)];
+    for config in configs {
+        let key = format!("spec:{}", config.spec_hash);
+        if !entries.iter().any(|entry| entry.id == key) {
+            entries.push(NewEntry::new(key, DEFINITION, json!(config.spec)));
+        }
+    }
+    entries
 }
 
 pub struct Authority<'a> {
@@ -129,10 +169,7 @@ impl Engine {
         authority: &Authority<'_>,
     ) -> Result<(), Error> {
         // Keep every referenced definition in the same atomic write as the parent.
-        let mut definitions = vec![NewEntry::conversation(
-            None,
-            Metadata::from([("kind".into(), "definitions".into())]),
-        )];
+        let mut referenced = vec![];
         let mut pending = vec![config];
         let mut seen = BTreeSet::new();
         while let Some(c) = pending.pop() {
@@ -142,10 +179,7 @@ impl Engine {
             if c != config {
                 authority.validate(c, &[])?;
             }
-            let key = format!("spec:{}", c.spec_hash);
-            if !definitions.iter().any(|d| d.id == key) {
-                definitions.push(NewEntry::new(key, DEFINITION, json!(c.spec)));
-            }
+            referenced.push(c);
             for role in c.delegates() {
                 pending.push(
                     authority
@@ -156,21 +190,8 @@ impl Engine {
                 );
             }
         }
-        let query = syzygy_runtime_storage::Query::conversation(self.workspace(), DEFINITIONS);
-        let ids: Vec<_> = definitions.iter().map(|d| d.id.as_str()).collect();
+        let mut missing = self.unsaved(definitions(&referenced))?;
         loop {
-            let found = self.log().read(&query.ids(&ids))?;
-            if found
-                .iter()
-                .any(|entry| !definitions.iter().any(|d| entry.matches(d)))
-            {
-                return Err(Error::Conflict("inconsistent spec ledger".into()));
-            }
-            let missing: Vec<_> = definitions
-                .iter()
-                .filter(|d| !found.iter().any(|f| f.matches(d)))
-                .cloned()
-                .collect();
             let mut writes = vec![Write {
                 conversation: id,
                 after: Some(position),
@@ -185,16 +206,41 @@ impl Engine {
             }
             match self.log().append(self.workspace(), &writes) {
                 Ok(_) => return Ok(()),
-                Err(syzygy_runtime_storage::LogError::Reused)
-                    if !missing.is_empty()
-                        && self.log().read(&query.ids(&ids))?.len() > found.len() =>
-                {
-                    continue;
-                }
+                Err(LogError::Reused) => missing = self.still_unsaved(missing)?,
                 Err(err) => return Err(err.into()),
             }
         }
     }
+
+    /// Those of `definitions` the shared ledger doesn't hold yet.
+    fn unsaved(&self, mut definitions: Vec<NewEntry>) -> Result<Vec<NewEntry>, Error> {
+        let ids: Vec<_> = definitions.iter().map(|d| d.id.as_str()).collect();
+        let query = Query::conversation(self.workspace(), DEFINITIONS);
+        let found = self.log().read(&query.ids(&ids))?;
+        if found
+            .iter()
+            .any(|entry| !definitions.iter().any(|d| entry.matches(d)))
+        {
+            return Err(Error::Conflict("inconsistent spec ledger".into()));
+        }
+        definitions.retain(|d| !found.iter().any(|entry| entry.id == d.id));
+        Ok(definitions)
+    }
+
+    /// The definitions left to save after an append reused an id. Another
+    /// conversation can save shared ones between the lookup and the append;
+    /// when none of these was, the append reused another id.
+    pub(crate) fn still_unsaved(&self, definitions: Vec<NewEntry>) -> Result<Vec<NewEntry>, Error> {
+        let count = definitions.len();
+        if count > 0 {
+            let left = self.unsaved(definitions)?;
+            if left.len() < count {
+                return Ok(left);
+            }
+        }
+        Err(LogError::Reused.into())
+    }
+
     fn recorded_assignment(
         &self,
         spec: &SpecHash,
@@ -204,7 +250,7 @@ impl Engine {
         let definition = self
             .log()
             .read(
-                &syzygy_runtime_storage::Query::conversation(self.workspace(), DEFINITIONS)
+                &Query::conversation(self.workspace(), DEFINITIONS)
                     .ids(&[&hash])
                     .kinds(&[DEFINITION]),
             )?
@@ -221,106 +267,149 @@ impl Engine {
     }
 
     pub fn configuration_at(&self, id: &str, through: u64) -> Result<Configuration, Error> {
+        self.configuration_since(id, None, through)
+    }
+
+    /// The configuration at `through`, carried on from an earlier one.
+    /// Entries never change, so only those after it are read.
+    pub(crate) fn configuration_since(
+        &self,
+        id: &str,
+        known: Option<Configuration>,
+        through: u64,
+    ) -> Result<Configuration, Error> {
+        let window = Window {
+            before: through.checked_add(1),
+            ..Default::default()
+        };
+        let newest = self.entries(
+            id,
+            Window {
+                newest_first: true,
+                limit: Some(1),
+                ..window
+            },
+        )?;
         let entries = self.entries(
             id,
             Window {
-                before: through.checked_add(1),
-                ..Default::default()
+                kinds: FOLDED,
+                after: known.as_ref().map(|known| known.position),
+                ..window
             },
         )?;
-        let position = entries.last().map_or(0, |e| e.position);
-        let start = entries.iter().rposition(|e| e.kind == CREATED).unwrap_or(0);
-        let mut entries = entries.into_iter().skip(start);
-        let creation: Creation = record(
-            entries
-                .find(|e| e.kind == CREATED)
-                .ok_or_else(|| Error::NotFound(format!("configuration for {id}")))?
-                .body,
-        )?;
-        let mut config = self.recorded_assignment(&creation.spec, creation.selections)?;
-        let mut effective = creation.effective;
-        let mut last_request: Option<Resolution> = None;
-        let mut requested: Option<AgentConfig> = None;
-        let mut facts = None;
-        let mut events = vec![];
-        let mut outputs = BTreeMap::new();
-        // A request lands with the changes it carries right behind it. They
-        // belong where it starts, before its reply.
-        let mut request = None;
+        let position = newest.iter().chain(entries.last()).map(|e| e.position);
+        let position = position.max().unwrap_or(0);
+        let start = entries.iter().rposition(|e| e.kind == CREATED);
+        let mut entries = entries.into_iter().skip(start.unwrap_or(0));
+        let mut current = match (start, known) {
+            (Some(_), _) => self.created(entries.next(), entries.next())?,
+            (None, Some(known)) => known,
+            (None, None) => return Err(Error::NotFound(format!("configuration for {id}"))),
+        };
         for entry in entries {
-            match entry.kind.as_str() {
-                crate::entries::kinds::MODEL => request = Some(entry.position),
-                FACT | RESOLVED => {}
-                _ => request = None,
-            }
-            let position = request.unwrap_or(entry.position);
-            match entry.kind.as_str() {
-                crate::entries::kinds::JOB => {
-                    let job: crate::Job = record(entry.body)?;
-                    if let Some(path) = job.detail.get("output").and_then(Value::as_str) {
-                        outputs.insert(job.id, PathBuf::from(path));
-                    }
-                }
-                crate::entries::kinds::JOB_FINISHED => {
-                    let end: crate::JobEnd = record(entry.body)?;
-                    events.push((
-                        entry.position,
-                        ContextEvent::Notice(Notice::JobEnded {
-                            output: outputs.get(&end.id).cloned(),
-                            job: end.id,
-                            status: if end.ok {
-                                JobStatus::Succeeded
-                            } else {
-                                JobStatus::Failed
-                            },
-                        }),
-                    ));
-                }
-                CHANGED => {
-                    let change: Change = record(entry.body)?;
-                    if let Some(spec) = &change.spec {
-                        config = self.recorded_assignment(spec, change.selections)?;
-                    } else {
-                        config.selections = change.selections;
-                        config.validate()?;
-                    }
-                    effective = change.effective;
-                }
-                FACT => {
-                    let change: FactChange = record(entry.body)?;
-                    facts = Some(change.facts.clone());
-                    let at = if events.is_empty() { 1 } else { position };
-                    events.push((at, ContextEvent::Facts(change)));
-                }
-                RESOLVED => {
-                    let resolution: Resolution = record(entry.body)?;
-                    if let (Some(old), Some(was)) = (&last_request, &requested) {
-                        old.follow(was, &resolution, &config, position, &mut events);
-                    }
-                    effective = resolution.clone();
-                    last_request = Some(resolution);
-                    requested = Some(config.clone());
-                }
-                // The context starts over from the checkpoint, so later
-                // requests begin with the settings in force.
-                crate::entries::kinds::CHECKPOINT => events.retain(|(_, event)| {
-                    !matches!(
-                        event,
-                        ContextEvent::Reasoning { .. } | ContextEvent::Guidance { .. }
-                    )
-                }),
-                _ => {}
-            }
+            self.apply(&mut current, entry)?;
         }
+        current.position = position;
+        Ok(current)
+    }
+
+    /// The configuration a conversation or an agent's term starts with. Its
+    /// first facts land right behind its creation.
+    fn created(
+        &self,
+        creation: Option<Entry>,
+        facts: Option<Entry>,
+    ) -> Result<Configuration, Error> {
+        let (Some(creation), Some(facts)) = (creation, facts.filter(|e| e.kind == FACT)) else {
+            return Err(Error::Invalid("missing initial facts".into()));
+        };
+        let creation: Creation = record(creation.body)?;
+        let change: FactChange = record(facts.body)?;
         Ok(Configuration {
-            position,
-            config,
-            effective,
-            last_request,
-            requested,
-            events,
-            facts: facts.ok_or_else(|| Error::Invalid("missing initial facts".into()))?,
+            position: facts.position,
+            config: self.recorded_assignment(&creation.spec, creation.selections)?,
+            effective: creation.effective,
+            last_request: None,
+            requested: None,
+            facts: change.facts.clone(),
+            events: vec![(1, ContextEvent::Facts(change))],
+            outputs: BTreeMap::new(),
+            request: None,
         })
+    }
+
+    /// Carry a configuration past one more of its entries.
+    fn apply(&self, current: &mut Configuration, entry: Entry) -> Result<(), Error> {
+        let at = entry.position;
+        current.request = match (entry.kind.as_str(), current.request) {
+            (MODEL, _) => Some(Landed {
+                start: at,
+                next: at + 1,
+            }),
+            (FACT | RESOLVED, Some(request)) if request.next == at => Some(Landed {
+                next: at + 1,
+                ..request
+            }),
+            _ => None,
+        };
+        let position = current.request.map_or(at, |request| request.start);
+        match entry.kind.as_str() {
+            JOB => {
+                let job: crate::Job = record(entry.body)?;
+                if let Some(path) = job.detail.get("output").and_then(Value::as_str) {
+                    current.outputs.insert(job.id, PathBuf::from(path));
+                }
+            }
+            JOB_FINISHED => {
+                let end: crate::JobEnd = record(entry.body)?;
+                let notice = Notice::JobEnded {
+                    output: current.outputs.get(&end.id).cloned(),
+                    job: end.id,
+                    status: if end.ok {
+                        JobStatus::Succeeded
+                    } else {
+                        JobStatus::Failed
+                    },
+                };
+                current.events.push((at, ContextEvent::Notice(notice)));
+            }
+            CHANGED => {
+                let change: Change = record(entry.body)?;
+                if let Some(spec) = &change.spec {
+                    current.config = self.recorded_assignment(spec, change.selections)?;
+                } else {
+                    current.config.selections = change.selections;
+                    current.config.validate()?;
+                }
+                current.effective = change.effective;
+            }
+            FACT => {
+                let change: FactChange = record(entry.body)?;
+                current.facts = change.facts.clone();
+                current.events.push((position, ContextEvent::Facts(change)));
+            }
+            RESOLVED => {
+                let resolution: Resolution = record(entry.body)?;
+                if let (Some(old), Some(was)) = (&current.last_request, &current.requested) {
+                    let events = &mut current.events;
+                    old.follow(was, &resolution, &current.config, position, events);
+                }
+                current.effective = resolution.clone();
+                current.last_request = Some(resolution);
+                current.requested = Some(current.config.clone());
+            }
+            // The context starts over from the checkpoint, so later
+            // requests begin with the settings in force.
+            CHECKPOINT => current.events.retain(|(_, event)| {
+                !matches!(
+                    event,
+                    ContextEvent::Reasoning { .. } | ContextEvent::Guidance { .. }
+                )
+            }),
+            _ => {}
+        }
+        Ok(())
     }
 
     pub fn change_config(
@@ -510,6 +599,42 @@ impl Resources {
         Ok((prepared, delta))
     }
 }
+impl Resources {
+    /// The entries a delegated agent's configuration starts with: the
+    /// caller's facts under the delegate's own permissions.
+    pub(crate) fn delegated(
+        &self,
+        delegate: &AgentConfig,
+        facts: &Facts,
+    ) -> Result<Vec<NewEntry>, ConfigError> {
+        let mut facts = facts.clone();
+        facts.permissions = *delegate
+            .spec
+            .permissions
+            .value(delegate.selections.permissions.as_ref());
+        let initial = change(&facts, None);
+        let effective = delegate
+            .compile(
+                &self.registry,
+                self.policy.as_ref(),
+                &[(4, ContextEvent::Facts(initial.clone()))],
+                vec![],
+                false,
+            )?
+            .snapshot;
+        let created = Creation {
+            term: 1,
+            by: self.actor.clone(),
+            spec: delegate.spec_hash.clone(),
+            selections: delegate.selections.clone(),
+            effective,
+        };
+        Ok(vec![
+            NewEntry::new(CREATED, CREATED, json!(created)),
+            NewEntry::new("fact:4", FACT, json!(initial)),
+        ])
+    }
+}
 impl Configuration {
     pub fn prepare(&self, resources: &Resources) -> Result<Compilation, ConfigError> {
         if resources.config != self.config {
@@ -529,7 +654,7 @@ impl Engine {
         let position = self
             .log()
             .read(
-                &syzygy_runtime_storage::Query::conversation(self.workspace(), id)
+                &Query::conversation(self.workspace(), id)
                     .ids(&[&key])
                     .kinds(&[RESOLVED]),
             )?
@@ -580,7 +705,7 @@ impl crate::ToolContext {
             .engine
             .log()
             .read(
-                &syzygy_runtime_storage::Query::conversation(&self.workspace, &self.conversation)
+                &Query::conversation(&self.workspace, &self.conversation)
                     .ids(&[&crate::ids::model(&self.invocation)]),
             )?
             .into_iter()
@@ -589,140 +714,6 @@ impl crate::ToolContext {
         let request: crate::read::RequestStart = record(model.body)?;
         self.engine
             .request_configuration(&self.conversation, request.through)
-    }
-}
-
-/// Delegate only to a definition selected by the author and authorized by the host.
-pub struct DelegateTool;
-impl DelegateTool {
-    pub fn parameters() -> Value {
-        json!({"type":"object","properties":{"role":{"type":"string"},"task":{"type":"string","minLength":1}},"required":["role","task"],"additionalProperties":false})
-    }
-}
-impl Tool for DelegateTool {
-    fn call(
-        &self,
-        ctx: &crate::ToolContext,
-        args: &serde_json::Map<String, Value>,
-    ) -> Result<crate::ToolOutcome, crate::ToolError> {
-        use crate::{Append, Delivery, Kind, Pending, ToolFailure, ToolOutcome, agents, sources};
-        let fail = |why: &str| ToolOutcome::failed(ToolFailure::new("denied", why));
-        let role = args
-            .get("role")
-            .and_then(Value::as_str)
-            .ok_or("missing delegate")?;
-        let task = args
-            .get("task")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or("empty task")?;
-        let saved = ctx.configuration().map_err(agents::tool_error)?;
-        let original = saved.last_request.as_ref().ok_or("unrecorded delegation")?;
-        let Some(version) = original.delegate_versions.get(role) else {
-            return Ok(fail("unauthorized delegate"));
-        };
-        let engine = &ctx.engine;
-        let caller = engine
-            .conversation(&ctx.conversation)
-            .map_err(agents::tool_error)?;
-        let resources = engine
-            .host()
-            .resources(&caller, Some(&saved))
-            .map_err(|e| format!("delegate resources: {e:?}"))?;
-        resources.policy.check_actor(&resources.actor)?;
-        let delegate = resources
-            .registry
-            .delegates
-            .get(role)
-            .filter(|c| c.version() == *version)
-            .ok_or_else(|| format!("missing delegate version for {role}"))?;
-        let spent = engine
-            .agent(&caller.id)
-            .map_err(agents::tool_error)?
-            .budget_spent;
-        if spent.saturating_add(delegate.delegation_budget()) >= original.delegation_budget {
-            return Ok(fail("delegation budget exhausted"));
-        }
-        if let Some(denial) = agents::check_limits(engine, &caller, delegate.delegation_budget())
-            .map_err(agents::tool_error)?
-        {
-            return Ok(fail(&denial.message));
-        }
-        let mut facts = saved.facts.clone();
-        facts.permissions = *delegate
-            .spec
-            .permissions
-            .value(delegate.selections.permissions.as_ref());
-        let initial = change(&facts, None);
-        let effective = delegate
-            .compile(
-                &resources.registry,
-                resources.policy.as_ref(),
-                &[(4, ContextEvent::Facts(initial.clone()))],
-                vec![],
-                false,
-            )
-            .map_err(|e| e.to_string())?
-            .snapshot;
-        let created = Creation {
-            term: 1,
-            by: resources.actor.clone(),
-            spec: delegate.spec_hash.clone(),
-            selections: delegate.selections.clone(),
-            effective,
-        };
-        let mut relations = crate::Agent::bind(delegate.clone());
-        relations.call = Some(ctx.call_id.clone());
-        relations.returns_to = Some(caller.id.clone());
-        relations.workflow = crate::Agent::assignment(&caller)
-            .and_then(|s| s.workflow)
-            .map(|w| crate::Binding {
-                executor: false,
-                ..w
-            });
-        if let Err(denial) = engine.host().authorize_spawn(&caller, &mut relations) {
-            return Ok(fail(&denial.message));
-        }
-        if relations.config != *delegate
-            || relations.returns_to.as_deref() != Some(caller.id.as_str())
-        {
-            return Ok(fail("host changed the authorized delegation"));
-        }
-        let id = agents::derived("agent", &caller.id, &ctx.call_id);
-        let assignment = Delivery::new(
-            agents::incoming("assignment", task, sources::PARENT).map_err(agents::tool_error)?,
-            sources::PARENT,
-        );
-        let mut entries = vec![
-            NewEntry::new(CREATED, CREATED, json!(created)),
-            NewEntry::new("fact:4", FACT, json!(initial)),
-        ];
-        entries.extend(
-            Append::delivery(&id, &assignment)
-                .map_err(agents::tool_error)?
-                .entries,
-        );
-        let spec = crate::entries::kinds::SPEC;
-        let child = agents::creation(
-            &id,
-            &caller,
-            Kind::Agent,
-            NewEntry::new(spec, spec, json!(relations)),
-            entries,
-        );
-        let handle = Pending {
-            handle: id.clone(),
-            kind: Kind::Agent.as_str().into(),
-            detail: json!({"role":role}),
-        };
-        Ok(ToolOutcome::pending("Agent started", handle)
-            .with_result(
-                json!({"sub_agent_id":id,"role":role,"task":task,"status":"pending"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            )
-            .with_append(child))
     }
 }
 
@@ -744,30 +735,10 @@ impl Engine {
         delta: Option<FactChange>,
     ) -> Result<Journal, Error> {
         let config = &resources.config;
-        let mut definitions = vec![];
+        let mut unsaved = vec![];
         let mut entries = vec![];
         if previous.is_none() {
-            let start = NewEntry::conversation(
-                None,
-                Metadata::from([("kind".into(), "definitions".into())]),
-            );
-            let definition = NewEntry::new(
-                format!("spec:{}", config.spec_hash),
-                DEFINITION,
-                json!(config.spec),
-            );
-            let query = syzygy_runtime_storage::Query::conversation(self.workspace(), DEFINITIONS);
-            let ids = [start.id.as_str(), definition.id.as_str()];
-            let found = self.log().read(&query.ids(&ids))?;
-            for row in [start, definition] {
-                if let Some(existing) = found.iter().find(|entry| entry.id == row.id) {
-                    if !existing.matches(&row) {
-                        return Err(Error::Conflict("inconsistent spec ledger".into()));
-                    }
-                } else {
-                    definitions.push(row)
-                }
-            }
+            unsaved = self.unsaved(definitions(&[config]))?;
             let creation = Creation {
                 by: resources.actor.clone(),
                 term,
@@ -796,7 +767,7 @@ impl Engine {
             ));
         }
         Ok(Journal {
-            definitions,
+            definitions: unsaved,
             entries,
         })
     }

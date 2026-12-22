@@ -19,6 +19,7 @@ use syzygy_session_policy::{SessionPolicy, wait_for_recovery};
 
 use crate::{
     Append, Conversation, Engine, Error, Kind, ToolContext, ToolSet,
+    configuration::Configuration,
     entries::{self, Meta, RECOVERED, hold_key, kinds::*, sources},
     host::answer,
     model::{TRUNCATED, partial},
@@ -140,6 +141,8 @@ pub(crate) struct Turn<'e> {
     scope: Option<(String, Option<String>)>,
     /// The turn goes now, until it first runs calls or a model request.
     now: bool,
+    /// The newest configuration this turn read, which the next carries on from.
+    configuration: Option<Configuration>,
     /// The tools this turn's newest model request offered, by invocation:
     /// that request's calls run with them.
     pub journal: Option<crate::configuration::Journal>,
@@ -189,6 +192,7 @@ impl Engine {
             outcome: TurnOutcome::default(),
             scope: None,
             now,
+            configuration: None,
             journal: None,
             offered: None,
         };
@@ -217,19 +221,19 @@ impl Turn<'_> {
     }
 
     fn run(mut self) -> Result<TurnOutcome, Error> {
-        let mut state = self.load()?;
+        let mut state = self.load(None)?;
         if state.next(self.engine.now()) == Schedule::Recover {
             self.recover(&state)?;
             self.outcome.recovered = true;
-            state = self.load()?;
+            state = self.load(Some(state))?;
         }
         loop {
             self.alive()?;
             let schedule = self.schedule(&state);
             match self.dispatch {
-                Dispatch::Blocked => return self.finish(Ended::Blocked),
+                Dispatch::Blocked => return self.finish(state, Ended::Blocked),
                 Dispatch::Closed if schedule == Schedule::Calls => self.seen.cancel = true,
-                Dispatch::Closed => return self.finish(Ended::Cancelled),
+                Dispatch::Closed => return self.finish(state, Ended::Cancelled),
                 _ => {}
             }
             if schedule == Schedule::Calls {
@@ -256,9 +260,9 @@ impl Turn<'_> {
             match next {
                 Next::Continue => {}
                 Next::Sleep(delay) => self.pause(delay)?,
-                Next::End(ended) => return self.finish(ended),
+                Next::End(ended) => return self.finish(state, ended),
             }
-            state = self.load()?;
+            state = self.load(Some(state))?;
         }
     }
 
@@ -266,13 +270,19 @@ impl Turn<'_> {
     /// (`settle_agent`): a final text reply completes a text-mode agent, and
     /// an explicit-mode phase root agent or one-shot agent that ended in
     /// prose gets a repair continuation.
-    fn finish(mut self, ended: Ended) -> Result<TurnOutcome, Error> {
-        self.outcome.ended = self.settle_agent(ended)?;
+    fn finish(mut self, state: State, ended: Ended) -> Result<TurnOutcome, Error> {
+        self.outcome.ended = self.settle_agent(state, ended)?;
         Ok(self.outcome)
     }
 
-    fn load(&mut self) -> Result<State, Error> {
-        let state = state::load(self.engine, &self.conversation.id)?;
+    /// The conversation as it is now, carried on from what this turn last
+    /// read of it.
+    fn load(&mut self, known: Option<State>) -> Result<State, Error> {
+        let id = &self.conversation.id;
+        let state = match known {
+            Some(known) => known.refresh(self.engine, id)?,
+            None => state::load(self.engine, id)?,
+        };
         // A turn can straddle termination and reuse of its conversation ID.
         // Do not run the replacement assignment under the previous spec.
         if self.conversation.kind == Kind::Agent {
@@ -292,6 +302,17 @@ impl Turn<'_> {
         self.newest = state.newest;
         self.seen = Seen::default();
         Ok(state)
+    }
+
+    /// The configuration the conversation keeps in its log, if it does.
+    pub(crate) fn configuration(&mut self, state: &State) -> Result<Option<Configuration>, Error> {
+        if state.configuration_term != Some(self.conversation.term) {
+            return Ok(None);
+        }
+        let known = self.configuration.take();
+        let id = &self.conversation.id;
+        self.configuration = Some(self.engine.configuration_since(id, known, state.newest)?);
+        Ok(self.configuration.clone())
     }
 
     pub(crate) fn alive(&mut self) -> Result<(), Error> {
@@ -352,28 +373,13 @@ impl Turn<'_> {
                     return Ok(true);
                 }
                 Err(LogError::Reused) => {
-                    // Another conversation can publish shared definitions between
-                    // our lookup and claim. Retry only on provable progress.
                     drop(writes);
                     let Some(journal) = journal.as_mut().filter(|j| !j.definitions.is_empty())
                     else {
                         return Err(LogError::Reused.into());
                     };
-                    let ids: Vec<_> = journal.definitions.iter().map(|d| d.id.as_str()).collect();
-                    let found = self.engine.log().read(
-                        &Query::conversation(
-                            self.engine.workspace(),
-                            crate::configuration::DEFINITIONS,
-                        )
-                        .ids(&ids),
-                    )?;
-                    let count = journal.definitions.len();
-                    journal
-                        .definitions
-                        .retain(|d| !found.iter().any(|entry| entry.matches(d)));
-                    if journal.definitions.len() == count {
-                        return Err(LogError::Reused.into());
-                    }
+                    let definitions = std::mem::take(&mut journal.definitions);
+                    journal.definitions = self.engine.still_unsaved(definitions)?;
                 }
                 Err(LogError::Stale) => {
                     let changed = self.observe()? > 0;

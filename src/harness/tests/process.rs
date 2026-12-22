@@ -3,16 +3,21 @@
 
 use std::{
     fs,
+    path::Path,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
 use runtime::{
-    engine::{Engine, Host, Job, JobStart, JobState, Settings},
+    engine::{Engine, Host, Job, JobStart, JobState, Settings, configuration::PermissionMode},
     storage::MemoryLog,
 };
 use serde_json::{Map, json};
-use syzygy_harness::process::{self, BACKGROUND, LocalShell, Owner, SESSION, Shell};
+use syzygy_harness::{
+    Shell,
+    process::{self, BACKGROUND, Interpreter, LocalShell, SESSION},
+    shell::{Background, Command, Limit, Owner},
+};
 use tempfile::tempdir;
 
 /// A host whose conversations never ask a model: these tests only track
@@ -45,7 +50,20 @@ fn owner(engine: &Engine) -> Owner {
 }
 
 fn bash(line: &str) -> Vec<String> {
-    Shell::bash().expect("bash").argv(line, false)
+    Interpreter::bash().expect("bash").argv(line, false)
+}
+
+/// `line` run by bash in `cwd` for at most `duration`.
+fn command(line: &str, cwd: &Path, duration: Duration) -> Command {
+    Command {
+        argv: bash(line),
+        cwd: cwd.into(),
+        permissions: PermissionMode::Autonomous,
+        limit: Limit {
+            duration,
+            bytes: 1024,
+        },
+    }
 }
 
 #[test]
@@ -106,12 +124,13 @@ fn a_background_command_is_a_job_its_runner_holds() {
     let (sender, ended) = mpsc::channel();
     LocalShell::default()
         .background(
+            &command("sleep 1; echo done", dir.path(), Duration::from_secs(60)),
             owner(&engine),
-            "task1",
-            (&bash("sleep 1; echo done"), dir.path()),
-            &output,
-            Duration::from_secs(60),
-            move |end| sender.send(end).unwrap(),
+            Background {
+                job: "task1".into(),
+                output: output.clone(),
+                ended: Box::new(move |end| sender.send(end).unwrap()),
+            },
         )
         .unwrap();
     let running = engine.job("task1").unwrap().unwrap();
@@ -170,12 +189,9 @@ fn a_command_that_ends_within_its_wait_needs_no_session() {
     let engine = engine();
     let dir = tempdir().unwrap();
     let (session, polled) = LocalShell::default()
-        .exec(
+        .open(
+            &command("echo hi", dir.path(), Duration::from_secs(30)),
             &owner(&engine),
-            &bash("echo hi"),
-            dir.path(),
-            Duration::from_secs(30),
-            1024,
         )
         .unwrap();
     assert_eq!(session, None);
@@ -193,12 +209,13 @@ fn a_session_runs_past_its_call_and_takes_input() {
     let dir = tempdir().unwrap();
     let processes = LocalShell::default();
     let (session, first) = processes
-        .exec(
+        .open(
+            &command(
+                "echo ready; read name; echo hello $name",
+                dir.path(),
+                Duration::from_millis(500),
+            ),
             &owner(&engine),
-            &bash("echo ready; read name; echo hello $name"),
-            dir.path(),
-            Duration::from_millis(500),
-            1024,
         )
         .unwrap();
     let session = session.expect("the command waits for input");
@@ -209,11 +226,24 @@ fn a_session_runs_past_its_call_and_takes_input() {
         (SESSION, JobState::Running)
     );
 
+    // Another conversation can't reach it.
+    let stranger = Owner {
+        conversation: "other".into(),
+        ..owner(&engine)
+    };
+    assert_eq!(
+        processes
+            .poll(&stranger, &session, "", Duration::ZERO)
+            .unwrap_err(),
+        format!("Unknown process id {session}")
+    );
+
     let second = processes
         .poll(
+            &owner(&engine),
             &session,
             "syzygy\n",
-            Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(30),
         )
         .unwrap();
     assert_eq!(
@@ -221,7 +251,9 @@ fn a_session_runs_past_its_call_and_takes_input() {
         ("hello syzygy\n", Some(0), false)
     );
     assert_eq!(
-        processes.poll(&session, "", Instant::now()).unwrap_err(),
+        processes
+            .poll(&owner(&engine), &session, "", Duration::ZERO)
+            .unwrap_err(),
         format!("Unknown process id {session}")
     );
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -243,12 +275,17 @@ fn a_background_command_past_its_limit_is_stopped() {
     let (sender, ended) = mpsc::channel();
     LocalShell::default()
         .background(
+            &command(
+                "echo started; sleep 30",
+                dir.path(),
+                Duration::from_millis(500),
+            ),
             owner(&engine),
-            "slow",
-            (&bash("echo started; sleep 30"), dir.path()),
-            &dir.path().join("slow.output"),
-            Duration::from_millis(500),
-            move |end| sender.send(end).unwrap(),
+            Background {
+                job: "slow".into(),
+                output: dir.path().join("slow.output"),
+                ended: Box::new(move |end| sender.send(end).unwrap()),
+            },
         )
         .unwrap();
     let end = ended.recv_timeout(Duration::from_secs(20)).unwrap();

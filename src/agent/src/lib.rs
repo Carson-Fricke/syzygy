@@ -1,7 +1,7 @@
 //! Syzygy's coding agent and local host policy.
 use runtime::{contracts::model::ServedModel, engine::configuration::*};
 use std::{path::PathBuf, sync::Arc};
-use syzygy_harness::process::Shell;
+use syzygy_harness::process::Interpreter;
 pub use syzygy_harness::{
     Approval, Approve,
     process::LocalShell,
@@ -36,7 +36,7 @@ pub fn facts(workspace: PathBuf, permissions: PermissionMode) -> Facts {
         git: workspace.ancestors().any(|dir| dir.join(".git").exists()),
         workspace,
         permissions,
-        shell: Shell::user().name(),
+        shell: Interpreter::user().name(),
         platform: std::env::consts::OS.into(),
         date: chrono::Local::now().date_naive(),
         timezone: iana_time_zone::get_timezone().unwrap_or_else(|_| "Etc/UTC".into()),

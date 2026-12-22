@@ -32,7 +32,9 @@ impl Workspace {
     /// The path a model named, absolute or relative to the root, as a path
     /// inside the workspace. `..` is resolved by its text, and the nearest
     /// existing ancestor must also be inside once links are followed, so
-    /// neither escapes the workspace. The path itself need not exist.
+    /// neither escapes the workspace. The path itself need not exist, but a
+    /// link whose target is missing is refused: a write through it would
+    /// make a file wherever it points.
     pub fn resolve(&self, path: &str) -> io::Result<PathBuf> {
         if path.trim().is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "an empty path"));
@@ -64,7 +66,7 @@ impl Workspace {
             return Err(outside());
         }
         let mut existing = lexical.as_path();
-        while !existing.exists() {
+        while existing.symlink_metadata().is_err() {
             existing = existing.parent().ok_or_else(outside)?;
         }
         if !existing.canonicalize()?.starts_with(&self.root) {

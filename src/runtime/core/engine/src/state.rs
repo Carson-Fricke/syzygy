@@ -14,14 +14,11 @@
 //!   `blocked` until new input, `needs_input` until the operator replies.
 //!   Input past the input position the status covers lifts it.
 
-use std::{
-    collections::{HashMap, HashSet},
-    time::SystemTime,
-};
+use std::{collections::HashSet, time::SystemTime};
 
 use serde_json::Value;
 use syzygy_runtime_contracts::session::ToolRequest;
-use syzygy_runtime_storage::Query;
+use syzygy_runtime_storage::{Entry, Query};
 
 use crate::{
     Checkpoint, Engine, Error,
@@ -67,8 +64,10 @@ pub(crate) struct Awaited {
 
 #[derive(Default)]
 pub(crate) struct State {
-    /// The newest position in the conversation when it was read.
+    /// The newest position in the conversation when it was read, and the id
+    /// of the entry there.
     pub newest: u64,
+    newest_id: String,
     pub configuration_term: Option<u64>,
     pub messages: Vec<StoredMessage>,
     pub claims: Vec<CallStart>,
@@ -84,7 +83,23 @@ pub(crate) struct State {
     pub checkpoints: Vec<Checkpoint>,
     /// The newest input position a host marked consumed.
     pub acknowledged: u64,
+    /// Every pending entry's handle that something answered.
+    answered: HashSet<String>,
 }
+
+/// The entries a state is read from.
+const FOLDED: &[&str] = &[
+    crate::configuration::CREATED,
+    MESSAGE,
+    CALL,
+    PENDING,
+    MODEL,
+    MODEL_END,
+    STATUS,
+    CONTROL,
+    CHECKPOINT,
+    ACKNOWLEDGED,
+];
 
 /// What a turn does next.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,76 +126,97 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
     let here = Query::conversation(engine.workspace(), conversation);
     let newest = log
         .read(&here.newest_first().limit(1))?
-        .first()
-        .map(|entry| entry.position)
-        .ok_or_else(|| Error::NotFound(format!("conversation {conversation:?}")))?;
-    let entries = log.read(&here.kinds(&[
-        crate::configuration::CREATED,
-        MESSAGE,
-        CALL,
-        PENDING,
-        MODEL,
-        MODEL_END,
-        STATUS,
-        CONTROL,
-        CHECKPOINT,
-        ACKNOWLEDGED,
-    ]))?;
+        .pop()
+        .ok_or_else(|| missing(conversation))?;
     let mut state = State {
-        newest,
+        newest: newest.position,
+        newest_id: newest.id,
         ..State::default()
     };
-    let mut answered = HashSet::new();
-    let mut ends = HashMap::new();
-    for entry in entries {
-        state.newest = state.newest.max(entry.position);
-        let position = entry.position;
-        let Some(fact) = read::decode(&entry)? else {
-            continue;
-        };
-        if let Some(handle) = fact.answers() {
-            answered.insert(handle.to_owned());
-        }
-        match fact {
-            Fact::ConfigCreated(c) => state.configuration_term = Some(c.term),
-            Fact::CallStarted(call) => state.claims.push(call),
-            Fact::Awaiting(awaiting) => state.awaited.push(Awaited {
-                awaiting,
-                answered: false,
-            }),
-            Fact::RequestStarted(start) => {
-                let own = start.own();
-                let run = Run {
-                    position,
-                    start,
-                    end: None,
-                };
-                if own {
-                    state.runs.push(run);
-                } else {
-                    state.audits.push(run);
-                }
-            }
-            Fact::RequestEnded(end) => {
-                ends.insert(end.invocation.clone(), (position, end));
-            }
-            Fact::Checkpoint(checkpoint) => state.checkpoints.push(checkpoint),
-            Fact::Status(status) => state.statuses.push((position, status)),
-            Fact::Acknowledged(through) => state.acknowledged = state.acknowledged.max(through),
-            Fact::Control(control) => state.controls.push((position, control.action)),
-            fact => state.messages.extend(fact.into_message()),
-        }
-    }
-    for run in state.runs.iter_mut().chain(&mut state.audits) {
-        run.end = ends.remove(&run.start.invocation);
-    }
-    for awaited in &mut state.awaited {
-        awaited.answered = answered.contains(&awaited.awaiting.handle);
+    for entry in log.read(&here.kinds(FOLDED))? {
+        state.apply(&entry)?;
     }
     Ok(state)
 }
 
+fn missing(conversation: &str) -> Error {
+    Error::NotFound(format!("conversation {conversation:?}"))
+}
+
 impl State {
+    /// The conversation's state now, carried on from this one. Entries never
+    /// change, so only later ones are read. The newest entry is read again:
+    /// when it is another one, the conversation was removed and made again,
+    /// and whoever holds this state has lost it.
+    pub fn refresh(mut self, engine: &Engine, conversation: &str) -> Result<Self, Error> {
+        let here = Query::conversation(engine.workspace(), conversation);
+        let landed = engine.log().read(&here.after(self.newest - 1))?;
+        let known = |entry: &Entry| entry.position == self.newest && entry.id == self.newest_id;
+        if !landed.first().is_some_and(known) {
+            return Err(if engine.log().read(&here.limit(1))?.is_empty() {
+                missing(conversation)
+            } else {
+                Error::Lost
+            });
+        }
+        for entry in &landed[1..] {
+            self.apply(entry)?;
+        }
+        Ok(self)
+    }
+
+    fn apply(&mut self, entry: &Entry) -> Result<(), Error> {
+        let position = entry.position;
+        if position > self.newest {
+            self.newest = position;
+            self.newest_id.clone_from(&entry.id);
+        }
+        if !FOLDED.contains(&entry.kind.as_str()) {
+            return Ok(());
+        }
+        let Some(fact) = read::decode(entry)? else {
+            return Ok(());
+        };
+        if let Some(handle) = fact.answers() {
+            for awaited in &mut self.awaited {
+                awaited.answered |= awaited.awaiting.handle == handle;
+            }
+            self.answered.insert(handle.to_owned());
+        }
+        match fact {
+            Fact::ConfigCreated(c) => self.configuration_term = Some(c.term),
+            Fact::CallStarted(call) => self.claims.push(call),
+            Fact::Awaiting(awaiting) => self.awaited.push(Awaited {
+                answered: self.answered.contains(&awaiting.handle),
+                awaiting,
+            }),
+            Fact::RequestStarted(start) => {
+                let runs = if start.own() {
+                    &mut self.runs
+                } else {
+                    &mut self.audits
+                };
+                runs.push(Run {
+                    position,
+                    start,
+                    end: None,
+                });
+            }
+            Fact::RequestEnded(end) => {
+                let mut runs = self.runs.iter_mut().chain(&mut self.audits).rev();
+                if let Some(run) = runs.find(|run| run.start.invocation == end.invocation) {
+                    run.end = Some((position, end));
+                }
+            }
+            Fact::Checkpoint(checkpoint) => self.checkpoints.push(checkpoint),
+            Fact::Status(status) => self.statuses.push((position, status)),
+            Fact::Acknowledged(through) => self.acknowledged = self.acknowledged.max(through),
+            Fact::Control(control) => self.controls.push((position, control.action)),
+            fact => self.messages.extend(fact.into_message()),
+        }
+        Ok(())
+    }
+
     /// The newest input position a model request covered, or a host
     /// marked consumed.
     pub fn consumed(&self) -> u64 {

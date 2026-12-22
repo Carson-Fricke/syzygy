@@ -686,3 +686,45 @@ fn fast_requests_use_the_priority_tier() {
     let body: Value = serde_json::from_str(&request.1).unwrap();
     assert_eq!(body["service_tier"], "priority");
 }
+
+#[test]
+fn a_reply_may_take_longer_than_the_wait_for_each_part() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = ChatGpt::new().unwrap();
+    client.api = format!("http://{}/v1", listener.local_addr().unwrap());
+    client.idle = Duration::from_secs(1);
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 65_536]).unwrap();
+        let head =
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut send = |event: Value| stream.write_all(sse(&[event]).as_bytes()).unwrap();
+        send(json!({"type": "response.created", "response": {"id": "resp"}}));
+        for n in 0..8 {
+            send(json!({"type": "response.output_text.delta", "delta": n.to_string()}));
+            thread::sleep(Duration::from_millis(250));
+        }
+        let text = json!({"type": "output_text", "text": "01234567"});
+        let message = json!({"type": "message", "id": "m", "role": "assistant", "content": [text]});
+        send(json!({"type": "response.completed", "response": {
+            "id": "resp", "status": "completed", "output": [message],
+        }}));
+    });
+    let mut session = serde_json::to_value(fixture_session()).unwrap();
+    session["expires_at"] = u64::MAX.into();
+    let session: Session = serde_json::from_value(session).unwrap();
+    let request = crate::wire::prepare(
+        "gpt-5.4",
+        &session.replay_scope(),
+        &[ModelItem::user("Count.")],
+        &RequestOptions::default(),
+        &Settings::default(),
+    )
+    .unwrap();
+    let (deltas, reply) = drain(client.stream(&session, request, None).unwrap());
+    assert_eq!(reply.unwrap().text, "01234567");
+    assert_eq!(deltas.len(), 8);
+    server.join().unwrap();
+}

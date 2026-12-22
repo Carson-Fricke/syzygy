@@ -16,8 +16,9 @@ use runtime::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    Approval, Approve, Workspace,
-    process::{self, Owner, Polled, Shell},
+    Approval, Approve, Shell, Workspace,
+    process::{self, Interpreter},
+    shell::{Command, Limit, Owner, Polled},
     workspace::plain,
 };
 
@@ -37,8 +38,8 @@ const APPROX_BYTES_PER_TOKEN: usize = 4;
 #[derive(Clone)]
 pub struct Exec {
     workspace: Workspace,
-    shell: Shell,
-    processes: Arc<dyn crate::Shell>,
+    shell: Interpreter,
+    processes: Arc<dyn Shell>,
     pub permissions: runtime::engine::configuration::PermissionMode,
     approve: Arc<dyn Approve>,
     /// The model's own output budget, in tokens.
@@ -93,14 +94,14 @@ pub(super) fn output_schema() -> Value {
     })
 }
 
-pub(super) fn exec_command_spec(shell: &Shell, nested: bool) -> ToolSpec {
+pub(super) fn exec_command_spec(shell: &Interpreter, nested: bool) -> ToolSpec {
     let windows = cfg!(windows);
     let yield_time = if windows {
         "Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. For ordinary commands, omit this parameter to use the 10000 ms default. Effective range on Windows is 10000-30000 ms."
     } else {
         "Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms."
     };
-    let login = if matches!(shell, Shell::PowerShell(_)) {
+    let login = if matches!(shell, Interpreter::PowerShell(_)) {
         "Login-shell startup. In PowerShell, false skips profiles. Keep them enabled for profile-defined commands, even unattended. Omit to inherit."
     } else {
         "Request login-shell startup. Omit to inherit."
@@ -216,7 +217,7 @@ fn clamp_yield_time(yield_time_ms: u64) -> u64 {
 }
 
 /// The shell a model names, kept when it is the session's own kind.
-fn requested_shell(session: &Shell, requested: Option<&str>) -> Shell {
+fn requested_shell(session: &Interpreter, requested: Option<&str>) -> Interpreter {
     let Some(requested) = requested.filter(|text| !text.trim().is_empty()) else {
         return session.clone();
     };
@@ -227,10 +228,10 @@ fn requested_shell(session: &Shell, requested: Option<&str>) -> Shell {
         .unwrap_or_default();
     let powershell = matches!(stem.as_str(), "powershell" | "pwsh");
     match session {
-        Shell::PowerShell(_) if powershell => session.clone(),
-        Shell::Posix(_) if !powershell && stem != "cmd" => session.clone(),
-        _ if powershell => Shell::PowerShell(path),
-        _ => Shell::Posix(path),
+        Interpreter::PowerShell(_) if powershell => session.clone(),
+        Interpreter::Posix(_) if !powershell && stem != "cmd" => session.clone(),
+        _ if powershell => Interpreter::PowerShell(path),
+        _ => Interpreter::Posix(path),
     }
 }
 
@@ -418,28 +419,19 @@ impl Exec {
         let yield_time = clamp_yield_time(
             number(arguments, "yield_time_ms").unwrap_or(DEFAULT_EXEC_YIELD_TIME_MS),
         );
-        let owner = Owner {
-            engine: context.engine.clone(),
-            conversation: context.conversation.clone(),
-        };
-        let cmd = crate::shell::Command {
+        let cmd = Command {
             argv,
             cwd,
             permissions: self.permissions,
-            limit: crate::shell::Limit {
+            limit: Limit {
                 duration: Duration::from_millis(yield_time),
                 bytes: OUTPUT_MAX_BYTES,
             },
-            background: None,
         };
-        let started_session = match self.processes.start(&cmd, owner) {
-            Ok(session) => session,
+        let (session, polled) = match self.processes.open(&cmd, &owner(context)) {
+            Ok(opened) => opened,
             Err(error) => return Ok(failed(format!("exec_command failed: {error}"))),
         };
-        let session = (!started_session.id.is_empty()).then_some(started_session.id);
-        let polled = started_session
-            .initial
-            .ok_or_else(|| ToolError::new("missing initial shell result"))?;
         Ok(self.answer(&polled, session.as_deref(), started.elapsed(), arguments))
     }
 
@@ -470,21 +462,19 @@ impl Exec {
         {
             return Ok(failed("read-only"));
         }
-        let id = crate::shell::Session {
-            id: session.clone(),
-            workspace: context.engine.workspace().into(),
-            conversation: context.conversation.clone(),
-            initial: None,
+        let wait = Duration::from_millis(yield_time);
+        let polled = match self.processes.poll(&owner(context), &session, chars, wait) {
+            Ok(polled) => polled,
+            Err(error) => return Ok(failed(format!("write_stdin failed: {error}"))),
         };
-        let polled =
-            match self
-                .processes
-                .poll(Ok(id), Some(chars), Duration::from_millis(yield_time))
-            {
-                Ok(polled) => polled,
-                Err(error) => return Ok(failed(format!("write_stdin failed: {error}"))),
-            };
         Ok(self.answer(&polled, Some(&session), started.elapsed(), arguments))
+    }
+}
+
+fn owner(context: &ToolContext) -> Owner {
+    Owner {
+        engine: context.engine.clone(),
+        conversation: context.conversation.clone(),
     }
 }
 

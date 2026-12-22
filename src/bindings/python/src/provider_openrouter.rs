@@ -540,7 +540,7 @@ impl Transport for Engine {
                 let (model, settings) = route.settings(py)?;
                 Ok((key, model, settings))
             };
-            load().map_err(|e| crate::provider_adapter::provider_error(py, e))
+            load().map_err(|e| crate::provider_python::provider_error(py, e))
         })?;
         if runtime::openrouter::connection(&key) != self.account || model != self.model {
             return Err(ProviderError::auth(

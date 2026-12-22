@@ -106,12 +106,10 @@ pub(crate) enum Streamed {
 
 impl Turn<'_> {
     pub(crate) fn generate(&mut self, state: &State) -> Result<Next, Error> {
+        let current = self.configuration(state)?;
         let engine = self.engine;
         let host = engine.host();
         let conversation = &self.conversation;
-        let current = (state.configuration_term == Some(conversation.term))
-            .then(|| engine.configuration_at(&conversation.id, state.newest))
-            .transpose()?;
         let mut resources = match answer(host.resources(conversation, current.as_ref()))? {
             Ok(r) => r,
             Err(failure) => return self.interrupted(state, failure),

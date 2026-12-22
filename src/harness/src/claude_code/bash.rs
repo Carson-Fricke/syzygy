@@ -15,8 +15,9 @@ use runtime::{
 use serde_json::{Map, Value};
 
 use crate::{
-    Approval, Approve, Workspace,
-    process::{self, Ended, Owner, Ran, Shell},
+    Approval, Approve, Shell, Workspace,
+    process::{self, Interpreter},
+    shell::{Background, Command, Ended, Limit, Owner, Ran},
     workspace::plain,
 };
 
@@ -32,7 +33,7 @@ pub(super) struct Bash {
     pub workspace: Workspace,
     /// Where detached commands write their output.
     pub tasks: PathBuf,
-    pub processes: Arc<dyn crate::Shell>,
+    pub processes: Arc<dyn Shell>,
     pub permissions: runtime::engine::configuration::PermissionMode,
     pub approve: Arc<dyn Approve>,
 }
@@ -134,7 +135,7 @@ impl Bash {
         if command.trim().is_empty() {
             return failed("<tool_use_error>The command is empty.</tool_use_error>");
         }
-        let shell = match Shell::bash() {
+        let shell = match Interpreter::bash() {
             Ok(shell) => shell,
             Err(error) => return failed(error.to_string()),
         };
@@ -152,34 +153,27 @@ impl Bash {
             .get("run_in_background")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let (default, max) = if background {
+            (DEFAULT_BACKGROUND_TIMEOUT_MS, MAX_BACKGROUND_TIMEOUT_MS)
+        } else {
+            (DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
+        };
+        let limit = timeout(arguments, default, max);
+        let cmd = Command {
+            argv,
+            cwd,
+            permissions: self.permissions,
+            limit: Limit {
+                duration: limit,
+                bytes: OUTPUT_LIMIT,
+            },
+        };
         if !background {
-            let limit = timeout(arguments, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
-            let cmd = crate::shell::Command {
-                argv,
-                cwd,
-                permissions: self.permissions,
-                limit: crate::shell::Limit {
-                    duration: limit,
-                    bytes: OUTPUT_LIMIT,
-                },
-                background: None,
-            };
-            return match self.processes.run(
-                &cmd,
-                crate::shell::Limit {
-                    duration: limit,
-                    bytes: OUTPUT_LIMIT,
-                },
-            ) {
+            return match self.processes.run(&cmd) {
                 Ok(ran) => result(&ran, limit),
-                Err(error) => failed(error.to_string()),
+                Err(error) => failed(error),
             };
         }
-        let limit = timeout(
-            arguments,
-            DEFAULT_BACKGROUND_TIMEOUT_MS,
-            MAX_BACKGROUND_TIMEOUT_MS,
-        );
         let id = process::random_id(9, b"0123456789abcdefghijklmnopqrstuvwxyz");
         if let Err(error) = std::fs::create_dir_all(&self.tasks) {
             return failed(format!("The output directory could not be made: {error}"));
@@ -195,29 +189,20 @@ impl Bash {
             .unwrap_or(command)
             .to_owned();
         let (notify, call, file) = (owner.clone(), context.call_id.clone(), output.clone());
-        let cmd = crate::shell::Command {
-            argv,
-            cwd,
-            permissions: self.permissions,
-            limit: crate::shell::Limit {
-                duration: limit,
-                bytes: OUTPUT_LIMIT,
-            },
-            background: Some(crate::shell::Background {
-                job: id.clone(),
-                output: output.clone(),
-                ended: Arc::new(move |ended| {
-                    let text = notice(&ended, &call, &file, &description);
-                    deliver(&notify, &ended.id, text)
-                }),
+        let task = Background {
+            job: id.clone(),
+            output: output.clone(),
+            ended: Box::new(move |ended| {
+                let text = notice(&ended, &call, &file, &description);
+                deliver(&notify, &ended.id, text)
             }),
         };
-        match self.processes.start(&cmd, owner) {
-            Ok(_) => ToolOutcome::ok(format!(
+        match self.processes.background(&cmd, owner, task) {
+            Ok(()) => ToolOutcome::ok(format!(
                 "Command running in background with ID: {id}. Output is being written to: {}. You will be notified when it completes. To check interim output, use Read on that file path.",
                 output.display()
             )),
-            Err(error) => failed(error.to_string()),
+            Err(error) => failed(error),
         }
     }
 }

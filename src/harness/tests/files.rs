@@ -346,3 +346,25 @@ fn read_of_a_missing_file_names_the_working_directory() {
         format!("File does not exist. Note: your current working directory is {root}.")
     );
 }
+
+/// A write through such a link would make its target.
+#[test]
+fn a_link_to_a_missing_file_outside_is_refused() {
+    let (dir, ws) = workspace();
+    let outside = tempfile::tempdir().unwrap();
+    let (link, target) = (dir.path().join("notes"), outside.path().join("made"));
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&target, link);
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&target, link);
+    if linked.is_err() {
+        // Windows lets only some accounts make links.
+        return;
+    }
+    assert!(ws.resolve("notes").is_err());
+    assert!(ws.resolve("notes/below").is_err());
+    assert!(files::write(&ws, &path(&ws, "notes"), "hello", &allow).is_err());
+    assert!(!target.exists());
+    // A plain file that doesn't exist yet can still be named.
+    assert!(ws.resolve("new/file.txt").is_ok());
+}

@@ -11,13 +11,16 @@ formats, and supplies its prompt and context blocks.
 ## Capabilities
 
 - `workspace` resolves the paths a model names. Paths stay inside the chat's
-  workspace, and `plain` drops the `\\?\` prefix of canonical Windows paths
-  before a shell or model sees them.
+  workspace, links included, and `plain` drops the `\\?\` prefix of canonical
+  Windows paths before a shell or model sees them.
 - `approve` is how the host decides on each edit and command before it takes
   effect.
-- `process` runs shell commands in one of three ways: to completion with a time
-  limit, detached with the output in a file, or as a session that the model
-  reads from and writes to while it runs.
+- `shell` is the port the command tools run through: `Shell::run` to completion
+  with a time limit, `Shell::background` detached with the output in a file, and
+  `Shell::open` as a session that the model then reads from and writes to with
+  `Shell::poll`. A host can supply its own.
+- `process` runs them on this computer, as `LocalShell`. `Interpreter` is the
+  program that reads a command line: bash, or PowerShell.
   - A process that outlives its call is an engine job held by its runner. The
     runner takes the log's hold on `job:<id>` before recording the start, and
     records how the process ended.

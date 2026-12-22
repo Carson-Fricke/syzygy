@@ -16,6 +16,7 @@ mod provider_invocations;
 mod provider_jev;
 mod provider_openrouter;
 mod provider_projection;
+mod provider_python;
 mod provider_reasoning;
 mod provider_syzygy;
 mod providers;

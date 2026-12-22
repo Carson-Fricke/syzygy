@@ -1,37 +1,59 @@
-//! Shell execution port. Session ownership is checked before input or termination.
-pub use crate::process::{Ended, LocalShell, Owner};
-use runtime::engine::configuration::PermissionMode;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+//! The shell port: where a harness's command tools run their commands. A
+//! command the call's permissions don't allow is refused, and only the
+//! conversation that opened a session reaches it. Errors are texts the model
+//! reads.
+use std::{path::PathBuf, time::Duration};
 
-pub struct Limit {
-    pub duration: Duration,
-    pub bytes: usize,
-}
+use runtime::engine::configuration::PermissionMode;
+
+pub use crate::process::{Ended, LocalShell, Owner, Polled, Ran};
+
+/// A command to run, under the permissions of the call that asks for it.
 pub struct Command {
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub permissions: PermissionMode,
     pub limit: Limit,
-    pub background: Option<Background>,
 }
+
+/// How long to wait for a command, and how many bytes to keep of its output.
+#[derive(Clone, Copy)]
+pub struct Limit {
+    pub duration: Duration,
+    pub bytes: usize,
+}
+
+/// Where a command that outlives its call reports to.
 pub struct Background {
+    /// The job that records it.
     pub job: String,
+    /// The file both output streams are written to.
     pub output: PathBuf,
-    pub ended: Arc<dyn Fn(Ended) + Send + Sync>,
+    /// Told how it ended.
+    pub ended: Box<dyn FnOnce(Ended) + Send>,
 }
-pub type Ran = std::io::Result<crate::process::Ran>;
-pub type Polled = Result<crate::process::Polled, String>;
-pub type SessionId = Result<Session, String>;
-#[derive(Clone)]
-pub struct Session {
-    pub workspace: String,
-    pub conversation: String,
-    pub id: String,
-    pub initial: Option<crate::process::Polled>,
-}
+
 pub trait Shell: Send + Sync {
-    fn run(&self, cmd: &Command, limit: Limit) -> Ran;
-    fn start(&self, cmd: &Command, owner: Owner) -> SessionId;
-    fn poll(&self, id: SessionId, input: Option<&str>, wait: Duration) -> Polled;
-    fn stop(&self, id: SessionId);
+    /// Run a command until it exits, or stop it at its limit.
+    fn run(&self, command: &Command) -> Result<Ran, String>;
+
+    /// Start a command and return at once. It is stopped at its limit.
+    fn background(&self, command: &Command, owner: Owner, task: Background) -> Result<(), String>;
+
+    /// Start a command with its input open and wait for it up to its limit.
+    /// One still running then stays open as the session whose id this
+    /// returns.
+    fn open(&self, command: &Command, owner: &Owner) -> Result<(Option<String>, Polled), String>;
+
+    /// Write `input` to a session and read what it prints within `wait`.
+    fn poll(
+        &self,
+        owner: &Owner,
+        session: &str,
+        input: &str,
+        wait: Duration,
+    ) -> Result<Polled, String>;
+
+    /// Stop a session's process.
+    fn stop(&self, owner: &Owner, session: &str);
 }

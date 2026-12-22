@@ -1955,3 +1955,27 @@ fn a_failed_request_keeps_what_the_provider_answered() {
         "missing counts stay unknown"
     );
 }
+
+#[test]
+fn a_long_turn_does_not_read_its_log_again_at_every_step() {
+    let read = |calls: usize| {
+        let log = Arc::new(support::InterruptedLog::default());
+        let f = fixture_with(log.clone(), |settings| settings.max_iterations = calls + 1);
+        f.chat("chat");
+        for n in 0..calls {
+            let (reply, call) = (format!("r{n}"), format!("c{n}"));
+            f.script
+                .reply(&reply, "Counting.", &[(&call, "count", "{}")]);
+        }
+        f.script.reply("last", "Done.", &[]);
+        f.engine.send("chat", "ask", "Count", Value::Null).unwrap();
+        log.rows.store(0, Ordering::SeqCst);
+        assert_eq!(f.turn("chat").calls, calls);
+        log.rows.load(Ordering::SeqCst)
+    };
+    let (short, long) = (read(10), read(40));
+    assert!(
+        long < short * 6,
+        "4 times the calls read {long} entries, not {short}"
+    );
+}

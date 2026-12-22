@@ -23,10 +23,12 @@ use std::{
 
 use runtime::{
     contracts::model::{CommandRun, ToolEffect},
-    engine::{Engine, Error, Job, JobEnd, JobStart, JobState},
+    engine::{Engine, Error, Job, JobEnd, JobStart, JobState, configuration::PermissionMode},
     storage::Hold,
 };
 use serde_json::json;
+
+use crate::shell::{self, Background, Shell};
 
 /// The job kinds of processes that outlive their call.
 pub const BACKGROUND: &str = "shell.background";
@@ -36,9 +38,9 @@ pub const SESSION: &str = "shell.session";
 /// left running with its pipes open.
 const DRAIN: Duration = Duration::from_millis(500);
 
-/// How a command line runs: which shell, and how it is invoked.
+/// The program that reads a command line, and how it is invoked.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Shell {
+pub enum Interpreter {
     /// bash, zsh or sh: `<path> -c <line>`, or `-lc` for a login shell.
     Posix(PathBuf),
     /// Windows PowerShell or pwsh: `<path> [-NoProfile] -Command <line>`;
@@ -46,7 +48,7 @@ pub enum Shell {
     PowerShell(PathBuf),
 }
 
-impl Shell {
+impl Interpreter {
     /// bash: on Windows Git for Windows' bash, never WSL's; elsewhere
     /// `/bin/bash`. `SYZYGY_GIT_BASH` names another.
     pub fn bash() -> io::Result<Self> {
@@ -342,6 +344,13 @@ pub struct Owner {
     pub conversation: String,
 }
 
+impl Owner {
+    /// Whether the process `live` belongs to this conversation.
+    fn owns(&self, live: &Live) -> bool {
+        live.scope.0 == self.engine.workspace() && live.scope.1 == self.conversation
+    }
+}
+
 /// How a background process ended.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ended {
@@ -353,8 +362,8 @@ pub struct Ended {
     pub elapsed: Duration,
 }
 
-/// What a session's poll saw: the output since the last poll, and the exit
-/// code once the process has ended.
+/// What a session printed since it was last read, and its exit code once the
+/// process has ended.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Polled {
     pub output: String,
@@ -418,22 +427,13 @@ fn hold(owner: &Owner, id: &str) -> Result<Hold, Error> {
         .ok_or_else(|| Error::Conflict(format!("job {id:?} already has a runner")))
 }
 
-/// Record a process past its call as a started job of `kind`, held here.
-fn start_job(
-    owner: &Owner,
-    id: &str,
-    kind: &str,
-    argv: &[String],
-    pid: u32,
-) -> Result<Hold, Error> {
-    let hold = hold(owner, id)?;
-    let job = Job::new(id, kind).with_detail(json!({"command": argv}));
+/// Record a process past its call as a started job, whose hold is taken.
+fn start_job(owner: &Owner, job: Job, pid: u32) -> Result<(), Error> {
+    let id = job.id.clone();
     owner.engine.submit(&owner.conversation, job)?;
-    owner.engine.start_job(JobStart {
-        id: id.into(),
-        detail: json!({"pid": pid}),
-    })?;
-    Ok(hold)
+    let detail = json!({"pid": pid});
+    owner.engine.start_job(JobStart { id, detail })?;
+    Ok(())
 }
 
 fn finish_job(owner: &Owner, id: &str, code: Option<i32>, elapsed: Duration) {
@@ -449,143 +449,6 @@ fn finish_job(owner: &Owner, id: &str, code: Option<i32>, elapsed: Duration) {
 }
 
 impl LocalShell {
-    /// Start `argv` in `cwd` in the background with both streams written
-    /// to `output`, as job `id` of `owner`'s conversation, and stop it if it
-    /// runs past `limit`. When it ends the job records how, and `ended`
-    /// hears of it.
-    pub fn background(
-        &self,
-        owner: Owner,
-        id: &str,
-        (argv, cwd): (&[String], &Path),
-        output: &Path,
-        limit: Duration,
-        ended: impl FnOnce(Ended) + Send + 'static,
-    ) -> Result<(), Error> {
-        let file = File::create(output).map_err(|error| Error::Invalid(error.to_string()))?;
-        let err = file
-            .try_clone()
-            .map_err(|error| Error::Invalid(error.to_string()))?;
-        let mut held = hold(&owner, id)?;
-        let started = Instant::now();
-        let mut child = command(argv, cwd)
-            .and_then(|mut command| {
-                command
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::from(file))
-                    .stderr(Stdio::from(err))
-                    .spawn()
-            })
-            .map_err(|error| Error::Invalid(error.to_string()))?;
-        let job = Job::new(id, BACKGROUND)
-            .with_detail(json!({"command": argv, "output": output.to_string_lossy()}));
-        let recorded = owner.engine.submit(&owner.conversation, job).and_then(|_| {
-            owner.engine.start_job(JobStart {
-                id: id.into(),
-                detail: json!({"pid": child.id()}),
-            })
-        });
-        if let Err(error) = recorded {
-            stop(&mut child);
-            return Err(error);
-        }
-        let id = id.to_owned();
-        thread::spawn(move || {
-            let deadline = started + limit;
-            let (code, timed_out) = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break (status.code(), false),
-                    Ok(None) if Instant::now() >= deadline => {
-                        stop(&mut child);
-                        let _ = child.wait();
-                        break (None, true);
-                    }
-                    Ok(None) => thread::sleep(Duration::from_millis(50)),
-                    Err(_) => break (None, false),
-                }
-            };
-            let elapsed = started.elapsed();
-            if held.alive() {
-                finish_job(&owner, &id, code, elapsed);
-            }
-            drop(held);
-            ended(Ended {
-                id,
-                code,
-                timed_out,
-                elapsed,
-            });
-        });
-        Ok(())
-    }
-
-    /// Start `argv` in `cwd` with its input open, and wait up to `wait` for
-    /// it to end. One that is still running stays open as a session under
-    /// a new id, and as a job of `owner`'s conversation held here, for
-    /// [`LocalShell::poll`] to read and write.
-    pub fn exec(
-        &self,
-        owner: &Owner,
-        argv: &[String],
-        cwd: &Path,
-        wait: Duration,
-        limit: usize,
-    ) -> io::Result<(Option<String>, Polled)> {
-        let started = Instant::now();
-        let mut child = command(argv, cwd)?
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let unread = Arc::new((Mutex::new(Kept::new(limit)), Condvar::new()));
-        let stdout = Arc::new((Mutex::new(Kept::new(limit)), Condvar::new()));
-        let stderr = Arc::new((Mutex::new(Kept::new(limit)), Condvar::new()));
-        let mut readers = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            readers.push(pump(out, vec![Arc::clone(&unread), Arc::clone(&stdout)]));
-        }
-        if let Some(err) = child.stderr.take() {
-            readers.push(pump(err, vec![Arc::clone(&unread), Arc::clone(&stderr)]));
-        }
-        let live = Arc::new(Live {
-            scope: (owner.engine.workspace().into(), owner.conversation.clone()),
-            stdin: Mutex::new(child.stdin.take()),
-            child: Mutex::new(child),
-            unread,
-            stdout,
-            stderr,
-            readers: Mutex::new(readers),
-            ended: Mutex::new(None),
-            argv: argv.to_vec(),
-            started,
-        });
-        let polled = settle(&live, started + wait);
-        if !polled.running {
-            return Ok((None, polled));
-        }
-        let id = loop {
-            // Numbers, as Codex gives its sessions.
-            let id = (1_000 + random_number() % 99_000).to_string();
-            let mut sessions = lock(&self.live);
-            if !sessions.contains_key(&id) {
-                sessions.insert(id.clone(), Arc::clone(&live));
-                break id;
-            }
-        };
-        let pid = lock(&live.child).id();
-        match start_job(owner, &job_id(&owner.conversation, &id), SESSION, argv, pid) {
-            Ok(hold) => self.watch(owner.clone(), id.clone(), Arc::clone(&live), hold),
-            Err(error) => {
-                lock(&self.live).remove(&id);
-                let mut child = lock(&live.child);
-                stop(&mut child);
-                let _ = child.wait();
-                return Err(io::Error::other(error.to_string()));
-            }
-        }
-        Ok((Some(id), polled))
-    }
-
     /// Wait in the background for a session to end, then record how.
     fn watch(&self, owner: Owner, id: String, live: Arc<Live>, mut hold: Hold) {
         thread::spawn(move || {
@@ -615,41 +478,9 @@ impl LocalShell {
         });
     }
 
-    /// Write `input` to session `id` and read what it printed by `until`,
-    /// or by its end. A session that has ended is closed after this poll.
-    pub fn poll(&self, id: &str, input: &str, until: Instant) -> Result<Polled, String> {
-        let live = lock(&self.live)
-            .get(id)
-            .cloned()
-            .ok_or_else(|| format!("Unknown process id {id}"))?;
-        self.read_session(id, &live, input, until)
-    }
-
-    fn read_session(
-        &self,
-        id: &str,
-        live: &Arc<Live>,
-        input: &str,
-        until: Instant,
-    ) -> Result<Polled, String> {
-        if !input.is_empty() {
-            let mut stdin = lock(&live.stdin);
-            let written = stdin
-                .as_mut()
-                .ok_or_else(|| "stdin is closed for this session".to_owned())
-                .and_then(|stdin| {
-                    stdin
-                        .write_all(input.as_bytes())
-                        .and_then(|()| stdin.flush())
-                        .map_err(|error| error.to_string())
-                });
-            written?;
-        }
-        let polled = settle(live, until);
-        if !polled.running {
-            lock(&self.live).retain(|key, session| key != id || !Arc::ptr_eq(session, live));
-        }
-        Ok(polled)
+    fn session(&self, owner: &Owner, id: &str) -> Option<Arc<Live>> {
+        let live = lock(&self.live).get(id).cloned()?;
+        owner.owns(&live).then_some(live)
     }
 
     /// Record as failed every started process job of the workspace whose
@@ -740,76 +571,180 @@ impl Live {
     }
 }
 
-impl crate::shell::Shell for LocalShell {
-    fn run(&self, cmd: &crate::shell::Command, limit: crate::shell::Limit) -> crate::shell::Ran {
-        if cmd.permissions == runtime::engine::configuration::PermissionMode::ReadOnly {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only"));
-        }
-        run(&cmd.argv, &cmd.cwd, limit.duration, limit.bytes)
+fn text(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+fn permitted(command: &shell::Command) -> Result<(), String> {
+    if command.permissions == PermissionMode::ReadOnly {
+        return Err("read-only".into());
     }
-    fn start(&self, cmd: &crate::shell::Command, owner: Owner) -> crate::shell::SessionId {
-        if cmd.permissions == runtime::engine::configuration::PermissionMode::ReadOnly {
-            return Err("read-only".into());
+    Ok(())
+}
+
+impl Shell for LocalShell {
+    fn run(&self, command: &shell::Command) -> Result<Ran, String> {
+        permitted(command)?;
+        let limit = command.limit;
+        run(&command.argv, &command.cwd, limit.duration, limit.bytes).map_err(text)
+    }
+
+    /// The command runs as a job of `owner`'s conversation, held here. When
+    /// it ends the job records how, and then `task.ended` hears of it.
+    fn background(
+        &self,
+        shell: &shell::Command,
+        owner: Owner,
+        task: Background,
+    ) -> Result<(), String> {
+        permitted(shell)?;
+        let file = File::create(&task.output).map_err(text)?;
+        let err = file.try_clone().map_err(text)?;
+        let mut held = hold(&owner, &task.job).map_err(text)?;
+        let started = Instant::now();
+        let mut child = command(&shell.argv, &shell.cwd)
+            .and_then(|mut command| {
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(file))
+                    .stderr(Stdio::from(err))
+                    .spawn()
+            })
+            .map_err(text)?;
+        let job = Job::new(&task.job, BACKGROUND).with_detail(json!({
+            "command": shell.argv,
+            "output": task.output.to_string_lossy(),
+        }));
+        if let Err(error) = start_job(&owner, job, child.id()) {
+            stop(&mut child);
+            return Err(text(error));
         }
-        let mut session = crate::shell::Session {
-            workspace: owner.engine.workspace().into(),
-            conversation: owner.conversation.clone(),
-            id: String::new(),
-            initial: None,
+        let deadline = started + shell.limit.duration;
+        thread::spawn(move || {
+            let (code, timed_out) = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break (status.code(), false),
+                    Ok(None) if Instant::now() >= deadline => {
+                        stop(&mut child);
+                        let _ = child.wait();
+                        break (None, true);
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(50)),
+                    Err(_) => break (None, false),
+                }
+            };
+            let elapsed = started.elapsed();
+            if held.alive() {
+                finish_job(&owner, &task.job, code, elapsed);
+            }
+            drop(held);
+            (task.ended)(Ended {
+                id: task.job,
+                code,
+                timed_out,
+                elapsed,
+            });
+        });
+        Ok(())
+    }
+
+    /// A session is a job of `owner`'s conversation, held here.
+    fn open(
+        &self,
+        shell: &shell::Command,
+        owner: &Owner,
+    ) -> Result<(Option<String>, Polled), String> {
+        permitted(shell)?;
+        let started = Instant::now();
+        let mut child = command(&shell.argv, &shell.cwd)
+            .and_then(|mut command| {
+                command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+            })
+            .map_err(text)?;
+        let kept = || Arc::new((Mutex::new(Kept::new(shell.limit.bytes)), Condvar::new()));
+        let (unread, stdout, stderr) = (kept(), kept(), kept());
+        let mut readers = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            readers.push(pump(out, vec![Arc::clone(&unread), Arc::clone(&stdout)]));
+        }
+        if let Some(err) = child.stderr.take() {
+            readers.push(pump(err, vec![Arc::clone(&unread), Arc::clone(&stderr)]));
+        }
+        let live = Arc::new(Live {
+            scope: (owner.engine.workspace().into(), owner.conversation.clone()),
+            stdin: Mutex::new(child.stdin.take()),
+            child: Mutex::new(child),
+            unread,
+            stdout,
+            stderr,
+            readers: Mutex::new(readers),
+            ended: Mutex::new(None),
+            argv: shell.argv.clone(),
+            started,
+        });
+        let polled = settle(&live, started + shell.limit.duration);
+        if !polled.running {
+            return Ok((None, polled));
+        }
+        let id = loop {
+            // Numbers, as Codex gives its sessions.
+            let id = (1_000 + random_number() % 99_000).to_string();
+            let mut sessions = lock(&self.live);
+            if !sessions.contains_key(&id) {
+                sessions.insert(id.clone(), Arc::clone(&live));
+                break id;
+            }
         };
-        if let Some(task) = &cmd.background {
-            session.id = task.job.clone();
-            let ended = task.ended.clone();
-            self.background(
-                owner,
-                &task.job,
-                (&cmd.argv, &cmd.cwd),
-                &task.output,
-                cmd.limit.duration,
-                move |end| ended(end),
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            let (id, first) = self
-                .exec(
-                    &owner,
-                    &cmd.argv,
-                    &cmd.cwd,
-                    cmd.limit.duration,
-                    cmd.limit.bytes,
-                )
-                .map_err(|e| e.to_string())?;
-            session.id = id.unwrap_or_default();
-            session.initial = Some(first);
+        let job = job_id(&owner.conversation, &id);
+        let pid = lock(&live.child).id();
+        let held = hold(owner, &job).and_then(|hold| {
+            let job = Job::new(job, SESSION).with_detail(json!({"command": shell.argv}));
+            start_job(owner, job, pid).map(|()| hold)
+        });
+        match held {
+            Ok(hold) => self.watch(owner.clone(), id.clone(), Arc::clone(&live), hold),
+            Err(error) => {
+                lock(&self.live).remove(&id);
+                let mut child = lock(&live.child);
+                stop(&mut child);
+                let _ = child.wait();
+                return Err(text(error));
+            }
         }
-        Ok(session)
+        Ok((Some(id), polled))
     }
+
+    /// A session that has ended is closed after this read.
     fn poll(
         &self,
-        id: crate::shell::SessionId,
-        input: Option<&str>,
+        owner: &Owner,
+        session: &str,
+        input: &str,
         wait: Duration,
-    ) -> crate::shell::Polled {
-        let session = id?;
-        let live = lock(&self.live)
-            .get(&session.id)
-            .filter(|live| live.scope == (session.workspace, session.conversation))
-            .cloned()
-            .ok_or_else(|| format!("Unknown process id {}", session.id))?;
-        self.read_session(
-            &session.id,
-            &live,
-            input.unwrap_or_default(),
-            Instant::now() + wait,
-        )
+    ) -> Result<Polled, String> {
+        let until = Instant::now() + wait;
+        let live = self
+            .session(owner, session)
+            .ok_or_else(|| format!("Unknown process id {session}"))?;
+        if !input.is_empty() {
+            let mut stdin = lock(&live.stdin);
+            let stdin = stdin.as_mut().ok_or("stdin is closed for this session")?;
+            stdin.write_all(input.as_bytes()).map_err(text)?;
+            stdin.flush().map_err(text)?;
+        }
+        let polled = settle(&live, until);
+        if !polled.running {
+            lock(&self.live).retain(|id, other| id != session || !Arc::ptr_eq(other, &live));
+        }
+        Ok(polled)
     }
-    fn stop(&self, id: crate::shell::SessionId) {
-        if let Ok(session) = id
-            && let Some(live) = lock(&self.live)
-                .get(&session.id)
-                .filter(|live| live.scope == (session.workspace, session.conversation))
-                .cloned()
-        {
+
+    fn stop(&self, owner: &Owner, session: &str) {
+        if let Some(live) = self.session(owner, session) {
             let mut child = lock(&live.child);
             if matches!(child.try_wait(), Ok(None)) {
                 stop(&mut child)

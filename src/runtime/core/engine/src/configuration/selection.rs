@@ -227,7 +227,7 @@ impl AgentConfig {
     pub fn spec(&self) -> &AgentSpec {
         &self.spec
     }
-    pub(super) fn version(&self) -> String {
+    pub(crate) fn version(&self) -> String {
         let digest = Sha256::digest(
             crate::canonical_json(&json!([self.spec_hash, self.selections])).as_bytes(),
         );
