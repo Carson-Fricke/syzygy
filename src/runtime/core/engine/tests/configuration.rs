@@ -755,6 +755,27 @@ fn an_appended_effort_leaves_the_context_as_it_was_sent() {
     assert!(!format!("{:?}", chat.say("two")).contains("Reasoning("));
 }
 
+/// Changes are recorded with the request that first carries them. Each later
+/// request must repeat them where they were, before that request's reply.
+#[test]
+fn every_request_repeats_the_one_before_it() {
+    let chat = Changing::new(&[Increment::Reasoning, Increment::Instructions], &config());
+    let changed = with_instructions(&config(), "new")
+        .with_reasoning("high".into())
+        .unwrap()
+        .with_permissions(PermissionMode::ReadOnly)
+        .unwrap();
+    assert_eq!(chat.change(&changed), []);
+    let mut before = chat.script.requests().pop().unwrap();
+    for id in ["two", "three", "four"] {
+        let request = chat.say(id);
+        assert_eq!(request[..before.len()], before[..], "{id}");
+        before = request;
+    }
+    let sent = format!("{before:?}");
+    assert_eq!(sent.matches("Reasoning(").count(), 1, "{sent}");
+}
+
 #[test]
 fn an_effort_the_provider_cannot_append_changes_the_request() {
     let chat = Changing::new(&[], &config());

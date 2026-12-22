@@ -306,21 +306,10 @@ fn structured(
     wall: Duration,
     tokens: Option<usize>,
 ) -> Map<String, Value> {
+    // Scripts print results whole, so the fields keep Codex's order.
     let mut result = Map::from_iter([
         ("chunk_id".into(), json!(chunk_id())),
         ("wall_time_seconds".into(), json!(wall.as_secs_f64())),
-        (
-            "original_token_count".into(),
-            json!(approx_token_count(&polled.output)),
-        ),
-        (
-            "output".into(),
-            match tokens {
-                Some(tokens) => truncate(&polled.output, tokens),
-                None => polled.output.clone(),
-            }
-            .into(),
-        ),
     ]);
     if let Some(code) = polled.code.filter(|_| !polled.running) {
         result.insert("exit_code".into(), json!(code));
@@ -331,6 +320,15 @@ fn structured(
     {
         result.insert("session_id".into(), json!(session));
     }
+    result.insert(
+        "original_token_count".into(),
+        json!(approx_token_count(&polled.output)),
+    );
+    let output = match tokens {
+        Some(tokens) => truncate(&polled.output, tokens),
+        None => polled.output.clone(),
+    };
+    result.insert("output".into(), output.into());
     result
 }
 

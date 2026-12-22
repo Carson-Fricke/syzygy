@@ -34,12 +34,16 @@ enable the `responses` feature and use `runtime::responses`.
   reasoning level goes into the input as a `configuration_update` item after the
   message it applies to, for models that take one, so earlier input stays as
   it was sent. `Settings::prompt_cache_key` names the conversation.
+- Tools always go in the request's `tools` list. Codex sends them to every
+  model but gpt-5.5 as an `additional_tools` input item instead, with a header
+  it names internal. This adapter does not.
 - User input and a tool's result carry their parts in order: text as
   `input_text`, an image as `input_image` and a PDF as `input_file`, each
   inline as a data URL, a text document as its text, and any other file as
   a note naming it. ChatGPT plans have no file store, so nothing is
-  uploaded. A tool's result is one string when it holds only text and data,
-  as Codex sends it. Structured data is its JSON text. Call output has no
+  uploaded. A tool's result is one string when it holds only text and data.
+  Codex does the same, but for a script's result, whose texts it sends as
+  separate items. Structured data is its JSON text. Call output has no
   failure flag, so a failed call says so in its text.
 - The adapter accepts a missing HTTP `Content-Type` only when the first decoded
   SSE event is `response.created` with a response ID. It rejects explicitly

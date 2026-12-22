@@ -63,6 +63,7 @@ the gpt-5.6 row.
 
 The `tools` variant offers the tools at the top level, with the specs Codex
 0.179 sends to gpt-5.5 and the result formats the Codex CLI used when captured.
+`tests/fixtures/PROVENANCE.md` lists what still differs from its requests.
 
 - A command still running at its yield becomes a numbered session.
 - Output is cut from the middle with Codex's token markers.
@@ -73,7 +74,8 @@ The `tools` variant offers the tools at the top level, with the specs Codex
   from [openai/codex](https://github.com/openai/codex) at `rust-v0.179.0`
   under the Apache License 2.0. See `third_party/codex/LICENSE` and `NOTICE`;
   the ported files say where they came from.
-- The environment context follows the layout the CLI sent on the wire.
+- The environment context follows the layout the CLI sent on the wire. Like
+  Codex, it calls `pwsh` `powershell`.
 
 ### Code mode
 

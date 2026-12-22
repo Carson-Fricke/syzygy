@@ -82,9 +82,13 @@ pub struct Environment<'a> {
 /// prompt.
 pub fn environment_context(environment: &Environment<'_>) -> String {
     let cwd = environment.cwd.display();
+    let shell = match environment.shell {
+        "pwsh" => "powershell",
+        shell => shell,
+    };
     format!(
-        "<environment_context>\n  <cwd>{cwd}</cwd>\n  <shell>{}</shell>\n  <current_date>{}</current_date>\n  <timezone>{}</timezone>\n  <filesystem><workspace_roots><root>{cwd}</root></workspace_roots><permission_profile type=\"disabled\"><file_system type=\"unrestricted\" /></permission_profile></filesystem>\n</environment_context>",
-        environment.shell, environment.date, environment.timezone
+        "<environment_context>\n  <cwd>{cwd}</cwd>\n  <shell>{shell}</shell>\n  <current_date>{}</current_date>\n  <timezone>{}</timezone>\n  <filesystem><workspace_roots><root>{cwd}</root></workspace_roots><permission_profile type=\"disabled\"><file_system type=\"unrestricted\" /></permission_profile></filesystem>\n</environment_context>",
+        environment.date, environment.timezone
     )
 }
 
@@ -183,7 +187,7 @@ fn build(setup: Setup, nested: bool) -> Result<ToolSet, Error> {
     }
     let workspace = setup.workspace.clone();
     tools.add(
-        view_image_spec(nested),
+        view_image_spec(),
         move |_: &ToolContext, arguments: &Map<String, Value>| {
             let outcome = view_image(&workspace, arguments);
             Ok(if nested { as_url(outcome) } else { outcome })
@@ -207,19 +211,13 @@ pub(crate) fn image_url(media_type: &str, data: &str) -> String {
     format!("data:{media_type};base64,{data}")
 }
 
-/// Codex leaves `detail` out for the models it gives code mode.
-fn view_image_spec(nested: bool) -> ToolSpec {
-    let mut spec = ToolSpec {
+fn view_image_spec() -> ToolSpec {
+    ToolSpec {
         name: "view_image".into(),
         description: "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "detail": {
-                    "type": "string",
-                    "description": "Image detail level. Defaults to `high`; use `original` to preserve exact resolution.",
-                    "enum": ["high", "original"]
-                },
                 "path": {"type": "string", "description": "Local filesystem path to an image file."}
             },
             "required": ["path"],
@@ -227,11 +225,7 @@ fn view_image_spec(nested: bool) -> ToolSpec {
         }),
         operation: Operation::Read,
         strict: false,
-    };
-    if nested && let Some(properties) = spec.parameters["properties"].as_object_mut() {
-        properties.remove("detail");
     }
-    spec
 }
 
 /// The image's media type, from its leading bytes.
@@ -259,8 +253,7 @@ pub(crate) fn image_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// `view_image`: the image at `path` for the model to see. Images go out
-/// as they are on disk, so either `detail` keeps their resolution.
+/// `view_image`: the image at `path` for the model to see, as it is on disk.
 pub fn view_image(workspace: &Workspace, arguments: &Map<String, Value>) -> ToolOutcome {
     let path = arguments
         .get("path")

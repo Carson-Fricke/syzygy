@@ -68,11 +68,12 @@ fn the_permissions_message_reads_as_codex_writes_it() {
     );
 }
 
+/// Codex calls either PowerShell `powershell`, and ran `pwsh` when captured.
 #[test]
 fn the_environment_context_reads_as_codex_sent_it() {
     let text = codex::environment_context(&Environment {
         cwd: Path::new(r"C:\work"),
-        shell: "powershell",
+        shell: "pwsh",
         date: "2026-12-17",
         timezone: "America/Los_Angeles",
     });
@@ -235,11 +236,10 @@ fn unix(value: Value) -> Value {
     }
 }
 
-/// The tools go out as the Codex CLI sent them to gpt-5.5, but for the
-/// `login` wording Codex 0.179 changed after the capture.
 #[test]
-fn the_tools_go_out_as_the_codex_cli_sent_them() {
-    let fixture: Value = serde_json::from_str(include_str!("fixtures/codex_tools.json")).unwrap();
+fn the_tools_go_out_as_codex_sent_them_to_gpt_5_5() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/codex-rust-v0.179.0/gpt-5.5.json")).unwrap();
     let dir = tempdir().unwrap();
     let shell = Shell::PowerShell("powershell.exe".into());
     let tools = codex::tools(setup(dir.path(), shell)).unwrap();
@@ -248,21 +248,14 @@ fn the_tools_go_out_as_the_codex_cli_sent_them() {
         .iter()
         .map(|tool| serde_json::to_value(tool).unwrap())
         .collect();
-    for captured in fixture["tools"].as_array().unwrap() {
-        let mut captured = unix(captured.clone());
-        let name = captured["name"].clone();
-        let ours = ours
-            .iter()
-            .find(|tool| tool["name"] == name)
-            .unwrap_or_else(|| panic!("{name} is not offered"));
-        if name == "exec_command" {
-            captured["parameters"]["properties"]["login"]["description"] =
-                ours["parameters"]["properties"]["login"]["description"].clone();
-            if !cfg!(windows) {
-                // The Windows guidance and yield range are Windows'.
-                continue;
-            }
+    let captured = fixture["tools"].as_array().unwrap();
+    for name in ["apply_patch", "exec_command", "view_image", "write_stdin"] {
+        if name == "exec_command" && !cfg!(windows) {
+            // The Windows guidance and yield range are Windows'.
+            continue;
         }
-        assert_eq!(ours, &captured, "{name}");
+        let find = |tools: &[Value]| tools.iter().find(|tool| tool["name"] == name).cloned();
+        let theirs = unix(find(captured).unwrap());
+        assert_eq!(find(&ours), Some(theirs), "{name}");
     }
 }

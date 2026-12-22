@@ -244,7 +244,16 @@ impl Engine {
         let mut facts = None;
         let mut events = vec![];
         let mut outputs = BTreeMap::new();
+        // A request lands with the changes it carries right behind it. They
+        // belong where it starts, before its reply.
+        let mut request = None;
         for entry in entries {
+            match entry.kind.as_str() {
+                crate::entries::kinds::MODEL => request = Some(entry.position),
+                FACT | RESOLVED => {}
+                _ => request = None,
+            }
+            let position = request.unwrap_or(entry.position);
             match entry.kind.as_str() {
                 crate::entries::kinds::JOB => {
                     let job: crate::Job = record(entry.body)?;
@@ -280,13 +289,13 @@ impl Engine {
                 FACT => {
                     let change: FactChange = record(entry.body)?;
                     facts = Some(change.facts.clone());
-                    let at = if events.is_empty() { 1 } else { entry.position };
+                    let at = if events.is_empty() { 1 } else { position };
                     events.push((at, ContextEvent::Facts(change)));
                 }
                 RESOLVED => {
                     let resolution: Resolution = record(entry.body)?;
                     if let (Some(old), Some(was)) = (&last_request, &requested) {
-                        old.follow(was, &resolution, &config, entry.position, &mut events);
+                        old.follow(was, &resolution, &config, position, &mut events);
                     }
                     effective = resolution.clone();
                     last_request = Some(resolution);

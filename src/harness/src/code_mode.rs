@@ -40,7 +40,9 @@ PRAGMA_LINE: /[ \t]*\/\/ @exec:[^\r\n]*/
 NEWLINE: /\r?\n/
 SOURCE: /[\s\S]+/
 "#;
-const YIELD_TIME_MS: u64 = 10_000;
+/// How long `exec` and `wait` wait for a script when the model sets no time.
+const EXEC_YIELD_TIME_MS: u64 = 30_000;
+const WAIT_YIELD_TIME_MS: u64 = 10_000;
 const MAX_OUTPUT_TOKENS: u64 = 10_000;
 /// How many yielded cells are kept at once.
 const CELLS_KEPT: usize = 64;
@@ -146,7 +148,7 @@ fn run(
         id,
         cell,
         started,
-        source.yield_time_ms,
+        source.yield_time_ms.unwrap_or(EXEC_YIELD_TIME_MS),
         source.max_output_tokens,
     )
 }
@@ -187,7 +189,7 @@ fn resume(context: &ToolContext, arguments: &Map<String, Value>) -> Result<ToolO
         id.to_owned(),
         cell,
         started,
-        number("yield_time_ms"),
+        number("yield_time_ms").unwrap_or(WAIT_YIELD_TIME_MS),
         tokens,
     )
 }
@@ -203,10 +205,10 @@ fn read(
     id: String,
     cell: Watched,
     started: Instant,
-    yield_time_ms: Option<u64>,
+    yield_time_ms: u64,
     tokens: Option<u64>,
 ) -> Result<ToolOutcome, ToolError> {
-    let delay = Duration::from_millis(yield_time_ms.unwrap_or(YIELD_TIME_MS));
+    let delay = Duration::from_millis(yield_time_ms);
     let (output, end) = cell.0.observe(delay);
     let running = format!("Script running with cell ID {id}");
     if end.is_none() {

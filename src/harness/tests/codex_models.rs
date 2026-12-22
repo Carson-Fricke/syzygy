@@ -214,8 +214,10 @@ fn each_variant_offers_the_tools_its_model_calls() {
             "Output token budget. If omitted, return all captured output up to policy limits."
         );
     }
-    assert!(schema(&direct, "view_image")["properties"]["detail"].is_object());
-    assert!(schema(&nested, "view_image")["properties"]["detail"].is_null());
+    // No model in the pinned catalog is offered `detail`.
+    for tools in [&direct, &nested] {
+        assert!(schema(tools, "view_image")["properties"]["detail"].is_null());
+    }
     let Some(Declaration::Function { description, .. }) = nested.last() else {
         panic!("request_user_input is a function");
     };

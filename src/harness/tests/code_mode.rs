@@ -38,10 +38,10 @@ fn pinned() -> Value {
     serde_json::from_str(include_str!("fixtures/codex-rust-v0.179.0/code-mode.json")).unwrap()
 }
 
-/// What an older Codex sent for gpt-6.3-astra, given the pinned catalog.
+/// What that release sent for gpt-6.3-astra.
 fn captured() -> Value {
     serde_json::from_str(include_str!(
-        "fixtures/codex-cli-0.167.0-alpha.3.2/code-mode.json"
+        "fixtures/codex-rust-v0.179.0/code-mode-calls.json"
     ))
     .unwrap()
 }
@@ -237,7 +237,7 @@ fn exec_reads_as_the_pinned_source_composes_it() {
             intro.replace("a fresh V8 isolate", "a fresh QuickJS isolate"),
             text("LEGACY_NESTED_TOOL_TYPES"),
             text("EXEC_DESCRIPTION_BODY_TEMPLATE")
-                .replace("{{ default_exec_yield_time_ms }}", "10000"),
+                .replace("{{ default_exec_yield_time_ms }}", "30000"),
         ]
         .join("\n"),
         [
@@ -310,33 +310,18 @@ fn wait_and_the_grammar_are_the_captured_ones() {
     assert_eq!(grammar.as_ref(), Some(&captured["exec_format"]));
 }
 
-/// The declarations are laid out as the older Codex sent them. The wording
-/// that changed by 0.179.0 is the pinned source's (`shell_spec.rs` and
-/// `view_image_spec.rs`).
 #[test]
 fn codexs_tools_are_declared_as_codex_declares_them() {
     let session = Session::new();
     let ours = description(&session.tools[0]);
     let captured = captured();
-    let detail =
-        Regex::new(r#"  // Image detail .*\n  detail\??: "high" \| "original";\n"#).unwrap();
-    let login = Regex::new(r"  // .*\n  login\?: boolean;").unwrap();
     for name in ["apply_patch", "exec_command", "view_image", "write_stdin"] {
         if name == "exec_command" && !cfg!(windows) {
             // The Windows guidance and yield range are Windows'.
             continue;
         }
-        let mut expected = captured["declarations"][name].as_str().unwrap().replace(
-            "// Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.",
-            "// Output token budget. If omitted, return all captured output up to policy limits.",
-        );
-        // The images' `detail` went with the models' unified image budget.
-        if name == "view_image" {
-            expected = detail.replace_all(&expected, "").into_owned();
-        }
-        let steady = |text: &str| login.replace(text, "  login?: boolean;").into_owned();
         let own = section(ours, &format!("`{name}`"));
-        assert_eq!(steady(own), steady(&expected), "{name}");
+        assert_eq!(own, captured["declarations"][name], "{name}");
     }
 }
 

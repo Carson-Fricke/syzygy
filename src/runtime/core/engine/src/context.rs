@@ -29,7 +29,7 @@ use syzygy_runtime_contracts::{
 use crate::{
     Checkpoint, Error, Host,
     entries::{PARTS, StoredMessage},
-    state::State,
+    state::{Run, State},
 };
 
 const STEERED: &str = "Model output interrupted by operator steering.\n";
@@ -59,33 +59,44 @@ pub(crate) struct Origin<'a>(pub &'a syzygy_runtime_contracts::model::ProviderBi
 /// the input its request covered, everything else by position. A message's
 /// key is (its anchor, its position).
 pub(crate) struct Order<'s> {
-    covered: HashMap<&'s str, u64>,
+    requests: HashMap<&'s str, &'s Run>,
 }
 
 impl<'s> Order<'s> {
     pub fn new(state: &'s State) -> Self {
-        let covered = state
+        let requests = state
             .runs
             .iter()
-            .map(|run| (run.start.invocation.as_str(), run.start.through))
+            .map(|run| (run.start.invocation.as_str(), run))
             .collect();
-        Self { covered }
+        Self { requests }
+    }
+
+    /// The request `message` replies to.
+    fn request(&self, message: &StoredMessage) -> Option<&Run> {
+        let invocation = message.result("invocation").and_then(Value::as_str);
+        let run = self.requests.get(invocation?).copied();
+        run.filter(|_| message.outgoing())
     }
 
     pub fn key(&self, message: &StoredMessage) -> (u64, u64) {
-        let invocation = message.result("invocation").and_then(Value::as_str);
-        let anchor = match invocation.and_then(|invocation| self.covered.get(invocation)) {
-            Some(through) if message.outgoing() => *through,
-            _ => message.position(),
-        };
+        let request = self.request(message);
+        let anchor = request.map_or(message.position(), |run| run.start.through);
         (anchor, message.position())
+    }
+
+    /// The last position whose changes the model read before `message`: a
+    /// reply's request carried those recorded where it started.
+    fn read(&self, message: &StoredMessage) -> u64 {
+        let request = self.request(message);
+        request.map_or(message.position(), |run| run.position)
     }
 }
 
 /// The model's history: every message at or before `through`, each reply
 /// placed right after the input its request covered, as `checkpoint` would
-/// leave it. Each `added` item goes right before the first message after its
-/// position.
+/// leave it. Each `added` item goes right before the first message that
+/// followed it, so a request's own changes stay ahead of its reply.
 pub(crate) fn assemble_view(
     state: &State,
     checkpoint: Option<&Checkpoint>,
@@ -141,7 +152,7 @@ pub(crate) fn assemble_view(
             | Item::Incomplete { index, .. }
             | Item::Group { index, .. } => *index,
         };
-        while let Some((_, item)) = added.next_if(|(at, _)| *at <= order.key(scope[index]).0) {
+        while let Some((_, item)) = added.next_if(|(at, _)| *at <= order.read(scope[index])) {
             items.push(item.clone());
         }
         items.push(match item {

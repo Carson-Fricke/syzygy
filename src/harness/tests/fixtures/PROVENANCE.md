@@ -31,8 +31,8 @@ declaration are taken from the corresponding request here.
 
 ## Codex models and code mode
 
-These come from the source of openai/codex at rust-v0.179.0 (Apache-2.0), read
-as text. That release was not installed for them, so they are not captures.
+The first two come from the source of openai/codex at rust-v0.179.0
+(Apache-2.0), read as text. The third is a capture of that release.
 
 * codex-rust-v0.179.0/models.json lists the models in
   codex-rs/models-manager/models.json with their visibility, tool mode and the
@@ -53,16 +53,26 @@ as text. That release was not installed for them, so they are not captures.
     carries audio, generates images or adds an output to a call in progress.
   * The paragraph on deferred tools is left out. No tool is deferred.
   * "a fresh V8 isolate" reads "a fresh QuickJS isolate".
+  * exec's default wait is the 30000 ms Codex's configuration sets, not the
+    10000 ms of the protocol crate. The capture says and does the same.
+* codex-rust-v0.179.0/code-mode-calls.json is a capture of codex-cli 0.179.0
+  from npm (@openai/codex, win32-x64) with gpt-6.3-astra, on the same kind of
+  loopback server, synthetic key and temporary home as capture_results.py. The
+  server requested the calls in the file in order. Retained the declarations of
+  the four tools offered here, the exec format, the wait declaration and each
+  call's output items.
 
-codex-cli-0.167.0-alpha.3.2/code-mode.json is a capture of that older version,
-not of 0.179.0. It was given the pinned catalog through model_catalog_json and
-asked for gpt-6.3-astra, with the same loopback server, synthetic key and
-temporary home as capture_results.py. The server requested the calls in the
-file in order. Retained the declarations of the four tools offered here, the
-exec format, the wait declaration and each call's output items. It checks the
-layout of declarations and results. Where its wording is older, the tests use
-the pinned source's: the login and max_output_tokens descriptions, and the
-detail field of view_image, which 0.179.0 drops for these models.
+A first request from that release for every model in its catalog was compared
+with ours on 2026-12-21 and not kept. The instructions are the same for each
+model offered here. Known differences:
+
+* Models with use_responses_lite in the catalog, all but gpt-5.5, get their
+  tools as an additional_tools input item, with parallel_tool_calls false and
+  reasoning.context all_turns. Ours go in the request's tools list.
+* A script's result is one string here, where Codex sends each output as an
+  item of its own.
+* Codex also offers tools for the clock, web, goals, MCP resources, other
+  agents and messages to the user, with the instructions that go with them.
 
 The separate DSH results capture used the same release and a fresh temporary
 workspace containing example.txt with two lines, alpha and bravo. The local
