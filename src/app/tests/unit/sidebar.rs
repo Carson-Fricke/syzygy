@@ -53,7 +53,7 @@ fn chats_group_by_full_path_and_keep_independent_drafts() {
     let store = support::chats();
     store.create("one", &support::binding(&a)).unwrap();
     store.create("two", &support::binding(&b)).unwrap();
-    let (mut groups, mut chats) = load(&store, &b).unwrap();
+    let (mut groups, mut chats, _) = load(&store, &b).unwrap();
     assert_eq!(groups.len(), 2);
     assert_eq!(groups[0].path, b);
     assert_eq!(visible(&chats, 0, &groups[0]), [(1, 0)]);
@@ -106,7 +106,7 @@ fn agents_start_collapsed_and_show_their_assignment_on_selection() {
         ));
         store.engine().create(child).unwrap();
     }
-    let (mut groups, mut chats) = load(&store, home.path()).unwrap();
+    let (mut groups, mut chats, _) = load(&store, home.path()).unwrap();
     assert_eq!(visible(&chats, 0, &groups[0]), [(0, 0)]);
     chats[0].expanded = true;
     assert_eq!(visible(&chats, 0, &groups[0]), [(0, 0), (1, 1)]);

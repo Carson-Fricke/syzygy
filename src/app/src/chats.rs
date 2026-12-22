@@ -480,15 +480,21 @@ impl Chats {
         let config = self.settings(chat).map_err(unknown)?;
         Ok(Session::of(&config))
     }
-    pub(crate) fn list(&self) -> Result<Vec<(String, Session)>, Box<dyn StdError>> {
-        self.engine
-            .chats()?
-            .into_iter()
-            .map(|chat| {
-                let session = self.binding(&chat.id)?;
-                Ok((chat.id, session))
-            })
-            .collect()
+    /// Every saved chat and its settings, oldest first, and how many more
+    /// there are whose settings this version cannot read. Those stay in the
+    /// log as they are.
+    pub(crate) fn list(&self) -> Result<(Vec<(String, Session)>, usize), Error> {
+        let (mut chats, mut unreadable) = (Vec::new(), 0);
+        for chat in self.engine.chats()? {
+            match self.settings(&chat.id) {
+                Ok(config) => chats.push((chat.id, Session::of(&config))),
+                Err(Error::NotFound(_) | Error::Invalid(_) | Error::Conflict(_)) => {
+                    unreadable += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((chats, unreadable))
     }
 
     /// The chat's first message from the operator, after the harness
@@ -756,6 +762,16 @@ impl Chats {
         }
         Ok(())
     }
+}
+
+/// What to tell the user of the chats [`Chats::list`] could not read.
+pub(crate) fn unreadable(count: usize) -> Option<String> {
+    let chats = match count {
+        0 => return None,
+        1 => "1 chat".to_owned(),
+        _ => format!("{count} chats"),
+    };
+    Some(format!("{chats} from another version can't be opened here"))
 }
 
 fn unknown(error: Error) -> Box<dyn StdError> {

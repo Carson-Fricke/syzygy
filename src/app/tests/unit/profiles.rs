@@ -202,6 +202,29 @@ fn saved_agents_are_checked_and_written_whole() {
 }
 
 #[test]
+fn agents_saved_with_model_profiles_still_load() {
+    let home = tempdir().unwrap();
+    let path = home.path().join("agents.json");
+    let saved = r#"{
+        "profiles": {"daily": {"provider": "chatgpt", "model": "gpt-6.3-astra", "reasoning_effort": "high"}},
+        "agents": {"primary": {"model_profile": "daily"}}
+    }"#;
+    fs::write(&path, saved).unwrap();
+    let agents = Agents::load(&path).unwrap().unwrap();
+    let expected = Agent {
+        reasoning_effort: Some("high".into()),
+        ..Agent::plain("chatgpt", "gpt-6.3-astra")
+    };
+    assert_eq!(*agents.get("primary"), expected);
+    // Reading leaves the file alone.
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+
+    fs::write(&path, saved.replace(r#": "daily""#, r#": "gone""#)).unwrap();
+    let error = Agents::load(&path).unwrap_err().to_string();
+    assert!(error.contains("invalid agent catalog"), "{error}");
+}
+
+#[test]
 fn renaming_an_agent_keeps_its_place_with_others() {
     let mut agents = Agents::default();
     let plain = Agent::plain("claude", "claude-opus-5-5");

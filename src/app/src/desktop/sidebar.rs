@@ -104,11 +104,13 @@ fn workspace(groups: &mut Vec<Workspace>, path: &Path) -> usize {
     groups.len() - 1
 }
 
-pub(super) fn load(store: &Chats, initial: &Path) -> Result<(Vec<Workspace>, Vec<Chat>)> {
+/// The workspaces, their chats, and how many chats could not be read.
+pub(super) fn load(store: &Chats, initial: &Path) -> Result<(Vec<Workspace>, Vec<Chat>, usize)> {
     let mut groups = vec![];
     workspace(&mut groups, initial);
     let mut chats = vec![];
-    for (id, binding) in store.list()? {
+    let (saved, unreadable) = store.list()?;
+    for (id, binding) in saved {
         let title = store
             .opening(&id)?
             .map_or_else(|| "Untitled chat".into(), |text| preview(&text));
@@ -120,7 +122,7 @@ pub(super) fn load(store: &Chats, initial: &Path) -> Result<(Vec<Workspace>, Vec
         });
     }
     sync_children(store, &mut chats)?;
-    Ok((groups, chats))
+    Ok((groups, chats, unreadable))
 }
 
 /// Creation records arrive parent first. Keep indices stable for running turns,
@@ -428,6 +430,15 @@ impl Desktop {
             .px(px(3.))
             .py(px(3.))
             .child(list)
+            .children(crate::chats::unreadable(self.unreadable).map(|note| {
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(rgb(MUTED))
+                    .child(note)
+            }))
             .child(
                 row()
                     .id("open-workspace")

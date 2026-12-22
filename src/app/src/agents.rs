@@ -12,6 +12,7 @@ use runtime::{
     contracts::model::ProviderToolKind, engine::configuration::*, responses::AccountStore,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::{Result, providers};
 
@@ -307,8 +308,10 @@ pub(crate) struct Agents {
 
 impl Agents {
     fn parse(encoded: &str) -> Result<Self> {
-        let agents: Self =
-            serde_json::from_str(encoded).map_err(|e| format!("invalid agent catalog: {e}"))?;
+        let invalid = |e: serde_json::Error| format!("invalid agent catalog: {e}");
+        let mut catalog = serde_json::from_str(encoded).map_err(invalid)?;
+        inline_profiles(&mut catalog);
+        let agents: Self = serde_json::from_value(catalog).map_err(invalid)?;
         agents.check()?;
         Ok(agents)
     }
@@ -374,6 +377,24 @@ impl Agents {
     /// The named agent, or the primary one for a name that isn't saved.
     pub(crate) fn get(&self, name: &str) -> &Agent {
         self.agents.get(name).unwrap_or(&self.agents[DEFAULT_AGENT])
+    }
+}
+
+/// Earlier versions kept each model under `profiles`, and an agent named its
+/// `model_profile`. Give the agent that profile's settings instead.
+fn inline_profiles(catalog: &mut Value) {
+    let Some(catalog) = catalog.as_object_mut() else {
+        return;
+    };
+    let Some(profiles) = catalog.remove("profiles") else {
+        return;
+    };
+    let agents = catalog.get_mut("agents").and_then(Value::as_object_mut);
+    for agent in agents.into_iter().flat_map(Map::values_mut) {
+        let profile = agent["model_profile"].as_str().map(|name| &profiles[name]);
+        if let Some(profile) = profile.filter(|profile| profile.is_object()) {
+            *agent = profile.clone();
+        }
     }
 }
 

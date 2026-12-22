@@ -312,13 +312,17 @@ fn entry(cli: Cli) -> Result<()> {
             terminal::chat_loop(&chats, &home.accounts, &chat, &binding, prompt)
         }
         Action::List => {
-            for (id, binding) in open_chats(&Home::new(accounts, None))?.list()? {
+            let (saved, unreadable) = open_chats(&Home::new(accounts, None))?.list()?;
+            for (id, binding) in saved {
                 println!(
                     "{}\t{}\t{}",
                     printable(&id),
                     printable(binding.config.model()),
                     printable(&binding.facts.workspace.display().to_string())
                 );
+            }
+            if let Some(note) = chats::unreadable(unreadable) {
+                eprintln!("{note}.");
             }
             Ok(())
         }

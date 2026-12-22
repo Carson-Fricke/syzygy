@@ -44,13 +44,48 @@ fn a_chat_reconstructs_its_settings_and_workspace_from_the_log() {
     binding.config = binding.config.with_reasoning("high".into()).unwrap();
     chats.create("chat", &binding).unwrap();
     assert_eq!(chats.binding("chat").unwrap(), binding);
-    assert_eq!(chats.list().unwrap(), [("chat".to_owned(), binding)]);
+    assert_eq!(
+        chats.list().unwrap(),
+        (vec![("chat".to_owned(), binding)], 0)
+    );
     assert_eq!(
         chats.binding("missing").unwrap_err().to_string(),
         "unknown chat"
     );
     assert_eq!(chats.opening("chat").unwrap(), None);
     assert!(!chats.resumable("chat").unwrap());
+}
+
+/// Until December 17, 2026 a chat kept its settings as attributes.
+#[test]
+fn a_chat_from_an_older_version_leaves_the_rest_readable() {
+    let workspace = tempdir().unwrap();
+    let chats = support::chats();
+    let attributes = json!({
+        "provider": "claude-code",
+        "model": "claude-opus-5-5",
+        "workspace": workspace.path(),
+        "connection": "default",
+    });
+    let engine = chats.engine();
+    let kept = |id| engine.chat(id).unwrap().attributes;
+    engine
+        .create_chat(
+            "old",
+            Default::default(),
+            attributes.as_object().unwrap().clone(),
+        )
+        .unwrap();
+    let binding = support::binding(workspace.path());
+    chats.create("new", &binding).unwrap();
+    assert_eq!(
+        chats.list().unwrap(),
+        (vec![("new".to_owned(), binding)], 1)
+    );
+    assert_eq!(Value::Object(kept("old")), attributes);
+    assert_eq!(super::unreadable(0), None);
+    assert!(super::unreadable(1).unwrap().starts_with("1 chat from"));
+    assert!(super::unreadable(2).unwrap().starts_with("2 chats from"));
 }
 
 #[test]

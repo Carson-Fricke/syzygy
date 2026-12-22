@@ -237,6 +237,8 @@ struct Desktop {
     store: Arc<Chats>,
     workspaces: Vec<Workspace>,
     chats: Vec<Chat>,
+    /// Saved chats this version cannot read.
+    unreadable: usize,
     active: usize,
     input: Entity<InputState>,
     draft_tokens: usize,
@@ -264,7 +266,7 @@ pub(super) fn open(
         Some(id) => store.binding(id)?.facts.workspace,
         None => options.workspace_path()?,
     };
-    let (workspaces, mut chats) = sidebar::load(&store, &options.workspace)?;
+    let (workspaces, mut chats, unreadable) = sidebar::load(&store, &options.workspace)?;
     let active = match chat {
         Some(id) => chats
             .iter()
@@ -346,6 +348,7 @@ pub(super) fn open(
                             store,
                             workspaces,
                             chats,
+                            unreadable,
                             active,
                             input,
                             draft_tokens: 0,
