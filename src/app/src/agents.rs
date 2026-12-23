@@ -99,6 +99,7 @@ pub(crate) fn split(grants: &[Grant]) -> (CapabilitySet, Vec<ProviderTool>) {
         Grant::Local(_) => None,
         Grant::Hosted(ProviderToolKind::WebSearch) => Some(ProviderTool::WebSearch {
             allowed_domains: vec![],
+            blocked_domains: vec![],
         }),
         Grant::Hosted(ProviderToolKind::WebFetch) => Some(ProviderTool::WebFetch),
         Grant::Hosted(ProviderToolKind::CodeExecution) => Some(ProviderTool::CodeExecution),

@@ -146,7 +146,11 @@ pub struct ProviderBinding {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ProviderTool {
-    WebSearch { allowed_domains: Vec<String> },
+    WebSearch {
+        allowed_domains: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocked_domains: Vec<String>,
+    },
     WebFetch,
     CodeExecution,
 }

@@ -1407,6 +1407,7 @@ fn hosted_abilities_and_profile_context_are_explicit_wire_settings() {
         provider_tools: vec![
             ProviderTool::WebSearch {
                 allowed_domains: vec!["example.org".into()],
+                blocked_domains: vec![],
             },
             ProviderTool::WebFetch,
             ProviderTool::CodeExecution,
@@ -1427,6 +1428,19 @@ fn hosted_abilities_and_profile_context_are_explicit_wire_settings() {
             .get("context_management")
             .is_none()
     );
+}
+
+#[test]
+fn search_domain_exclusions_are_enforced_by_the_provider() {
+    use syzygy_runtime_contracts::model::ProviderTool;
+    let mut options = RequestOptions::default();
+    options.provider_tools.push(ProviderTool::WebSearch {
+        allowed_domains: vec![],
+        blocked_domains: vec!["blocked.invalid".into()],
+    });
+    let tools = &prepare(&[opening()], &options).unwrap()["tools"];
+    assert_eq!(tools[0]["blocked_domains"], json!(["blocked.invalid"]));
+    assert!(tools[0].get("allowed_domains").is_none());
 }
 
 #[test]

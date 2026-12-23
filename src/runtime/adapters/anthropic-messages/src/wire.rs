@@ -61,8 +61,17 @@ pub(crate) fn prepare(
     use syzygy_runtime_contracts::model::ProviderTool;
     for ability in &options.provider_tools {
         let tool = match ability {
-            ProviderTool::WebSearch { allowed_domains } => {
+            ProviderTool::WebSearch {
+                allowed_domains,
+                blocked_domains,
+            } => {
                 let mut search = json!({"type":"web_search_20250305","name":"web_search"});
+                if !blocked_domains.is_empty() {
+                    if !allowed_domains.is_empty() {
+                        return Err(invalid("both allowed and blocked web domains"));
+                    }
+                    search["blocked_domains"] = json!(blocked_domains);
+                }
                 if !allowed_domains.is_empty() {
                     search["allowed_domains"] = json!(allowed_domains)
                 }
