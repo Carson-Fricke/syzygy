@@ -1,5 +1,7 @@
 //! Optional Python evaluation surface. The native extension owns a single
 //! package, including its Python callback contracts and worker supervisor.
+mod native;
+pub use native::EvaluationEngine;
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
@@ -63,11 +65,12 @@ fn plan(
 }
 
 #[pyfunction]
-fn compare(py: Python<'_>, outcomes: &str, baseline: &str) -> PyResult<String> {
+fn compare(py: Python<'_>, outcomes: &str, plan: &str) -> PyResult<String> {
     py.detach(|| {
         let rows: Vec<evals::Outcome> =
             serde_json::from_str(outcomes).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let pairs = evals::compare(&rows, baseline).map_err(PyValueError::new_err)?;
+        let spec = serde_json::from_str(plan).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let pairs = evals::compare(&rows, &spec).map_err(PyValueError::new_err)?;
         serde_json::to_string(&pairs).map_err(|e| PyValueError::new_err(e.to_string()))
     })
 }
@@ -85,12 +88,16 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     api.add_function(wrap_pyfunction!(drive, &api)?)?;
     api.add_function(wrap_pyfunction!(plan, &api)?)?;
     api.add_function(wrap_pyfunction!(compare, &api)?)?;
+    native::register(&api)?;
     let builtin = py.import("builtins")?;
     for (key, code) in [
         ("contracts", include_str!("../evals/contracts.py")),
         ("evidence", include_str!("../evals/evidence.py")),
         ("bindings", include_str!("../evals/bindings.py")),
+        ("observer", include_str!("../evals/observer.py")),
         ("runner", include_str!("../evals/runner.py")),
+        ("checkpoint", include_str!("../evals/checkpoint.py")),
+        ("workers", include_str!("../evals/workers.py")),
         ("study", include_str!("../evals/study.py")),
         ("", include_str!("../evals/__init__.py")),
     ] {

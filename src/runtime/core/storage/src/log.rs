@@ -385,6 +385,23 @@ pub trait Log: Send + Sync {
         self.hold(key)
     }
 
+    /// Acquire all guards or release every one on contention. A database
+    /// adapter can keep the complete set on a single session.
+    fn hold_many_in(
+        &self,
+        workspace: &str,
+        keys: &[String],
+    ) -> Result<Option<Vec<Hold>>, LogError> {
+        let mut held = Vec::new();
+        for key in keys {
+            let Some(guard) = self.hold_in(workspace, key)? else {
+                return Ok(None);
+            };
+            held.push(guard);
+        }
+        Ok(Some(held))
+    }
+
     /// Changes from now on.
     fn watch(&self) -> Result<Box<dyn Watch>, LogError>;
 
@@ -404,6 +421,13 @@ impl<L: Log + ?Sized> Log for &L {
 
     fn hold_in(&self, workspace: &str, key: &str) -> Result<Option<Hold>, LogError> {
         (**self).hold_in(workspace, key)
+    }
+    fn hold_many_in(
+        &self,
+        workspace: &str,
+        keys: &[String],
+    ) -> Result<Option<Vec<Hold>>, LogError> {
+        (**self).hold_many_in(workspace, keys)
     }
 
     fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {
@@ -439,6 +463,13 @@ impl<L: Log + ?Sized> Log for Arc<L> {
 
     fn hold_in(&self, workspace: &str, key: &str) -> Result<Option<Hold>, LogError> {
         (**self).hold_in(workspace, key)
+    }
+    fn hold_many_in(
+        &self,
+        workspace: &str,
+        keys: &[String],
+    ) -> Result<Option<Vec<Hold>>, LogError> {
+        (**self).hold_many_in(workspace, keys)
     }
 
     fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {

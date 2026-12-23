@@ -498,6 +498,16 @@ impl Engine {
     ) -> Result<Vec<Reprocess>, Error> {
         let current = self.configuration_at(id, u64::MAX)?;
         let next = authority.validate(candidate, &current.events)?;
+        if current.last_request.is_none()
+            && matches!(
+                self.conversation(id)?.relationship()?,
+                Some(crate::Parent::Fork { .. })
+            )
+        {
+            return Ok(current
+                .effective
+                .reprocessing(&current.config, &next, candidate));
+        }
         Ok(match (&current.last_request, &current.requested) {
             (Some(last), Some(was)) => last.reprocessing(was, &next, candidate),
             _ => vec![],

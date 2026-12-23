@@ -1,5 +1,6 @@
 """Shared runtime experiments, callbacks and reports."""
 
+from .checkpoint import Checkpoint
 from .contracts import (
     Case,
     Controls,
@@ -8,6 +9,7 @@ from .contracts import (
     Limits,
     Observation,
     PromptOverride,
+    Proposal,
     RunningTarget,
     Scope,
     ServiceOverride,
@@ -16,15 +18,18 @@ from .contracts import (
     Variant,
 )
 from .evidence import MODEL_USAGE_JOURNAL, digest, write_json
+from .observer import Observer
 from .runner import RunContext, evaluate
-from .study import Checkpoint, Study, report, run_workers
+from .study import Study
+from .workers import ProcessExecutor
 
 __all__ = [
     "MODEL_USAGE_JOURNAL",
     "digest",
     "write_json",
-    "report",
-    "run_workers",
+    "ProcessExecutor",
+    "Proposal",
+    "Observer",
     "Study",
     "Checkpoint",
     "Case",

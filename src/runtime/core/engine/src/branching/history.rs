@@ -10,11 +10,15 @@ impl Engine {
     /// Each segment keeps its own position and invocation space. Accounting and
     /// incremental consumers should continue to read the branch's local events.
     pub fn inherited_events(&self, id: &str) -> Result<Vec<Vec<Event>>, Error> {
-        let Some(origin) = super::origin(&self.conversation(id)?.metadata)? else {
+        let Some(super::Parent::Fork {
+            conversation,
+            through,
+        }) = self.conversation(id)?.relationship()?
+        else {
             return Ok(vec![]);
         };
         Ok(self
-            .segments(origin)?
+            .segments((conversation, through))?
             .into_iter()
             .map(|rows| rows.into_iter().map(Event::read).collect())
             .collect())
@@ -43,6 +47,16 @@ impl Engine {
         Ok(segments)
     }
 
+    pub fn inherited_context(&self, id: &str) -> Result<Vec<StoredMessage>, Error> {
+        match self.conversation(id)?.relationship()? {
+            Some(super::Parent::Fork {
+                conversation,
+                through,
+            }) => self.prefix_messages((conversation, through)),
+            _ => Ok(vec![]),
+        }
+    }
+
     pub(crate) fn prefix_messages(
         &self,
         origin: (String, u64),
@@ -53,13 +67,42 @@ impl Engine {
             for row in &rows {
                 state.apply(row)?;
             }
+            state.prefix = std::mem::take(&mut messages);
             let order = Order::new(&state);
+            // Only summaries committed by this cut are eligible. Preserve the
+            // exact retained evidence and never restore provider continuation.
+            let checkpoint = state.checkpoints.last();
             let mut view: Vec<_> = state
                 .messages
                 .iter()
+                .filter(|m| checkpoint.is_none_or(|cp| cp.keeps(m, &order)))
                 .filter(|m| m.message.direction() != MessageDirection::Instruction)
                 .collect();
             view.sort_by_key(|m| order.key(m));
+            if let Some(cp) = checkpoint {
+                let source = crate::entries::sources::MODEL;
+                let content = MessageContent::new(cp.summary.clone(), source, None, None, vec![])?;
+                messages.push(StoredMessage {
+                    message: SessionMessage::new(
+                        format!("fork_summary_{index}"),
+                        MessageDirection::Outgoing,
+                        Arc::new(content),
+                        0,
+                    )?,
+                    wake: false,
+                    answers: None,
+                    source: source.into(),
+                    actor: None,
+                    data: serde_json::Value::Null,
+                });
+            }
+            messages.extend(
+                state
+                    .prefix
+                    .iter()
+                    .filter(|m| checkpoint.is_none_or(|cp| cp.keeps(m, &order)))
+                    .cloned(),
+            );
             for message in view {
                 messages.push(historical(message, index)?);
             }

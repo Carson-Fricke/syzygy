@@ -188,13 +188,16 @@ impl Chat {
         if self.transcript.position == 0 && self.fork_at.is_some() && self.transcript.inherited == 0
         {
             self.transcript.inherit(chats.inherited(&self.id)?);
+            for message in chats.engine().inherited_context(&self.id)? {
+                self.transcript.usage.message(&message);
+            }
         }
         let untitled = self.transcript.turns.len() == self.transcript.inherited;
         for event in chats.events(&self.id, self.transcript.position)? {
             self.transcript.apply(&event);
         }
         if self.agent {
-            self.accepts_input = chats.engine().tree_entry(&self.id)?.accepts_input;
+            self.accepts_input = chats.engine().capabilities(&self.id, 0)?.can_message;
             self.status = chats
                 .engine()
                 .agent(&self.id)?

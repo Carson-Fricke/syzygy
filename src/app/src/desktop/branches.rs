@@ -93,7 +93,11 @@ impl Desktop {
             {
                 return Err("Stop running chats in this branch before deleting it.".into());
             }
-            engine.delete_confirmed(&id, &ids)?;
+            let cleanup = engine.delete_confirmed(&id, &ids);
+            if cleanup.is_err() && engine.deleted(&id)?.is_none() {
+                cleanup?;
+                return Ok(());
+            }
             for chat in &mut self.chats {
                 if ids.contains(&chat.id) {
                     chat.removed = true;
@@ -107,6 +111,10 @@ impl Desktop {
             options.workspace = self.workspaces[workspace].path.clone();
             let next = sidebar::draft(&mut self.chats, workspace, options);
             self.display_chat(next, window, cx);
+            if let Err(error) = cleanup {
+                self.chats[next].error =
+                    Some(format!("Deleted. Cleanup will retry on startup. {error}"));
+            }
             self.chats[index].draft.clear();
             self.history = Default::default();
             Ok(())

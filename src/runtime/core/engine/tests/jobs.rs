@@ -213,3 +213,24 @@ fn a_deleted_chat_keeps_its_record_and_its_id() {
     assert!(f.engine.deleted("kept").unwrap().is_some());
     assert!(f.engine.chats().unwrap().is_empty());
 }
+
+#[test]
+fn active_jobs_without_an_awaiting_entry_block_durable_checkpoints() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.engine
+        .submit("chat", Job::new("external", "submit"))
+        .unwrap();
+    assert!(f.engine.durable_checkpoint(vec![]).is_err());
+    f.engine
+        .start_job(JobStart {
+            id: "external".into(),
+            detail: Value::Null,
+        })
+        .unwrap();
+    assert!(f.engine.durable_checkpoint(vec![]).is_err());
+    f.engine
+        .finish_job(JobEnd::succeeded("external", Value::Null))
+        .unwrap();
+    f.engine.durable_checkpoint(vec![]).unwrap();
+}

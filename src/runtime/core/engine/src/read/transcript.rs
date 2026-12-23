@@ -653,3 +653,14 @@ impl Transcript {
 fn as_u64(attempt: usize) -> u64 {
     u64::try_from(attempt).unwrap_or(u64::MAX)
 }
+
+impl TurnEnd {
+    /// A model's reply and its request-end fact commit together.
+    pub fn fork_position(&self) -> Option<u64> {
+        match self.cause {
+            Cause::Replied => self.position.checked_add(1),
+            Cause::Completed | Cause::Terminal => Some(self.position),
+            _ => None,
+        }
+    }
+}

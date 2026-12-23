@@ -1,13 +1,16 @@
 """Append-only evidence and reproducible binding identities, never credentials."""
 
+import functools
 import hashlib
 import inspect
 import json
-import os
+import marshal
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any
+
+from . import publish
 
 MODEL_USAGE_JOURNAL = "model_usage.jsonl"
 
@@ -18,17 +21,18 @@ def describe(value: Any) -> Any:
             item.name: describe(getattr(value, item.name)) for item in fields(value)
         }
     if callable(value):
-        target = value if hasattr(value, "__qualname__") else type(value)
-        try:
-            path = inspect.getsourcefile(target)
-        except TypeError:
-            path = None
+        return fingerprint(value)
+    if isinstance(value, bytes):
+        return {"bytes_sha256": hashlib.sha256(value).hexdigest()}
+    if isinstance(value, Path):
         return {
-            "callable": f"{target.__module__}:{target.__qualname__}",
-            "source_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()
-            if path and Path(path).is_file()
+            "path": str(value),
+            "sha256": hashlib.sha256(value.read_bytes()).hexdigest()
+            if value.is_file()
             else None,
         }
+    if isinstance(value, (set, frozenset)):
+        return sorted(map(describe, value), key=str)
     if isinstance(value, Mapping):
         return {str(key): describe(item) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
@@ -42,26 +46,82 @@ def digest(value: Any) -> str:
     ).hexdigest()
 
 
-def write_json(path: Path, value: Any) -> None:
-    # Publish complete receipts without overwriting a prior writer.
-    import tempfile
+def _state(value):
+    if isinstance(value, type):
+        return fingerprint(value)
+    state = dict(vars(value)) if hasattr(value, "__dict__") else {}
+    for cls in type(value).__mro__:
+        slots = vars(cls).get("__slots__", ())
+        for slot in (slots,) if isinstance(slots, str) else slots:
+            if slot not in ("__weakref__", "__dict__") and hasattr(value, slot):
+                state[slot] = getattr(value, slot)
+    if (
+        not state
+        and not hasattr(value, "__dict__")
+        and not hasattr(type(value), "__slots__")
+    ):
+        raise ValueError(
+            "opaque callable state, provide an explicit dependency adapter"
+        )
+    return [type(value).__module__, type(value).__qualname__, state]
 
-    with tempfile.NamedTemporaryFile(
-        dir=path.parent, mode="w", encoding="utf-8", delete=False
-    ) as stream:
-        temp = Path(stream.name)
-        try:
-            json.dump(
-                describe(value), stream, ensure_ascii=True, allow_nan=False, indent=2
-            )
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-            stream.close()
-            os.link(temp, path)
-        finally:
-            stream.close()
-            temp.unlink(missing_ok=True)
+
+def fingerprint(value):
+    """Keep captured values out of evidence. Unknown dependencies fail closed."""
+    if isinstance(value, functools.partial):
+        return {
+            "partial": fingerprint(value.func),
+            "bound": digest([value.args, value.keywords]),
+        }
+    receiver = None
+    if inspect.ismethod(value):
+        receiver = _state(value.__self__)
+        value = value.__func__
+    elif not (inspect.isroutine(value) or isinstance(value, type)):
+        receiver = _state(value)
+        value = type(value)
+    name = f"{value.__module__}:{value.__qualname__}"
+    try:
+        path = inspect.getsourcefile(value)
+    except TypeError:
+        path = None
+    code = getattr(value, "__code__", None)
+    if not code and not path and value.__module__ != "builtins":
+        raise ValueError(f"cannot identify callable {name}")
+    if (
+        inspect.isbuiltin(value)
+        and getattr(value, "__self__", None) is not None
+        and not inspect.ismodule(value.__self__)
+    ):
+        receiver = value.__self__
+    captured = [
+        cell.cell_contents for cell in getattr(value, "__closure__", None) or ()
+    ]
+    return {
+        "callable": name,
+        "source_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        if path and Path(path).is_file()
+        else None,
+        "code_sha256": hashlib.sha256(marshal.dumps(code)).hexdigest()
+        if code
+        else None,
+        "bound_sha256": digest(
+            [
+                receiver,
+                captured,
+                getattr(value, "__defaults__", None),
+                getattr(value, "__kwdefaults__", None),
+            ]
+        ),
+    }
+
+
+def write_json(path: Path, value: Any) -> None:
+    publish(
+        path,
+        (json.dumps(describe(value), allow_nan=False, indent=2) + "\n").encode(),
+        False,
+    )
 
 
 def resource_metrics(directory: Path, elapsed_seconds: float) -> dict[str, float]:
@@ -93,8 +153,5 @@ class Journal:
 
     def record(self, event: str, **data) -> None:
         row = {"index": len(self.events), "event": event, **describe(data)}
+        publish(self.path, (json.dumps(row, allow_nan=False) + "\n").encode(), True)
         self.events.append(row)
-        with self.path.open("a", encoding="utf-8", newline="\n") as stream:
-            stream.write(json.dumps(row, ensure_ascii=True, allow_nan=False) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())

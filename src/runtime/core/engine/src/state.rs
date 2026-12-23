@@ -138,7 +138,10 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
     };
     for entry in log.read(&here.kinds(FOLDED))? {
         if entry.kind == syzygy_runtime_storage::CONVERSATION {
-            if let Some(origin) = crate::branching::origin(&entry.metadata)? {
+            if entry.parent().is_none()
+                && entry.metadata.get("kind").is_some_and(|k| k == "chat")
+                && let Some(origin) = crate::branching::origin(&entry.metadata)?
+            {
                 state.prefix = engine.prefix_messages(origin)?;
             }
             continue;

@@ -44,12 +44,16 @@ impl Engine {
     /// versioned service and workspace state. Reject a moving or unsafe cut.
     pub fn durable_checkpoint(&self, host: Vec<u8>) -> Result<DurableCheckpoint, Error> {
         let _guard = self.branch_guard()?;
+        self.capture_workspace(host)
+    }
+
+    fn capture_workspace(&self, host: Vec<u8>) -> Result<DurableCheckpoint, Error> {
         let query = Query::workspace(self.workspace());
         let rows = self.log().read(&query)?;
         if rows.is_empty() {
             return Err(Error::Invalid("cannot snapshot an empty workspace".into()));
         }
-        let mut holds = vec![];
+        let mut keys = vec![];
         let mut records: BTreeMap<String, Vec<NewEntry>> = BTreeMap::new();
         let mut files = BTreeMap::new();
         let mut states = BTreeMap::new();
@@ -62,11 +66,7 @@ impl Engine {
                     .is_some()
             {
                 let key = entries::hold_key(self.workspace(), &row.conversation);
-                holds.push(
-                    self.log()
-                        .hold_in(self.workspace(), &key)?
-                        .ok_or_else(|| Error::Conflict("active turn at checkpoint".into()))?,
-                );
+                keys.push(key);
                 states.insert(&row.conversation, State::default());
             }
             if let Some(state) = states.get_mut(&row.conversation) {
@@ -98,6 +98,20 @@ impl Engine {
                 metadata: row.metadata.clone(),
                 body: row.body.clone(),
             });
+        }
+        let mut holds = self
+            .log()
+            .hold_many_in(self.workspace(), &keys)?
+            .ok_or_else(|| Error::Conflict("active turn at checkpoint".into()))?;
+        if self.jobs(None)?.iter().any(|job| {
+            matches!(
+                job.state,
+                crate::JobState::Submitted | crate::JobState::Running
+            )
+        }) {
+            return Err(Error::Conflict(
+                "unsettled background job at checkpoint".into(),
+            ));
         }
         for state in states.values() {
             if !state.open_runs().is_empty()
@@ -131,27 +145,44 @@ impl Engine {
             .read(&Query::workspace(self.workspace()).limit(1))?
             .is_empty()
         {
+            // An acknowledgement can be lost after the atomic append. Join
+            // only an identical, still quiescent workspace.
+            if self.capture_workspace(snapshot.host.clone())?.digest()? == snapshot.digest()? {
+                return Ok(());
+            }
             return Err(Error::Conflict(
                 "restore requires an empty workspace".into(),
             ));
         }
-        for (digest, bytes) in &snapshot.files {
-            if file_hash(bytes) != *digest {
-                return Err(Error::Invalid("invalid snapshot attachment".into()));
+        let mut staged = Vec::new();
+        let restored = (|| -> Result<(), Error> {
+            for (digest, bytes) in &snapshot.files {
+                if file_hash(bytes) != *digest {
+                    return Err(Error::Invalid("invalid snapshot attachment".into()));
+                }
+                if self.file(digest)?.is_none() {
+                    staged.push(digest.as_str());
+                    self.file_store()?.put(self.workspace(), digest, bytes)?;
+                }
             }
-            self.file_store()?.put(self.workspace(), digest, bytes)?;
+            let writes: Vec<_> = snapshot
+                .records
+                .iter()
+                .map(|(id, rows)| Write {
+                    conversation: id,
+                    after: Some(0),
+                    entries: rows,
+                })
+                .collect();
+            self.log()
+                .append_held(self.workspace(), &writes, &mut hold)?;
+            Ok(())
+        })();
+        if restored.is_err() {
+            // A lost acknowledgement may mean the log actually committed.
+            // Remove only the files we staged and know are unreferenced.
+            self.forget_files(staged)?;
         }
-        let writes: Vec<_> = snapshot
-            .records
-            .iter()
-            .map(|(id, rows)| Write {
-                conversation: id,
-                after: Some(0),
-                entries: rows,
-            })
-            .collect();
-        self.log()
-            .append_held(self.workspace(), &writes, &mut hold)?;
-        Ok(())
+        restored
     }
 }

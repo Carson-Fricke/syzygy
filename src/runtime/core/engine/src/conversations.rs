@@ -561,14 +561,18 @@ impl Engine {
         for id in &tree {
             self.control(id, Control::new(Action::Cancel).with_id("delete"))?;
         }
-        let mut holds = Vec::with_capacity(tree.len());
-        for id in &tree {
-            let key = entries::hold_key(self.workspace(), id);
-            let hold = self.log().hold_in(self.workspace(), &key)?.ok_or_else(|| {
-                Error::Conflict(format!("conversation {id:?} still has an active turn"))
+        let keys: Vec<_> = tree
+            .iter()
+            .map(|id| entries::hold_key(self.workspace(), id))
+            .collect();
+        let mut holds = self
+            .log()
+            .hold_many_in(self.workspace(), &keys)?
+            .ok_or_else(|| {
+                Error::Conflict(format!(
+                    "conversation {conversation:?} still has an active turn"
+                ))
             })?;
-            holds.push(hold);
-        }
         // A running turn could have created a child before it stopped.
         if self.tree(conversation)? != tree {
             return Err(Error::Conflict("the tree changed during deletion".into()));

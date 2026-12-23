@@ -1256,3 +1256,21 @@ impl Engine {
         }
     }
 }
+
+impl Engine {
+    /// Inspect the committed workflow frontier without entering the phase,
+    /// resolving instructions or invoking any participant. Call on a paused host.
+    pub fn before_phase(&self, run: &str, phase: &str, attempt: u64) -> Result<bool, Error> {
+        let ledger = Ledger::load(self, run)?;
+        if attempt == 0 {
+            return Err(Error::Invalid("attempts start at one".into()));
+        }
+        if ledger.next_attempt(phase) > attempt {
+            return Err(Error::Conflict(format!(
+                "phase {phase} attempt {attempt} already entered"
+            )));
+        }
+        Ok(ledger.next_attempt(phase) == attempt
+            && matches!(next(self, &ledger)?, Step::Enter{phase: next_phase, ..} if next_phase == phase))
+    }
+}

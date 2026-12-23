@@ -1,5 +1,6 @@
 //! A linked branch shares history, never scheduling or return routes.
 mod history;
+mod navigation;
 mod snapshot;
 use crate::{
     Activity, Conversation, Engine, Error, Kind,
@@ -55,6 +56,14 @@ pub(crate) fn reject_reserved(meta: &Metadata) -> Result<(), Error> {
     Ok(())
 }
 
+/// Routing labels are inheritable. A fork link is local to one chat.
+pub(crate) fn owned_metadata(parent: &Metadata) -> Metadata {
+    let mut labels = parent.clone();
+    labels.remove(SOURCE);
+    labels.remove(CUT);
+    labels
+}
+
 pub(crate) fn source(meta: &Metadata) -> Option<&str> {
     meta.get(SOURCE).map(String::as_str)
 }
@@ -75,17 +84,19 @@ pub(crate) fn origin(meta: &Metadata) -> Result<Option<(String, u64)>, Error> {
 }
 
 fn relationship(owned: &Option<String>, metadata: &Metadata) -> Result<Option<Parent>, Error> {
-    match (owned, origin(metadata)?) {
-        (None, Some((conversation, through))) => Ok(Some(Parent::Fork {
+    // Older owned children could carry copied labels. Ownership is explicit
+    // in the creation body and must never confer access to a source prefix.
+    if let Some(owner) = owned {
+        return Ok(Some(Parent::Owned {
+            conversation: owner.clone(),
+        }));
+    }
+    Ok(
+        origin(metadata)?.map(|(conversation, through)| Parent::Fork {
             conversation,
             through,
-        })),
-        (Some(conversation), None) => Ok(Some(Parent::Owned {
-            conversation: conversation.clone(),
-        })),
-        (None, None) => Ok(None),
-        _ => Err(Error::Invalid("ambiguous conversation parent".into())),
-    }
+        }),
+    )
 }
 
 impl Conversation {
@@ -220,16 +231,19 @@ impl Engine {
             activity,
             Activity::Runnable | Activity::Scheduled(_) | Activity::InFlight | Activity::Waiting
         );
-        let can_fork = match self.checkpoint(id, position) {
-            Ok(_) => true,
-            Err(Error::Invalid(_)) => false,
-            Err(e) => return Err(e),
-        };
+        let can_fork = position > 0
+            && match self.checkpoint(id, position) {
+                Ok(_) => true,
+                Err(Error::Invalid(_)) => false,
+                Err(e) => return Err(e),
+            };
         Ok(Capabilities {
             can_message,
             can_steer: can_message && active,
             can_stop: chat && active,
-            can_resume: chat && active,
+            can_resume: chat
+                && active
+                && (activity != Activity::Waiting || !self.ready_agents(id)?.is_empty()),
             can_configure: chat && can_message && !active,
             can_fork,
         })

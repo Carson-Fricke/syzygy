@@ -168,7 +168,7 @@ pub(crate) fn creation(
     second: NewEntry,
     rest: Vec<NewEntry>,
 ) -> Append {
-    let mut metadata = parent.metadata.clone();
+    let mut metadata = crate::branching::owned_metadata(&parent.metadata);
     metadata.insert("kind".into(), kind.as_str().into());
     let mut entries = vec![NewEntry::conversation(Some(&parent.id), metadata), second];
     entries.extend(rest);

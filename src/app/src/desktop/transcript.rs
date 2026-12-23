@@ -227,12 +227,7 @@ impl Transcript {
             if turn.summary.is_some() && touched != Some(index) {
                 continue;
             }
-            // A reply and its model.end commit together. The end closes the request.
-            turn.through = match end.cause {
-                Cause::Replied => Some(end.position + 1),
-                Cause::Completed | Cause::Terminal => Some(end.position),
-                _ => None,
-            };
+            turn.through = end.fork_position();
             let answer = || read.answer().map(|reply| reply.text().to_owned());
             let (summary, ending) = match end.cause {
                 Cause::Replied => (answer(), None),

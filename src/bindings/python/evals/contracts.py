@@ -150,9 +150,19 @@ class Case:
     provenance: Mapping[str, Any] = field(default_factory=dict)
     requires_model: bool = True
     capture: Callable[..., Any] | None = None
+    incident: str | None = None
+    held_out: bool = False
 
     def __post_init__(self):
         identifier(self.name)
+
+
+@dataclass(frozen=True)
+class Proposal:
+    """The complete untrusted proposal surface."""
+
+    name: str
+    prompts: tuple[PromptOverride, ...]
 
 
 @dataclass(frozen=True)

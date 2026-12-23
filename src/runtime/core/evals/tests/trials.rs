@@ -65,15 +65,15 @@ fn paired_plans_cover_every_seed_and_fail_on_collisions() {
     for pair in rows.as_chunks::<2>().0 {
         assert_eq!(pair[0].seed, pair[1].seed);
         assert_eq!(pair[0].case, pair[1].case);
-        assert_eq!(pair[0].seed, 5 + u64::from(pair[0].replica));
+        assert_eq!(pair[0].seed, 5);
     }
-    assert!(plan(&cases, &variants, u64::MAX, 2).is_err());
+    assert!(plan(&cases, &variants, u64::MAX, 2).is_ok());
     assert!(plan(&cases, &["x".into(), "x".into()], 0, 1).is_err());
 }
 
 fn result(name: &str, status: &str, used: bool, passed: bool) -> Outcome {
     serde_json::from_value(json!({
-        "case":"verify", "seed":7, "variant": name, "status":status,
+        "study":"s","candidate_id":name,"case":"verify", "seed":7, "variant": name, "status":status,
         "passed":passed,"variant_exercised":used, "mode":"checkpoint",
         "checkpoint":"saved", "metrics":{"requests":if passed {2} else {4}}
     }))
@@ -88,15 +88,36 @@ fn report_distinguishes_unusable_results_from_a_regression() {
         result("absent", "completed", false, false),
         result("timeout", "incomplete", true, false),
     ];
-    let pairs = compare(&rows, "base").unwrap();
+    let spec = syzygy_runtime_evals::Plan {
+        study: "s".into(),
+        baseline: "base".into(),
+        checkpoint: Some("saved".into()),
+        incidents: [("verify".into(), "incident".into())].into(),
+        candidates: rows
+            .iter()
+            .map(|r| (r.variant.clone(), r.candidate_id.clone()))
+            .collect(),
+        trials: plan(
+            &["verify".into()],
+            &rows.iter().map(|r| r.variant.clone()).collect::<Vec<_>>(),
+            7,
+            1,
+        )
+        .unwrap(),
+    };
+    assert!(compare(&rows[..3], &spec).is_err());
+    rows[0].study = "other".into();
+    assert!(compare(&rows, &spec).is_err());
+    rows[0].study = "s".into();
+    let pairs = compare(&rows, &spec).unwrap().paired;
     assert_eq!(pairs[0].outcome, "regressed");
     assert_eq!(pairs[0].metric_deltas["requests"], 2.0);
     assert_eq!(pairs[1].outcome, "unexercised");
     assert_eq!(pairs[2].outcome, "incomplete");
     assert!(pairs[2].pass_delta.is_none());
     rows[1].checkpoint = Some("different".into());
-    assert!(compare(&rows, "base").is_err());
+    assert!(compare(&rows, &spec).is_err());
     rows[1].checkpoint = Some("saved".into());
     rows.push(result("change", "completed", true, false));
-    assert!(compare(&rows, "base").is_err());
+    assert!(compare(&rows, &spec).is_err());
 }

@@ -10,7 +10,7 @@
 //! a chat running at a time, across processes.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     error::Error as StdError,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, PoisonError},
@@ -584,35 +584,7 @@ impl Chats {
     /// recover, calls or a model request that are due, a continuation, or a
     /// delegate with any of these.
     pub(crate) fn resumable(&self, chat: &str) -> Result<bool, Error> {
-        Ok(match self.engine.activity(chat)? {
-            Activity::Runnable | Activity::InFlight | Activity::Scheduled(_) => true,
-            Activity::Waiting => !self.due(chat)?.is_empty(),
-            _ => false,
-        })
-    }
-
-    /// The agents under `chat` that a run can take further now. Running one
-    /// also runs what it delegates, so nothing under it is listed.
-    fn due(&self, chat: &str) -> Result<Vec<String>, Error> {
-        let (mut due, mut covered) = (vec![], HashSet::new());
-        // Parents come before their children.
-        for entry in self.engine.agents(chat)? {
-            let id = entry.id();
-            let under = entry.parent.as_ref();
-            if under.is_some_and(|parent| covered.contains(parent)) {
-                covered.insert(id.to_owned());
-                continue;
-            }
-            let activity = self.engine.activity(id)?;
-            if matches!(
-                activity,
-                Activity::Runnable | Activity::InFlight | Activity::Scheduled(_)
-            ) {
-                due.push(id.to_owned());
-                covered.insert(id.to_owned());
-            }
-        }
-        Ok(due)
+        Ok(self.engine.capabilities(chat, 0)?.can_resume)
     }
 
     /// Stop the running turn and what it handed to other agents.
@@ -691,7 +663,7 @@ impl Chats {
                 Activity::Scheduled(_) => self.wait(chat)?,
                 Activity::Blocked => return Ok(Finish::Blocked(self.failure(chat)?.0)),
                 Activity::Waiting => {
-                    let due = self.due(chat)?;
+                    let due = self.engine.ready_agents(chat)?;
                     if due.is_empty() {
                         return Ok(Finish::Done);
                     }

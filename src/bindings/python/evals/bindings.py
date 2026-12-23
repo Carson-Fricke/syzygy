@@ -41,6 +41,10 @@ class Bindings:
         )
         self.surfaces = surfaces
         self.used = Counter()
+        self.identities = {
+            id(item): digest(item)
+            for item in (*controls.prompts, *controls.tools, *controls.services)
+        }
         for kind, values, available in (
             ("prompt", controls.prompts, surfaces.prompts),
             ("tool", controls.tools, surfaces.tools),
@@ -79,7 +83,7 @@ class Bindings:
                     raise ValueError(f"ambiguous tool controls: {first.name}")
 
     def apply(self, kind, item, **details):
-        identity = kind + ":" + digest(item)
+        identity = kind + ":" + self.identities[id(item)]
         self.used[identity] += 1
         self.journal.record("binding_applied", identity=identity, **details)
 
@@ -129,7 +133,7 @@ class Bindings:
             ("service", self.all_controls.services),
         ):
             for item in values:
-                identity = kind + ":" + digest(item)
+                identity = kind + ":" + self.identities[id(item)]
                 rows.append(
                     {
                         "identity": identity,

@@ -50,7 +50,7 @@ fn branching_is_a_bounded_read_and_never_schedules_inherited_work() {
     f.engine.mark_deleted("a").unwrap();
     assert!(f.engine.chats().unwrap().is_empty());
     assert!(f.engine.fork(&checkpoint, "late").is_err());
-    f.engine.delete("a").unwrap();
+    f.engine.resume_deletions().unwrap();
     for id in ["a", "b", "c"] {
         assert!(f.engine.conversation(id).is_err());
     }
@@ -79,7 +79,8 @@ fn durable_state_survives_deletion_and_refuses_corruption_or_an_occupied_destina
         syzygy_runtime_storage::MemoryLog::default(),
     ));
     other.engine.restore(&restored).unwrap();
-    assert!(other.engine.restore(&restored).is_err());
+    other.engine.restore(&restored).unwrap();
     exchange(&other, "source", "continue", "done");
+    assert!(other.engine.restore(&restored).is_err());
     assert!(texts_of(&other.script.requests()[0]).contains(&"answer".into()));
 }

@@ -1591,3 +1591,26 @@ fn evidence_keeps_whole_groups_in_arrival_order() {
         "a ranking that names no group is unusable"
     );
 }
+
+#[test]
+fn fork_reuses_the_summary_and_retained_evidence_at_the_cut() {
+    let f = open(Arc::new(MemoryLog::default()), Some(policy()), 64);
+    f.chat("chat");
+    f.seed("chat", 0, 6, 1_000);
+    f.send("chat", "continue", "Continue with the constraint.");
+    f.script.reply("summary-1", SUMMARY, &[]);
+    f.script.reply("final", "Done", &[]);
+    f.turn("chat");
+    let at = f
+        .engine
+        .checkpoint("chat", f.engine.transcript("chat").unwrap().position)
+        .unwrap();
+    f.engine.fork(&at, "branch").unwrap();
+    f.send("branch", "resume", "Resume on the fork");
+    f.script.reply("branched", "Resumed.", &[]);
+    assert_eq!(f.turn("branch").requests, 1);
+    let active = f.requests().pop().unwrap();
+    assert_eq!(texts_of(&active)[0], SUMMARY);
+    assert!(contains(&active, "job-keep"));
+    assert!(!contains(&active, "evidence-0:"));
+}

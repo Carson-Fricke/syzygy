@@ -7026,6 +7026,8 @@ dependencies = [
  "serde",
  "serde_json",
  "syzygy-runtime-engine",
+ "syzygy-runtime-storage",
+ "uuid",
 ]
 
 [[package]]

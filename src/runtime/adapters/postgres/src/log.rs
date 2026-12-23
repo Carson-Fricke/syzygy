@@ -452,7 +452,17 @@ impl Log for PostgresLog {
     }
 
     fn hold(&self, key: &str) -> Result<Option<Hold>, LogError> {
-        if key.trim().is_empty() {
+        Ok(self
+            .hold_many_in("", &[key.to_owned()])?
+            .and_then(|mut holds| holds.pop()))
+    }
+
+    fn hold_many_in(
+        &self,
+        _workspace: &str,
+        keys: &[String],
+    ) -> Result<Option<Vec<Hold>>, LogError> {
+        if keys.iter().any(|key| key.trim().is_empty()) {
             return Err(LogError::Invalid("a log hold key is nonblank".into()));
         }
         let mut client = self.pool.connect()?;
@@ -462,18 +472,24 @@ impl Log for PostgresLog {
             "SET tcp_keepalives_idle = 10; SET tcp_keepalives_interval = 5; \
              SET tcp_keepalives_count = 3",
         );
-        let lock = lock_key(&format!("hold\0{}\0{key}", self.scope));
-        let held: bool = client
-            .query_one("SELECT pg_try_advisory_lock($1)", &[&lock])
-            .map_err(store)?
-            .get(0);
-        Ok(held.then(|| {
-            Hold::new(SessionLock {
-                client,
-                lock,
-                log: self.clone(),
-            })
-        }))
+        let mut session = SessionLock {
+            client,
+            locks: Vec::new(),
+            log: self.clone(),
+        };
+        for key in keys {
+            let lock = lock_key(&format!("hold\0{}\0{key}", self.scope));
+            let held: bool = session
+                .client
+                .query_one("SELECT pg_try_advisory_lock($1)", &[&lock])
+                .map_err(store)?
+                .get(0);
+            if !held {
+                return Ok(None);
+            }
+            session.locks.push(lock);
+        }
+        Ok(Some(vec![Hold::new(session)]))
     }
 
     fn watch(&self) -> Result<Box<dyn Watch>, LogError> {
@@ -613,7 +629,7 @@ fn notice(workspace: &str, conversation: &str) -> String {
 /// closes.
 struct SessionLock {
     client: Client,
-    lock: i64,
+    locks: Vec<i64>,
     log: PostgresLog,
 }
 
@@ -656,9 +672,11 @@ impl Holding for SessionLock {
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
-        let _ = self
-            .client
-            .execute("SELECT pg_advisory_unlock($1)", &[&self.lock]);
+        for lock in &self.locks {
+            let _ = self
+                .client
+                .execute("SELECT pg_advisory_unlock($1)", &[lock]);
+        }
     }
 }
 

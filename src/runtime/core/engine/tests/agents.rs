@@ -983,3 +983,37 @@ fn branching_while_waiting_leaves_the_only_researcher_and_its_return_with_the_or
     f.engine.delete("alternate").unwrap();
     assert!(f.engine.agent(&child).is_ok());
 }
+
+#[test]
+fn agents_and_workflows_created_on_a_fork_only_inherit_routing_labels() {
+    let f = fixture(memory());
+    f.chat("source");
+    f.engine
+        .send("source", "question", "source-only canary", Value::Null)
+        .unwrap();
+    f.script.reply("reply", "source-only response", &[]);
+    f.turn("source");
+    let at = f
+        .engine
+        .checkpoint("source", f.engine.transcript("source").unwrap().position)
+        .unwrap();
+    f.engine.fork(&at, "branch").unwrap();
+    let child = spawn(&f, "branch", "agent", one_shot("helper", 0)).unwrap();
+    f.script.reply("worker", "done", &[]);
+    f.turn(&child);
+    assert!(!f.seen().join(" ").contains("source-only"));
+    let run = f
+        .engine
+        .launch("branch", Launch::new("review", json!({})))
+        .unwrap()
+        .id;
+    for id in [child, run] {
+        assert_eq!(
+            f.engine.conversation(&id).unwrap().relationship().unwrap(),
+            Some(syzygy_runtime_engine::Parent::Owned {
+                conversation: "branch".into()
+            })
+        );
+        assert!(f.engine.inherited_events(&id).unwrap().is_empty());
+    }
+}

@@ -9,13 +9,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
 };
-use runtime::{
-    engine::{
-        Kind,
-        read::{Event, Fact},
-    },
-    storage::{CONVERSATION, Query},
-};
+use runtime::engine::Kind;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -109,6 +103,13 @@ pub(super) fn load(store: &Chats, initial: &Path) -> Result<(Vec<Workspace>, Vec
     let mut groups = vec![];
     workspace(&mut groups, initial);
     let mut chats = vec![];
+    let pending = store.engine().resume_deletions()?;
+    if !pending.is_empty() {
+        eprintln!(
+            "Deletion cleanup is pending for {} conversations",
+            pending.len()
+        );
+    }
     let (saved, unreadable) = store.list()?;
     let archived: std::collections::HashSet<_> = store
         .engine()
@@ -142,26 +143,19 @@ pub(super) fn sync_children(store: &Chats, chats: &mut Vec<Chat>) -> Result<()> 
         .enumerate()
         .map(|(i, c)| (c.id.clone(), i))
         .collect();
-    let created = engine
-        .log()
-        .read(&Query::workspace(engine.workspace()).kinds(&[CONVERSATION]))?;
     let mut forks = vec![];
-    for event in created.into_iter().map(Event::read) {
-        let Fact::Created(created) = &event.fact else {
-            continue;
-        };
+    for (id, created) in engine.hierarchy()? {
         if let Some(runtime::engine::Parent::Fork {
             conversation,
             through,
         }) = created.relationship()?
         {
-            forks.push((event.conversation, conversation, through));
+            forks.push((id, conversation, through));
             continue;
         }
         let Some(&parent) = created.parent.as_ref().and_then(|id| known.get(id)) else {
             continue;
         };
-        let id = event.conversation;
         if known.contains_key(&id) {
             continue;
         }

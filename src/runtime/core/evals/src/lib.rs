@@ -1,10 +1,14 @@
 //! Bounded, paired trials over ordinary engine targets and host callbacks.
 //! The caller owns credentials, fixture installation and the grading oracle.
+mod execution;
+mod ledger;
+pub use execution::{Budget, Worker};
+pub use ledger::{Claim, Ledger, Plan, append_event, publish};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use syzygy_runtime_engine::{Engine, Error, Window, read::Event};
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Trial {
     pub case: String,
     pub variant: String,
@@ -30,7 +34,6 @@ pub fn plan(
     }
     let mut trials = vec![];
     for replica in 0..repeat {
-        let seed = seed.checked_add(replica as u64).ok_or("seed overflow")?;
         for case in cases {
             for variant in variants {
                 trials.push(Trial {
@@ -99,6 +102,8 @@ pub fn observe(
 
 #[derive(Debug, Deserialize)]
 pub struct Outcome {
+    pub study: String,
+    pub candidate_id: String,
     pub case: String,
     pub variant: String,
     pub seed: u64,
@@ -144,7 +149,25 @@ impl Outcome {
     }
 }
 
-pub fn compare(rows: &[Outcome], baseline: &str) -> Result<Vec<Comparison>, String> {
+pub fn compare(rows: &[Outcome], plan: &Plan) -> Result<Report, String> {
+    plan.validate()?;
+    let baseline = plan.baseline.as_str();
+    let mut expected: BTreeSet<_> = plan.trials.iter().collect();
+    for row in rows {
+        let trial = Trial {
+            case: row.case.clone(),
+            variant: row.variant.clone(),
+            seed: row.seed,
+            replica: row.replica,
+        };
+        if !expected.remove(&trial) {
+            return Err("duplicate or unplanned result".into());
+        }
+        plan.check(&trial, row)?;
+    }
+    if !expected.is_empty() {
+        return Err("missing planned results".into());
+    }
     let mut seen = BTreeSet::new();
     let mut reference = BTreeMap::new();
     for row in rows {
@@ -205,5 +228,76 @@ pub fn compare(rows: &[Outcome], baseline: &str) -> Result<Vec<Comparison>, Stri
             outcome,
         });
     }
-    Ok(pairs)
+    Ok(Report::new(pairs, plan))
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub paired: Vec<Comparison>,
+    pub by_case: Vec<Estimate>,
+    pub by_incident: Vec<Estimate>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Estimate {
+    pub candidate: String,
+    pub group: String,
+    pub total: usize,
+    pub comparable: usize,
+    pub recovered: usize,
+    pub regressed: usize,
+    pub mean_pass_delta: Option<f64>,
+}
+
+/// Equal replica weight within a case. Equal case weight within an incident.
+/// Withhold group estimates if any required observation is missing or unusable.
+fn group(values: impl Iterator<Item = (String, String, Option<f64>)>) -> Vec<Estimate> {
+    let mut buckets = BTreeMap::new();
+    for (candidate, group, value) in values {
+        buckets
+            .entry((candidate, group))
+            .or_insert_with(Vec::new)
+            .push(value);
+    }
+    buckets
+        .into_iter()
+        .map(|((candidate, group), values)| {
+            let total = values.len();
+            let valid: Vec<_> = values.into_iter().flatten().collect();
+            Estimate {
+                candidate,
+                group,
+                total,
+                comparable: valid.len(),
+                recovered: valid.iter().filter(|x| **x > 0.).count(),
+                regressed: valid.iter().filter(|x| **x < 0.).count(),
+                mean_pass_delta: (total == valid.len())
+                    .then(|| valid.iter().sum::<f64>() / total as f64),
+            }
+        })
+        .collect()
+}
+
+impl Report {
+    fn new(paired: Vec<Comparison>, plan: &Plan) -> Self {
+        let by_case = group(paired.iter().map(|p| {
+            (
+                p.candidate.clone(),
+                p.case.clone(),
+                p.pass_delta.map(f64::from),
+            )
+        }));
+        let by_incident = group(by_case.iter().map(|p| {
+            (
+                p.candidate.clone(),
+                plan.incidents[&p.group].clone(),
+                p.mean_pass_delta,
+            )
+        }));
+        Self {
+            paired,
+            by_case,
+            by_incident,
+        }
+    }
 }
