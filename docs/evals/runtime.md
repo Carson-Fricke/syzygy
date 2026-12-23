@@ -9,7 +9,7 @@
 A **trial** executes one candidate on one case with one fixture seed and one repetition. A **study** fixes the conditions under which trials can be compared. A **batch** is a request for any subset of those trials. An optimizer can add candidates and request more work without starting a new study.
 
 ```python
-study = evals.Study(experiment, directory, revision=revision, provider=provider)
+study = evals.Study(experiment, directory, revision=revision, provider=provider, editable=slots)
 base = study.baseline
 edit = study.register(candidate, parent=base, hypothesis=hypothesis)
 plan = study.plan(candidates=[base, edit], cases=screen, seed=7, repeat=2)
@@ -22,7 +22,7 @@ report = study.compare(results)
 regressions = [p for p in report["paired"] if p["outcome"] == "regressed"]
 ```
 
-`plan` validates the case and candidate controls offline. `run` streams receipts and reuses completed trial identities. `compare` operates on those receipts without provider access. The CLI uses `run_workers` for bounded parallelism with process deadlines, ordered results and a persisted plan. `Study.run` uses in-process callbacks. Keep its output directory private. A filtered search view and automatic trace diffs are future work.
+`plan` validates the case and candidate controls offline. `run` streams receipts and reuses completed trial identities. `compare` operates on those receipts without provider access. `Study.run` admits both local callbacks and `ProcessExecutor` workers through an immutable Rust plan. The CLI uses the latter with bounded parallelism, process deadlines and ordered results. `study.export(results)` returns only per-case estimates on search cases. Keep the output directory private. Automatic trace diffs remain future work.
 
 ### Ownership and dependency direction
 
@@ -83,9 +83,9 @@ A trial key includes study identity, partition, case and fixture revision, candi
 3. **Execute.** Start the deadline before setup. Allocate a fresh environment. Arrange, build and start a fresh target or restore the approved checkpoint once. Drive ordinary engine turns or host callbacks. A target can also be a synchronous callable. An empty work queue while unfinished requires an explicit external wake source or an incomplete result.
 4. **Observe and grade.** Freeze the target observation before grading. Give the grader separate state, bindings and trace scope. It can call a model under the same trial deadline and total budget. Preserve target and grader usage separately.
 5. **Finalize.** Close on every cooperative exit, drain evidence, release resources and publish one immutable receipt atomically. Lost workers leave the supervisor responsible for process-tree cleanup and publication of a partial receipt. A receipt has one writer at a time, fenced by the active claim.
-6. **Recover.** Resume from the study ledger. Reuse terminal receipts, dispatch unstarted work and reconcile ambiguous claims. An interrupted operation with possible external effects cannot be blindly repeated. Preserve the original receipt when scheduling an explicitly authorized replacement trial.
+6. **Recover.** Resume from the study ledger. Reuse successful executions and explicit non-applicable receipts, dispatch unstarted work and reconcile ambiguous claims. An interrupted operation with possible external effects cannot be blindly repeated. Preserve the original receipt when scheduling an explicitly authorized replacement trial.
 
-A local first implementation can use a single supervisor, exclusive study lock, append-only claims and atomic result files. On restart, validate receipts against the plan and inspect outstanding workers. Keep this bookkeeping separate from production chat history and application job identity.
+The local implementation uses exclusive trial leases, atomic publication and separate retry folders. Failed or incomplete attempts need a reconciliation note keyed by trial ID. On restart, inspect outstanding workers and any external effects before authorizing a retry. Keep this bookkeeping separate from production chat history and application job identity.
 
 ### Ordering and budgets
 

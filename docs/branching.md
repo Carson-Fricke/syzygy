@@ -17,6 +17,12 @@ Implement authentication                       Chat A
 
 Stopping A stops its delegated work. B, C, D and Agent 2 can continue. Sending a message to Agent 1 steers its work for A. Sending a message to B starts or continues an independent discussion.
 
+## Runtime invariants
+
+An owned child retains its own parent and never copies the source link. A chat fork inherits the last applicable summary and subsequent messages through its cut. Later delegate results stay with the original execution. Desktop navigation consumes engine relationships and capabilities. Deletion hides a marked branch immediately and startup retries interrupted cleanup.
+
+Capture a durable workspace only after draining external work. The engine rejects active requests, calls and unsettled jobs. PostgreSQL takes the set of conversation holds on one session. Restore joins an identical quiescent copy, rejects a divergent destination and removes newly staged unreferenced files on failure. The host owns the corresponding service snapshot.
+
 ## What happens to work in flight?
 
 **One agent, one owner, one delivery.** Nothing subscribes a fork to future events.

@@ -37,8 +37,19 @@ wire formats and family-specific protocol handling live under
 
 ## Optional evaluations
 
-Enable the `evals` feature and call `syzygy_python::evals::register` on the
-extension module. The binding installs the bundled Python declarations,
-study, supervisor, evidence writer and callbacks under `evals`. Rust supplies
-planning, driving, observation and comparison. Hosts supply provider and
-fixture factories. See [paired studies](../../../docs/evals/README.md).
+Enable the `evals` feature and call `syzygy_python::evals::register` on a
+host module. Expose `EvaluationEngine(core.clone())` to lend an existing
+engine to a trial. Its methods observe committed events, check the next
+phase, capture a durable workspace and restore a verified payload.
+
+Rust owns study admission, trial leases, proposal policy, process lifetime,
+budgets, publication, comparisons and filtered exports. The bundled modules
+adapt Python functions, dataclasses, event projections and provider factories.
+No Python interpreter is needed by the Rust evaluator or desktop.
+
+Run `cargo test -p syzygy-python --features evals --test evals` to exercise
+the package in a small embedded host. Use Python 3.12 or newer. On Windows
+the interpreter DLL directory must be on `PATH` when starting the test.
+`$env:Path = "$(python -c 'import sys; print(sys.base_prefix)');$env:Path"`
+adds it for the current PowerShell session.
+See [paired studies](../../../docs/evals/README.md).

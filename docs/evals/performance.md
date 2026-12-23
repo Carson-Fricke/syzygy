@@ -2,7 +2,7 @@
 
 [Overview](README.md) · [Engine branching](../branching.md) · [Runtime contract](runtime.md) · [FCA cutover](fca-cutover.md)
 
-**Current implementation** · The observer consumes new events using a cursor per owned conversation. The CLI bounds concurrent cold workers. The measurements below come from the original prototype. They are a baseline for further work, including supervised warm workers.
+**Current implementation** · The observer consumes new events using a cursor per owned conversation. The CLI bounds concurrent cold workers. Each scheduled step writes a small progress event. The target produces a single final snapshot for grading, and usage and invocation journals stream to disk. The measurements below come from the original prototype. They are a baseline for further work, including supervised warm workers.
 
 ## What I measured
 
