@@ -28,6 +28,8 @@ fn the_pinned_catalog_describes_each_codex_model() {
 #[test]
 fn an_accounts_row_is_completed_from_the_pinned_catalog() {
     let pin = model("gpt-6.3-astra");
+    let advertised = row(json!({"slug":"gpt-6.3-astra","supports_reasoning_effort_updates":true}));
+    assert_eq!(advertised.support.incremental, [Increment::Instructions]);
     assert_eq!(row(json!({"slug": "gpt-6.3-astra"})), pin);
     let changed = row(json!({
         "slug": "gpt-6.3-astra",

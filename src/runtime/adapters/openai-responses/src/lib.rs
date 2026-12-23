@@ -156,6 +156,7 @@ pub enum Error {
     Http {
         status: u16,
         code: Option<String>,
+        param: Option<String>,
         retry_after: Option<Duration>,
         usage: Option<Box<serde_json::Value>>,
     },
@@ -197,13 +198,17 @@ impl From<Error> for ProviderError {
             Error::Http {
                 status,
                 code,
+                param,
                 retry_after,
                 usage,
             } => {
-                let message = format!(
-                    "OpenAI refused the request ({})",
-                    code.as_deref().unwrap_or("unknown")
-                );
+                let code_name = code.as_deref().unwrap_or("unknown");
+                let message = match param {
+                    Some(path) => {
+                        format!("OpenAI refused the request field `{path}` ({code_name})")
+                    }
+                    None => format!("OpenAI refused the request ({code_name})"),
+                };
                 let error = match code.as_deref() {
                     Some("content_filter" | "content_policy_violation") => {
                         Self::filtered(message).with_status(status)
@@ -398,6 +403,16 @@ fn check_status<T: Read>(
     );
     let value = read_json::<serde_json::Value>(response).unwrap_or_default();
     let code = error_code(&value["error"]["code"]).or_else(|| error_code(&value["error"]));
+    // Report the parameter path without retaining free-form error messages or input.
+    let param = value["error"]["param"]
+        .as_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.[]-".contains(&c))
+        })
+        .map(str::to_owned);
     let usage = value
         .get("usage")
         .filter(|v| v.is_object())
@@ -406,6 +421,7 @@ fn check_status<T: Read>(
     Err(Error::Http {
         status: status.as_u16(),
         code,
+        param,
         retry_after,
         usage,
     })

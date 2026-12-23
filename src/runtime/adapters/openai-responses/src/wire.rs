@@ -21,19 +21,15 @@ pub struct Settings {
     pub encrypted_reasoning: bool,
     /// How much the model writes: `low`, `medium` or `high`.
     pub verbosity: Option<String>,
-    /// Restate the effort before the first reply, as Codex does for models
-    /// whose effort can change within a conversation.
-    pub opening_effort: bool,
 }
 
 impl Settings {
-    /// What Codex rust-v0.179.0 sends for `model`.
+    /// Codex generation defaults supported by the public subscription endpoint.
     pub fn codex(model: &str) -> Self {
         Self {
             parallel_tool_calls: true,
             encrypted_reasoning: true,
             verbosity: crate::catalog::verbosity(model),
-            opening_effort: crate::catalog::updates_effort(model),
             ..Self::default()
         }
     }
@@ -71,23 +67,19 @@ pub(crate) fn prepare(
     if let Some(instructions) = &options.instructions {
         input.push(text_message("developer", instructions));
     }
-    let mut opening = options.reasoning_effort.as_deref();
-    opening = opening.filter(|_| settings.opening_effort);
+    // The public ChatGPT plan endpoint rejects configuration_update input
+    // items. Older histories can still contain effort changes. The latest
+    // one overrides the opening effort for this request.
+    let mut effort = options.reasoning_effort.as_deref();
     for item in history {
         match item {
             ModelItem::Developer(text) => input.push(text_message("developer", text)),
-            ModelItem::Reasoning(effort) => {
-                // Of several changes in a row only the newest matters.
-                input.pop_if(|last| last["type"] == "configuration_update");
-                input.push(effort_update(effort));
-                opening = None;
-            }
+            ModelItem::Reasoning(next) => effort = Some(next),
             ModelItem::User(parts) => input.push(json!({
                 "type": "message", "role": "user",
                 "content": content(parts, options.files.as_ref())?,
             })),
             ModelItem::Assistant { reply, results } => {
-                input.extend(opening.take().map(effort_update));
                 if reply.replay.is_null() {
                     if !reply.text.is_empty() {
                         input.push(json!({"role":"assistant","content":reply.text}));
@@ -118,14 +110,9 @@ pub(crate) fn prepare(
             }
         }
     }
-    input.extend(opening.map(effort_update));
-    let payload = serde_json::to_string(&encode(model, input, options, settings))
+    let payload = serde_json::to_string(&encode(model, input, options, settings, effort))
         .map_err(|_| Error::Invalid("could not encode Responses request"))?;
     Ok((binding, payload))
-}
-
-fn effort_update(effort: &str) -> Value {
-    json!({"type":"configuration_update","reasoning":{"effort":effort}})
 }
 
 /// The retained output items of a reply produced for this model and account.
@@ -220,7 +207,13 @@ fn text_message(role: &str, text: &str) -> Value {
     })
 }
 
-fn encode(model: &str, input: Vec<Value>, options: &RequestOptions, settings: &Settings) -> Value {
+fn encode(
+    model: &str,
+    input: Vec<Value>,
+    options: &RequestOptions,
+    settings: &Settings,
+    effort: Option<&str>,
+) -> Value {
     // Top-level tools go by their own names; others in their namespace.
     let mut tools = Vec::new();
     for namespace in &options.tools {
@@ -244,7 +237,7 @@ fn encode(model: &str, input: Vec<Value>, options: &RequestOptions, settings: &S
         "stream": true,
         "store": false,
     });
-    if let Some(effort) = &options.reasoning_effort {
+    if let Some(effort) = effort {
         request["reasoning"]["effort"] = json!(effort);
     }
     if let Some(summary) = &settings.reasoning_summary {

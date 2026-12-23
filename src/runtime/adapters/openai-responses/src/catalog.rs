@@ -33,7 +33,6 @@ pub(crate) struct Entry {
     max_context_window: Option<u32>,
     default_reasoning_level: Option<String>,
     supported_reasoning_levels: Option<Vec<Level>>,
-    supports_reasoning_effort_updates: Option<bool>,
     service_tiers: Option<Vec<Tier>>,
     default_service_tier: Option<String>,
     input_modalities: Option<Vec<String>>,
@@ -72,7 +71,6 @@ pub fn model(slug: &str) -> ServedModel {
         max_context_window: None,
         default_reasoning_level: None,
         supported_reasoning_levels: None,
-        supports_reasoning_effort_updates: None,
         service_tiers: None,
         default_service_tier: None,
         input_modalities: None,
@@ -89,11 +87,6 @@ pub fn knows(slug: &str) -> bool {
 /// The text verbosity Codex asks of `slug`.
 pub(crate) fn verbosity(slug: &str) -> Option<String> {
     pinned(slug)?.default_verbosity.clone()
-}
-
-/// Whether Codex changes the effort of `slug` within a conversation.
-pub(crate) fn updates_effort(slug: &str) -> bool {
-    pinned(slug).is_some_and(|entry| entry.supports_reasoning_effort_updates == Some(true))
 }
 
 impl Entry {
@@ -121,9 +114,6 @@ impl Entry {
             supported_reasoning_levels: self
                 .supported_reasoning_levels
                 .or_else(|| pin.supported_reasoning_levels.clone()),
-            supports_reasoning_effort_updates: self
-                .supports_reasoning_effort_updates
-                .or(pin.supports_reasoning_effort_updates),
             service_tiers: self.service_tiers.or_else(|| pin.service_tiers.clone()),
             default_service_tier,
             input_modalities: self
@@ -146,10 +136,6 @@ impl Entry {
                 .collect(),
             None => ["low", "medium", "high"].map(String::from).to_vec(),
         };
-        let mut incremental = vec![Increment::Instructions];
-        if self.supports_reasoning_effort_updates == Some(true) {
-            incremental.insert(0, Increment::Reasoning);
-        }
         let tiers = self.service_tiers.as_deref().unwrap_or_default();
         let fast = tiers.iter().any(|tier| tier.id == FAST);
         let image = match &self.input_modalities {
@@ -172,7 +158,8 @@ impl Entry {
                 media: image.then_some(MediaKind::Image).into_iter().collect(),
                 prompt: Placement::FirstMessage,
                 fast,
-                incremental,
+                // The subscription endpoint accepts reasoning only at request scope.
+                incremental: vec![Increment::Instructions],
                 ..SUPPORT
             },
         }

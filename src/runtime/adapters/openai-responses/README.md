@@ -30,10 +30,11 @@ enable the `responses` feature and use `runtime::responses`.
   own list overrides it field by field, and `catalog::listed` answers when that
   list is out of reach. The levels `ultra` and `persistent` are left out: they
   also change how Codex itself works.
-- `RequestOptions::fast` asks for the `priority` service tier. A change of
-  reasoning level goes into the input as a `configuration_update` item after the
-  message it applies to, for models that take one, so earlier input stays as
-  it was sent. `Settings::prompt_cache_key` names the conversation.
+- `RequestOptions::fast` asks for the `priority` service tier.
+  The public ChatGPT plan endpoint takes the selected reasoning level in
+  `reasoning.effort` and rejects `configuration_update` input items.
+  For older saved conversations, the latest recorded effort takes precedence
+  over the opening level. `Settings::prompt_cache_key` names the conversation.
 - Tools always go in the request's `tools` list. Codex sends them to every
   model but gpt-5.5 as an `additional_tools` input item instead, with a header
   it names internal. This adapter does not.

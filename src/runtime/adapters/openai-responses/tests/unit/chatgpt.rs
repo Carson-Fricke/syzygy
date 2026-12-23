@@ -628,12 +628,8 @@ fn codex_settings_match_the_pinned_capture() {
     assert_eq!(body, captured);
 }
 
-/// Codex rust-v0.179.0's own test of this order is
-/// `reasoning_effort_override_preserves_prefix_and_only_appends_on_change`.
 #[test]
-fn effort_changes_follow_the_message_they_apply_to() {
-    let update =
-        |effort: &str| json!({"type":"configuration_update","reasoning":{"effort":effort}});
+fn subscription_effort_is_request_scoped_even_for_previously_saved_changes() {
     let options = RequestOptions {
         reasoning_effort: Some("medium".into()),
         ..RequestOptions::default()
@@ -656,7 +652,8 @@ fn effort_changes_follow_the_message_they_apply_to() {
     let model = "gpt-6.3-astra";
     let mut history = vec![ModelItem::user("first")];
     let first = body(model, &history);
-    assert_eq!(first["input"][1], update("medium"));
+    assert_eq!(first["reasoning"]["effort"], "medium");
+    assert_eq!(first["input"].as_array().unwrap().len(), 1);
     history.extend([
         said("One."),
         ModelItem::user("second"),
@@ -664,13 +661,40 @@ fn effort_changes_follow_the_message_they_apply_to() {
         ModelItem::Reasoning("high".into()),
     ]);
     let second = body(model, &history);
-    assert_eq!(second["reasoning"]["effort"], "medium");
-    let (before, after) = (&first["input"], second["input"].as_array().unwrap());
-    assert_eq!(&after[..2], before.as_array().unwrap());
-    assert_eq!((after.len(), &after[4]), (5, &update("high")));
+    assert_eq!(second["reasoning"]["effort"], "high");
+    assert_eq!(second["input"], body(model, &history[..3])["input"]);
+    assert_eq!(second["input"].as_array().unwrap().len(), 3);
+    assert_eq!(second["input"][0], first["input"][0]);
 
     let other = body("gpt-5.5", &[ModelItem::user("first")]);
     assert_eq!(other["input"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn refusal_reports_the_parameter_path_without_echoing_sensitive_details() {
+    for (param, show) in [
+        ("input", true),
+        ("tools[0].type", true),
+        ("do not echo this", false),
+    ] {
+        let response=json!({"error":{"code":"subscription_sharing_unsupported_capability","param":param,"message":"private prompt"}}).to_string();
+        let error = check_status(
+            reqwest::StatusCode::BAD_REQUEST,
+            header::HeaderMap::new(),
+            response.as_bytes(),
+        )
+        .unwrap_err();
+        let error = ProviderError::from(error);
+        assert_eq!(error.status, Some(400));
+        assert_eq!(error.kind, ErrorKind::Rejected);
+        assert!(
+            error
+                .message
+                .contains("subscription_sharing_unsupported_capability")
+        );
+        assert_eq!(error.message.contains(param), show);
+        assert!(!error.message.contains("private prompt"));
+    }
 }
 
 #[test]
