@@ -2,10 +2,13 @@
 //! The caller owns credentials, fixture installation and the grading oracle.
 mod execution;
 mod ledger;
+mod study;
 pub use execution::{Budget, Worker};
-pub use ledger::{Claim, Ledger, Plan, append_event, publish};
+use ledger::Ledger;
+pub use ledger::{Claim, Plan, append_event, publish};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+pub use study::{Admission, PromptEdit, Proposal, Study};
 use syzygy_runtime_engine::{Engine, Error, Window, read::Event};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -233,12 +236,13 @@ pub fn compare(rows: &[Outcome], plan: &Plan) -> Result<Report, String> {
 
 #[derive(Debug, Serialize)]
 pub struct Report {
+    pub export: Vec<Estimate>,
     pub paired: Vec<Comparison>,
     pub by_case: Vec<Estimate>,
     pub by_incident: Vec<Estimate>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Estimate {
     pub candidate: String,
     pub group: String,
@@ -296,6 +300,11 @@ impl Report {
         }));
         Self {
             paired,
+            export: by_case
+                .iter()
+                .filter(|r| !plan.held_out.contains(&r.group))
+                .cloned()
+                .collect(),
             by_case,
             by_incident,
         }

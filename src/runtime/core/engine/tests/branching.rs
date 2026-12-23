@@ -18,6 +18,9 @@ fn branching_is_a_bounded_read_and_never_schedules_inherited_work() {
     ));
     f.chat("a");
     let cut = exchange(&f, "a", "first", "original");
+    let idle = f.engine.capabilities("a", cut).unwrap();
+    assert!(idle.can_fork && idle.can_message && idle.can_configure);
+    assert!(!idle.can_resume && !idle.can_stop);
     let at = f.engine.checkpoint("a", cut).unwrap();
     exchange(&f, "a", "second", "private");
     f.engine.fork(&at, "b").unwrap();

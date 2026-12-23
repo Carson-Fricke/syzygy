@@ -43,7 +43,11 @@ class Bindings:
         self.used = Counter()
         self.identities = {
             id(item): digest(item)
-            for item in (*controls.prompts, *controls.tools, *controls.services)
+            for item in (
+                *self.all_controls.prompts,
+                *self.all_controls.tools,
+                *self.all_controls.services,
+            )
         }
         for kind, values, available in (
             ("prompt", controls.prompts, surfaces.prompts),

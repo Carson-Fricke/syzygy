@@ -36,6 +36,8 @@ pub struct Plan {
     pub candidates: std::collections::BTreeMap<String, String>,
     pub incidents: std::collections::BTreeMap<String, String>,
     pub trials: Vec<Trial>,
+    #[serde(default)]
+    pub held_out: std::collections::BTreeSet<String>,
 }
 
 impl Plan {
@@ -51,6 +53,17 @@ impl Plan {
             })
         {
             return Err("invalid or duplicate planned trial".into());
+        }
+        let mut arms = std::collections::BTreeMap::new();
+        for t in &self.trials {
+            arms.entry((&t.case, t.seed, t.replica))
+                .and_modify(|n| *n += 1)
+                .or_insert(1usize);
+        }
+        if !self.candidates.contains_key(&self.baseline)
+            || arms.values().any(|n| *n != self.candidates.len())
+        {
+            return Err("every cell requires a baseline and all planned candidates".into());
         }
         Ok(())
     }
@@ -88,7 +101,7 @@ impl Plan {
 
 #[derive(Debug, Clone)]
 pub struct Ledger {
-    root: PathBuf,
+    pub(super) root: PathBuf,
 }
 
 #[derive(Debug)]

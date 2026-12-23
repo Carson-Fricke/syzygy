@@ -16,12 +16,12 @@ MODEL_USAGE_JOURNAL = "model_usage.jsonl"
 
 
 def describe(value: Any) -> Any:
+    if callable(value):
+        return fingerprint(value)
     if is_dataclass(value) and not isinstance(value, type):
         return {
             item.name: describe(getattr(value, item.name)) for item in fields(value)
         }
-    if callable(value):
-        return fingerprint(value)
     if isinstance(value, bytes):
         return {"bytes_sha256": hashlib.sha256(value).hexdigest()}
     if isinstance(value, Path):
@@ -42,7 +42,12 @@ def describe(value: Any) -> Any:
 
 def digest(value: Any) -> str:
     return hashlib.sha256(
-        json.dumps(describe(value), sort_keys=True, allow_nan=False).encode()
+        json.dumps(
+            describe(value),
+            sort_keys=True,
+            allow_nan=False,
+            default=lambda obj: describe(_state(obj)),
+        ).encode()
     ).hexdigest()
 
 
@@ -102,7 +107,8 @@ def fingerprint(value):
         "source_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()
         if path and Path(path).is_file()
         else None,
-        "code_sha256": hashlib.sha256(marshal.dumps(code)).hexdigest()
+        # Version 2 does not encode transient CPython reference sharing.
+        "code_sha256": hashlib.sha256(marshal.dumps(code, 2)).hexdigest()
         if code
         else None,
         "bound_sha256": digest(
@@ -147,11 +153,15 @@ def resource_metrics(directory: Path, elapsed_seconds: float) -> dict[str, float
 
 
 class Journal:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, retain=True):
         self.path = path
+        self.retain = retain
+        self.index = 0
         self.events: list[dict[str, Any]] = []
 
     def record(self, event: str, **data) -> None:
-        row = {"index": len(self.events), "event": event, **describe(data)}
+        row = {"index": self.index, "event": event, **describe(data)}
         publish(self.path, (json.dumps(row, allow_nan=False) + "\n").encode(), True)
-        self.events.append(row)
+        self.index += 1
+        if self.retain:
+            self.events.append(row)

@@ -7,11 +7,12 @@ from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
 
-from . import Ledger, compare, plan, validate
+from . import Ledger, compare, plan
+from . import proposal as check_proposal
 from .bindings import Bindings, merge
 from .checkpoint import Checkpoint, capture
-from .contracts import Controls, PromptOverride, Proposal, Variant
-from .evidence import digest, write_json
+from .contracts import Controls, Proposal, Variant
+from .evidence import describe, digest, write_json
 from .runner import _evaluate
 from .workers import dispatch
 
@@ -107,24 +108,15 @@ class Study:
             raise ValueError("a proposal needs a known parent and hypothesis")
         if proposal.name in self.variants:
             raise ValueError("candidate already registered")
-        for edit in proposal.prompts:
-            if (
-                type(edit) is not PromptOverride
-                or type(edit.text) is not str
-                or edit.slot not in self.editable
-            ):
-                raise ValueError("undeclared prompt edit")
-            if edit.case and (
-                edit.case not in self.cases or self.cases[edit.case].held_out
-            ):
-                raise ValueError("unknown or held-out edit target")
-            if not any(
-                not case.held_out
-                and edit.case in (None, case.name)
-                and edit.slot in case.surfaces.prompts
-                for case in self.cases.values()
-            ):
-                raise ValueError("prompt is unavailable on this surface")
+        check_proposal(
+            json.dumps(describe(proposal)),
+            list(self.editable),
+            {
+                k: list(c.surfaces.prompts)
+                for k, c in self.cases.items()
+                if not c.held_out
+            },
+        )
         base = self.variants[parent]
         arm = replace(
             base,
@@ -237,13 +229,15 @@ class Study:
             trials=trials,
             checkpoint=checkpoint.digest if checkpoint else None,
             candidates={t["variant"]: self.ids[t["variant"]] for t in trials},
+            held_out=sorted(
+                {t["case"] for t in trials if self.cases[t["case"]].held_out}
+            ),
             incidents={
                 t["case"]: self.cases[t["case"]].incident or t["case"] for t in trials
             },
         )
-        keys = json.loads(validate(json.dumps(spec)))
-        plan_id = digest(spec)
-        retain(self.directory / f"plan-{plan_id}.json", spec)
+        admission = self.ledger.admit(json.dumps(spec))
+        plan_id, keys = admission.id, admission.keys
         if (
             checkpoint
             and self._checkpoint(
@@ -258,7 +252,7 @@ class Study:
             raise ValueError("checkpoint is not the retained snapshot")
 
         def run_one(item, cancel):
-            trial, key = item
+            index, (trial, key) = item
             identity = dict(
                 **trial,
                 plan_id=plan_id,
@@ -268,7 +262,7 @@ class Study:
                 checkpoint=spec["checkpoint"],
                 before=checkpoint.receipt["before"] if checkpoint else None,
             )
-            claim = self.ledger.claim(key, (reconcile or {}).get(key))
+            claim = admission.claim(index, (reconcile or {}).get(key))
             folder = Path(claim.path)
             if claim.reused:
                 result = json.loads((folder / "result.json").read_text(encoding="utf8"))
@@ -278,18 +272,12 @@ class Study:
                 )
             else:
                 result = self._execute(folder, identity, checkpoint)
-            for field in (
-                "study",
-                "candidate_id",
-                "case",
-                "variant",
-                "seed",
-                "replica",
-                "mode",
-                "checkpoint",
-            ):
-                if identity[field] != result[field]:
-                    raise ValueError("trial receipt mismatch")
+            admission.check(
+                index,
+                json.dumps(
+                    {k: v for k, v in result.items() if k != "outcome"}, allow_nan=False
+                ),
+            )
             return dict(
                 result,
                 plan_id=plan_id,
@@ -298,22 +286,14 @@ class Study:
                 attempt=folder.name,
             )
 
-        yield from dispatch(zip(trials, keys, strict=True), run_one, executor)
+        yield from dispatch(
+            enumerate(zip(trials, keys, strict=True)), run_one, executor
+        )
 
     def _verify_plan(self, plan_id, results, partial=False):
-        if len(plan_id) != 64 or not all(c in "0123456789abcdef" for c in plan_id):
-            raise ValueError("invalid plan identity")
-        spec = json.loads(
-            (self.directory / f"plan-{plan_id}.json").read_text(encoding="utf8")
-        )
-        if (
-            digest(spec) != plan_id
-            or spec["study"] != self.identity
-            or any(
-                self.ids[name] != value for name, value in spec["candidates"].items()
-            )
-        ):
-            raise ValueError("incompatible study or candidate")
+        spec = json.loads(self.ledger.load(plan_id))
+        if any(self.ids[name] != value for name, value in spec["candidates"].items()):
+            raise ValueError("incompatible candidate")
         if partial:
             row = results[0]
             if spec["checkpoint"] != row["checkpoint"] or not any(
@@ -345,18 +325,4 @@ class Study:
 
     def export(self, results):
         """A proposer receives only aggregate, non-held-out search evidence."""
-        rows = self.compare(results)["by_case"]
-        return [
-            {
-                k: r[k]
-                for k in (
-                    "candidate",
-                    "group",
-                    "total",
-                    "comparable",
-                    "mean_pass_delta",
-                )
-            }
-            for r in rows
-            if not self.cases[r["group"]].held_out
-        ]
+        return self.compare(results)["export"]

@@ -114,7 +114,7 @@ class RunContext:
 
     def journal_for(self, name):
         if name not in self.journals:
-            self.journals[name] = Journal(self.directory / name)
+            self.journals[name] = Journal(self.directory / name, retain=False)
         return self.journals[name]
 
 

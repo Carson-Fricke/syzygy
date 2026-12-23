@@ -125,7 +125,9 @@ impl Worker {
 }
 
 #[pyclass(frozen)]
-struct Ledger(evals::Ledger);
+struct Ledger(evals::Study);
+#[pyclass(frozen)]
+struct Admission(evals::Admission);
 #[pyclass(frozen)]
 struct Claim(evals::Claim);
 
@@ -145,14 +147,39 @@ impl Claim {
 impl Ledger {
     #[new]
     fn new(root: PathBuf, identity: &str) -> PyResult<Self> {
-        evals::Ledger::open(&root, identity)
+        evals::Study::open(&root, identity)
             .map(Self)
             .map_err(invalid)
     }
-    fn claim(&self, py: Python<'_>, key: &str, reconciliation: Option<&str>) -> PyResult<Claim> {
-        py.detach(|| self.0.claim(key, reconciliation))
+    fn admit(&self, plan: &str) -> PyResult<Admission> {
+        self.0
+            .admit(serde_json::from_str(plan).map_err(invalid)?)
+            .map(Admission)
+            .map_err(invalid)
+    }
+    fn load(&self, id: &str) -> PyResult<String> {
+        serde_json::to_string(&self.0.load(id).map_err(invalid)?).map_err(invalid)
+    }
+}
+#[pymethods]
+impl Admission {
+    #[getter]
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+    #[getter]
+    fn keys(&self) -> Vec<String> {
+        self.0.keys().to_owned()
+    }
+    fn claim(&self, py: Python<'_>, index: usize, reconciliation: Option<&str>) -> PyResult<Claim> {
+        py.detach(|| self.0.claim(index, reconciliation))
             .map(Claim)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+    fn check(&self, index: usize, outcome: &str) -> PyResult<()> {
+        self.0
+            .check(index, &serde_json::from_str(outcome).map_err(invalid)?)
+            .map_err(invalid)
     }
 }
 
@@ -168,9 +195,21 @@ fn publish(py: Python<'_>, path: PathBuf, data: &[u8], append: bool) -> PyResult
     Ok(())
 }
 #[pyfunction]
-fn validate(plan: &str) -> PyResult<String> {
-    let spec: evals::Plan = serde_json::from_str(plan).map_err(invalid)?;
-    serde_json::to_string(&spec.admit().map_err(invalid)?).map_err(invalid)
+fn proposal(
+    value: &str,
+    allowed: Vec<String>,
+    search: BTreeMap<String, Vec<String>>,
+) -> PyResult<()> {
+    let edits: evals::Proposal = serde_json::from_str(value).map_err(invalid)?;
+    edits
+        .validate(
+            &allowed.into_iter().collect(),
+            &search
+                .into_iter()
+                .map(|(k, v)| (k, v.into_iter().collect()))
+                .collect(),
+        )
+        .map_err(invalid)
 }
 pub(super) fn register(api: &Bound<'_, PyModule>) -> PyResult<()> {
     api.add_class::<EvaluationEngine>()?;
@@ -178,6 +217,6 @@ pub(super) fn register(api: &Bound<'_, PyModule>) -> PyResult<()> {
     api.add_class::<Ledger>()?;
     api.add_class::<Worker>()?;
     api.add_function(wrap_pyfunction!(publish, api)?)?;
-    api.add_function(wrap_pyfunction!(validate, api)?)?;
+    api.add_function(wrap_pyfunction!(proposal, api)?)?;
     Ok(())
 }

@@ -257,3 +257,20 @@ fn a_hold_ends_when_its_connection_dies() {
     assert!(!held.alive(), "a hold knows its connection ended");
     drop(held);
 }
+
+#[test]
+fn a_set_of_holds_releases_together_including_on_contention() {
+    let schema = Schema::new();
+    let log = schema.log();
+    let keys: Vec<_> = (0..128).map(|n| format!("branch-{n}")).collect();
+    let blocker = log.hold(&keys[8]).unwrap().unwrap();
+    assert!(log.hold_many_in("workspace", &keys).unwrap().is_none());
+    assert!(log.hold(&keys[0]).unwrap().is_some());
+    drop(blocker);
+    let mut group = log.hold_many_in("workspace", &keys).unwrap().unwrap();
+    assert_eq!(group.len(), 1);
+    assert!(group[0].alive());
+    assert!(log.hold(&keys[127]).unwrap().is_none());
+    drop(group);
+    assert!(log.hold(&keys[127]).unwrap().is_some());
+}
