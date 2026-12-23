@@ -34,3 +34,11 @@ supported per linked copy of the crate.
 The binding owns Python request and response conversion. Native transports,
 wire formats and family-specific protocol handling live under
 [`runtime/adapters`](../../runtime/adapters/).
+
+## Optional evaluations
+
+Enable the `evals` feature and call `syzygy_python::evals::register` on the
+extension module. The binding installs the bundled Python declarations,
+study, supervisor, evidence writer and callbacks under `evals`. Rust supplies
+planning, driving, observation and comparison. Hosts supply provider and
+fixture factories. See [paired studies](../../../docs/evals/README.md).

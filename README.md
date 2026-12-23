@@ -55,9 +55,14 @@ revisit chats, drafts, and subagents across workspaces.
 Drag the sidebar's right edge to resize it. Pull it toward the left edge of
 the window to collapse it, then drag the slim grip to the right to reopen it.
 
-A chat's chevron reveals its subagents, initially collapsed.
-Select a subagent to read its assignment and replies, then use **Parent chat**
-to go back.
+A chat's chevron reveals its subagents and forks. Select an interactive
+delegate to steer it while it works. Choose **Fork** at a completed turn
+to continue independently in the same workspace. Running delegates still
+report only to the original. **Archive** hides a branch and **Show archived**
+lets you restore it. Deleting a chat removes all its linked descendants.
+
+See [branching and checkpoint lifetimes](docs/branching.md) and
+[paired harness evaluations](docs/evals/README.md).
 
 Hover over the ring to the right of the agent selector to see the estimated
 next request, including the current draft. A dashed ring means the model's

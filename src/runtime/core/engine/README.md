@@ -382,3 +382,12 @@ its bytes and any other document as a tenth.
   extension), and a few scenarios on PostgreSQL in the test database that
   `scripts/postgres.ps1` starts. `tests/compaction.rs` counts one token per
   `~`, so its budgets are exact.
+
+## Branching
+
+Use `relationship()` for typed parentage. `tree` follows ownership and linked
+forks for display and cascading deletion. `execution_tree` follows ownership
+for cancellation, routing and accounting. Only local entries can trigger work.
+`checkpoint` and `fork` borrow a visible prefix through a completed turn.
+`durable_checkpoint` copies an isolated workspace plus host bytes for
+`restore` into an empty store. See [the contract](../../../../docs/branching.md).

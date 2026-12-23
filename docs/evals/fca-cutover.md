@@ -10,7 +10,7 @@ FCA keeps `python -m thesis_evals`, its public experiment declarations, domain a
 
 For agent and workflow cases, FCA arranges the domain state and launches the actual Thesis target. Syzygy runs its configured agents, tool calls, delegations, phase transitions, revisits and jobs. Grade the resulting domain artifacts. Keep a genuinely model-free case a callable. The optimizer is a separate workflow that can request these experiments.
 
-FCA paths below are relative to its repository root at `877ed575`. Its native runtime pins Syzygy `b98b690`. The active local edits elsewhere in FCA are outside this cutover.
+The inventory and migration checklist below describe the starting point (FCA `877ed575`, Syzygy `b98b690`). The current revision lives in FCA's `src/thesis_runtime/native/python/Cargo.toml`. The local `thesis_evals/core` package has been removed. Both front ends use the pinned binding. `tests/thesis_evals/test_checkpoints.py` exercises the first verification boundary, reopens the saved cut and compares replay against a full run. Other suites use full runs unless their case supplies a validated capture adapter.
 
 ### Inventory from the executable factories
 
@@ -45,7 +45,7 @@ Group related incidents, slight variations and control pairs before splitting. T
 
 ## Integration details that affect correctness
 
-**One native extension.** Add an opt-in eval registration to [syzygy-python](../../src/bindings/python/src/lib.rs#L113). Update both Git revisions in `src/thesis_runtime/native/python/Cargo.toml` together and regenerate the native lockfile. Register the API in `src/thesis_runtime/native/python/src/lib.rs` under the existing `thesis_runtime._native` identity. Keep the FCA engine wrapper in FCA. Have it attach the shared observer to the trial's log and pass scoped host callbacks. Avoid a second extension with competing copies of engine types. Release the Python interpreter lock during native waits and reacquire it only for Python callbacks. Keep Python objects and callback queues local to their worker.
+**One native extension.** Add an opt-in eval registration to [syzygy-python](../../src/bindings/python/src/lib.rs). Update both Git revisions in `src/thesis_runtime/native/python/Cargo.toml` together and regenerate the native lockfile. Register the API in `src/thesis_runtime/native/python/src/lib.rs` under the existing `thesis_runtime._native` identity. Keep the FCA engine wrapper in FCA. Have it attach the shared observer to the trial's log and pass scoped host callbacks. Avoid a second extension with competing copies of engine types. Release the Python interpreter lock during native waits and reacquire it only for Python callbacks. Keep Python objects and callback queues local to their worker.
 
 **One delivery path.** Preserve `Conversations`, canonical incoming delivery, the provider projection, trusted policy and the engine's tool-result writer. Tests must exercise actual requests and accepted results. The observer only reads. The target's provider audit is the source of truth, even when a provider supplies no audit. A delivery or evidence failure before dispatch must prevent the external call when durability is required.
 

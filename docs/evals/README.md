@@ -1,6 +1,6 @@
 # Evaluating and improving harnesses in Syzygy
 
-**Design proposal** · Syzygy `b98b690` · FCA `877ed575` · December 2026
+**Runtime design and implementation guide**
 
 Make evaluation a runtime capability. A developer, a CI job and an autonomous optimizer should all be able to ask the same question and get the same evidence.
 
@@ -36,19 +36,32 @@ In the desktop, fork a chat or a subagent at a chosen turn. The new chat appears
 | Optimizer | Which changes to propose, which trials to run next and which evidence justifies recommending a candidate. |
 | Operator or release process | Which recommendation to adopt. Evaluation never changes the active harness. |
 
-Build `syzygy-runtime-evals` as a sibling of the engine. Both Rust and Python use the same implementation. A callable with no agent can use the same runner without constructing a chat. FCA keeps its experiment declarations as a thin description of cases, controls and variants. Its targets run the production Thesis agents and workflows.
+`syzygy-runtime-evals` sits beside the engine. Rust owns matrix planning, target driving, observation and paired comparison. The optional Python binding adds declarations, callbacks, budgets, evidence, study records and process supervision. A callable with no agent can use the same runner without constructing a chat. FCA keeps its experiment declarations as a thin description of cases, controls and variants. Its targets run the production Thesis agents and workflows.
 
-## The experience to aim for
+## Running a paired study
+
+FCA exposes Syzygy's Python contracts from `thesis_evals`. Supply a trusted `provider(variant, limits)` factory and a revision covering the model, host, fixtures and grader. The first arm is the baseline.
 
 ```python
-# Proposed API on an experiment bound to one case, fixture and seed.
-state = experiment.checkpoint(before="verification")
-baseline = evaluate(state, harness=current)
-candidate = evaluate(state, harness=modified)
-comparison = compare(baseline, candidate)
+from thesis_evals import Controls, Experiment, PromptOverride, Study, Variant
+from thesis_evals.suites.implementation import cases
+
+case = next(c for c in cases() if c.name == "implement-study-sound")
+study = Study(Experiment("review", (case,)), output, revision=revision, provider=provider)
+state = study.checkpoint(case.name, before="verification", seed=7)
+edit = PromptOverride("implementation.verify.instructions", revised_instructions)
+study.register(Variant("review-v2", controls=Controls(prompts=(edit,))),
+               parent="baseline", hypothesis="Require an independent numerical check")
+batch = study.plan(seed=7)
+screen = study.compare(study.run(batch, checkpoint=state))
+full = study.compare(study.run(batch))
 ```
 
-Each evaluation gets a fresh, isolated branch. Both start before the verifier sees its instructions. Editing the earlier implementation step requires an earlier cut or a full run. Use the quick comparison to screen a change, then validate finalists from the beginning on independent cases.
+The checkpoint records the shared prefix once. Each arm restores the same snapshot into a fresh memory store. Only the verifier instructions may change at this cut. Model, tool, service and earlier prompt changes need a full run. Full results and checkpoint results occupy different trial identities. A repeat with a completed identity reopens the receipt. A claimed trial without a receipt requires reconciliation. Supply a new revision and output directory when dependencies change.
+
+For another iteration, register a new immutable variant and use `study.plan(candidates=["baseline", new_name], seed=7)`. This reuses completed baselines. Inspect `paired` for recoveries, regressions, unexercised edits and incomplete trials before selecting what to try next. The host owns proposal and selection policy. No active harness is modified.
+
+The CLI still runs isolated full trials with hard deadlines, `--workers`, `--seed` and `--repeat`. Programmatic studies run trusted callbacks in process with cooperative limits. Neither path sandboxes arbitrary candidate code.
 
 ## The first evaluation milestone
 
@@ -80,9 +93,9 @@ Keep every attempt, including discarded candidates. Show the earliest observable
 
 Start with a simple fixed-budget search. Once it works, try selecting informative case and candidate pairs, recombining compatible components, and replaying decisions from a shared prefix. Compare each search method against the simple loop at equal total cost, using independent search runs and unseen tasks. The runtime API stays the same.
 
-## Delivery plan
+## Delivery and further work
 
-The [first Syzygy change](../branching.md#what-fits-in-one-syzygy-change) can deliver the engine and desktop work together. Full trials can ship while experimental restore is being built. The two paths meet in the first paired workflow replay.
+The [engine and desktop](../branching.md), shared runner, FCA migration and first implementation-workflow replay are in place. The table below also describes broader acceptance goals. An autonomous proposer, sealed search archive, distributed workers and automatic promotion are outside the current implementation.
 
 | Work | Deliverable | Evidence to move on |
 | --- | --- | --- |

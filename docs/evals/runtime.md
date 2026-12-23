@@ -56,14 +56,12 @@ For example, a verifier experiment can declare one editable prompt, check that t
 Use a **linked checkpoint** for a temporary branch in the same store. Source deletion also deletes linked branches. Use a **durable checkpoint** for independent trial namespaces, cross-worker restore and retained studies. Validate its digest and host assets before admission. Both lifetimes require an explicit restore scope.
 
 ```python
-# Illustrative shorthand for a study with a case and seed already selected.
-state = experiment.checkpoint(before="verification")
-baseline = evaluate(state, harness=current)
-candidate = evaluate(state, harness=modified)
-comparison = compare(baseline, candidate)
+state = study.checkpoint(case.name, before="verification", seed=7)
+trials = study.plan(cases=[case.name], candidates=["baseline", "review-v2"], seed=7)
+comparison = study.compare(study.run(trials, checkpoint=state))
 ```
 
-The shorthand registers candidates, plans paired trials and uses the same ledger and comparison rules as the batch API. The experiment resolves a named boundary to a specific workflow run, phase, attempt and committed position. It can run the common prefix once or use an authorized retained checkpoint. Reject an ambiguous revisit. Capture **before** the phase resolves any editable input, including instructions, tools and seed data.
+The [working example](README.md#running-a-paired-study) uses separate registration and planning. The experiment resolves a named boundary to a specific workflow run, phase, attempt and committed position. It can run the common prefix once or use an authorized retained checkpoint. Reject an ambiguous revisit. Capture **before** the phase resolves any editable input, including instructions, tools and seed data.
 
 For each planned trial the adapter follows the [engine branching contract](../branching.md).
 
@@ -99,7 +97,7 @@ Use independent concurrency limits for providers, CPU-heavy tools and external j
 
 Charge the common prefix and checkpoint creation once to the study. Record restore time, fresh inference, tools and grading per trial. Report both marginal cost after the cut and total study cost. Restore the same task budget remaining at the cut for each arm. A fork cannot reset the benchmark's limits. Count tokens actually billed on a rebuilt request even when the earlier messages are shared in storage.
 
-[Host::reserve_request](../../src/runtime/core/engine/src/host.rs#L98) runs **before** [the claim](../../src/runtime/core/engine/src/turn.rs#L401). Distinguish reservations from admitted requests. A failed claim can retry without double charging. Use per-conversation reservations and reconcile against committed starts. Count evidence ranking separately when the [ranker path](../../src/runtime/core/engine/src/compaction.rs#L1005) bypasses that reservation. An external ranker needs its own pre-call limit. Report rejected calls separately from actual tool dispatches.
+[Host::reserve_request](../../src/runtime/core/engine/src/host.rs) runs **before** [the claim](../../src/runtime/core/engine/src/turn.rs). Distinguish reservations from admitted requests. A failed claim can retry without double charging. Use per-conversation reservations and reconcile against committed starts. Count evidence ranking separately when the [ranker path](../../src/runtime/core/engine/src/compaction.rs) bypasses that reservation. An external ranker needs its own pre-call limit. Report rejected calls separately from actual tool dispatches.
 
 Hard timeouts require a killable worker. In-process execution only promises cooperative cancellation. Remote jobs may outlive a terminated process. Preserve their submission references and reconcile them before deciding whether further execution is safe.
 
@@ -149,9 +147,9 @@ Freeze the eligible workload before observing results. Show both all planned out
 
 Return case-level recoveries, regressions, unchanged successes and unchanged failures, with separate cost deltas. Show repeated outcomes by incident or task family. Repetitions measure variability on one input. They do not create new independent incidents. For small samples report counts and ranges. Reserve stronger claims for sufficiently many independent groups. Compare repeated search procedures under the same total evaluation and inference budgets.
 
-## 5. Search, branching and promotion
+## 5. Search, branching and promotion (future workflow)
 
-Use a host-registered [workflow definition](../../src/runtime/core/engine/src/workflows/definitions.rs#L96) for the optimizer. Keep search policy out of the runner.
+Use a host-registered [workflow definition](../../src/runtime/core/engine/src/workflows/definitions.rs) for the optimizer. Keep search policy out of the runner.
 
 ```text
 Measure baseline → Propose → Validate → Request batch → Compare → Decide

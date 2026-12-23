@@ -160,7 +160,16 @@ impl Engine {
         // stays with its original owner, even at a waiting turn. An unanswered
         // synchronous tool request, including a deferred call, cannot be split.
         let awaiting_call = state.awaited.iter().any(|a| {
-            !a.answered && (a.awaiting.kind != Kind::Agent.as_str() || a.awaiting.call_id.is_some())
+            !a.answered
+                && (a.awaiting.kind != Kind::Agent.as_str()
+                    || a.awaiting.call_id.as_ref().is_some_and(|id| {
+                        !state.messages.iter().any(|m| {
+                            m.message
+                                .content()
+                                .correlation()
+                                .is_some_and(|link| &link.request_id == id)
+                        })
+                    }))
         });
         let complete = state
             .messages

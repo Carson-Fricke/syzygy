@@ -38,13 +38,13 @@ At 16 requests the current path ranged from 909 to 1,029 ms and the prototype fr
 
 ### 1. Rebuilding invocation history
 
-FCA's `adapters/runtime.py:224–271` reads new events by position. For every request change it then calls `ChatService.invocations` in `src/thesis_runtime/conversations/_chat.py:1279`. That method projects a full transcript and looks up the preceding timestamp for each request. The underlying [engine transcript](../../src/runtime/core/engine/src/read.rs#L1359) reads the log from the beginning.
+FCA's `adapters/runtime.py:224–271` reads new events by position. For every request change it then calls `ChatService.invocations` in `src/thesis_runtime/conversations/_chat.py:1279`. That method projects a full transcript and looks up the preceding timestamp for each request. The underlying [engine transcript](../../src/runtime/core/engine/src/read.rs) reads the log from the beginning.
 
 A separate instrumented 16-request run made 32 history calls and processed 272 rows. With one notification per start and end, this is twice the sum from 1 to N. Request bodies can grow with history as well.
 
 The temporary prototype retained each start and its scope and original timestamp. It reused FCA's existing invocation projector for a start or matching end only. Everything else, including the full final snapshot, stayed on the existing path.
 
-**Production design.** Consume committed [typed events](../../src/runtime/core/engine/src/read.rs#L1350). Use [Transcript::apply](../../src/runtime/core/engine/src/read/transcript.rs#L254) where a full view is needed and a small request/usage projection elsewhere. Maintain a cursor for each conversation. Track the preceding timestamp as messages arrive. Key by trial, log/session, workspace, conversation and invocation. A repeated or out-of-order notification triggers a catch-up read. Never advance the durable evidence cursor past a failed write. Detect start/end gaps and drain existing child conversations before finalization.
+**Production design.** Consume committed [typed events](../../src/runtime/core/engine/src/read.rs). Use [Transcript::apply](../../src/runtime/core/engine/src/read/transcript.rs) where a full view is needed and a small request/usage projection elsewhere. Maintain a cursor for each conversation. Track the preceding timestamp as messages arrive. Key by trial, log/session, workspace, conversation and invocation. A repeated or out-of-order notification triggers a catch-up read. Never advance the durable evidence cursor past a failed write. Detect start/end gaps and drain existing child conversations before finalization.
 
 ### 2. Starting a process for every cell
 
@@ -79,7 +79,7 @@ For N comparable runs with a common prefix, the potential saving is approximatel
 | --- | --- |
 | Every fork reads or copies the source log | Fork 1, 10 and 100 times from a 10,000-entry chat. Measure bytes read and written, allocations and latency separately for capture, publish, first display and first request. Publishing a fork should only touch references and new state. |
 | Deep forks replay the same ancestors | Measure a chain 100 forks deep, including a turn before and after compaction. Bound prefix resolution with cached ranges or a flattened immutable index. Verify exact order and retained files. |
-| Scheduling scans unrelated branches | The current [agent listing](../../src/runtime/core/engine/src/agents/mod.rs#L525) reads workspace creation records. Grow sibling count while holding the active owned tree fixed. Track rows visited by stop, resume, usage and sidebar refresh. Keep separate ownership and lineage lookups. |
+| Scheduling scans unrelated branches | The current [agent listing](../../src/runtime/core/engine/src/agents/mod.rs) reads workspace creation records. Grow sibling count while holding the active owned tree fixed. Track rows visited by stop, resume, usage and sidebar refresh. Keep separate ownership and lineage lookups. |
 | Linked descendants leak or durable snapshots depend on deleted files | Race fork publication with archive, cascading deletion and a crash. Check that all linked forks disappear and durable snapshots still restore. Repeat against memory and PostgreSQL. |
 | The observer charges inherited calls again | Give source and siblings overlapping invocation IDs. Compare the receipt against a full projection of each new suffix and the one shared prefix. Check grader separation, wake isolation and terminal accounting. |
 
@@ -89,8 +89,8 @@ These are proposed benchmarks. The timings above measure the existing FCA evalua
 
 | Risk | Design response |
 | --- | --- |
-| [Invocation IDs are local positions](../../src/runtime/core/engine/src/entries.rs#L173). FCA keys some recorder state by bare invocation or call ID. | Test interleaved conversations with identical IDs, repeated notifications and two roots for target and grader. Correlate tool calls within their originating request. |
-| The [in-memory log](../../src/runtime/core/storage/src/log/memory.rs#L15) scans a shared vector under a lock. | Use a separate log per trial first. Profile growing multi-agent histories before indexing. Any replacement must pass storage conformance, including conditional writes, joins, holds and watches. |
+| [Invocation IDs are local positions](../../src/runtime/core/engine/src/entries.rs). FCA keys some recorder state by bare invocation or call ID. | Test interleaved conversations with identical IDs, repeated notifications and two roots for target and grader. Correlate tool calls within their originating request. |
+| The [in-memory log](../../src/runtime/core/storage/src/log/memory.rs) scans a shared vector under a lock. | Use a separate log per trial first. Profile growing multi-agent histories before indexing. Any replacement must pass storage conformance, including conditional writes, joins, holds and watches. |
 | FCA loads Python handlers and service factories from variant JSON in the parent. A variant can also set the validator in `suites/regressions.py:80`. | Resolve only trusted declarations. Validate an untrusted proposal as data before import. Lock graders, service oracles and executable paths to the study. |
 | FCA snapshots can include `defect` and `held_out` in events and results. The verifier legitimately gets some case inputs. | Never give the proposer the raw output folder. A verifier's private sample inside one case is separate from a study's sealed test partition. Test both boundaries. |
 | The CLI currently takes the first selected variant as baseline. `--seed` pairs fixture inputs only where a suite uses it. | Name the baseline in the plan. Preserve current defaults explicitly per factory. Report sampling noise, incomplete pairs and actual exposure. |
