@@ -2,34 +2,32 @@
 
 [Overview](README.md) · [Engine branching](../branching.md) · [Performance](performance.md) · [FCA cutover](fca-cutover.md)
 
-Proposed interfaces. Names below illustrate the intended behavior. No new commands or APIs are installed by this document.
+**Implemented today** · The [shared Rust crate](../../src/runtime/core/evals/src/lib.rs) and [Python study API](../../src/bindings/python/evals/study.py) support trusted local trials, paired comparison and host-assisted replay. This design also sets out longer-term requirements for untrusted proposals, remote scheduling, controlled evidence access and automated selection. Those capabilities require separate hosts and are outside the current runner.
 
 ## 1. Make the trial the reusable unit
 
 A **trial** executes one candidate on one case with one fixture seed and one repetition. A **study** fixes the conditions under which trials can be compared. A **batch** is a request for any subset of those trials. An optimizer can add candidates and request more work without starting a new study.
 
 ```python
-# Proposed Python API. An ordinary comparison needs no optimizer.
-study = evals.open(spec, output=directory, executor=pool)
-base = study.register(baseline)
+study = evals.Study(experiment, directory, revision=revision, provider=provider)
+base = study.baseline
 edit = study.register(candidate, parent=base, hypothesis=hypothesis)
-
-plan = study.plan(candidates=[base, edit], cases=screen, seeds=[7, 8])
+plan = study.plan(candidates=[base, edit], cases=screen, seed=7, repeat=2)
+results = []
 for result in study.run(plan):
+    results.append(result)
     report_progress(result)
 
-report = study.compare(base, edit, cases=screen)
-failures = report.regressions()
-if failures:
-    diff = study.diff(failures[0], view="search")
+report = study.compare(results)
+regressions = [p for p in report["paired"] if p["outcome"] == "regressed"]
 ```
 
-`plan` is offline. It validates capabilities and controls, describes cost bounds and lists excluded cases. `run` streams completed trials under bounded concurrency. Ordering and pairing are defined by the plan, independent of completion order. `compare` and `diff` work on retained evidence with no provider access. The study enforces the caller's access independently of the requested view.
+`plan` validates the case and candidate controls offline. `run` streams receipts and reuses completed trial identities. `compare` operates on those receipts without provider access. The CLI uses `run_workers` for bounded parallelism with process deadlines, ordered results and a persisted plan. `Study.run` uses in-process callbacks. Keep its output directory private. A filtered search view and automatic trace diffs are future work.
 
 ### Ownership and dependency direction
 
-- Add `src/runtime/core/evals` as a workspace crate and re-export it from the [runtime facade](../../src/runtime/core/src/lib.rs). Keep the engine, storage and independent provider crates free of dependencies on evals.
-- Separate the planner, trial lifecycle, evidence writer and comparison code from the engine adapter. A model-free case uses only the lifecycle. The adapter consumes typed engine events and calls the same `Engine::checkpoint` and `Engine::fork` as the desktop. Keep provider wire projection in the existing adapters.
+- `src/runtime/core/evals` is a workspace crate available through the [runtime facade](../../src/runtime/core/src/lib.rs). Keep the engine, storage and independent provider crates free of dependencies on evals.
+- Separate the planner, trial lifecycle, evidence writer and comparison code from the engine adapter. A model-free case uses only the lifecycle. The adapter consumes typed engine events. Desktop forks use `Engine::checkpoint` and `Engine::fork_configured`. Isolated study replay uses `Engine::durable_checkpoint` and `Engine::restore`. Keep provider wire projection in the existing adapters.
 - Expose the same contracts through [syzygy-python](../../src/bindings/python/README.md). Bind Python functions as opaque worker-local handles. Materialize JSON or bytes at persistence and process boundaries. A domain host supplies the runtime connection, credentials and tool registry.
 - Keep process supervision and filesystem persistence behind executor and evidence interfaces. The default local supervisor can be embedded by a CLI or a workflow host. A new distributed scheduler is unnecessary for the first release.
 

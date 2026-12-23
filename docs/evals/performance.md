@@ -2,7 +2,7 @@
 
 [Overview](README.md) · [Engine branching](../branching.md) · [Runtime contract](runtime.md) · [FCA cutover](fca-cutover.md)
 
-**First change to make** — consume each new invocation event once. Then amortize startup with supervised warm workers where isolation tests permit it. Both changes can be evaluated independently of the search algorithm.
+**Current implementation** · The observer consumes new events using a cursor per owned conversation. The CLI bounds concurrent cold workers. The measurements below come from the original prototype. They are a baseline for further work, including supervised warm workers.
 
 ## What I measured
 

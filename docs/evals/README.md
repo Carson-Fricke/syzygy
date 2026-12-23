@@ -63,6 +63,10 @@ For another iteration, register a new immutable variant and use `study.plan(cand
 
 The CLI still runs isolated full trials with hard deadlines, `--workers`, `--seed` and `--repeat`. Programmatic studies run trusted callbacks in process with cooperative limits. Neither path sandboxes arbitrary candidate code.
 
+## What the scripted replay showed
+
+FCA's `test_paired_verification_reuses_the_measured_implementation_once` drives the production two-phase workflow with a scripted provider and a controlled numerical service. The implementation took three model calls. Each verifier took three more. Replaying two arms used **nine calls instead of twelve** for two full runs. Only the edited verifier received the new instructions. The unchanged replay matched a full run on checks and held-out output. This demonstrates saved prefix work on the fixture. It says nothing about live-model quality or latency.
+
 ## The first evaluation milestone
 
 Ship **one trustworthy comparison**. Supply two harness versions and a small set of cases. Get a report that answers four questions.
