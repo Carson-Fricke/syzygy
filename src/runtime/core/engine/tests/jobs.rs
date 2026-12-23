@@ -31,6 +31,68 @@ fn job_facts(events: &[Event]) -> Vec<&Fact> {
 }
 
 #[test]
+fn due_prompts_coalesce_across_hosts_and_never_become_operator_input() {
+    use syzygy_runtime_engine::{ToolContext, sources};
+    use syzygy_runtime_storage::Write;
+    let log = memory();
+    let f = fixture(log.clone());
+    f.chat("chat");
+    let other = fixture(log.clone());
+    for (key, repeat) in [("once", false), ("repeat", true)] {
+        let ctx = ToolContext {
+            engine: f.engine.clone(),
+            workspace: "tests".into(),
+            chat: "chat".into(),
+            conversation: "chat".into(),
+            kind: Kind::Chat,
+            agent: None,
+            workflow: None,
+            actor: None,
+            invocation: "1".into(),
+            request_message: "request".into(),
+            call_id: key.into(),
+            tool: "schedule".into(),
+            idempotency_key: key.into(),
+        };
+        let (_, append) = ctx.schedule("* * * * *", key, repeat, true).unwrap();
+        log.append(
+            "tests",
+            &[Write {
+                conversation: "chat",
+                after: None,
+                entries: &append.entries,
+            }],
+        )
+        .unwrap();
+    }
+    f.engine.tick_schedules().unwrap();
+    assert!(
+        f.engine
+            .messages("chat", Window::default())
+            .unwrap()
+            .is_empty()
+    );
+    for host in [&f, &other] {
+        host.clock.advance(std::time::Duration::from_secs(300));
+        host.engine.tick_schedules().unwrap();
+    }
+    let deliveries = f.engine.messages("chat", Window::default()).unwrap();
+    assert_eq!(deliveries.len(), 2);
+    assert!(
+        deliveries
+            .iter()
+            .all(|m| m.source == sources::TOOL && m.wake)
+    );
+    assert_eq!(other.engine.schedules("chat").unwrap().len(), 1);
+    other.clock.advance(std::time::Duration::from_secs(60));
+    other.engine.tick_schedules().unwrap();
+    assert_eq!(
+        f.engine.messages("chat", Window::default()).unwrap().len(),
+        3
+    );
+}
+
+#[test]
 fn a_job_lives_in_its_conversation_from_submission_to_its_end() {
     let f = fixture(memory());
     f.chat("chat");

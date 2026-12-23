@@ -163,6 +163,10 @@ pub struct CompactionCheckpoint {
     /// Its number: the entry is `checkpoint:<n>`.
     pub n: usize,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools_used: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<std::path::PathBuf>,
     /// The position of the newest message it retired.
     pub through: u64,
     /// That message's place in the model's order: for a reply, the input
@@ -720,7 +724,10 @@ impl Turn<'_> {
                 &added[..added.partition_point(|(at, _)| *at <= through)],
                 |order, message| order.key(message) <= (anchor, through),
             )?;
-            summary.context.profile.prepare_history(&mut history);
+            summary
+                .context
+                .profile
+                .prepare_history(&mut history, state.checkpoints.last());
             let mut prompt = summary.context.compaction.instructions.clone();
             if !focus.is_empty() {
                 prompt.push_str(&format!("\n\nAdditional focus: {focus}"));
@@ -851,9 +858,19 @@ impl Turn<'_> {
         let mut retained = self.select(&summary.plan, &start.invocation, focus, policy)?;
         retained.extend(summary.plan.kept.iter().cloned());
         let order = Order::new(state);
-        let checkpoint = CompactionCheckpoint {
+        let mut checkpoint = CompactionCheckpoint {
             n,
             summary: reply.text.clone(),
+            tools_used: state
+                .messages
+                .iter()
+                .filter(|m| order.key(m) <= (anchor, through))
+                .flat_map(|m| m.message.content().requests())
+                .map(|call| call.name().to_owned())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            transcript: None,
             through,
             anchor,
             message: last,
@@ -873,7 +890,10 @@ impl Turn<'_> {
             host,
             summary.context.added,
         )?;
-        summary.context.profile.prepare_history(&mut view);
+        summary
+            .context
+            .profile
+            .prepare_history(&mut view, Some(&checkpoint));
         let after = context::estimate(host, &view, summary.options);
         if after >= summary.usage {
             // A checkpoint the model asked for that would not help is
@@ -887,6 +907,10 @@ impl Turn<'_> {
         if let Some(interrupt @ (Interrupt::Stopped | Interrupt::Cancelled)) = self.seen.interrupt()
         {
             return self.abandon(&start.invocation, interrupt);
+        }
+        if summary.context.profile.inline_summary() {
+            checkpoint.transcript =
+                host.checkpoint_transcript(self.engine, &self.conversation.id, through);
         }
         end.detail = Some(json!({
             "checkpoint": n,

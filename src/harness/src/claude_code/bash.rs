@@ -106,7 +106,7 @@ fn notice(ended: &Ended, call: &str, output: &Path, description: &str) -> String
     )
 }
 
-fn deliver(owner: &Owner, id: &str, text: String) {
+fn deliver(owner: &Owner, id: &str, text: String, finished: bool) {
     let message =
         MessageContent::new(text, sources::TOOL, None, None, Vec::new()).and_then(|content| {
             SessionMessage::new(
@@ -120,7 +120,11 @@ fn deliver(owner: &Owner, id: &str, text: String) {
         // A conversation removed meanwhile has no one left to tell.
         let _ = owner.engine.deliver(
             &owner.conversation,
-            Delivery::new(message, sources::TOOL).data(serde_json::json!({"job_wakeup":id})),
+            Delivery::new(message, sources::TOOL).data(if finished {
+                serde_json::json!({"job_wakeup":id})
+            } else {
+                serde_json::json!({"monitor_event":id})
+            }),
         );
     }
 }
@@ -202,7 +206,7 @@ impl Bash {
             Box::new(move |line:String| {
                 number+=1;
                 let text=format!("{}\n\n<task-notification>\n<task-id>{id}</task-id>\n<summary>{description}</summary>\n<result>{}</result>\n</task-notification>\n</system-reminder>",include_str!("notice.md"),super::delegation::escape(&line));
-                deliver(&owner,&format!("{id}-{number}"),text);
+                deliver(&owner,&format!("{id}-{number}"),text,false);
             }) as Box<dyn FnMut(String)+Send>
         });
         let task = Background {
@@ -211,7 +215,7 @@ impl Bash {
             output: output.clone(),
             ended: Box::new(move |ended| {
                 let text = notice(&ended, &call, &file, &description);
-                deliver(&notify, &ended.id, text)
+                deliver(&notify, &ended.id, text, true)
             }),
         };
         match self.processes.background(&cmd, owner, task) {

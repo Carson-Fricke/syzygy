@@ -116,6 +116,16 @@ pub trait Host: Send + Sync {
         crate::render(message, request)
     }
 
+    /// Optional local projection of the retired messages for later inspection.
+    fn checkpoint_transcript(
+        &self,
+        _engine: &crate::Engine,
+        _conversation: &str,
+        _through: u64,
+    ) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// A ranker that picks retiring evidence to keep verbatim beside a
     /// checkpoint's summary. The default has none.
     fn evidence_ranker(&self, _conversation: &Conversation) -> Option<Arc<dyn EvidenceRanker>> {

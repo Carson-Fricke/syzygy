@@ -417,7 +417,12 @@ pub trait Profile: Send + Sync {
         false
     }
     /// Prepare the model-visible history after the host has assembled the log.
-    fn prepare_history(&self, _history: &mut Vec<syzygy_runtime_contracts::model::ModelItem>) {}
+    fn prepare_history(
+        &self,
+        _history: &mut Vec<syzygy_runtime_contracts::model::ModelItem>,
+        _checkpoint: Option<&crate::CompactionCheckpoint>,
+    ) {
+    }
     /// Context for the facts that changed at one log position.
     fn context(&self, facts: &Facts, changed: &[FactKind], _agent: &AgentConfig) -> Vec<Block>;
     /// Profiles with on-demand skills offer their descriptions and a

@@ -220,7 +220,7 @@ impl Turn<'_> {
         added.sort_by_key(|(position, _)| *position);
         let checkpoint = state.checkpoints.last();
         let mut history = context::assemble_view(state, checkpoint, through, origin, host, &added)?;
-        profile.prepare_history(&mut history);
+        profile.prepare_history(&mut history, checkpoint);
         let mut options = model.options.clone();
         // The conversation reads any later effort where it changed.
         options.reasoning_effort = prepared.reasoning;

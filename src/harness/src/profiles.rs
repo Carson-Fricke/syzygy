@@ -115,7 +115,11 @@ impl Profile for Claude {
     ) -> Vec<NativeTool> {
         self.catalog(agent, self.tools(v, c, support))
     }
-    fn prepare_history(&self, history: &mut Vec<runtime::contracts::model::ModelItem>) {
+    fn prepare_history(
+        &self,
+        history: &mut Vec<runtime::contracts::model::ModelItem>,
+        checkpoint: Option<&runtime::engine::CompactionCheckpoint>,
+    ) {
         use runtime::contracts::model::ModelItem;
         let mut silent = 0;
         let mut i = 0;
@@ -146,8 +150,19 @@ impl Profile for Claude {
                         .and_then(|t| t.strip_suffix("</summary>"))
                         .unwrap_or(text)
                         .trim();
+                    let tools=checkpoint.filter(|c|!c.tools_used.is_empty()).map(|c|format!(
+                        "<system-reminder>\n<tools-used-before-summary>{}</tools-used-before-summary>\n</system-reminder>\n",c.tools_used.join(", ")
+                    )).unwrap_or_default();
+                    let reference=checkpoint.and_then(|c|c.transcript.as_ref()).filter(|p|p.is_file()).map(|p|format!(
+                        "If you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: {}\n",p.display()
+                    )).unwrap_or_default();
+                    let retained = if checkpoint.is_some_and(|c| !c.retained.is_empty()) {
+                        "\n\nThe messages after this summary are the most recent messages from before compaction, kept verbatim. The summary was written without seeing them, so something it says has not happened yet may already have happened in them."
+                    } else {
+                        ""
+                    };
                     history[i] = ModelItem::user(format!(
-                        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n{summary}\n\nContinue the conversation from where it left off without asking the user any further questions."
+                        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n{tools}Summary:\n{summary}\n\n{reference}Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening, do not preface with \"I'll continue\" or similar. Pick up the last task as if the break never happened.{retained}"
                     ));
                     silent = 0;
                 }

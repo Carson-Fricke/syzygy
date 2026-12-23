@@ -234,6 +234,31 @@ impl Host for AppHost {
         render(message)
     }
 
+    fn checkpoint_transcript(&self, engine: &Engine, chat: &str, through: u64) -> Option<PathBuf> {
+        let path = tasks().join(format!("history-{}.jsonl", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tasks()).ok()?;
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = options.create_new(true).write(true).open(&path).ok()?;
+        for event in engine
+            .events(
+                chat,
+                Window {
+                    before: Some(through.saturating_add(1)),
+                    ..Default::default()
+                },
+            )
+            .ok()?
+        {
+            record_message(&mut out, &event, false).ok()?;
+        }
+        Some(path)
+    }
+
     fn output(&self, conversation: &Conversation, _: &str, delta: &OutputDelta) {
         if let Some(run) = self.runs.get(&conversation.id) {
             (run.output)(delta.clone());
@@ -407,7 +432,7 @@ fn join_agents(
 
 // Export only visible conversation content. Provider replay, account settings,
 // configuration events and private reasoning stay in the durable store.
-fn record_message(out: &mut std::fs::File, event: &Event) -> std::io::Result<()> {
+fn record_message(out: &mut std::fs::File, event: &Event, child: bool) -> std::io::Result<()> {
     use serde_json::json;
     use std::io::Write;
     let (role, content) = match &event.fact {
@@ -433,7 +458,7 @@ fn record_message(out: &mut std::fs::File, event: &Event) -> std::io::Result<()>
     writeln!(
         out,
         "{}",
-        json!({"type":role,"agentId":event.conversation,"isSidechain":true,"message":{"role":role,"content":content}})
+        json!({"type":role,"agentId":event.conversation,"isSidechain":child,"message":{"role":role,"content":content}})
     )
 }
 
@@ -838,7 +863,7 @@ impl Chats {
             .open(path)
             .map_err(|e| Error::Invalid(e.to_string()))?;
         for event in self.events(agent, 0)? {
-            record_message(&mut file, &event).map_err(|e| Error::Invalid(e.to_string()))?;
+            record_message(&mut file, &event, true).map_err(|e| Error::Invalid(e.to_string()))?;
         }
         let file = Mutex::new(file);
         let observe = run.observe.clone();
@@ -846,7 +871,7 @@ impl Chats {
         run.observe = Arc::new(move |event| {
             if event.conversation == id {
                 let mut out = file.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Err(e) = record_message(&mut out, event) {
+                if let Err(e) = record_message(&mut out, event, true) {
                     eprintln!("Could not write agent transcript: {e}");
                 }
             }

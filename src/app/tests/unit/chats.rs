@@ -515,6 +515,16 @@ fn a_chat_that_outgrows_its_model_is_summarized_and_continues() {
         panic!("{} items", resumed.len());
     };
     assert!(summary.contains("Summary:\nThe first half says yes."));
+    let path = summary
+        .split_once("read the full transcript at: ")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    let file = fs::read_to_string(path).unwrap();
+    assert!(file.contains("first x") && !file.contains("second x"));
+    assert!(summary.contains("Resume directly"));
     assert!(environment.contains("# Environment"));
     assert!(second.starts_with("second x"));
 }
@@ -1179,6 +1189,53 @@ fn concurrent_children_are_addressable_by_loaded_control_tools() {
                         && b["messages"].to_string().contains("Include hidden files."))
             );
         }
+    }
+}
+
+#[test]
+fn a_parent_can_keep_working_while_two_children_are_in_flight() {
+    let dir = tempdir().unwrap();
+    let (chats, binding) = delegating(dir.path(), "ask");
+    let script = Arc::new(Script::default());
+    let (a, b) = (Gate::new(), Gate::new());
+    script.reply(
+        "launch",
+        "",
+        &[("first", "Agent", TASK), ("second", "Agent", TASK)],
+    );
+    for (gate, id) in [(&a, "one"), (&b, "two")] {
+        script.child(vec![
+            Step::Gate(gate.clone()),
+            Step::Complete(support::reply(id, id, &[])),
+        ]);
+    }
+    // A serial dispatcher would time out before either gate could open.
+    script.then(vec![
+        Step::WaitFor(a.clone()),
+        Step::WaitFor(b.clone()),
+        Step::Release(a),
+        Step::Release(b),
+        Step::Complete(support::reply("parent", "Waiting", &[])),
+    ]);
+    script.reply("done", "Both finished.", &[]);
+    script.reply("done2", "Both finished.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("x", "Run concurrently"))
+            .unwrap(),
+        Finish::Done
+    );
+    let tree = chats.engine().agents("chat").unwrap();
+    assert_eq!(tree.len(), 2);
+    let report = texts(&script.requests().last().unwrap().0).join("\n");
+    for entry in tree {
+        assert_eq!(
+            report
+                .matches(&format!("<task-id>{}</task-id>", entry.id()))
+                .count(),
+            1
+        );
     }
 }
 
