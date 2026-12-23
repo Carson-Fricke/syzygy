@@ -221,7 +221,115 @@ impl Tool for SpawnTool {
 /// delegate's name, and `task`.
 pub struct DelegateTool;
 
+/// Execution choices for a registered delegate. The definition, permissions
+/// and delegation budget still come from the recorded offer.
+#[derive(Default)]
+pub struct Delegation<'a> {
+    pub inherit_history: bool,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub wait: bool,
+    pub description: Option<String>,
+    /// A host-supplied checkout, created only after authorization and budget checks.
+    pub isolate: Option<&'a dyn Fn() -> Result<std::path::PathBuf, String>>,
+}
+
 impl DelegateTool {
+    /// A parent's correction stays agent input. Term and assignment checks
+    /// keep it with the task the caller originally delegated.
+    pub fn steer(ctx: &ToolContext, id: &str, text: &str) -> Result<ToolOutcome, ToolError> {
+        let engine = &ctx.engine;
+        let child = engine.conversation(id).map_err(tool_error)?;
+        let agent = engine.agent(id).map_err(tool_error)?;
+        if child.parent.as_deref() != Some(&ctx.conversation)
+            || !agent.task
+            || agent.status == Lifecycle::Cancelled
+        {
+            return Ok(rejected("recipient is not an active delegated task"));
+        }
+        let key = derived("parent", &ctx.conversation, &ctx.idempotency_key);
+        let message = super::incoming(&key, text, sources::PARENT).map_err(tool_error)?;
+        let mut delivery = Delivery::new(message, sources::PARENT).actor(&ctx.conversation);
+        delivery.term = Some(child.term);
+        if agent.status.terminal() {
+            let saved = ctx.configuration().map_err(tool_error)?;
+            let offer = saved.last_request.as_ref().ok_or("unrecorded delegation")?;
+            let role = &agent.config.spec().name;
+            let Some(version) = offer.delegate_versions.get(role) else {
+                return Ok(denied(Denial::new("role", "unauthorized delegate")));
+            };
+            if agent
+                .delegate_version
+                .clone()
+                .unwrap_or_else(|| agent.config.version())
+                != *version
+            {
+                return Ok(rejected("the delegate definition has changed"));
+            }
+            let caller = engine.conversation(&ctx.conversation).map_err(tool_error)?;
+            let resources = engine
+                .host()
+                .resources(&caller, Some(&saved))
+                .map_err(|e| format!("delegate resources: {e:?}"))?;
+            resources.policy.check_actor(&resources.actor)?;
+            if resources
+                .registry
+                .delegates
+                .get(role)
+                .is_none_or(|d| d.version() != *version)
+            {
+                return Ok(rejected("the delegate definition has changed"));
+            }
+            let previous = engine.configuration_at(id, u64::MAX).map_err(tool_error)?;
+            if previous.facts.permissions > saved.facts.permissions {
+                return Ok(rejected("the delegate's permissions exceed its parent's"));
+            }
+            let mut spec = Agent::assignment(&child).ok_or("missing agent definition")?;
+            spec.config = previous.config.clone();
+            spec.call = Some(ctx.call_id.clone());
+            spec.workflow = helper_binding(&caller);
+            // The unique spec:<term> and reopened status guard the term.
+            // Conditional deliveries are only valid on the live-input path.
+            delivery.term = None;
+            // Preserve this child's configuration, workspace, history and checkpoints.
+            // A new assignment and its parent wait commit in one transaction.
+            let mut next = match prepare_delegate(
+                engine,
+                &caller,
+                id.into(),
+                spec,
+                || {
+                    resources
+                        .delegated(
+                            &previous.config,
+                            &previous.facts,
+                            child.term + 1,
+                            previous.position + 4,
+                        )
+                        .map_err(|e| Error::Invalid(e.to_string()))
+                },
+                &delivery,
+                offer.delegation_budget,
+            )
+            .map_err(tool_error)?
+            {
+                Ok(next) => next,
+                Err(denial) => return Ok(denied(denial)),
+            };
+            let handle = next.reopen(engine, &child).map_err(tool_error)?;
+            let pending = Pending {
+                handle,
+                kind: Kind::Agent.as_str().into(),
+                detail: json!({"role":role,"started_ms":engine.now()}),
+            };
+            return Ok(
+                ToolOutcome::pending("Message delivered.", pending).with_append(next.creation)
+            );
+        }
+        engine.deliver(id, delivery).map_err(tool_error)?;
+        Ok(ToolOutcome::ok("Message delivered."))
+    }
+
     pub fn parameters() -> Value {
         json!({
             "type": "object",
@@ -245,10 +353,26 @@ impl Tool for DelegateTool {
         let task = arguments
             .get("task")
             .and_then(Value::as_str)
-            .filter(|task| !task.trim().is_empty())
             .ok_or("empty task")?;
+        Self::launch(context, Some(role), task, Delegation::default())
+    }
+}
+
+impl DelegateTool {
+    pub fn launch(
+        context: &ToolContext,
+        role: Option<String>,
+        task: &str,
+        choices: Delegation<'_>,
+    ) -> Result<ToolOutcome, ToolError> {
+        if task.trim().is_empty() {
+            return Err("empty task".into());
+        }
         let saved = context.configuration().map_err(tool_error)?;
         let offered = saved.last_request.as_ref().ok_or("unrecorded delegation")?;
+        let role = role
+            .or_else(|| offered.delegates.first().cloned())
+            .ok_or("missing delegate")?;
         let Some(version) = offered.delegate_versions.get(&role) else {
             return Ok(denied(Denial::new("role", "unauthorized delegate")));
         };
@@ -267,14 +391,45 @@ impl Tool for DelegateTool {
             .get(&role)
             .filter(|config| config.version() == *version)
             .ok_or_else(|| format!("missing delegate version for {role}"))?;
-        let settings = resources
-            .delegated(delegate, &saved.facts)
-            .map_err(|error| error.to_string())?;
+        let mut delegate = delegate.clone();
+        if let Some(model) = choices.model {
+            let registry = &resources.registry;
+            let resolve = |config: &crate::configuration::AgentConfig| {
+                config
+                    .resolve(registry, resources.policy.as_ref())
+                    .map_err(|e| e.to_string())
+            };
+            let initial = resolve(&delegate)?;
+            delegate = delegate.with_model(model).map_err(|e| e.to_string())?;
+            let target = resolve(&delegate)?;
+            if target.binding.provider != initial.binding.provider
+                || target.binding.account != initial.binding.account
+                || target.permissions > initial.permissions
+            {
+                return Err("model override changed the delegate's authority".into());
+            }
+        }
+        if let Some(effort) = choices.reasoning {
+            delegate = delegate.with_reasoning(effort).map_err(|e| e.to_string())?;
+        }
+        let mut detail = json!({"role":role});
+        let settings = || {
+            let mut facts = saved.facts.clone();
+            if let Some(create) = choices.isolate {
+                facts.workspace = create().map_err(Error::Invalid)?;
+                detail["workspace"] = json!(facts.workspace);
+                facts.git = true;
+            }
+            resources
+                .delegated(&delegate, &facts, 1, 4)
+                .map_err(|error| Error::Invalid(error.to_string()))
+        };
         let mut spec = Agent::bind(delegate.clone());
+        spec.delegate_version = Some(version.clone());
         spec.call = Some(context.call_id.clone());
         spec.workflow = helper_binding(&caller);
         let id = derived("agent", &caller.id, &context.call_id);
-        let child = match prepare_delegate(
+        let mut child = match prepare_delegate(
             engine,
             &caller,
             id,
@@ -288,15 +443,31 @@ impl Tool for DelegateTool {
             Ok(child) => child,
             Err(denial) => return Ok(denied(denial)),
         };
+        if choices.inherit_history {
+            let cut = covered_by(engine, &caller.id, &context.invocation)
+                .map_err(tool_error)?
+                .ok_or("missing fork boundary")?;
+            child.creation.entries[0]
+                .metadata
+                .insert(crate::branching::INHERIT.into(), cut.to_string());
+        }
         let mut result = Map::new();
         result.insert("sub_agent_id".into(), child.id.clone().into());
         result.insert("role".into(), role.clone().into());
         result.insert("task".into(), task.into());
         result.insert("status".into(), Lifecycle::Pending.as_str().into());
+        if let Some(description) = choices.description {
+            detail["description"] = description.into();
+            detail["started_ms"] = engine.now().into();
+        }
+        if choices.wait {
+            detail["request_message"] = context.request_message.clone().into();
+            result.insert("wait_for_return".into(), true.into());
+        }
         let pending = Pending {
             handle: child.id,
             kind: Kind::Agent.as_str().into(),
-            detail: json!({"role": role}),
+            detail,
         };
         Ok(ToolOutcome::pending("Agent started", pending)
             .with_result(result)

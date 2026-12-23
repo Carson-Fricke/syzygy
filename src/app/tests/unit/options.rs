@@ -93,11 +93,16 @@ fn provider_tools_are_offered_where_the_model_has_them() {
     assert!(!labels(&grants).contains(&"Read web pages"));
     let search = grants[search].value;
     let chosen = regranted(&values, search);
-    assert_eq!(chosen.len(), 7);
+    let defaults = agent.grants().unwrap();
+    let mut with_search = defaults.clone();
+    with_search.push(Grant::Hosted(ProviderToolKind::WebSearch));
+    assert_eq!(chosen, with_search);
     let (local, hosted) = crate::agents::split(&chosen);
     assert!(local.contains(Capability::Shell));
     assert_eq!(hosted[0].kind(), ProviderToolKind::WebSearch);
-    assert_eq!(regranted(&values, grants[0].value).len(), 5);
+    let shell = Grant::Local(Capability::Shell);
+    let without_shell: Vec<_> = defaults.into_iter().filter(|g| *g != shell).collect();
+    assert_eq!(regranted(&values, shell), without_shell);
 }
 
 #[test]

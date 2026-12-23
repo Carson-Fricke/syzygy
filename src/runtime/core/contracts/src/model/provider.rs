@@ -56,6 +56,8 @@ pub struct RequestOptions {
     pub typed_tools: std::collections::BTreeMap<String, String>,
     /// Request the provider's clear-thinking policy with every turn retained.
     pub context_management: bool,
+    /// The last user message requests a checkpoint of the preceding history.
+    pub summarizing: bool,
     /// Local lifetime only. Never included in a request body or audit.
     pub cancellation: Option<Cancellation>,
     /// Instructions the model follows for this request.

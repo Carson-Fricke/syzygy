@@ -16,6 +16,9 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "../../../runtime/adapters/anthropic-messages/tests/unit/compare.rs"]
+mod compare;
+
 fn texts(history: &[ModelItem]) -> Vec<String> {
     history
         .iter()
@@ -34,6 +37,306 @@ fn texts(history: &[ModelItem]) -> Vec<String> {
 
 fn input(id: &str, text: &str) -> Option<(String, String)> {
     Some((id.to_owned(), text.to_owned()))
+}
+
+#[test]
+fn claude_code_profile_matches_the_captured_request_through_a_tool_call() {
+    use runtime::engine::configuration::{Capability::*, CapabilitySet};
+
+    let model = "claude-opus-5-5";
+    let directory = tempdir().unwrap();
+    let (chats, mut binding) = delegating_session(directory.path(), "ask", model, model);
+    let skill = directory.path().join(".claude/skills/local-review");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "Review a component").unwrap();
+    binding.facts.platform = "windows".into();
+    binding.facts.date = "2026-12-17".parse().unwrap();
+    binding.facts.git = false;
+    binding.config = binding
+        .config
+        .with_capabilities(CapabilitySet::new([
+            Shell, ReadFiles, WriteFiles, Search, SubAgents,
+        ]))
+        .unwrap();
+    chats.create("chat", &binding).unwrap();
+    fs::write(directory.path().join("notes.txt"), "hello").unwrap();
+    let script = Arc::new(Script::serving(model));
+    let arguments = json!({"file_path":directory.path().join("notes.txt")});
+    script.reply("r1", "", &[("c1", "Read", &arguments.to_string())]);
+    script.reply("r2", "Done.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    let prompt = "Read notes.txt";
+    assert_eq!(
+        chats.drive("chat", run, input("input", prompt)).unwrap(),
+        Finish::Done
+    );
+    let actual = bodies(&script, &binding);
+
+    // The capture retained the working prompt and seven tools. Supply the
+    // local environment and the one permitted delegate for this chat.
+    let capture =
+        include_str!("../../../harness/tests/fixtures/claude-2.1.347/claude-opus-5-5.json");
+    let mut first: Value = serde_json::from_str(capture).unwrap();
+    let sessions = sessions();
+    let root = syzygy_harness::workspace::plain(directory.path());
+    let path = root.display().to_string();
+    let prompt_text = first["system"][0]["text"].as_str().unwrap().replace(
+        "{memory}",
+        &root.join(".claude/memory").display().to_string(),
+    );
+    first["system"][0]["text"] = prompt_text.into();
+    let restricted = restricted();
+    first["tools"] = restricted["tools"].clone();
+    let env = sessions["environment"]
+        .as_str()
+        .unwrap()
+        .replace("{root}", &path)
+        .replace("{os}", "windows");
+    let model = sessions["opus"].as_str().unwrap();
+    let agents = sessions["agents"].as_str().unwrap();
+    let date = sessions["today"]
+        .as_str()
+        .unwrap()
+        .replace("{date}", "2026-12-17");
+    let environment = format!(
+        "{env}\n\n{model}\n\n{}\n\n{agents}\n\nCommands and edits require approval.\n\n{date}\n\nThe following skills are available for use with the Skill tool:\n\n- local-review: Review a component",
+        restricted["deferred"].as_str().unwrap()
+    );
+    first["messages"] = json!([
+        {"role":"user","content":[{"type":"text","text":prompt}]},
+        {"role":"system","content":[{"type":"text","text":environment,"cache_control":{"type":"ephemeral"}}]}
+    ]);
+    let mut second = first.clone();
+    second["messages"][1]["content"] = environment.into();
+    second["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Read","input":arguments}]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"1\thello","cache_control":{"type":"ephemeral"}}]}),
+    ]);
+    compare::requests(&[first, second], &actual);
+}
+
+fn restricted() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../harness/tests/fixtures/claude-2.1.347/restricted.json"
+    ))
+    .unwrap()
+}
+
+fn sessions() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../harness/tests/fixtures/claude-2.1.347/sessions.json"
+    ))
+    .unwrap()
+}
+
+fn bodies(script: &Script, binding: &Session) -> Vec<Value> {
+    script
+        .requests()
+        .into_iter()
+        .map(|(history, options)| {
+            runtime::anthropic::request_body(
+                &options.provider_model.as_ref().unwrap().id,
+                &binding.account.fingerprint,
+                &Default::default(),
+                &history,
+                &options,
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn review_and_tool_lookup_replay_the_captured_exchanges() {
+    let root = tempdir().unwrap();
+    let binding = support::binding(root.path());
+    let chats = support::chats();
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    let fixtures = sessions();
+    let exchanges = fixtures["review"].as_array().unwrap();
+    for (i, exchange) in exchanges.iter().enumerate() {
+        let call = &exchange[0]["content"][0];
+        script.reply(
+            &format!("r{i}"),
+            "",
+            &[(
+                call["id"].as_str().unwrap(),
+                call["name"].as_str().unwrap(),
+                &call["input"].to_string(),
+            )],
+        );
+    }
+    script.reply("end", "Done.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("input", "Check findings"))
+            .unwrap(),
+        Finish::Done
+    );
+    let requests = bodies(&script, &binding);
+    assert_eq!(requests.len(), exchanges.len() + 1);
+    for (body, exchange) in requests[1..].iter().zip(exchanges) {
+        let messages = body["messages"].as_array().unwrap();
+        compare::requests(
+            exchange.as_array().unwrap(),
+            &messages[messages.len() - 2..],
+        );
+    }
+}
+
+#[test]
+fn claude_rules_take_precedence_and_scoped_rules_follow_only_the_first_matching_read() {
+    let dir = tempdir().unwrap();
+    let root = syzygy_harness::workspace::plain(dir.path());
+    fs::create_dir_all(root.join(".claude/rules")).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    for (file, text) in [
+        ("CLAUDE.md", "Use Claude rules.\r\n"),
+        ("AGENTS.md", "Omit root fallback"),
+        ("src/AGENTS.md", "Omit child fallback"),
+        (".claude/rules/common.md", "Always check tests.\r\n"),
+        (
+            ".claude/rules/py.md",
+            "---\r\npaths:\r\n  - \"src/**/*.py\"\r\n---\r\nFollow python style.\r\n",
+        ),
+        ("src/app.py", "x"),
+        ("src/other.rs", "y"),
+    ] {
+        fs::write(root.join(file), text).unwrap()
+    }
+    let chats = support::chats();
+    let binding = support::binding(&root);
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    for (i, file) in ["src/other.rs", "src/app.py", "src/app.py"]
+        .iter()
+        .enumerate()
+    {
+        script.reply(
+            &format!("r{i}"),
+            "",
+            &[(
+                &format!("c{i}"),
+                "Read",
+                &json!({"file_path":file}).to_string(),
+            )],
+        );
+    }
+    script.reply("end", "Done.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("input", "Read the sources"))
+            .unwrap(),
+        Finish::Done
+    );
+    let requests = bodies(&script, &binding);
+    let fixture = sessions();
+    let text = |key: &str| {
+        fixture[key]
+            .as_str()
+            .unwrap()
+            .replace('\\', std::path::MAIN_SEPARATOR_STR)
+            .replace("{root}", &root.display().to_string())
+    };
+    assert_eq!(
+        requests[0]["messages"][0]["content"][0]["text"],
+        text("claude_rules")
+    );
+    assert!(!requests[1].to_string().contains("Follow python style"));
+    let result = requests[2]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(result["content"][1]["text"], text("scoped"));
+    assert_eq!(
+        requests[3]
+            .to_string()
+            .matches("Follow python style")
+            .count(),
+        1
+    );
+    assert!(!requests[3].to_string().contains("Omit child fallback"));
+}
+
+#[test]
+fn project_rules_and_invoked_skills_follow_the_call_that_loaded_them() {
+    let directory = tempdir().unwrap();
+    let root = syzygy_harness::workspace::plain(directory.path());
+    let skill = root.join(".claude/skills/local-review");
+    fs::create_dir_all(&skill).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("AGENTS.md"), "Use the root rules.\r\n").unwrap();
+    fs::write(root.join("src/AGENTS.md"), "Use the nested rules.\r\n").unwrap();
+    fs::write(root.join("src/app.py"), "def main():\n    return 'alpha'\n").unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\ndescription: Review a component\n---\nCheck tests for $ARGUMENTS.\r\n",
+    )
+    .unwrap();
+    let binding = support::binding(&root);
+    let chats = support::chats();
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    let file = json!({"file_path":format!("{}/src/app.py",root.display())}).to_string();
+    script.reply("r1", "", &[("toolu_01", "Read", &file)]);
+    script.reply(
+        "r2",
+        "",
+        &[(
+            "toolu_02",
+            "Skill",
+            r#"{"skill":"local-review","args":"widget"}"#,
+        )],
+    );
+    script.reply("r3", "", &[("toolu_03", "Read", &file)]);
+    script.reply("r4", "Done.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("input", "Review app.py"))
+            .unwrap(),
+        Finish::Done
+    );
+    let bodies = bodies(&script, &binding);
+    let mut reference = sessions();
+    fn resolve(value: &mut Value, root: &str) {
+        match value {
+            Value::String(s) => {
+                *s = s
+                    .replace('\\', std::path::MAIN_SEPARATOR_STR)
+                    .replace("{root}", root)
+            }
+            Value::Array(a) => a.iter_mut().for_each(|v| resolve(v, root)),
+            Value::Object(o) => o.values_mut().for_each(|v| resolve(v, root)),
+            _ => {}
+        }
+    }
+    resolve(&mut reference, &root.display().to_string());
+    let opening = &bodies[0];
+    assert_eq!(
+        opening["messages"][0]["content"][0]["text"],
+        reference["root_note"]
+    );
+    assert!(opening.to_string().contains("Review a component"));
+    assert!(!opening.to_string().contains("Check tests for"));
+    assert!(
+        opening["tools"]
+            .as_array()
+            .unwrap()
+            .contains(&reference["skill_tool"])
+    );
+    for (body, key) in [(&bodies[1], "nested"), (&bodies[2], "skill")] {
+        let want = reference[key].as_array().unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        compare::requests(want, &messages[messages.len() - want.len()..]);
+    }
+    assert_eq!(
+        bodies[3]
+            .to_string()
+            .matches("Use the nested rules.")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -108,21 +411,17 @@ fn a_run_streams_output_runs_tools_and_gives_the_agent_plain_text() {
     assert_eq!(requests.len(), 2);
     let (first, options) = &requests[0];
     // The chat opens with Claude Code's environment block, then the prompt.
-    let [ModelItem::User(_), prompt] = first.as_slice() else {
+    let [ModelItem::Developer(_), prompt] = first.as_slice() else {
         panic!("{first:?}")
     };
-    assert!(texts(first)[0].starts_with(
-        "<system-reminder>
-# Environment
-"
-    ));
+    assert!(texts(first)[0].starts_with("# Environment\n"));
     assert_eq!(prompt, &ModelItem::user("What is here?"));
     assert!(
         options
             .instructions
             .as_deref()
             .unwrap()
-            .starts_with(include_str!("../../../harness/src/claude_code/prompt.md"))
+            .starts_with(&syzygy_harness::claude_code::instructions(&root))
     );
     let names: Vec<_> = options.tools[0]
         .tools
@@ -134,11 +433,22 @@ fn a_run_streams_output_runs_tools_and_gives_the_agent_plain_text() {
         names,
         [
             json!("Bash"),
+            json!("CronCreate"),
+            json!("CronDelete"),
+            json!("CronList"),
+            json!("WebFetch"),
+            json!("WebSearch"),
+            json!("Monitor"),
+            json!("TaskStop"),
             json!("Read"),
             json!("Write"),
             json!("Edit"),
+            json!("EnterWorktree"),
+            json!("ExitWorktree"),
             json!("Glob"),
             json!("Grep"),
+            json!("ReportFindings"),
+            json!("ToolSearch"),
             json!("inspect_image"),
             json!("ask_operator")
         ]
@@ -188,18 +498,23 @@ fn a_chat_that_outgrows_its_model_is_summarized_and_continues() {
 
     let requests = script.requests();
     assert_eq!(requests.len(), 3);
-    let summary = requests[1].1.instructions.as_deref().unwrap();
-    assert!(
-        summary.starts_with("Summarize the conversation"),
-        "{summary}"
+    let summary = texts(&requests[1].0);
+    assert_eq!(
+        summary.last().unwrap(),
+        sessions()["summary"].as_str().unwrap()
     );
+    assert!(summary.iter().any(|s| s.starts_with("first x")));
+    assert!(!summary.iter().any(|s| s.starts_with("second x")));
+    assert!(requests[1].1.summarizing);
+    assert_eq!(requests[1].1.tools, requests[0].1.tools);
+    assert_eq!(requests[1].1.instructions, requests[0].1.instructions);
     // The summary replaces the first half; the harness context stays, and a
     // notice of the context's use may follow.
     let resumed = texts(&requests[2].0);
     let [summary, environment, second, ..] = &resumed[..] else {
         panic!("{} items", resumed.len());
     };
-    assert_eq!(summary, "The first half says yes.");
+    assert!(summary.contains("Summary:\nThe first half says yes."));
     assert!(environment.contains("# Environment"));
     assert!(second.starts_with("second x"));
 }
@@ -444,12 +759,24 @@ fn the_agent_reads_a_tool_result_as_what_the_tool_reported() {
 
 /// A chat whose agent hands work to `helper`, a saved agent on the same model.
 fn delegating(directory: &std::path::Path, permissions: &str) -> (Chats, Session) {
+    let (chats, binding) =
+        delegating_session(directory, permissions, "claude-scripted", "claude-scripted");
+    chats.create("chat", &binding).unwrap();
+    (chats, binding)
+}
+
+fn delegating_session(
+    directory: &std::path::Path,
+    permissions: &str,
+    model: &str,
+    helper_model: &str,
+) -> (Chats, Session) {
     let home = support::home(directory);
     let agents = json!({"agents": {
-        "primary": {"provider": "claude", "model": "claude-scripted", "delegates": ["helper"]},
+        "primary": {"provider": "claude", "model": model, "delegates": ["helper"]},
         "helper": {
             "provider": "claude",
-            "model": "claude-scripted",
+            "model": helper_model,
             "permissions": permissions,
             "instructions": "Report in one line.",
         },
@@ -461,7 +788,6 @@ fn delegating(directory: &std::path::Path, permissions: &str) -> (Chats, Session
         config: saved.get("primary").definition(Some("primary")).unwrap(),
         ..support::binding(directory)
     };
-    chats.create("chat", &binding).unwrap();
     (chats, binding)
 }
 
@@ -475,8 +801,23 @@ fn a_delegate_works_in_its_own_chat_and_its_report_continues_the_turn() {
     let (chats, binding) = delegating(directory.path(), "autonomous");
     let script = Arc::new(Script::default());
     script.reply("r1", "I'll ask.", &[("c1", "Agent", TASK)]);
-    script.reply("r2", "Waiting for the count.", &[]);
-    script.reply("r3", "Four files.", &[]);
+    let gate = Gate::new();
+    script.then(vec![
+        Step::WaitFor(gate.clone()),
+        Step::Release(gate.clone()),
+        Step::Complete(support::reply("r2", "Waiting for the count.", &[])),
+    ]);
+    let mut reply = support::reply("r3", "Four files.", &[]);
+    reply.usage = Some(Box::new(runtime::contracts::model::TokenUsage {
+        input_tokens: Some(10),
+        output_tokens: Some(5),
+        ..Default::default()
+    }));
+    script.child(vec![
+        Step::Gate(gate),
+        Step::Text("Four files."),
+        Step::Complete(reply),
+    ]);
     script.reply("r4", "There are four files.", &[]);
     let seen = Arc::new(Seen::default());
     let run = support::run(&binding, &script, &seen, false);
@@ -485,11 +826,26 @@ fn a_delegate_works_in_its_own_chat_and_its_report_continues_the_turn() {
 
     let requests = script.requests();
     assert_eq!(requests.len(), 4);
-    let task = texts(&requests[2].0);
+    let task = texts(
+        &requests
+            .iter()
+            .find(|r| {
+                r.1.instructions
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Report in one line."))
+            })
+            .unwrap()
+            .0,
+    );
     assert!(task.contains(&"Count the files.".to_owned()), "{task:?}");
     assert!(!task.contains(&"How many files?".to_owned()));
     let report = texts(&requests[3].0).join("\n");
-    assert!(report.contains("helper"), "{report}");
+    assert!(
+        report.contains("<summary>Agent \"Count files\" finished</summary>"),
+        "{report}"
+    );
+    assert!(report.contains("Four files."), "{report}");
+    assert!(report.contains("<tool-use-id>c1</tool-use-id>"));
     // Only the chat's own words reach its window.
     assert!(!seen.text().contains("Four files."));
 
@@ -499,7 +855,618 @@ fn a_delegate_works_in_its_own_chat_and_its_report_continues_the_turn() {
     };
     let settings = chats.settings(helper.id()).unwrap();
     assert_eq!(settings.facts.permissions, PermissionMode::Ask);
+    let output = report
+        .split_once("<output-file>")
+        .unwrap()
+        .1
+        .split_once("</output-file>")
+        .unwrap()
+        .0;
+    let elapsed = report
+        .split_once("<duration_ms>")
+        .unwrap()
+        .1
+        .split_once("</duration_ms>")
+        .unwrap()
+        .0;
+    let expected = sessions();
+    let receipt = expected["background"][1]["content"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .replace("{agent}", helper.id())
+        .replace("{output}", output);
+    let note = expected["notification"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .replace("{agent}", helper.id())
+        .replace("{output}", output)
+        .replace("{elapsed}", elapsed)
+        .replace("toolu_01", "c1")
+        .replace("Done.", "Four files.");
+    let wire = bodies(&script, &binding);
+    assert!(wire.iter().any(|b| {
+        b["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"][0]["content"][0]["text"] == receipt)
+    }));
+    assert!(texts(&requests[3].0).contains(&note), "{report}");
     assert!(!chats.resumable("chat").unwrap());
+}
+
+#[test]
+fn progress_reminders_follow_silent_batches_and_reset_after_visible_text() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a"), "example").unwrap();
+    let chats = support::chats();
+    let binding = support::binding(dir.path());
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    for i in 1..=11 {
+        script.reply(
+            &format!("r{i}"),
+            if i == 6 { "Working on it." } else { "" },
+            &[(&format!("c{i}"), "Read", r#"{"file_path":"a"}"#)],
+        );
+    }
+    script.reply("end", "Done.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("input", "Read the file"))
+            .unwrap(),
+        Finish::Done
+    );
+    let progress = sessions()["progress"].as_str().unwrap().to_owned();
+    let requests = bodies(&script, &binding);
+    assert_eq!(requests.len(), 12);
+    for (index, body) in requests.iter().enumerate() {
+        let notes = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m["role"] == "system"
+                    && (m["content"] == progress || m["content"][0]["text"] == progress)
+            })
+            .count();
+        assert_eq!(
+            notes,
+            usize::from(index >= 5) + usize::from(index >= 11),
+            "request {index}"
+        );
+    }
+}
+
+#[test]
+fn restricted_catalog_loads_in_selection_order_and_schedules_only_for_its_chat() {
+    let dir = tempdir().unwrap();
+    let (chats, binding) = delegating(dir.path(), "ask");
+    let script = Arc::new(Script::default());
+    let reference = restricted();
+    let query = "select:SendMessage,TaskStop,Monitor,EnterWorktree,ExitWorktree,CronCreate,CronList,CronDelete,WebFetch,WebSearch";
+    script.reply(
+        "1",
+        "",
+        &[("toolu_3", "ToolSearch", &json!({"query":query}).to_string())],
+    );
+    script.reply(
+        "2",
+        "",
+        &[(
+            "create",
+            "CronCreate",
+            r#"{"cron":"30 12 * * *","prompt":"Review project.","durable":true}"#,
+        )],
+    );
+    script.reply("3", "", &[("list", "CronList", "{}")]);
+    script.reply("4", "Scheduled.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), true);
+    assert_eq!(
+        chats.drive("chat", run, input("x", "Schedule")).unwrap(),
+        Finish::Done
+    );
+    let req = bodies(&script, &binding);
+    let tools = req[1]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["defer_loading"] == true && t["name"] != "DeferredToolPlaceholder")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(tools, *reference["loaded"].as_array().unwrap());
+    let results = req[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|m| {
+            let c = &m["content"][0];
+            (c["type"] == "tool_result").then_some(&c["content"])
+        })
+        .unwrap();
+    assert_eq!(results, &reference["results"][2]["content"]);
+    let tasks = chats.engine().schedules("chat").unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks[0].durable());
+    assert!(chats.engine().schedules("other").unwrap().is_empty());
+    assert!(
+        req[3]["messages"]
+            .to_string()
+            .contains("Every day at 12:30 PM")
+    );
+    script.reply(
+        "5",
+        "",
+        &[(
+            "delete",
+            "CronDelete",
+            &json!({"id":tasks[0].id}).to_string(),
+        )],
+    );
+    script.reply("6", "Cancelled", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), true);
+    assert_eq!(
+        chats.drive("chat", run, input("y", "Cancel")).unwrap(),
+        Finish::Done
+    );
+    assert!(chats.engine().schedules("chat").unwrap().is_empty());
+}
+
+#[test]
+fn notebook_is_neither_discoverable_nor_callable() {
+    let dir = tempdir().unwrap();
+    let (chats, binding) = delegating(dir.path(), "ask");
+    let script = Arc::new(Script::default());
+    let path = dir.path().join("t.ipynb");
+    fs::write(&path, "unchanged").unwrap();
+    script.reply(
+        "1",
+        "",
+        &[(
+            "toolu_1",
+            "ToolSearch",
+            r#"{"query":"select:NotebookEdit"}"#,
+        )],
+    );
+    script.reply("2","",&[("toolu_2","NotebookEdit",&json!({"notebook_path":path,"edit_mode":"insert","new_source":"TEST","cell_type":"code"}).to_string())]);
+    script.reply("3", "Done.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), true);
+    assert_eq!(
+        chats.drive("chat", run, input("x", "Edit a cell")).unwrap(),
+        Finish::Done
+    );
+    let requests = bodies(&script, &binding);
+    let reference = restricted();
+    for (i, expected) in reference["results"].as_array().unwrap()[..2]
+        .iter()
+        .enumerate()
+    {
+        let block = &requests[i + 1]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"][0];
+        let mut want = expected.clone();
+        want["cache_control"] = json!({"type":"ephemeral"});
+        assert_eq!(block, &want);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), "unchanged");
+}
+
+#[test]
+fn declined_or_unavailable_isolation_never_falls_back_to_the_parent() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    let (chats, binding) = delegating(dir.path(), "ask");
+    let script = Arc::new(Script::default());
+    for mode in ["worktree", "remote"] {
+        let mut args: Value = serde_json::from_str(TASK).unwrap();
+        args["isolation"] = mode.into();
+        script.reply(mode, "", &[(mode, "Agent", &args.to_string())]);
+    }
+    script.reply("end", "No changes.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("input", "Use isolation"))
+            .unwrap(),
+        Finish::Done
+    );
+    let requests = bodies(&script, &binding);
+    assert_eq!(requests.len(), 3);
+    for request in &requests[1..] {
+        assert_eq!(
+            request["messages"].as_array().unwrap().last().unwrap()["content"][0]["is_error"],
+            true
+        );
+    }
+    assert!(chats.engine().agents("chat").unwrap().is_empty());
+    assert_eq!(
+        requests[2]["messages"].as_array().unwrap().last().unwrap()["content"][0]["content"],
+        "Permission to use Agent with isolation:remote has been denied."
+    );
+    assert!(!dir.path().join(".claude/worktrees").exists());
+}
+
+#[test]
+fn concurrent_children_are_addressable_by_loaded_control_tools() {
+    for stop in [false, true] {
+        let dir = tempdir().unwrap();
+        let (chats, binding) = delegating(dir.path(), "ask");
+        let script = Arc::new(Script::default());
+        let gate = Gate::new();
+        script.child(vec![
+            Step::Gate(gate.clone()),
+            Step::Complete(support::reply("child", "Working.", &[])),
+        ]);
+        script.reply("r1", "", &[("a", "Agent", TASK)]);
+        script.reply(
+            "r2",
+            "",
+            &[(
+                "b",
+                "ToolSearch",
+                r#"{"query":"select:SendMessage,TaskStop"}"#,
+            )],
+        );
+        script.then(vec![
+            Step::WaitFor(gate.clone()),
+            Step::Complete(support::reply("r3", "", &[("c", "ListAgents", "{}")])),
+        ]);
+        script.reply("r4", "", &[("d", "TaskStop", r#"{"task_id":"chat"}"#)]);
+        if stop {
+            script.reply("r5", "", &[("e", "TaskStop", r#"{"task_id":"helper"}"#)]);
+        } else {
+            script.reply(
+                "r5",
+                "",
+                &[(
+                    "e",
+                    "SendMessage",
+                    r#"{"to":"helper","message":"Include hidden files."}"#,
+                )],
+            );
+        }
+        script.then(vec![
+            Step::Release(gate),
+            Step::Complete(support::reply("r6", "Done.", &[])),
+        ]);
+        if !stop {
+            script.child(vec![Step::Complete(support::reply(
+                "r7",
+                "Four files.",
+                &[],
+            ))]);
+            script.reply("r8", "Counted.", &[]);
+        }
+        let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+        assert_eq!(
+            chats
+                .drive("chat", run, input("input", "Count them"))
+                .unwrap(),
+            Finish::Done
+        );
+        let all = bodies(&script, &binding);
+        let bodies: Vec<_> = all
+            .iter()
+            .filter(|b| !b["system"].to_string().contains("Report in one line."))
+            .collect();
+        for name in ["SendMessage", "TaskStop"] {
+            let reference = restricted();
+            let tool = reference["loaded"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap();
+            assert!(!bodies[0]["tools"].as_array().unwrap().contains(tool));
+            assert!(bodies[2]["tools"].as_array().unwrap().contains(tool));
+        }
+        assert!(bodies[3]["messages"].to_string().contains("helper [agent-"));
+        assert!(
+            bodies[4]["messages"]
+                .to_string()
+                .contains("No task found with ID: chat")
+        );
+        if stop {
+            assert!(bodies[5]["messages"].to_string().contains("cancelled"));
+            assert_eq!(bodies.len(), 6);
+        } else {
+            assert!(
+                all.iter()
+                    .any(|b| b["system"].to_string().contains("Report in one line.")
+                        && b["messages"].to_string().contains("Include hidden files."))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_completed_agent_resumes_with_the_same_history_and_a_new_return() {
+    let dir = tempdir().unwrap();
+    let (chats, binding) = delegating(dir.path(), "ask");
+    let script = Arc::new(Script::default());
+    let mut args: Value = serde_json::from_str(TASK).unwrap();
+    args["run_in_background"] = false.into();
+    script.reply("1", "", &[("a", "Agent", &args.to_string())]);
+    script.child(vec![Step::Complete(support::reply(
+        "child-1",
+        "Four files.",
+        &[],
+    ))]);
+    script.reply(
+        "2",
+        "",
+        &[("b", "ToolSearch", r#"{"query":"select:SendMessage"}"#)],
+    );
+    script.reply("3","",&[("c","SendMessage",r#"{"to":"helper","summary":"Count hidden files as well","message":"Also count hidden files."}"#)]);
+    script.reply("4", "Waiting.", &[]);
+    script.child(vec![Step::Complete(support::reply(
+        "child-2",
+        "Five files.",
+        &[],
+    ))]);
+    script.reply("5", "Five in all.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    assert_eq!(
+        chats.drive("chat", run, input("x", "Count")).unwrap(),
+        Finish::Done
+    );
+    let tree = chats.engine().agents("chat").unwrap();
+    assert_eq!(tree.len(), 1);
+    let requests = script.requests();
+    assert_eq!(
+        chats.engine().conversation(tree[0].id()).unwrap().term,
+        2,
+        "{:?}",
+        requests.last().unwrap().0.last()
+    );
+    assert!(requests.iter().any(|(h, _)| {
+        let t = texts(h);
+        t.iter().any(|s| s == "Four files.") && t.iter().any(|s| s == "Also count hidden files.")
+    }));
+    let report = texts(&requests.last().unwrap().0).join("\n");
+    assert!(
+        report.contains("<tool-use-id>c</tool-use-id>") && report.contains("Five files."),
+        "{report}"
+    );
+    let out = report
+        .split_once("<output-file>")
+        .unwrap()
+        .1
+        .split_once("</output-file>")
+        .unwrap()
+        .0;
+    let transcript = fs::read_to_string(out).unwrap();
+    for line in transcript.lines() {
+        let record: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(record["agentId"], tree[0].id());
+    }
+    assert!(transcript.contains("Four files.") && transcript.contains("Five files."));
+    assert!(!transcript.contains("test-connection"));
+}
+
+#[test]
+fn builtin_fork_shares_history_without_repeating_its_launch_or_switching_models() {
+    let dir = tempdir().unwrap();
+    let chats = support::chats_with(&support::home(dir.path()));
+    let binding = Session {
+        config: crate::agents::Agent::plain("claude", "claude-scripted")
+            .definition(None)
+            .unwrap(),
+        ..support::binding(dir.path())
+    };
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    script.reply("one","",&[("a","Agent",r#"{"subagent_type":"fork","model":"opus","description":"Summarize","prompt":"Check prior task","run_in_background":false}"#)]);
+    script.reply("two", "Checked", &[]);
+    script.reply("three", "Done", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("x", "Parent-only context"))
+            .unwrap(),
+        Finish::Done
+    );
+    let requests = script.requests();
+    assert_eq!(requests.len(), 3, "{:?}", requests.last().map(|r| &r.0));
+    let history = texts(&requests[1].0);
+    assert!(
+        history.iter().any(|s| s == "Parent-only context"),
+        "{history:?}"
+    );
+    assert!(history.iter().any(|s| s == "Check prior task"));
+    assert!(
+        !requests[1]
+            .0
+            .iter()
+            .any(|i| matches!(i,ModelItem::Assistant{reply,..} if !reply.calls.is_empty()))
+    );
+}
+
+#[test]
+fn foreground_agent_returns_once_as_its_tool_result() {
+    let directory = tempdir().unwrap();
+    let model = "claude-opus-5-5";
+    let (chats, binding) = delegating_session(directory.path(), "ask", model, "claude-sonnet-5-5");
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::serving(model));
+    let mut args: Value = serde_json::from_str(TASK).unwrap();
+    args["run_in_background"] = false.into();
+    args["effort"] = "high".into();
+    args["model"] = "opus".into();
+    script.reply("r1", "", &[("c1", "Agent", &args.to_string())]);
+    let mut reply = support::reply("r2", "Done.", &[]);
+    reply.usage = Some(Box::new(runtime::contracts::model::TokenUsage {
+        input_tokens: Some(10),
+        output_tokens: Some(5),
+        ..Default::default()
+    }));
+    script.then(vec![Step::Complete(reply)]);
+    script.reply("r3", "Finished.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("input", "Count them."))
+            .unwrap(),
+        Finish::Done
+    );
+    let requests = script.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].1.reasoning_effort.as_deref(), Some("high"));
+    let reference = sessions();
+    assert_eq!(
+        requests[1].1.instructions.as_deref(),
+        reference["child_prompt"].as_str()
+    );
+    assert!(
+        texts(&requests[1].0).contains(&reference["child_input"]["text"].as_str().unwrap().into())
+    );
+    let Some(ModelItem::Assistant { results, .. }) = requests[2].0.last() else {
+        panic!("{:?}", requests[2].0)
+    };
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].call_id, "c1");
+    let text = results[0].output.to_text();
+    assert!(
+        text.contains("[Subagent hand-back]") && text.contains("  Done."),
+        "{text}"
+    );
+    assert!(!text.contains("Agent started"));
+    let wire = bodies(&script, &binding);
+    assert_eq!(wire[1]["model"], model);
+    let result = wire[2]["messages"].as_array().unwrap().last().unwrap();
+    let mut expected = reference["foreground"][1].clone();
+    expected["content"][0]["tool_use_id"] = "c1".into();
+    let id = chats.engine().agents("chat").unwrap()[0].id().to_string();
+    let duration = text
+        .split_once("duration_ms: ")
+        .unwrap()
+        .1
+        .strip_suffix("</usage>")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let report = &mut expected["content"][0]["content"][0]["text"];
+    *report = report
+        .as_str()
+        .unwrap()
+        .replace("{agent}", &id)
+        .replace("{elapsed}", &duration.to_string())
+        .into();
+    compare::requests(&[expected], std::slice::from_ref(result));
+    assert!(!chats.resumable("chat").unwrap());
+}
+
+#[test]
+fn isolated_child_reads_the_commit_and_leaves_the_parent_checkout_alone() {
+    let dir = tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=.disabled",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    let file = dir.path().join("notes.txt");
+    fs::write(&file, "committed").unwrap();
+    git(&["add", "notes.txt"]);
+    git(&["commit", "-qm", "Fixture"]);
+    fs::write(&file, "working copy").unwrap();
+    let (chats, binding) = delegating(dir.path(), "ask");
+    let script = Arc::new(Script::default());
+    let mut args: Value = serde_json::from_str(TASK).unwrap();
+    args["run_in_background"] = false.into();
+    args["isolation"] = "worktree".into();
+    script.reply("r1", "", &[("c1", "Agent", &args.to_string())]);
+    script.reply("r2", "", &[("c2", "Read", r#"{"file_path":"notes.txt"}"#)]);
+    script.reply("r3", "Verified.", &[]);
+    script.reply("r4", "Finished.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), true);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("input", "Use a worktree"))
+            .unwrap(),
+        Finish::Done
+    );
+    let requests = script.requests();
+    let Some(ModelItem::Assistant { results, .. }) = requests[2].0.last() else {
+        panic!("missing read")
+    };
+    assert_eq!(results[0].output.to_text(), "1\tcommitted");
+    let Some(ModelItem::Assistant { results, .. }) = requests[3].0.last() else {
+        panic!("missing report")
+    };
+    let child = chats.engine().agents("chat").unwrap()[0].id().to_owned();
+    let checkout = chats.settings(&child).unwrap().facts.workspace;
+    assert!(checkout.starts_with(dir.path().join(".claude/worktrees")));
+    assert!(
+        results[0]
+            .output
+            .to_text()
+            .contains(&checkout.display().to_string())
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), "working copy");
+
+    let script = Arc::new(Script::default());
+    script.reply(
+        "w1",
+        "",
+        &[(
+            "load",
+            "ToolSearch",
+            r#"{"query":"select:ExitWorktree,EnterWorktree,Monitor"}"#,
+        )],
+    );
+    script.reply(
+        "w2",
+        "",
+        &[("enter", "EnterWorktree", r#"{"name":"demo"}"#)],
+    );
+    script.reply("w3", "", &[("in", "Read", r#"{"file_path":"notes.txt"}"#)]);
+    script.reply(
+        "w4",
+        "",
+        &[("exit", "ExitWorktree", r#"{"action":"remove"}"#)],
+    );
+    script.reply("w5", "", &[("out", "Read", r#"{"file_path":"notes.txt"}"#)]);
+    script.reply("w6", "Done", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), true);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("next", "Switch worktrees"))
+            .unwrap(),
+        Finish::Done
+    );
+    let wire = bodies(&script, &binding);
+    for (i, want) in [(3, "1\tcommitted"), (5, "1\tworking copy")] {
+        let results: Vec<_> = wire[i]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["content"][0]["content"].as_str())
+            .collect();
+        assert_eq!(results.last(), Some(&want), "{results:?}");
+    }
+    assert!(!dir.path().join(".claude/worktrees/demo").exists());
+    assert_eq!(chats.settings("chat").unwrap().facts.workspace, dir.path());
 }
 
 #[test]
@@ -508,10 +1475,16 @@ fn a_delegate_that_fails_tells_the_agent_that_asked() {
     let (chats, binding) = delegating(directory.path(), "ask");
     let script = Arc::new(Script::default());
     script.reply("r1", "I'll ask.", &[("c1", "Agent", TASK)]);
-    script.reply("r2", "Waiting for the count.", &[]);
-    script.then(vec![Step::Refuse(
-        ProviderError::invalid("bad request").with_status(400),
-    )]);
+    let gate = Gate::new();
+    script.then(vec![
+        Step::WaitFor(gate.clone()),
+        Step::Release(gate.clone()),
+        Step::Complete(support::reply("r2", "Waiting for the count.", &[])),
+    ]);
+    script.child(vec![
+        Step::Gate(gate),
+        Step::Refuse(ProviderError::invalid("bad request").with_status(400)),
+    ]);
     script.reply("r3", "The helper failed.", &[]);
     let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
     let finish = chats.drive("chat", run, input("input", "How many files?"));
@@ -519,6 +1492,15 @@ fn a_delegate_that_fails_tells_the_agent_that_asked() {
     let requests = script.requests();
     let report = format!("{:?}", requests.last().unwrap().0);
     assert!(report.contains("failed"), "{report}");
+}
+
+fn wait_for_parent(chats: &Chats) {
+    let mut watch = chats.engine().watch().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !matches!(chats.engine().activity("chat").unwrap(), Activity::Waiting) {
+        assert!(Instant::now() < deadline, "parent never yielded");
+        watch.wait(Duration::from_millis(50)).unwrap();
+    }
 }
 
 #[test]
@@ -530,7 +1512,7 @@ fn a_stop_also_ends_the_work_handed_out() {
     let gate = Gate::new();
     script.reply("r1", "I'll ask.", &[("c1", "Agent", TASK)]);
     script.reply("r2", "Waiting for the count.", &[]);
-    script.then(vec![
+    script.child(vec![
         Step::Gate(Arc::clone(&gate)),
         Step::Complete(support::reply("r3", "Four files.", &[])),
     ]);
@@ -540,6 +1522,7 @@ fn a_stop_also_ends_the_work_handed_out() {
         thread::spawn(move || chats.drive("chat", run, input("input", "How many files?")))
     };
     gate.reached();
+    wait_for_parent(&chats);
     chats.stop("chat").unwrap();
     gate.open();
     driving.join().unwrap().unwrap();
@@ -595,7 +1578,7 @@ fn a_fork_during_a_live_delegate_request_has_no_stake_in_that_request() {
     let gate = Gate::new();
     script.reply("r1", "I'll ask.", &[("c1", "Agent", TASK)]);
     script.reply("r2", "Waiting for the count.", &[]);
-    script.then(vec![
+    script.child(vec![
         Step::Gate(Arc::clone(&gate)),
         Step::Complete(support::reply("r3", "Four files.", &[])),
     ]);
@@ -606,6 +1589,7 @@ fn a_fork_during_a_live_delegate_request_has_no_stake_in_that_request() {
         thread::spawn(move || chats.drive("chat", run, input("input", "How many files?")))
     };
     gate.reached();
+    wait_for_parent(&chats);
     let position = chats.engine().transcript("chat").unwrap().turns[0]
         .end
         .unwrap()

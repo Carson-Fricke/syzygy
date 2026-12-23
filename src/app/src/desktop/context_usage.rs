@@ -176,10 +176,11 @@ fn usage_ring(used: usize, limit: Option<usize>, color: u32) -> impl IntoElement
 }
 
 impl Desktop {
-    pub(super) fn context_meter(&self) -> impl IntoElement + use<> {
-        let chat = &self.chats[self.active];
+    pub(super) fn context_meter(&self, id: usize) -> impl IntoElement + use<> {
+        let tab = &self.tabs[&id];
+        let chat = &self.chats[tab.page.index];
         let usage = &chat.transcript.usage;
-        let counts = usage.breakdown(self.draft_tokens);
+        let counts = usage.breakdown(tab.draft_tokens);
         let measured = usage.measured.map(|(_, n)| n);
         let used = counts.iter().sum::<usize>();
         let config = chat.shown();
@@ -193,7 +194,7 @@ impl Desktop {
             _ => 0x80c3b2,
         };
         row()
-            .id(("context", self.active))
+            .id(("context", id))
             .size(px(28.))
             .justify_center()
             .rounded_md()

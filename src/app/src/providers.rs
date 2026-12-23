@@ -1,4 +1,4 @@
-//! The one place the app names its model providers and how to open them. A
+﻿//! The one place the app names its model providers and how to open them. A
 //! provider serves any agent: each request carries the agent's instructions
 //! and tools. What each model can do comes from the provider's adapter.
 
@@ -16,9 +16,10 @@ use runtime::{
     responses::{self, AccountStore, ChatGpt, ResponsesProvider},
 };
 
-const PROVIDERS: [(&str, &str); 4] = [
+const PROVIDERS: [(&str, &str); 5] = [
     ("chatgpt", "ChatGPT"),
     ("claude", "Claude"),
+    ("claude-subscription", "Claude Subscription"),
     ("deepseek", "DeepSeek"),
     ("openrouter", "OpenRouter"),
 ];
@@ -31,8 +32,24 @@ pub(crate) fn label(id: &str) -> &str {
     known.map_or(id, |(_, label)| label)
 }
 
+fn anthropic_settings() -> anthropic::Settings {
+    let mut settings = anthropic::Settings::default();
+    if let Ok(url) = std::env::var("ANTHROPIC_BASE_URL") {
+        let url = url.trim().trim_end_matches('/');
+        if !url.is_empty() {
+            settings.base_url = if url.ends_with("/v1") {
+                url.into()
+            } else {
+                format!("{url}/v1")
+            };
+        }
+    }
+    settings
+}
+
 fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
     let api = |env: &str| AuthKind::ApiKey { env: env.into() };
+    let base = || anthropic_settings().base_url;
     let (endpoint, auth, wire) = match id {
         "chatgpt" => (
             responses::API.to_owned(),
@@ -40,8 +57,13 @@ fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
             WireKind::OpenAiResponses,
         ),
         "claude" => (
-            anthropic::Settings::default().base_url,
+            base(),
             api("ANTHROPIC_API_KEY"),
+            WireKind::AnthropicMessages,
+        ),
+        "claude-subscription" => (
+            base(),
+            AuthKind::ClaudeSubscription,
             WireKind::AnthropicMessages,
         ),
         "deepseek" => (
@@ -60,10 +82,13 @@ fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
             )));
         }
     };
+    let endpoint = endpoint
+        .parse()
+        .map_err(|_| ProviderError::invalid(format!("invalid endpoint for {id}")))?;
     Ok((
         ProviderSpec {
             id: id.into(),
-            endpoint: endpoint.parse().expect("registered endpoint"),
+            endpoint,
             auth,
             models: ModelSource::Listed(vec![]),
         },
@@ -83,7 +108,12 @@ fn api_key(spec: &ProviderSpec) -> Result<String, ProviderError> {
 }
 
 fn claude(spec: &ProviderSpec, model: &str) -> Result<Claude, ProviderError> {
-    Claude::new(&api_key(spec)?, model, Default::default())
+    let settings = anthropic_settings();
+    match &spec.auth {
+        AuthKind::ApiKey { .. } => Claude::new(&api_key(spec)?, model, settings),
+        AuthKind::ClaudeSubscription => Claude::subscription(model, settings),
+        _ => Err(ProviderError::invalid("missing Claude credential source")),
+    }
 }
 fn completions(
     spec: &ProviderSpec,
@@ -146,7 +176,7 @@ fn remember(account: Account, models: &[ServedModel]) {
 pub(crate) fn learn(provider: &str, model: &str, accounts: &AccountStore) {
     let known = match provider {
         "chatgpt" => responses::catalog::knows(model),
-        "claude" => anthropic::catalog::knows(model),
+        "claude" | "claude-subscription" => anthropic::catalog::knows(model),
         _ => true,
     };
     if !known {
@@ -262,7 +292,10 @@ pub(crate) fn account(provider: &str, accounts: &AccountStore) -> Result<Account
         WireKind::OpenAiResponses => accounts
             .replay_scope()
             .map_err(|error| ProviderError::auth(error.to_string()))?,
-        WireKind::AnthropicMessages => anthropic::connection(&api_key(&spec)?),
+        WireKind::AnthropicMessages => match &spec.auth {
+            AuthKind::ClaudeSubscription => anthropic::claude_subscription::subscription_scope()?,
+            _ => anthropic::connection(&api_key(&spec)?),
+        },
         WireKind::ChatCompletions(_) => openrouter::connection(&api_key(&spec)?),
     };
     Ok(Account {

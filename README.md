@@ -1,9 +1,9 @@
-# Syzygy
+﻿# Syzygy
 
 Syzygy is a Rust coding harness and an embeddable agent runtime. The terminal
-app keeps chats in PostgreSQL and supports ChatGPT subscriptions as well as
-Anthropic, DeepSeek and OpenRouter API keys. FCA embeds the same runtime and supplies its
-application persistence.
+app keeps chats in PostgreSQL and supports ChatGPT and Claude Code
+subscriptions as well as Anthropic, DeepSeek and OpenRouter API keys. FCA embeds
+the same runtime and supplies its application persistence.
 
 ## Start the database
 
@@ -42,20 +42,53 @@ after a code change or moving the checkout.
 For a first chat without an agent catalog, sign in with `syzygy login`.
 Both `ui` and `chat` then use the first model listed by `syzygy models`.
 Use `--agent NAME` to select a configured agent, or pass an ad hoc model such
-as `--provider claude --model claude-opus-5-5`. To open a specific conversation,
+as `--provider claude --model claude-opus-5-5` or
+`--provider claude-subscription --model claude-opus-5-5`. To open a specific conversation,
 pass `--chat ID`. To install the desktop command, run
 `cargo install --locked --path src/app --features desktop`.
 
 Click **Open workspace** to choose another folder. Hover over a workspace
-and click the compose icon to start a chat or return to its unsent draft.
-The **…** menu opens the folder or copies its path. Click the folder name
+and click the compose icon to start a new chat there.
+The **â€¦** menu opens the folder or copies its path. Click the folder name
 or its chevron to collapse or expand its chats. Use the title bar's **Back** and **Forward** arrows to
 revisit chats, drafts, and subagents across workspaces.
 
 Drag the sidebar's right edge to resize it. Pull it toward the left edge of
 the window to collapse it, then drag the slim grip to the right to reopen it.
 
-A chat's chevron reveals its subagents and forks. Select an interactive
+### Work in multiple panes
+
+Click a chat to open it or focus its existing tab. Shift-click to open
+another view alongside it. Each tab has its own composer, unsent text,
+scroll position and expanded turns. Both views of a chat follow the same
+conversation. Sending from either view goes to that chat.
+
+Drag a tab onto another tab to reorder it, into a pane to join its group,
+or to an edge to split the pane. Drag a divider to resize. The title bar
+offers one, two and three panes. Switching layouts keeps your tabs open.
+
+| Shortcut on Windows and Linux | Action |
+| --- | --- |
+| Ctrl+K | Find a chat, run or agent |
+| Ctrl+N | Start a chat in the focused workspace |
+| Ctrl+\ or Ctrl+Shift+\ | Split right or down |
+| Ctrl+1, Ctrl+2, Ctrl+3 | Focus the first, second or third pane |
+| Ctrl+Tab or Ctrl+Shift+Tab | Cycle tabs within a pane |
+| Ctrl+W | Close a view without stopping its work |
+
+Closing a tab with an unsent draft asks for a second close to discard it.
+On restart, Syzygy restores the layout and tabs for saved chats from
+`desktop-layout.json` in the accounts directory. Unsent text stays in memory.
+
+Workflow runs appear inside the launching chat and in the sidebar. Choose
+**Open run** to inspect the run in its own tab. Select a phase to follow
+**Latest** or pin an attempt. Check the destination below the composer.
+Pinned and finished attempts send follow-ups to the parent chat. If the
+destination changes while you type, confirm it before sending.
+
+### Navigate a chat tree
+
+A chat's chevron reveals its runs, subagents and forks. Select an interactive
 delegate to steer it while it works. Choose **Fork** at a completed turn
 to continue independently in the same workspace. Running delegates still
 report only to the original. **Archive** hides a branch and **Show archived**
@@ -103,7 +136,7 @@ open chat the agent's saved settings.
 While a turn runs, its prompt, assistant text, and tool activity stay visible.
 On completion the turn folds to its final reply. Use the copy icon beside
 **Show work** to copy the entire reply as Markdown. **Show work** reopens the
-prompt, tool arguments, and results in order. Each tick beside the left sidebar
+prompt, tool arguments, and results in order. Each tick on a pane's left edge
 represents one turn. Hover to preview its prompt and reply, then click to jump.
 You can also tab to the ticks, browse with the arrow keys, and press Enter to jump.
 Enter sends the message and Shift+Enter adds a line. Ctrl+Enter (Cmd+Enter
@@ -136,22 +169,34 @@ chat. Workspace reads are available automatically. Edits show an exact
 replacement preview. Edits and commands require approval in an interactive
 terminal. Approved commands run with the current OS user's permissions.
 
-To use Claude, set `ANTHROPIC_API_KEY` to an API key from the
+To use Claude with an API key, set `ANTHROPIC_API_KEY` to a key from the
 [Claude Console](https://platform.claude.com) and start a chat.
 
 ```text
 syzygy chat --provider claude --model claude-opus-5-5 --workspace .
 ```
 
+To use a Claude Code subscription, sign in with `syzygy login --provider
+claude-subscription` (or use an existing `claude auth login`), or set
+`CLAUDE_CODE_OAUTH_TOKEN` to a token from `claude setup-token`. Syzygy reads the
+Claude Code credential file under `CLAUDE_CONFIG_DIR` or `~/.claude` and calls
+the Messages API with that subscription:
+
+```text
+syzygy chat --provider claude-subscription --model claude-opus-5-5 --workspace .
+```
+
 Syzygy calls the Messages API directly. DeepSeek reads `DEEPSEEK_API_KEY` and
-OpenRouter reads `OPENROUTER_API_KEY`. The key belongs to the chat: resume it
-with the same key. The [adapter documentation](src/runtime/adapters/anthropic-messages/README.md)
+OpenRouter reads `OPENROUTER_API_KEY`. The key or subscription belongs to the
+chat: resume it with the same key or account. The
+[adapter documentation](src/runtime/adapters/anthropic-messages/README.md)
 describes the requests and the comparison with Claude Code's.
 
 The default data directory is `~/.syzygy`. Set `SYZYGY_HOME` to use another
 private directory. It contains the optional agent catalog, a `skills` folder and
 a separately locked ChatGPT account grant; chats live in the database. Windows protects the grant with current-user DPAPI. Unix uses
-an owner-only directory and file. `syzygy logout` forgets the ChatGPT grant.
+an owner-only directory and file. `syzygy logout` forgets the ChatGPT grant,
+and `syzygy logout --provider claude-subscription` removes the Claude Code sign-in.
 
 ## Configure agents
 

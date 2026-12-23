@@ -188,6 +188,7 @@ impl Tool for PowerShell {
                 conversation: ctx.conversation.clone(),
             };
             let task = shell::Background {
+                on_line: None,
                 job: job.clone(),
                 output: output.clone(),
                 ended: Box::new(|_| {}),

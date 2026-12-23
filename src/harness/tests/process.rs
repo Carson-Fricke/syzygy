@@ -127,6 +127,7 @@ fn a_background_command_is_a_job_its_runner_holds() {
             &command("sleep 1; echo done", dir.path(), Duration::from_secs(60)),
             owner(&engine),
             Background {
+                on_line: None,
                 job: "task1".into(),
                 output: output.clone(),
                 ended: Box::new(move |end| sender.send(end).unwrap()),
@@ -150,6 +151,42 @@ fn a_background_command_is_a_job_its_runner_holds() {
     let finished = engine.job("task1").unwrap().unwrap();
     assert_eq!(finished.state, JobState::Succeeded);
     assert_eq!(finished.end.unwrap().result["exit_code"], 0);
+}
+
+#[test]
+fn a_monitor_emits_lines_before_exit_and_only_its_owner_can_stop_it() {
+    let engine = engine();
+    let dir = tempdir().unwrap();
+    let shell = LocalShell::default();
+    let (events, lines) = mpsc::channel();
+    let (sender, ended) = mpsc::channel();
+    shell
+        .background(
+            &command(
+                "printf 'ready\\nsecond\\n'; echo diagnostic >&2; sleep 30",
+                dir.path(),
+                Duration::from_secs(45),
+            ),
+            owner(&engine),
+            Background {
+                job: "watch1".into(),
+                output: dir.path().join("watch1.output"),
+                on_line: Some(Box::new(move |line| events.send(line).unwrap())),
+                ended: Box::new(move |event| sender.send(event).unwrap()),
+            },
+        )
+        .unwrap();
+    let wait = Duration::from_secs(10);
+    assert_eq!(lines.recv_timeout(wait).unwrap(), "ready");
+    assert_eq!(lines.recv_timeout(wait).unwrap(), "second");
+    let mut stranger = owner(&engine);
+    stranger.conversation = "other".into();
+    assert!(!shell.stop_background(&stranger, "watch1"));
+    assert!(shell.stop_background(&owner(&engine), "watch1"));
+    let result = ended.recv_timeout(wait).unwrap();
+    assert!(!result.timed_out);
+    assert!(lines.try_recv().is_err());
+    assert!(!shell.stop_background(&owner(&engine), "watch1"));
 }
 
 #[test]
@@ -282,6 +319,7 @@ fn a_background_command_past_its_limit_is_stopped() {
             ),
             owner(&engine),
             Background {
+                on_line: None,
                 job: "slow".into(),
                 output: dir.path().join("slow.output"),
                 ended: Box::new(move |end| sender.send(end).unwrap()),

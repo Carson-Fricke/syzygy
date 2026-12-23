@@ -40,8 +40,38 @@ the wire.
 - Bash runs in bash: Git Bash on Windows, never WSL. A detached command
   writes its output to a file that Read can open. When the command ends, a
   `<task-notification>` wakes the conversation.
-- The profile offers Agent when delegation is granted. Its schema comes from
-  the offline capture. The compiler restricts delegate names to the selection.
+- Read supports explicit large text reads and PDF ranges of 1 to 20 pages.
+  Page rendering needs Poppler's `pdftoppm` on PATH. Whole PDFs do not.
+- The profile loads project instructions from the workspace root. It reads
+  `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md`, falling back to
+  `AGENTS.md` and `.claude/AGENTS.md`. A successful Read brings in matching
+  `.claude/rules` path globs and nested instructions once. The memory index
+  lives in `.claude/memory/MEMORY.md` and is limited to 200 lines and 25 KB.
+  Local `.claude/skills/*/SKILL.md` files and selected saved skills appear
+  by description. Skill invocation supplies the body and arguments.
+- Search grants include ToolSearch for tools in the recorded request and
+  ReportFindings for structured review results in the conversation log.
+- The compiler restricts Agent to saved delegates. ListAgents enumerates
+  active direct children. ToolSearch loads SendMessage and TaskStop for
+  addressing or cancelling an active child by ID or unique name.
+  Without an explicit foreground request the parent gets a
+  receipt and a later notification. Foreground results wait for the original
+  call to settle. The app runs ready children in parallel when the parent
+  yields. Model and effort changes go through the configured provider and
+  policy. A local worktree starts at HEAD after command approval. Its path
+  under `.claude/worktrees` is reported and retained for inspection or resume.
+- At a checkpoint the profile sends the completed span with the original
+  declarations and a summary instruction. The engine rejects tool calls
+  from that request and retains pending input. If replay would exceed the
+  available context, it uses the compact transcript format.
+
+The parity tests cover selected Messages exchanges. Syzygy uses its own
+permissions, saved delegates, project-local memory, task IDs and log. The
+local catalog depends on grants and installed skills. It does not implement
+Claude's cloud agents, cross-session messaging, background transcript files,
+dynamic loop scheduling, JavaScript Workflow scripts or the full deferred
+tool catalog. Syzygy workflows remain separate. No Claude Code executable
+is required by the runtime or CI.
 
 ## Codex
 

@@ -10,14 +10,55 @@ use syzygy_runtime_contracts::{
 };
 use tiny_http::{Header, Request, Server};
 
+#[path = "compare.rs"]
+mod compare;
+
+fn with_cache_and_binding(mut captured: Value) -> Value {
+    assert!(captured.get("cache_control").is_none());
+    assert!(captured["thinking"].get("block_binding").is_none());
+    captured["cache_control"] = json!({"type":"ephemeral"});
+    captured["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior":"drop_block"});
+    captured
+}
+
 const MODEL: &str = "claude-opus-5-5";
 
 /// The capture of Claude Code 2.1.333 talking to a mock Messages server,
 /// with its MCP tool name replaced by this adapter's wire name.
 fn fixture() -> Value {
-    let text = include_str!("../claude_code_wire.json")
-        .replace("mcp__research__read_trial", "research__read_trial");
-    serde_json::from_str(&text).unwrap()
+    let mut capture: Value =
+        serde_json::from_str(include_str!("../claude_code_wire.json")).unwrap();
+    // Change tool identifiers only. A tool argument or a message containing
+    // the same string must survive the round trip verbatim.
+    let rename = |block: &mut Value| {
+        if block["name"] == "mcp__research__read_trial" {
+            block["name"] = "research__read_trial".into();
+        }
+    };
+    for request in capture["requests"].as_array_mut().unwrap() {
+        let body = &mut request["body"];
+        for tool in body["tools"].as_array_mut().unwrap() {
+            rename(tool);
+        }
+        for message in body["messages"].as_array_mut().unwrap() {
+            for block in message["content"].as_array_mut().unwrap() {
+                if block["type"] == "tool_use" {
+                    rename(block);
+                }
+            }
+        }
+    }
+    for event in capture["streams"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .flat_map(|s| s.as_array_mut().unwrap())
+    {
+        if event["content_block"]["type"] == "tool_use" {
+            rename(&mut event["content_block"]);
+        }
+    }
+    capture
 }
 
 fn research() -> Vec<ToolNamespace> {
@@ -89,11 +130,26 @@ fn first_turn() -> (ModelReply, Vec<ToolResult>) {
         |_| {},
     )
     .unwrap();
-    let results = vec![ToolResult {
-        call_id: reply.calls[0].call_id.clone(),
-        output: ToolOutput::text("{\"passed\":true}\n"),
-    }];
+    let results = trial_results(&reply);
     (reply, results)
+}
+
+fn trial_results(reply: &ModelReply) -> Vec<ToolResult> {
+    let [call] = reply.calls.as_slice() else {
+        panic!("expected one trial lookup")
+    };
+    assert_eq!(call.namespace.as_deref(), Some("research"));
+    assert_eq!(call.name, "read_trial");
+    assert_eq!(
+        call.input,
+        ToolInput::Function {
+            arguments: r#"{"trial":"trial-7"}"#.into()
+        }
+    );
+    vec![ToolResult {
+        call_id: call.call_id.clone(),
+        output: ToolOutput::text("{\"passed\":true}\n"),
+    }]
 }
 
 fn opening() -> ModelItem {
@@ -101,28 +157,50 @@ fn opening() -> ModelItem {
 }
 
 #[test]
-fn requests_match_what_claude_code_sends() {
-    let fixture = fixture();
-    let captured = &fixture["requests"][1]["body"];
-    let (reply, results) = first_turn();
-    let history = [opening(), ModelItem::Assistant { reply, results }];
-    let body = prepare(&history, &options()).unwrap();
-    assert_eq!(body["messages"], captured["messages"]);
-    assert_eq!(body["tools"], captured["tools"]);
-    for field in ["model", "stream"] {
-        assert_eq!(body[field].is_null(), captured[field].is_null(), "{field}");
-    }
-    assert_eq!(body["stream"], true);
-    assert_eq!(body["thinking"]["type"], captured["thinking"]["type"]);
-    assert_eq!(body["thinking"]["display"], captured["thinking"]["display"]);
-    assert_eq!(body["output_config"], captured["output_config"]);
-    assert_eq!(body["system"][0]["text"], captured["system"][0]);
-    // Claude Code's first request: the opening message alone.
-    let first = prepare(&[opening()], &options()).unwrap();
+fn profile_replays_raw_mcp_names_and_moves_the_cache_boundary_for_a_summary() {
+    let capture: Value = serde_json::from_str(include_str!("../claude_code_wire.json")).unwrap();
+    let mut options = RequestOptions {
+        context_management: true,
+        ..options()
+    };
+    let sources = wire::Sources {
+        files: None,
+        connection: "fixture",
+        until: 0,
+        audit: true,
+    };
+    let (catalog, body) = wire::prepare(
+        MODEL,
+        "fixture",
+        &Settings::default(),
+        &[opening()],
+        &options,
+        &sources,
+    )
+    .unwrap();
+    assert_eq!(body["tools"][0]["name"], "mcp__research__read_trial");
+    let reply = read(&catalog, capture["streams"][0].as_array().unwrap(), |_| {}).unwrap();
+    let results = trial_results(&reply);
+    let mut history = vec![opening(), ModelItem::Assistant { reply, results }];
+    let body = prepare(&history, &options).unwrap();
+    let index = body["messages"][1]["content"].as_array().unwrap().len() - 1;
     assert_eq!(
-        first["messages"],
-        fixture["requests"][0]["body"]["messages"]
+        body["messages"][1]["content"][index]["name"],
+        "mcp__research__read_trial"
     );
+    assert_eq!(
+        body["messages"][2]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    history.push(ModelItem::user("Summarize."));
+    options.summarizing = true;
+    let summary = prepare(&history, &options).unwrap();
+    assert_eq!(
+        summary["messages"][1]["content"][index]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(summary["messages"][2]["content"][1]["text"], "Summarize.");
+    assert!(!summary["messages"][2].to_string().contains("cache_control"));
 }
 
 #[test]
@@ -137,7 +215,10 @@ fn every_request_is_cached_and_keeps_replayed_thinking_usable() {
     claude_code.context_management = true;
     let claude_code = prepare(&[opening()], &claude_code).unwrap();
     assert_eq!(claude_code["thinking"]["display"], "omitted");
-    for request in [&body, &claude_code] {
+    assert!(claude_code.get("cache_control").is_none());
+    assert!(claude_code["thinking"].get("block_binding").is_none());
+    {
+        let request = &body;
         assert_eq!(
             request["thinking"]["block_binding"]["prefix_mismatch_behavior"],
             "drop_block"
@@ -152,42 +233,109 @@ fn every_request_is_cached_and_keeps_replayed_thinking_usable() {
 }
 
 #[test]
-fn streams_read_as_claude_code_saw_them() {
+fn comparison_reports_early_and_late_changes_including_missing_and_null_fields() {
+    let mut changes = Vec::new();
+    compare::differences(
+        "request 1",
+        &json!({"model":"a"}),
+        &json!({"model":"b"}),
+        &mut changes,
+    );
+    compare::differences(
+        "request 2",
+        &json!({"tools":["A","B"],"old":null}),
+        &json!({"tools":["B","A"],"new":null}),
+        &mut changes,
+    );
+    assert_eq!(changes.len(), 5);
+    for path in ["1/model", "2/tools/0", "2/tools/1", "2/old", "2/new"] {
+        assert!(
+            changes
+                .iter()
+                .any(|line| line.starts_with(&format!("request {path}:")))
+        );
+    }
+}
+
+#[test]
+fn claude_code_session_matches_every_messages_request_and_stream() {
     let fixture = fixture();
-    let catalog = catalog("fixture");
+    let requests = fixture["requests"].as_array().unwrap();
+    let streams = fixture["streams"].as_array().unwrap();
+    assert_eq!(requests.len(), streams.len());
+    let (server, client) = server_for("claude-sonnet-4-6");
+    let responses: Vec<_> = streams
+        .iter()
+        .map(|s| events(s.as_array().unwrap()))
+        .collect();
+    let peer = thread::spawn(move || {
+        let mut received = Vec::new();
+        for stream in responses {
+            let (request, body) = receive(&server);
+            assert_eq!(request.method().as_str(), "POST");
+            assert_eq!(request.url(), "/v1/messages");
+            received.push(body);
+            respond(
+                request,
+                200,
+                &[("Content-Type", "text/event-stream")],
+                stream,
+            );
+        }
+        received
+    });
+    let options = RequestOptions {
+        max_output_tokens: Some(32_000),
+        ..options()
+    };
+    let mut history = vec![opening()];
     let (mut text, mut reasoning) = (Vec::new(), Vec::new());
-    let mut replies = Vec::new();
-    for events in fixture["streams"].as_array().unwrap() {
-        let reply = read(&catalog, events.as_array().unwrap(), |delta| {
-            match delta.channel {
-                OutputChannel::Text => text.push(delta.text),
-                OutputChannel::Reasoning => reasoning.push(delta.text),
+    for turn in 0..requests.len() {
+        let mut completed = None;
+        for frame in client.request(&history, &options).unwrap() {
+            match frame.unwrap() {
+                Frame::Delta(delta) => match delta.channel {
+                    OutputChannel::Text => text.push(delta.text),
+                    OutputChannel::Reasoning => reasoning.push(delta.text),
+                },
+                Frame::Completed(reply) => assert!(completed.replace(reply).is_none()),
             }
-        })
-        .unwrap();
-        replies.push(reply);
+        }
+        let reply = completed.expect("a complete stream");
+        assert_eq!(reply.replay["provider"], PROVIDER);
+        if turn == 0 {
+            let usage = reply.usage.as_deref().unwrap();
+            assert_eq!(
+                (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+                (Some(20), Some(8), Some(28))
+            );
+        }
+        if turn + 1 == requests.len() {
+            assert_eq!(reply.text, "Trial seven passed.");
+            assert!(reply.calls.is_empty());
+        } else {
+            let results = trial_results(&reply);
+            history.push(ModelItem::Assistant { reply, results });
+        }
     }
     assert_eq!(reasoning.concat(), "Look up the trial.");
     assert_eq!(json!(text), fixture["text_deltas"]);
-    let call = &replies[0].calls[0];
-    assert_eq!(
-        (call.namespace.as_deref(), call.name.as_str()),
-        (Some("research"), "read_trial")
-    );
-    assert_eq!(
-        call.input,
-        ToolInput::Function {
-            arguments: r#"{"trial":"trial-7"}"#.into()
-        }
-    );
-    let usage = replies[0].usage.as_deref().unwrap();
-    assert_eq!(
-        (usage.input_tokens, usage.output_tokens, usage.total_tokens),
-        (Some(20), Some(8), Some(28))
-    );
-    assert_eq!(replies[0].replay["provider"], PROVIDER);
-    assert_eq!(replies[1].text, "Trial seven passed.");
-    assert!(replies[1].calls.is_empty());
+    let expected: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            let mut body = request["body"].clone();
+            let [prompt] = body["system"].as_array().unwrap().as_slice() else {
+                panic!("expected one system prompt")
+            };
+            body["system"] = json!([{
+                "type":"text",
+                "text":prompt.as_str().unwrap(),
+                "cache_control":{"type":"ephemeral"}
+            }]);
+            with_cache_and_binding(body)
+        })
+        .collect();
+    compare::requests(&expected, &peer.join().unwrap());
 }
 
 #[test]
@@ -322,6 +470,21 @@ fn results_send_their_images_and_data_and_say_when_a_call_failed() {
             {"type":"tool_result","tool_use_id":"silent","is_error":true}
         ])
     );
+    // Namespaced results retain their block format under the profile, too.
+    let profile = RequestOptions {
+        context_management: true,
+        ..options()
+    };
+    let mut profiled = prepare(&history, &profile).unwrap();
+    let marker = profiled["messages"][1]["content"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_control");
+    assert_eq!(marker, Some(json!({"type":"ephemeral"})));
+    assert_eq!(profiled["messages"][1], body["messages"][1]);
+    for block in profiled["messages"][0]["content"].as_array().unwrap() {
+        assert_eq!(block["name"], "mcp__research__read_trial");
+    }
 }
 
 #[test]
@@ -577,12 +740,16 @@ fn keys_bind_replay_unless_the_host_names_an_identity() {
 // The loopback server below stands in for the Messages API.
 
 fn server() -> (Server, Claude) {
+    server_for(MODEL)
+}
+
+fn server_for(model: &str) -> (Server, Claude) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let settings = Settings {
         base_url: format!("http://{}/v1", server.server_addr()),
         ..Settings::default()
     };
-    let claude = Claude::new("fixture-key", MODEL, settings).unwrap();
+    let claude = Claude::new("fixture-key", model, settings).unwrap();
     (server, claude)
 }
 
@@ -624,12 +791,7 @@ fn events(events: &[Value]) -> String {
 }
 
 fn complete(claude: &Claude, history: &[ModelItem]) -> Result<ModelReply, ProviderError> {
-    for frame in claude.request(history, &options())? {
-        if let Frame::Completed(reply) = frame? {
-            return Ok(reply);
-        }
-    }
-    Err(ProviderError::transient("the stream ended without a reply"))
+    complete_with(claude, history, &options())
 }
 
 #[test]
@@ -678,6 +840,63 @@ fn prepare_for(claude: &Claude, history: &[ModelItem]) -> Value {
         &options(),
     )
     .unwrap()
+}
+
+#[test]
+fn subscription_requests_use_claude_codes_bearer_headers_and_endpoint() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let settings = Settings {
+        base_url: format!("http://{}/v1", server.server_addr()),
+        ..Settings::default()
+    };
+    let mut endpoint =
+        syzygy_provider_http::endpoint(&settings.base_url, "messages", LABEL).unwrap();
+    endpoint.set_query(Some("beta=true"));
+    let files = syzygy_provider_http::endpoint(&settings.base_url, "files", LABEL).unwrap();
+    let subscription = Arc::new(claude_subscription::Subscription::from_token(
+        "fixture-token",
+        "fixture-scope",
+    ));
+    let claude = Claude {
+        endpoint,
+        files,
+        model: MODEL.into(),
+        connection: "fixture-scope".into(),
+        settings,
+        auth: Authentication::Subscription(subscription),
+    };
+    let stream = events(fixture()["streams"][0].as_array().unwrap());
+    let worker = thread::spawn(move || {
+        let (request, _) = receive(&server);
+        assert_eq!(request.url(), "/v1/messages?beta=true");
+        assert_eq!(
+            header(&request, "authorization"),
+            Some("Bearer fixture-token")
+        );
+        assert_eq!(header(&request, "x-api-key"), None);
+        assert_eq!(header(&request, "anthropic-version"), Some("2023-06-01"));
+        assert_eq!(
+            header(&request, "anthropic-beta"),
+            Some(claude_subscription::BETAS)
+        );
+        assert_eq!(header(&request, "x-app"), Some("cli"));
+        assert!(
+            header(&request, "user-agent")
+                .unwrap()
+                .starts_with("claude-cli/")
+        );
+        respond(
+            request,
+            200,
+            &[("Content-Type", "text/event-stream")],
+            stream,
+        );
+    });
+    let history = [opening()];
+    let reply = complete(&claude, &history).unwrap();
+    assert_eq!(reply.calls[0].call_id, "toolu_fixture");
+    assert_eq!(claude.connection(), "fixture-scope");
+    worker.join().unwrap();
 }
 
 #[test]
@@ -1089,6 +1308,28 @@ fn top_level_tools_keep_their_own_names() {
         ),
         (None, "Read")
     );
+    let history = [
+        opening(),
+        ModelItem::Assistant {
+            reply,
+            results: vec![ToolResult {
+                call_id: "toolu_x".into(),
+                output: ToolOutput::text("hello"),
+            }],
+        },
+    ];
+    let plain = prepare(&history, &native).unwrap();
+    let profile = RequestOptions {
+        context_management: true,
+        ..native
+    };
+    let profiled = prepare(&history, &profile).unwrap();
+    let content = "/messages/2/content/0/content";
+    assert_eq!(
+        plain.pointer(content).unwrap(),
+        &json!([{"type":"text","text":"hello"}])
+    );
+    assert_eq!(profiled.pointer(content).unwrap(), "hello");
 }
 
 /// Another model's free-form call replays as the one string a free-form
@@ -1214,33 +1455,19 @@ fn native_bash_has_a_local_handler_but_uses_the_provider_schema() {
 }
 
 #[test]
-fn profile_request_defaults_match_the_pinned_messages_capture() {
-    let captured: Value = serde_json::from_str(include_str!(
-        "../../../../../harness/tests/fixtures/claude-2.1.347/claude-opus-5-5.json"
-    ))
-    .unwrap();
-    let options = RequestOptions {
+fn profile_defaults_yield_to_explicit_effort_and_output_limit() {
+    let mut profile = RequestOptions {
         context_management: true,
-        instructions: Some(captured["system"][0]["text"].as_str().unwrap().to_owned()),
         ..Default::default()
     };
-    let mut body = prepare(&[opening()], &options).unwrap();
-    // The one deliberate difference: a changed prefix must not fail the chat.
-    let binding = body["thinking"].as_object_mut().unwrap();
-    assert_eq!(
-        binding.remove("block_binding"),
-        Some(json!({"prefix_mismatch_behavior":"drop_block"}))
-    );
-    for field in [
-        "system",
-        "stream",
-        "max_tokens",
-        "thinking",
-        "context_management",
-        "output_config",
-    ] {
-        assert_eq!(body[field], captured[field], "{field}");
-    }
+    let defaults = prepare(&[opening()], &profile).unwrap();
+    assert_eq!(defaults["output_config"]["effort"], "medium");
+    assert_eq!(defaults["max_tokens"], 128_000);
+    profile.reasoning_effort = Some("high".into());
+    profile.max_output_tokens = Some(4096);
+    let explicit = prepare(&[opening()], &profile).unwrap();
+    assert_eq!(explicit["output_config"]["effort"], "high");
+    assert_eq!(explicit["max_tokens"], 4096);
 }
 
 #[test]

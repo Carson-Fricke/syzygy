@@ -17,6 +17,12 @@ impl ToolNames {
     /// The name a tool goes by on the wire. A top-level tool, one in the
     /// unnamed namespace, keeps its own name.
     pub fn wire(self, namespace: &str, name: &str) -> String {
+        self.prefixed("", namespace, name)
+    }
+
+    /// A provider prefix applies only to named namespaces. Include it
+    /// when checking the provider's name length limit.
+    pub fn prefixed(self, prefix: &str, namespace: &str, name: &str) -> String {
         if namespace.is_empty() {
             return name.to_owned();
         }
@@ -25,7 +31,7 @@ impl ToolNames {
             Self::Namespaced => {
                 // Readable when unambiguous; a stable digest when the joined
                 // name would be ambiguous or too long.
-                let readable = format!("{namespace}__{name}");
+                let readable = format!("{prefix}{namespace}__{name}");
                 if readable.len() <= 64
                     && !namespace.contains("__")
                     && !name.contains("__")

@@ -60,7 +60,7 @@ fn result(ran: &Ran, limit: Duration) -> ToolOutcome {
         .collect();
     let output = output.join("\n");
     let outcome = if ran.timed_out {
-        let mut text = format!("Command timed out after {}", seconds(limit));
+        let mut text = format!("Exit code 143\nCommand timed out after {}", seconds(limit));
         if !output.is_empty() {
             text = format!("{output}\n{text}");
         }
@@ -80,6 +80,9 @@ fn result(ran: &Ran, limit: Duration) -> ToolOutcome {
 }
 
 fn seconds(duration: Duration) -> String {
+    if duration.subsec_millis() != 0 {
+        return format!("{}ms", duration.as_millis());
+    }
     let total = duration.as_secs();
     match (total / 60, total % 60) {
         (0, seconds) => format!("{seconds}s"),
@@ -149,11 +152,15 @@ impl Bash {
             Err(error) => return failed(format!("The command could not be approved: {error}")),
         }
         let argv = shell.argv(command, false);
-        let background = arguments
-            .get("run_in_background")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let (default, max) = if background {
+        let monitor = context.tool == "Monitor";
+        let background = monitor
+            || arguments
+                .get("run_in_background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let (default, max) = if monitor {
+            (300_000, 600_000)
+        } else if background {
             (DEFAULT_BACKGROUND_TIMEOUT_MS, MAX_BACKGROUND_TIMEOUT_MS)
         } else {
             (DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
@@ -189,7 +196,17 @@ impl Bash {
             .unwrap_or(command)
             .to_owned();
         let (notify, call, file) = (owner.clone(), context.call_id.clone(), output.clone());
+        let on_line = monitor.then(|| {
+            let (owner,id,description) = (owner.clone(),id.clone(),super::delegation::escape(&description));
+            let mut number = 0u64;
+            Box::new(move |line:String| {
+                number+=1;
+                let text=format!("{}\n\n<task-notification>\n<task-id>{id}</task-id>\n<summary>{description}</summary>\n<result>{}</result>\n</task-notification>\n</system-reminder>",include_str!("notice.md"),super::delegation::escape(&line));
+                deliver(&owner,&format!("{id}-{number}"),text);
+            }) as Box<dyn FnMut(String)+Send>
+        });
         let task = Background {
+            on_line,
             job: id.clone(),
             output: output.clone(),
             ended: Box::new(move |ended| {
@@ -198,6 +215,16 @@ impl Bash {
             }),
         };
         match self.processes.background(&cmd, owner, task) {
+            Ok(()) if monitor => {
+                let time = if limit.as_secs().is_multiple_of(60) {
+                    format!("{}m", limit.as_secs() / 60)
+                } else {
+                    format!("{}s", limit.as_secs())
+                };
+                ToolOutcome::ok(format!(
+                    "Monitor started (task {id}, expires in {time} unless the source ends first; you get one notice at expiry — re-arm if you still need the watch). You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply."
+                ))
+            }
             Ok(()) => ToolOutcome::ok(format!(
                 "Command running in background with ID: {id}. Output is being written to: {}. You will be notified when it completes. To check interim output, use Read on that file path.",
                 output.display()

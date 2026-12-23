@@ -1,0 +1,15 @@
+{
+  "disableWorkflows": true,
+  "permissions": {
+    "deny": [
+      "NotebookEdit",
+      "ScheduleWakeup",
+      "Agent(isolation:remote)"
+    ]
+  },
+  "crossSessionInbound": "refuse",
+  "isolatePeerMachines": true,
+  "worktree": {
+    "baseRef": "head"
+  }
+}

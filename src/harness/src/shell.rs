@@ -29,6 +29,8 @@ pub struct Background {
     pub job: String,
     /// The file both output streams are written to.
     pub output: PathBuf,
+    /// Optional streaming consumer for stdout. Stderr stays in the log.
+    pub on_line: Option<Box<dyn FnMut(String) + Send>>,
     /// Told how it ended.
     pub ended: Box<dyn FnOnce(Ended) + Send>,
 }
@@ -39,6 +41,10 @@ pub trait Shell: Send + Sync {
 
     /// Start a command and return at once. It is stopped at its limit.
     fn background(&self, command: &Command, owner: Owner, task: Background) -> Result<(), String>;
+
+    fn stop_background(&self, _owner: &Owner, _job: &str) -> bool {
+        false
+    }
 
     /// Start a command with its input open and wait for it up to its limit.
     /// One still running then stays open as the session whose id this

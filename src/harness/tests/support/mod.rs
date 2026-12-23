@@ -1,5 +1,4 @@
-//! What the Codex tests share: a call's context in an engine of its own, and
-//! the profile over a temporary workspace.
+//! A call's context in an engine of its own and profiles over a temporary workspace.
 #![allow(dead_code)] // Not every test file uses all of it.
 
 use std::{path::Path, sync::Arc};
@@ -12,7 +11,9 @@ use runtime::{
     storage::MemoryLog,
 };
 use serde_json::Map;
-use syzygy_harness::{Approval, process::LocalShell, profiles::Local};
+use syzygy_harness::{
+    Approval, Workspace, claude_code::Setup, process::LocalShell, profiles::Local,
+};
 
 struct Quiet;
 
@@ -43,6 +44,16 @@ pub fn context() -> ToolContext {
         call_id: "call".into(),
         tool: "tool".into(),
         idempotency_key: "key".into(),
+    }
+}
+
+pub fn claude_setup(root: &Path, tasks: &Path) -> Setup {
+    Setup {
+        workspace: Workspace::new(root).unwrap(),
+        tasks: tasks.to_path_buf(),
+        processes: Arc::new(LocalShell::default()),
+        permissions: PermissionMode::Ask,
+        approve: Arc::new(|_: Approval<'_>| Ok(true)),
     }
 }
 

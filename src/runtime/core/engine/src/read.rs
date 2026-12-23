@@ -722,6 +722,14 @@ pub struct Awaiting {
 }
 
 impl Awaiting {
+    /// A synchronous delegation resumes the parent only when the child
+    /// answers the original request. Older asynchronous handles have no id.
+    pub(crate) fn request_message(&self) -> Option<&str> {
+        (self.kind == crate::Kind::Agent.as_str() && self.call_id.is_some() && self.tool.is_some())
+            .then(|| self.detail.get("request_message")?.as_str())
+            .flatten()
+    }
+
     /// A return under `handle` of `kind`, which no call started.
     pub fn new(handle: impl Into<String>, kind: impl Into<String>) -> Self {
         Self {

@@ -10,57 +10,59 @@ use gpui_component::{
 };
 
 impl Desktop {
-    pub(super) fn composer(&self, column: Pixels, cx: &mut Context<Self>) -> Div {
-        let chat = &self.chats[self.active];
-        let has_text = !self.input.read(cx).value().trim().is_empty();
+    pub(super) fn composer(&self, id: usize, column: Pixels, cx: &mut Context<Self>) -> Div {
+        let tab = &self.tabs[&id];
+        let index = tab.page.index;
+        let chat = &self.chats[index];
+        let has_text = !tab.input.read(cx).value().trim().is_empty();
         let retry = chat.transcript.retry.as_ref().filter(|_| chat.busy);
         let container = stack().w_full().flex_none().items_center();
         let mut panel = stack().w(column).min_w_0().gap_2();
         if let Some(error) = &chat.error {
             panel = panel.child(notice("chat-error", error, 0xf0aaa2));
         }
-        if let Some(parent) = chat.parent
-            && chat.agent
-            && !chat.accepts_input
+        let destination = self.destination(id);
+        let target = destination.label();
+        if let super::Destination::Agent(i) | super::Destination::Parent(i, _) = &destination
+            && *i != index
+            && let Some(error) = &self.chats[*i].error
         {
-            return container.py_3().child(
-                panel.child(
-                    row()
-                        .gap_2()
-                        .child(label(format!("Subagent · {}", chat.status), MUTED).flex_1())
-                        .child(
-                            Button::new("refresh-agent")
-                                .small()
-                                .ghost()
-                                .label("Refresh")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.select(this.active, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("parent")
-                                .small()
-                                .label("Parent chat")
-                                .icon(IconName::ArrowLeft)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select(parent, window, cx)
-                                })),
-                        ),
-                ),
+            panel = panel.child(notice("target-error", error, 0xf0aaa2));
+        }
+        let stale = tab
+            .draft_target
+            .as_ref()
+            .is_some_and(|old| *old != destination);
+        if stale {
+            panel = panel.child(
+                row()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(label("Destination changed. Draft held.", 0xe9bc79))
+                    .child(
+                        Button::new("retarget")
+                            .small()
+                            .label("Use new destination")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let dest = this.destination(id);
+                                this.tabs.get_mut(&id).unwrap().draft_target = Some(dest);
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         if let Some(status) = retry {
             panel = panel.child(notice("chat-retry", status, MUTED));
         }
         if let Some((preview, _)) = chat.approvals.front() {
-            panel = panel.child(self.approval(preview, cx));
+            panel = panel.child(self.approval(index, preview, cx));
         }
-        let action = if chat.busy {
+        let action = if chat.busy && !has_text {
             Button::new("stop")
                 .child(div().size(px(10.)).rounded(px(2.)).bg(rgb(PANEL)))
                 .tooltip(if chat.stopping { "Stopping…" } else { "Stop" })
                 .disabled(chat.stopping)
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.stop(index, cx)))
         } else {
             let resume = chat.resumable && !has_text;
             Button::new("send")
@@ -70,15 +72,19 @@ impl Desktop {
                     IconName::ArrowUp
                 })
                 .tooltip(if resume { "Resume" } else { "Send" })
-                .disabled(!has_text && !resume)
-                .on_click(cx.listener(|this, _, window, cx| this.send(&SendPrompt, window, cx)))
+                .disabled(stale || (!has_text && !resume))
+                .on_click(cx.listener(move |this, _, window, cx| this.send(id, window, cx)))
         }
         .primary()
         .rounded(px(14.))
         .size(px(28.))
         .p_0();
         let box_ = row()
+            .debug_selector(|| format!("composer-{id}"))
             .key_context("Composer")
+            .on_action(
+                cx.listener(move |this, _: &SendPrompt, window, cx| this.send(id, window, cx)),
+            )
             .w_full()
             .items_end()
             .gap_2()
@@ -88,7 +94,7 @@ impl Desktop {
             .rounded_lg()
             .p(px(6.))
             .child(
-                Input::new(&self.input)
+                Input::new(&tab.input)
                     .appearance(false)
                     .flex_1()
                     .min_w_0()
@@ -101,18 +107,20 @@ impl Desktop {
             .justify_end()
             .gap_2()
             .font_family(".SystemUIFont")
-            .when(chat.agent, |el| {
-                el.child(label(format!("Message agent · {}", chat.status), MUTED))
+            .when_some(target, |el, text| el.child(label(text, MUTED).truncate()))
+            .when(!chat.agent && chat.workflow.is_none(), |el| {
+                el.child(self.agent_picker(id, column, cx))
             })
-            .when(!chat.agent, |el| el.child(self.agent_picker(cx)))
-            .child(self.context_meter());
+            .when(chat.workflow.is_none(), |el| {
+                el.child(self.context_meter(id))
+            });
         container.py_2().child(panel.child(box_).child(footer))
     }
 
     /// What the chat runs, and the way to its settings. A turn keeps the
     /// settings it started with, so they open once it ends.
-    fn agent_picker(&self, cx: &mut Context<Self>) -> AnyElement {
-        let chat = &self.chats[self.active];
+    fn agent_picker(&self, id: usize, column: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let chat = &self.chats[self.tabs[&id].page.index];
         let config = chat.shown();
         let agent = crate::label(&config);
         let mut words = vec![agent.clone()];
@@ -129,7 +137,7 @@ impl Desktop {
             .text_size(px(13.))
             .line_height(px(18.))
             .h(px(18.))
-            .max_w(px(320.))
+            .max_w((column - px(95.)).clamp(px(48.), px(320.)))
             .truncate();
         if chat.busy || (chat.options.is_none() && !chat.can_configure) {
             return row()
@@ -145,16 +153,19 @@ impl Desktop {
             .disabled(chat.configuring)
             .child(name)
             .child(icon(IconName::ChevronUp, 14.))
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.focus_tab(id, cx);
+                this.toggle_panel(window, cx)
+            }))
             .into_any_element()
     }
 
-    fn approval(&self, preview: &str, cx: &mut Context<Self>) -> Div {
+    fn approval(&self, index: usize, preview: &str, cx: &mut Context<Self>) -> Div {
         let mut choices = row().gap_2().child(label("Allow this action?", TEXT));
         for (name, allow) in [("Deny", false), ("Allow once", true)] {
             choices = choices.child(Button::new(name).small().label(name).on_click(cx.listener(
                 move |this, _, _, cx| {
-                    if let Some((_, answer)) = this.chats[this.active].approvals.pop_front() {
+                    if let Some((_, answer)) = this.chats[index].approvals.pop_front() {
                         let _ = answer.send(allow);
                     }
                     cx.notify();

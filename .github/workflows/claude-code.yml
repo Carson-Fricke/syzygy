@@ -1,0 +1,22 @@
+name: Claude Code compatibility
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  messages:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Use the repository toolchain
+        run: rustup show active-toolchain
+      - name: Test the pinned conversations, tools, adapter and app
+        shell: pwsh
+        run: >-
+          cargo test --locked --no-fail-fast
+          -p syzygy --bin syzygy
+          -p syzygy-harness --test claude_code --test claude_code_profile
+          -p syzygy-agent --test harness
+          -p syzygy-adapter-anthropic-messages --lib

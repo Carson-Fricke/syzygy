@@ -63,12 +63,13 @@ fn chats_group_by_full_path_and_keep_independent_drafts() {
     };
     options.workspace = b.clone();
     let first = draft(&mut chats, 0, options.clone());
-    chats[first].draft = "Unsent".into();
+    let original = chats[first].id.clone();
     options.workspace = a.clone();
     let second = draft(&mut chats, 1, options.clone());
     assert_ne!(first, second);
     assert_eq!(draft(&mut chats, 0, options), first);
-    assert_eq!(chats[first].draft, "Unsent");
+    assert_eq!(chats[first].id, original);
+    assert_ne!(chats[second].id, original);
     assert_eq!(chats[first].options.as_ref().unwrap().workspace, b);
     assert_eq!(chats[second].options.as_ref().unwrap().workspace, a);
     groups[0].collapsed = true;

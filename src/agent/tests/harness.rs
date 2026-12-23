@@ -126,7 +126,11 @@ fn model_families_and_explicit_choices_are_independent_of_the_endpoint() {
                 assert_eq!(request["input"][0]["role"], "developer");
             }
             assert_eq!(snapshot.blocks[0].block.role, Role::BasePrompt);
-            let expected = request.pointer(pointer).unwrap().as_str().unwrap();
+            let root = syzygy_harness::workspace::plain(tmp.path());
+            let expected = request.pointer(pointer).unwrap().as_str().unwrap().replace(
+                "{memory}",
+                &root.join(".claude/memory").display().to_string(),
+            );
             assert_eq!(
                 snapshot.blocks[0].block.text.as_bytes(),
                 expected.as_bytes(),
@@ -215,21 +219,37 @@ fn discovery_and_coding_share_the_compiler_and_do_not_leak_metadata() {
     let coding = coding("claude-opus-5-5".into(), None);
     let claude = compile(&r, &f, &coding);
     assert_eq!(
-        &names(&claude)[..6],
-        ["Bash", "Read", "Write", "Edit", "Glob", "Grep"]
+        &names(&claude)[..15],
+        [
+            "Bash",
+            "CronCreate",
+            "CronDelete",
+            "CronList",
+            "WebFetch",
+            "WebSearch",
+            "Monitor",
+            "TaskStop",
+            "Read",
+            "Write",
+            "Edit",
+            "EnterWorktree",
+            "ExitWorktree",
+            "Glob",
+            "Grep"
+        ]
     );
     assert!(
         claude.blocks[0]
             .block
             .text
-            .starts_with(include_str!("../../harness/src/claude_code/prompt.md"))
+            .starts_with(&syzygy_harness::claude_code::instructions(tmp.path()))
     );
-    assert_eq!(claude.blocks[1].block.role, Role::UserNote);
+    assert_eq!(claude.blocks[1].block.role, Role::Instruction);
     assert!(
         claude.blocks[1]
             .block
             .text
-            .contains(" - Git repository: no")
+            .contains(" - Is a git repository: false")
     );
     assert!(claude.snapshot.needs.context_management);
     assert!(matches!(
@@ -293,7 +313,17 @@ fn discovery_and_coding_share_the_compiler_and_do_not_leak_metadata() {
     );
     assert_eq!(
         names(&explicit),
-        ["Glob", "Grep", "Agent", "knowledge_search"]
+        [
+            "Glob",
+            "Grep",
+            "ReportFindings",
+            "ToolSearch",
+            "Agent",
+            "ListAgents",
+            "SendMessage",
+            "TaskStop",
+            "knowledge_search"
+        ]
     );
     assert!(
         !explicit

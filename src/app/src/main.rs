@@ -1,4 +1,4 @@
-//! A terminal coding harness backed by the portable conversation runtime.
+﻿//! A terminal coding harness backed by the portable conversation runtime.
 #![cfg_attr(syzygy_windows_app, windows_subsystem = "windows")]
 
 mod agents;
@@ -24,6 +24,7 @@ use runtime::engine::configuration::{
     Account, AgentConfig, Configuration, ContextSize, Facts, Field, Speed,
 };
 use runtime::{
+    anthropic,
     contracts::model::{ServedModel, Transport},
     engine::{
         read::{ControlAction, Event, Fact},
@@ -35,8 +36,9 @@ use runtime::{
 use settings::Edit;
 use std::{
     error::Error,
-    io,
+    io::{self, IsTerminal},
     path::{Path, PathBuf},
+    process::Command,
     sync::Arc,
 };
 use syzygy_agent::Approval;
@@ -56,10 +58,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Sign in with a ChatGPT subscription on this computer.
-    Login,
+    /// Sign in with a subscription on this computer.
+    Login {
+        #[arg(long, value_parser = ["chatgpt", "claude-subscription"])]
+        provider: Option<String>,
+        #[arg(value_name = "PROVIDER", value_parser = ["chatgpt", "claude-subscription"], hide = true)]
+        target: Option<String>,
+    },
     /// Forget the local authorization grant. Chat history is retained.
-    Logout,
+    Logout {
+        #[arg(long, value_parser = ["chatgpt", "claude-subscription"])]
+        provider: Option<String>,
+        #[arg(value_name = "PROVIDER", value_parser = ["chatgpt", "claude-subscription"], hide = true)]
+        target: Option<String>,
+    },
     /// List the models an account or key can use.
     Models {
         #[arg(long, default_value = "chatgpt",
@@ -266,21 +278,75 @@ fn auth_error(error: Box<dyn Error + Send + Sync>) -> Box<dyn Error> {
     error
 }
 
+fn sign_in_claude_code() -> Result<()> {
+    if std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+        .ok()
+        .is_some_and(|token| !token.trim().is_empty())
+    {
+        anthropic::claude_subscription::subscription_scope()?;
+        println!("Claude Code account connected.");
+        return Ok(());
+    }
+    match Command::new("claude").args(["auth", "login"]).status() {
+        Ok(status) if status.success() => {
+            anthropic::claude_subscription::subscription_scope()?;
+            println!("Claude Code account connected.");
+            return Ok(());
+        }
+        Ok(_) => return Err("Claude Code sign-in failed".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("could not start Claude Code: {error}").into()),
+    }
+    if !io::stdin().is_terminal() {
+        return Err(
+            "install the Claude Code executable and put `claude` on PATH, or set CLAUDE_CODE_OAUTH_TOKEN"
+                .into(),
+        );
+    }
+    anthropic::claude_subscription::sign_in(
+        |url| {
+            eprintln!("Open this link in your browser to sign in:\n{url}");
+            Ok(())
+        },
+        || {
+            eprint!("Paste the code from the page: ");
+            io::Write::flush(&mut io::stderr())?;
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            Ok(line)
+        },
+    )?;
+    println!("Claude Code account connected.");
+    Ok(())
+}
+
 fn entry(cli: Cli) -> Result<()> {
     let accounts = AccountStore::default_location()?;
     match cli.command {
-        Action::Login => {
-            accounts
-                .sign_in(&ChatGpt::new()?, |url| {
-                    eprintln!("Open this link in your browser to sign in:\n{url}");
-                    Ok(())
-                })
-                .map_err(auth_error)?;
-            println!("ChatGPT account connected.");
+        Action::Login { provider, target } => {
+            let provider = provider.or(target).unwrap_or_else(|| "chatgpt".into());
+            match provider.as_str() {
+                "chatgpt" => {
+                    accounts
+                        .sign_in(&ChatGpt::new()?, |url| {
+                            eprintln!("Open this link in your browser to sign in:\n{url}");
+                            Ok(())
+                        })
+                        .map_err(auth_error)?;
+                    println!("ChatGPT account connected.");
+                }
+                "claude-subscription" => sign_in_claude_code()?,
+                _ => return Err(format!("unknown provider {provider}").into()),
+            }
             Ok(())
         }
-        Action::Logout => {
-            accounts.forget()?;
+        Action::Logout { provider, target } => {
+            let provider = provider.or(target).unwrap_or_else(|| "chatgpt".into());
+            match provider.as_str() {
+                "chatgpt" => accounts.forget()?,
+                "claude-subscription" => anthropic::claude_subscription::sign_out()?,
+                _ => return Err(format!("unknown provider {provider}").into()),
+            }
             println!("Local grant removed.");
             Ok(())
         }

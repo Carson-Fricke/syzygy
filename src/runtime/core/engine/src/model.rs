@@ -150,7 +150,7 @@ impl Turn<'_> {
                     .summary(&snapshot.facts())
                     .ok_or_else(|| Error::Invalid("missing summary instructions".into()))?;
                 policy.policy.validate()?;
-                Some((policy, *threshold.initial(), &binding))
+                Some((policy, *threshold.initial()))
             }
         };
         let through = state.newest;
@@ -191,6 +191,20 @@ impl Turn<'_> {
                 .join("\n\n")
         });
         let origin = Origin(&binding);
+        if conversation.kind == crate::Kind::Agent
+            && let Some(prompt) = profile.child_prompt(&resources.config.spec().instructions)
+        {
+            model.options.instructions = Some(prompt);
+            // The agent's own guidance is already in its working prompt.
+            if let crate::configuration::Instructions::OnHarness(text) =
+                &resources.config.spec().instructions
+                && blocks
+                    .first()
+                    .is_some_and(|b| b.position == 0 && b.block.text == *text)
+            {
+                blocks.remove(0);
+            }
+        }
         let mut added: Vec<_> = blocks
             .into_iter()
             .map(|PositionedBlock { position, block }| {
@@ -205,7 +219,8 @@ impl Turn<'_> {
         added.extend(efforts.map(|(position, effort)| (position, ModelItem::Reasoning(effort))));
         added.sort_by_key(|(position, _)| *position);
         let checkpoint = state.checkpoints.last();
-        let history = context::assemble_view(state, checkpoint, through, origin, host, &added)?;
+        let mut history = context::assemble_view(state, checkpoint, through, origin, host, &added)?;
+        profile.prepare_history(&mut history);
         let mut options = model.options.clone();
         // The conversation reads any later effort where it changed.
         options.reasoning_effort = prepared.reasoning;
@@ -213,6 +228,13 @@ impl Turn<'_> {
         options.files = engine.request_files();
         // A checkpoint, a failure to fit or a usage notice comes first; the
         // turn then reads the conversation again before any request.
+        let summary = summary.map(|(policy, threshold)| crate::compaction::SummaryContext {
+            compaction: policy,
+            threshold,
+            binding: &binding,
+            profile,
+            added: &added,
+        });
         if let Some(next) = self.prepare(state, &model, &tools, &history, &options, summary)? {
             return Ok(next);
         }

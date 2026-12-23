@@ -23,6 +23,8 @@ pub(crate) struct Catalog {
     connection: String,
     naming: ToolNames,
     names: HashMap<String, (String, String)>,
+    /// The Claude Code profile requests the clear-thinking policy.
+    claude_code: bool,
 }
 
 /// The exact request body for a response to `history`, and the catalogue
@@ -50,8 +52,12 @@ pub(crate) fn prepare(
         connection: connection.into(),
         naming: settings.tool_names,
         names: HashMap::new(),
+        claude_code: options.context_management,
     };
     let mut tools = catalog.advertise(options)?;
+    if catalog.claude_code && catalog.names.contains_key("ToolSearch") {
+        catalog.defer(&mut tools, history)?;
+    }
     use syzygy_runtime_contracts::model::ProviderTool;
     for ability in &options.provider_tools {
         let tool = match ability {
@@ -76,6 +82,7 @@ pub(crate) fn prepare(
     let mut transcript = Transcript::default();
     for item in history {
         match item {
+            ModelItem::Developer(text) if catalog.claude_code => transcript.note(text),
             ModelItem::Developer(text) if transcript.messages.is_empty() => system.push(text),
             ModelItem::Developer(text) => {
                 transcript.text(&format!("<system-reminder>\n{text}\n</system-reminder>"))
@@ -87,11 +94,12 @@ pub(crate) fn prepare(
                 }
             }
             ModelItem::Assistant { reply, results } => {
+                transcript.flush_notes();
                 catalog.assistant(reply, results, sources, &mut transcript)?
             }
         }
     }
-    let messages = transcript.finish()?;
+    let messages = transcript.finish(catalog.claude_code, options.summarizing)?;
     let mut system: Vec<Value> = system
         .into_iter()
         .filter(|text| !text.trim().is_empty())
@@ -105,7 +113,7 @@ pub(crate) fn prepare(
         "max_tokens": options.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
         "stream": true,
     });
-    if options.context_management {
+    if catalog.claude_code {
         if options.max_output_tokens.is_none() {
             body["max_tokens"] = json!(128000);
         }
@@ -132,19 +140,17 @@ pub(crate) fn prepare(
             }
         }
     }
-    // A changed prompt, tool or earlier message invalidates the thinking after
-    // it. Claude drops those blocks instead of rejecting every later request.
-    let display = if options.context_management {
-        "omitted"
+    if catalog.claude_code {
+        body["thinking"] = json!({"type":"adaptive","display":"omitted"});
     } else {
-        "updates"
-    };
-    body["thinking"] = json!({"type":"adaptive","display":display,
-        "block_binding":{"prefix_mismatch_behavior":"drop_block"}});
+        body["thinking"] = json!({"type":"adaptive","display":"updates",
+            "block_binding":{"prefix_mismatch_behavior":"drop_block"}});
+        body["cache_control"] = json!({"type":"ephemeral"});
+    }
     let mut output = Map::new();
     if let Some(effort) = &options.reasoning_effort {
         output.insert("effort".into(), effort.as_str().into());
-    } else if options.context_management {
+    } else if catalog.claude_code {
         output.insert("effort".into(), "medium".into());
     }
     match &options.output_format {
@@ -164,8 +170,6 @@ pub(crate) fn prepare(
     if !output.is_empty() {
         body["output_config"] = output.into();
     }
-    // The conversation's last cacheable block moves the cache forward.
-    body["cache_control"] = json!({"type":"ephemeral"});
     body["messages"] = messages.into();
     Ok((catalog, body))
 }
@@ -175,9 +179,27 @@ pub(crate) fn prepare(
 #[derive(Default)]
 struct Transcript {
     messages: Vec<Value>,
+    notes: Vec<String>,
 }
 
 impl Transcript {
+    fn note(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.notes.push(text.into());
+        }
+    }
+
+    // A profile's environment and hook messages follow the user input
+    // that caused them, before the next assistant message.
+    fn flush_notes(&mut self) {
+        if self.notes.is_empty() {
+            return;
+        }
+        self.messages
+            .push(json!({"role":"system","content":self.notes.join("\n\n")}));
+        self.notes.clear();
+    }
+
     /// Add user text. Blank text is not sent: the API refuses it.
     fn text(&mut self, text: &str) {
         if !text.trim().is_empty() {
@@ -199,7 +221,8 @@ impl Transcript {
     /// Change the effort from here on. Of several changes in a row only the
     /// newest matters.
     fn effort(&mut self, effort: &str) {
-        self.messages.pop_if(|last| last["role"] == "system");
+        self.messages
+            .pop_if(|last| last["role"] == "system" && last.get("output_config").is_some());
         self.messages
             .push(json!({"role":"system","content":[],"output_config":{"effort":effort}}));
     }
@@ -210,7 +233,27 @@ impl Transcript {
     }
 
     /// Claude answers the conversation's last user message or tool results.
-    fn finish(self) -> Result<Vec<Value>, ProviderError> {
+    fn finish(mut self, profile: bool, summarizing: bool) -> Result<Vec<Value>, ProviderError> {
+        self.flush_notes();
+        if profile {
+            for msg in self
+                .messages
+                .iter_mut()
+                .rev()
+                .skip(usize::from(summarizing))
+            {
+                if let Some(text) = msg["content"].as_str() {
+                    msg["content"] = json!([{"type":"text","text":text}]);
+                }
+                if let Some(last) = msg["content"]
+                    .as_array_mut()
+                    .and_then(|blocks| blocks.last_mut())
+                {
+                    last["cache_control"] = json!({"type":"ephemeral"});
+                    break;
+                }
+            }
+        }
         let mut spoken = self.messages.iter().rev();
         match spoken.find(|message| message["role"] != "system") {
             Some(message) if message["role"] == "user" => Ok(self.messages),
@@ -325,6 +368,30 @@ fn same_call(stored: &ToolCall, native: &ToolCall) -> bool {
         && input(stored).is_some_and(|stored| Some(stored) == input(native))
 }
 
+/// Only a successful ToolSearch can add deferred references to the catalog.
+fn references<'a>(call: &ToolCall, result: &'a ToolResult) -> Option<Vec<&'a Value>> {
+    if call.namespace.is_some()
+        || call.name != "ToolSearch"
+        || result.output.error
+        || result.output.parts.is_empty()
+    {
+        return None;
+    }
+    result
+        .output
+        .parts
+        .iter()
+        .map(|part| match part {
+            Part::Json { value }
+                if value["type"] == "tool_reference" && value["tool_name"].is_string() =>
+            {
+                Some(value)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// A tool's result as a `tool_result` block: its parts in order as content
 /// blocks, and `is_error` when the call failed. A result with no content
 /// sends none.
@@ -332,11 +399,25 @@ fn tool_result(
     call: &ToolCall,
     result: &ToolResult,
     sources: &Sources<'_>,
+    claude_code: bool,
 ) -> Result<Value, ProviderError> {
     let mut block = json!({"type":"tool_result","tool_use_id":call.call_id});
-    let content = sources.blocks(&result.output.parts)?;
-    if !content.is_empty() {
-        block["content"] = content.into();
+    // Claude Code returns a string for a native tool's single text result.
+    // External tools, media and mixed results use ordered content blocks.
+    if claude_code && let Some(items) = references(call, result) {
+        block["content"] = json!(items);
+    } else if claude_code
+        && call.namespace.is_none()
+        && (!matches!(call.name.as_str(), "Agent" | "SendMessage") || result.output.error)
+        && let [Part::Text { text }] = result.output.parts.as_slice()
+        && !text.trim().is_empty()
+    {
+        block["content"] = text.as_str().into();
+    } else {
+        let content = sources.blocks(&result.output.parts)?;
+        if !content.is_empty() {
+            block["content"] = content.into();
+        }
     }
     if result.output.error {
         block["is_error"] = true.into();
@@ -426,6 +507,69 @@ fn inline(media: Media) -> Value {
 }
 
 impl Catalog {
+    /// Local control tools have handlers from the start. Their schemas
+    /// enter the prompt only after a successful ToolSearch in this history.
+    fn defer(
+        &mut self,
+        tools: &mut Vec<Value>,
+        history: &[ModelItem],
+    ) -> Result<(), ProviderError> {
+        const CONTROLS: [&str; 10] = [
+            "CronCreate",
+            "CronDelete",
+            "CronList",
+            "EnterWorktree",
+            "ExitWorktree",
+            "Monitor",
+            "SendMessage",
+            "TaskStop",
+            "WebFetch",
+            "WebSearch",
+        ];
+        if !CONTROLS.iter().any(|name| self.names.contains_key(*name)) {
+            return Ok(());
+        }
+        let mut loaded = std::collections::HashSet::new();
+        for item in history {
+            if let ModelItem::Assistant { reply, results } = item {
+                for (call, result) in settled_calls(reply, results)? {
+                    if let Some(items) = references(call, result) {
+                        for item in items {
+                            loaded.insert(
+                                item["tool_name"]
+                                    .as_str()
+                                    .expect("validated reference")
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        tools.retain_mut(|declaration| {
+            let name = declaration["name"].as_str().unwrap_or_default();
+            if !CONTROLS.contains(&name) {
+                return true;
+            }
+            if loaded.contains(name) {
+                declaration["defer_loading"] = true.into();
+                true
+            } else {
+                self.names.remove(name);
+                false
+            }
+        });
+        let index = tools
+            .iter()
+            .position(|t| t["name"] == "Write")
+            .unwrap_or(tools.len());
+        tools.insert(index,json!({"name":"DeferredToolPlaceholder","description":"Reserved placeholder that keeps deferred tool loading active; never call this tool.","input_schema":{"type":"object","properties":{}},"defer_loading":true}));
+        Ok(())
+    }
+    fn wire_name(&self, namespace: &str, name: &str) -> String {
+        self.naming
+            .prefixed(if self.claude_code { "mcp__" } else { "" }, namespace, name)
+    }
     fn scope(&self) -> ReplayScope<'_> {
         ReplayScope {
             provider: PROVIDER,
@@ -446,11 +590,12 @@ impl Catalog {
     fn advertise(&mut self, options: &RequestOptions) -> Result<Vec<Value>, ProviderError> {
         let mut tools = Vec::new();
         for namespace in &options.tools {
+            let start = tools.len();
             for tool in &namespace.tools {
                 let Tool::Function(function) = tool else {
                     continue;
                 };
-                let wire = self.naming.wire(&namespace.name, &function.name);
+                let wire = self.wire_name(&namespace.name, &function.name);
                 let owner = (namespace.name.clone(), function.name.clone());
                 if self.names.insert(wire.clone(), owner).is_some() {
                     return Err(invalid("Claude tool names conflict"));
@@ -470,6 +615,11 @@ impl Catalog {
                 }
                 descriptor["input_schema"] = function.parameters.clone();
                 tools.push(descriptor);
+            }
+            // The compiler groups handlers by capability. Claude Code lists
+            // its local tools by name in the cached prefix instead.
+            if self.claude_code && namespace.top_level() {
+                tools[start..].sort_unstable_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
             }
         }
         if options
@@ -500,7 +650,7 @@ impl Catalog {
             transcript.assistant(content);
         }
         for (call, result) in settled_calls(reply, results)? {
-            transcript.user(tool_result(call, result, sources)?);
+            transcript.user(tool_result(call, result, sources, self.claude_code)?);
         }
         Ok(())
     }
@@ -524,7 +674,7 @@ impl Catalog {
             };
             // A call to a tool the model was not offered keeps its name.
             let name = match &call.namespace {
-                Some(namespace) => self.naming.wire(namespace, &call.name),
+                Some(namespace) => self.wire_name(namespace, &call.name),
                 None => call.name.clone(),
             };
             content.push(json!({"type":"tool_use","id":call.call_id,"name":name,"input":input}));
@@ -546,7 +696,7 @@ impl Catalog {
             .iter()
             .filter_map(|call| {
                 let namespace = call.namespace.as_ref()?;
-                let wire = self.naming.wire(namespace, &call.name);
+                let wire = self.wire_name(namespace, &call.name);
                 Some((wire, (namespace.clone(), call.name.clone())))
             })
             .collect();

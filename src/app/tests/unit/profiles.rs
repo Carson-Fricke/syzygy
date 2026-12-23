@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 use crate::agents::{GRANTS, Grant};
 use runtime::engine::configuration::{
     Capability, HarnessPick, Instructions, PermissionMode, ProviderPick,
@@ -35,6 +35,7 @@ fn without_a_catalog_a_new_chat_uses_the_first_listed_chatgpt_model() {
 fn new_chats_know_how_much_their_model_holds() {
     for (provider, model, window) in [
         ("claude", "claude-opus-5-6", 1_000_000),
+        ("claude-subscription", "claude-opus-5-6", 1_000_000),
         ("chatgpt", "gpt-6-sol", 272_000),
         ("deepseek", "deepseek-v4-pro", 1_000_000),
     ] {

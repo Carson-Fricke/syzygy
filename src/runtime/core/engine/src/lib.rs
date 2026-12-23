@@ -38,6 +38,7 @@ mod host;
 mod jobs;
 mod model;
 pub mod read;
+mod schedules;
 mod state;
 mod tools;
 mod turn;
@@ -46,8 +47,8 @@ mod workflows;
 
 pub use admission::PhaseTarget;
 pub use agents::{
-    AgentMessage, AskTool, Binding, CompleteTool, CompletionMode, DelegateTool, InputKind,
-    Lifecycle, MessageTool, Participant, Spawn, SpawnTool, Spawned, TreeEntry,
+    AgentMessage, AskTool, Binding, CompleteTool, CompletionMode, DelegateTool, Delegation,
+    InputKind, Lifecycle, MessageTool, Participant, Spawn, SpawnTool, Spawned, TreeEntry,
 };
 pub use branching::{Capabilities, Checkpoint, DurableCheckpoint, Parent};
 pub use compaction::{
@@ -63,6 +64,7 @@ pub use entries::{StoredEffect, StoredMessage, ids, kinds, sources};
 pub use files::FILE_KEY;
 pub use host::{Denial, Host, HostError, Interruption, Model};
 pub use jobs::{Job, JobEnd, JobStart, JobState, Tracked};
+pub use schedules::Schedule;
 pub use state::Activity;
 pub use syzygy_tool_dispatch::{Certainty, Operation};
 pub use tools::{

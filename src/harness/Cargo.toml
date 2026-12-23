@@ -18,7 +18,9 @@ rquickjs = "0.11.0"
 runtime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml = "0.9"
+tempfile = "3"
 
 [dev-dependencies]
+runtime = { workspace = true, features = ["anthropic"] }
 sha2.workspace = true
-tempfile = "3"

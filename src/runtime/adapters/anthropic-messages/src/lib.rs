@@ -1,10 +1,12 @@
-//! Claude through the Anthropic Messages API, with an API key, for the
-//! portable conversation runtime.
+//! Claude through the Anthropic Messages API, with an API key or a Claude Code
+//! subscription, for the portable conversation runtime.
 //!
 //! Requests carry what Claude's own harness sends: adaptive thinking with
 //! progress updates between tool calls, the request's effort, a cached
 //! system prompt and conversation, and replies replayed with their native
-//! thinking blocks. The adapter identifies itself as Syzygy.
+//! thinking blocks. API-key requests identify themselves as Syzygy;
+//! subscription requests use the stored Claude Code OAuth token and request
+//! identity.
 //!
 //! Images and PDF and text documents go as image and document blocks. A
 //! stored file is uploaded once to the Files API, to expire after
@@ -12,12 +14,14 @@
 //! upload lasts; a file that could not be uploaded goes inline.
 
 pub mod catalog;
+pub mod claude_subscription;
 mod stream;
 mod wire;
 
 use std::{
     collections::{HashSet, VecDeque},
     io::Read,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -33,6 +37,10 @@ use syzygy_runtime_contracts::model::{
     Support, Transport, Uploaded,
 };
 
+pub use claude_subscription::{
+    sign_in as claude_subscription_sign_in, sign_out as claude_subscription_sign_out,
+    subscription_scope,
+};
 use stream::{Assembler, Step};
 pub use syzygy_provider_projection::ToolNames;
 use wire::{Catalog, Sources};
@@ -96,17 +104,38 @@ impl Default for Settings {
     }
 }
 
-/// The Messages API for one API key and model. Each request brings its own
-/// instructions, tools and effort.
+enum Authentication {
+    ApiKey { http: Client, uploads: Client },
+    Subscription(Arc<claude_subscription::Subscription>),
+}
+
+/// The Messages API for one API key or subscription and model. Each request
+/// brings its own instructions, tools and effort.
 pub struct Claude {
-    http: Client,
     endpoint: Url,
-    /// The Files API, without the Messages API's betas and accepted types.
-    uploads: Client,
     files: Url,
     model: String,
     connection: String,
     settings: Settings,
+    auth: Authentication,
+}
+
+fn http_client(
+    headers: header::HeaderMap,
+    user_agent: &str,
+    settings: &Settings,
+) -> Result<Client, ProviderError> {
+    // Each response runs its own runtime, so a pooled connection would be
+    // driven by a runtime no later request runs: none is kept.
+    Client::builder()
+        .default_headers(headers)
+        .user_agent(user_agent)
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .connect_timeout(settings.connect_timeout)
+        .read_timeout(settings.idle_timeout)
+        .build()
+        .map_err(|_| ProviderError::invalid("could not build the Anthropic client"))
 }
 
 /// The credential-free identity of an API key, which replay evidence is bound
@@ -177,6 +206,19 @@ fn stored_files(history: &[ModelItem]) -> Vec<&FileRef> {
         .collect()
 }
 
+fn replay_identity(
+    settings: &Settings,
+    default: impl FnOnce() -> String,
+) -> Result<String, ProviderError> {
+    match &settings.connection {
+        Some(identity) if identity.trim().is_empty() => {
+            Err(ProviderError::invalid("an empty Claude replay identity"))
+        }
+        Some(identity) => Ok(identity.clone()),
+        None => Ok(default()),
+    }
+}
+
 impl Claude {
     pub fn new(api_key: &str, model: &str, settings: Settings) -> Result<Self, ProviderError> {
         if api_key.trim().is_empty() {
@@ -187,13 +229,7 @@ impl Claude {
         }
         let files = endpoint(&settings.base_url, "files", LABEL)?;
         let endpoint = endpoint(&settings.base_url, "messages", LABEL)?;
-        let connection = match &settings.connection {
-            Some(identity) if identity.trim().is_empty() => {
-                return Err(ProviderError::invalid("an empty Claude replay identity"));
-            }
-            Some(identity) => identity.clone(),
-            None => connection(api_key),
-        };
+        let connection = replay_identity(&settings, || connection(api_key))?;
         let mut key = header::HeaderValue::from_str(api_key)
             .map_err(|_| ProviderError::auth("invalid Anthropic API key"))?;
         key.set_sensitive(true);
@@ -217,43 +253,87 @@ impl Claude {
         ] {
             headers.insert(name, header::HeaderValue::from_static(value));
         }
-        // Each response runs its own runtime, so a pooled connection would be
-        // driven by a runtime no later request runs: none is kept.
-        let http = Client::builder()
-            .default_headers(headers)
-            .user_agent(CLIENT_NAME)
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(0)
-            .connect_timeout(settings.connect_timeout)
-            .read_timeout(settings.idle_timeout)
-            .build()
-            .map_err(|_| ProviderError::invalid("could not build the Anthropic client"))?;
-        let uploads = Client::builder()
-            .default_headers(upload_headers)
-            .user_agent(CLIENT_NAME)
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(0)
-            .connect_timeout(settings.connect_timeout)
-            .read_timeout(settings.idle_timeout)
-            .build()
-            .map_err(|_| ProviderError::invalid("could not build the Anthropic client"))?;
+        let http = http_client(headers, CLIENT_NAME, &settings)?;
+        let uploads = http_client(upload_headers, CLIENT_NAME, &settings)?;
         Ok(Self {
-            http,
             endpoint,
-            uploads,
             files,
             model: model.into(),
             connection,
             settings,
+            auth: Authentication::ApiKey { http, uploads },
         })
+    }
+
+    pub fn subscription(model: &str, settings: Settings) -> Result<Self, ProviderError> {
+        if model.trim().is_empty() {
+            return Err(ProviderError::invalid("Claude needs a model"));
+        }
+        let subscription = Arc::new(claude_subscription::Subscription::load()?);
+        let connection = replay_identity(&settings, || subscription.scope().to_owned())?;
+        let files = endpoint(&settings.base_url, "files", LABEL)?;
+        let mut endpoint = endpoint(&settings.base_url, "messages", LABEL)?;
+        endpoint.set_query(Some("beta=true"));
+        Ok(Self {
+            endpoint,
+            files,
+            model: model.into(),
+            connection,
+            settings,
+            auth: Authentication::Subscription(subscription),
+        })
+    }
+
+    fn subscription_client(&self, token: &str, uploads: bool) -> Result<Client, ProviderError> {
+        let bearer = header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| ProviderError::auth("invalid Claude Code subscription token"))?;
+        let mut bearer = bearer;
+        bearer.set_sensitive(true);
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, bearer);
+        headers.insert(
+            "anthropic-version",
+            header::HeaderValue::from_static(claude_subscription::REQUEST_VERSION),
+        );
+        headers.insert(
+            "anthropic-beta",
+            header::HeaderValue::from_static(claude_subscription::BETAS),
+        );
+        headers.insert("x-app", header::HeaderValue::from_static("cli"));
+        if uploads {
+            headers.insert(
+                header::ACCEPT,
+                header::HeaderValue::from_static("application/json"),
+            );
+        } else {
+            headers.insert(
+                header::ACCEPT,
+                header::HeaderValue::from_static("text/event-stream"),
+            );
+            headers.insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/json"),
+            );
+        }
+        http_client(headers, claude_subscription::USER_AGENT, &self.settings)
     }
 
     /// The models this key's account can use, newest first, that the adapter
     /// can run.
     pub fn models(&self) -> Result<Vec<ServedModel>, ProviderError> {
         let url = endpoint(&self.settings.base_url, "models", LABEL)?;
-        let get = || self.uploads.get(url.clone()).query(&[("limit", "1000")]);
-        let response = deliver(get, None, LABEL)?;
+        let response = match &self.auth {
+            Authentication::ApiKey { uploads, .. } => {
+                let get = || uploads.get(url.clone()).query(&[("limit", "1000")]);
+                deliver(get, None, LABEL)?
+            }
+            Authentication::Subscription(subscription) => {
+                let token = subscription.bearer()?;
+                let client = self.subscription_client(&token, true)?;
+                let get = || client.get(url.clone()).query(&[("limit", "1000")]);
+                deliver(get, None, LABEL)?
+            }
+        };
         let status = response.status();
         if !status.is_success() {
             return Err(refused(status.as_u16(), response));
@@ -317,17 +397,27 @@ impl Claude {
         multipart::Part::bytes(Vec::new())
             .mime_str(media_type)
             .ok()?;
-        let build = || {
+        let form = || {
             let part = multipart::Part::bytes(bytes.clone())
                 .file_name(name.clone())
                 .mime_str(media_type)
                 .expect("the media type was checked");
-            let form = multipart::Form::new()
+            multipart::Form::new()
                 .part("file", part)
-                .text("expires_in_seconds", lifetime.as_secs().to_string());
-            self.uploads.post(self.files.clone()).multipart(form)
+                .text("expires_in_seconds", lifetime.as_secs().to_string())
         };
-        let response = deliver(build, options.cancellation.as_ref(), LABEL).ok()?;
+        let response = match &self.auth {
+            Authentication::ApiKey { uploads, .. } => {
+                let build = || uploads.post(self.files.clone()).multipart(form());
+                deliver(build, options.cancellation.as_ref(), LABEL).ok()?
+            }
+            Authentication::Subscription(subscription) => {
+                let token = subscription.bearer().ok()?;
+                let client = self.subscription_client(&token, true).ok()?;
+                let build = || client.post(self.files.clone()).multipart(form());
+                deliver(build, options.cancellation.as_ref(), LABEL).ok()?
+            }
+        };
         if !response.status().is_success() {
             return None;
         }
@@ -419,13 +509,31 @@ impl Transport for Claude {
         }))
     }
     fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError> {
-        let transport = KeyTransport {
-            client: &self.http,
-            endpoint: &self.endpoint,
-            label: LABEL,
-            fingerprint: &self.connection,
-        };
-        transport.send(body, account)
+        match &self.auth {
+            Authentication::ApiKey { http, .. } => {
+                let transport = KeyTransport {
+                    client: http,
+                    endpoint: &self.endpoint,
+                    label: LABEL,
+                    fingerprint: &self.connection,
+                };
+                transport.send(body, account)
+            }
+            Authentication::Subscription(subscription) => {
+                if account.fingerprint != self.connection {
+                    return Err(ProviderError::auth("the Claude Code account changed"));
+                }
+                body.deliver(account, |payload, cancellation| {
+                    let token = subscription.bearer()?;
+                    let client = self.subscription_client(&token, false)?;
+                    deliver(
+                        || client.post(self.endpoint.clone()).body(payload.clone()),
+                        cancellation,
+                        LABEL,
+                    )
+                })
+            }
+        }
     }
 
     fn audit(&self, history: &[ModelItem], options: &RequestOptions) -> Option<Value> {

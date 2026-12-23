@@ -38,7 +38,7 @@ impl Engine {
             if entries.last().is_none_or(|row| row.position != through) {
                 return Err(Error::NotFound(format!("fork boundary {id} at {through}")));
             }
-            let previous = super::origin(&entries[0].metadata)?;
+            let previous = super::history_source(&entries[0])?;
             segments.push(entries);
             let Some(previous) = previous else { break };
             cut = previous;

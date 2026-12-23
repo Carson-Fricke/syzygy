@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
+desktop-tests = ["desktop", "gpui/test-support"]
 desktop = ["dep:async-channel", "dep:embed-resource", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:markdown", "dep:tiktoken-rs", "dep:windows-sys"]
 
 [build-dependencies]

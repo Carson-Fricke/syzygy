@@ -1,22 +1,26 @@
-# Anthropic Messages adapter
+﻿# Anthropic Messages adapter
 
 `syzygy-adapter-anthropic-messages` implements the Syzygy conversation provider
-over the streaming [Messages API](https://platform.claude.com/docs/en/api/messages)
-with an Anthropic API key. Embedders enable the runtime's `anthropic` feature
-and construct `runtime::anthropic::Claude` with the key, a model ID such as
-`claude-opus-5-5`, and `Settings`. The terminal app reads the key from
-`ANTHROPIC_API_KEY`; agents select it with `provider: "claude"`.
+over the streaming [Messages API](https://platform.claude.com/docs/en/api/messages),
+with an Anthropic API key or a Claude Code subscription. Embedders enable the
+runtime's `anthropic` feature and construct `runtime::anthropic::Claude::new`
+with a key or `Claude::subscription` with a stored Claude Code sign-in, a model
+ID such as `claude-opus-5-5`, and `Settings`. The terminal app reads
+`ANTHROPIC_API_KEY` for `provider: "claude"` and the Claude Code credential file
+or `CLAUDE_CODE_OAUTH_TOKEN` for `provider: "claude-subscription"`.
 
 Requests carry what Claude's own harness sends: adaptive thinking whose
 progress updates between tool calls stream as reasoning, the agent's effort
-as `output_config.effort`, and the tools as plain JSON schemas. The adapter
-identifies itself as `Syzygy/<version>`, sends `anthropic-version: 2026-10-21`,
-and opts into four betas: `thinking-display-updates-2026-08-18` for the
+as `output_config.effort`, and the tools as plain JSON schemas. API-key requests
+identify themselves as `Syzygy/<version>`, send `anthropic-version: 2026-10-21`,
+and opt into four betas: `thinking-display-updates-2026-08-18` for the
 progress updates, `context-management-2025-06-27` for the Claude Code profile's
 context edits, `mid-conversation-output-config-2026-07-01` for a change of effort
 within a conversation, and `thinking-binding-controls-2026-08-01`. The last lets
-every request drop a thinking block whose conversation changed, as after a compaction
-that keeps recent turns or a harness change, instead of failing.
+the default renderer drop a thinking block whose conversation changed, as after a compaction
+that keeps recent turns or a harness change, instead of failing. Subscription
+requests use Claude Code's bearer token, `?beta=true`, `anthropic-version:
+2023-06-01`, beta list and client identity.
 
 `catalog` holds what the documentation says of each model: its context window,
 effort levels, fast mode and the tools Anthropic runs. An account's own list adds
@@ -24,12 +28,17 @@ the models it can use. `RequestOptions::fast` sends `speed: "fast"`. A change
 of effort goes into the conversation where it happened, for models that take
 one there, so the cached prompt before it stays valid.
 
-The instructions and the developer messages before the conversation are the
-system prompt. A later developer message becomes a `<system-reminder>` text
-block in the next user message, after any tool results. The system prompt and
-earlier messages therefore never change, which keeps the prompt cache and the
-replayed thinking valid. The last system block carries a cache breakpoint and
-the request asks for automatic caching of the conversation.
+The default Messages renderer collects initial instructions in the system
+prompt and wraps later reminders as user text. It uses automatic conversation
+caching and asks to drop thinking with an incompatible prefix.
+
+The Claude Code profile places environment and hook notes after the related
+user message. It caches the last system prompt block and the newest message
+block. For a summary, the latter marker moves back one message to leave the
+summary instruction outside the cached prefix. The profile requests adaptive
+thinking with display omitted, keeps existing thinking, and omits automatic
+caching and block binding. Namespaced tools use the same name mapping across
+declaration, dispatch and replay, including the profile's `mcp__` prefix.
 
 User input and a tool's result carry their parts in order: text blocks, an
 image as an `image` block, a PDF or text document as a `document` block (a
@@ -60,6 +69,14 @@ writes. A call to a tool the request did not offer keeps the model's name and
 no namespace, so the host can tell the model. Top-level tools, the unnamed
 namespace's, go by their own names, as Claude Code's native tools do.
 
+The Claude Code profile requests `context_management`. In this mode the
+adapter orders the local declarations by name and loads deferred agent
+controls on request. A single nonblank text result from a top-level tool
+usually becomes a string. Successful Agent results, ToolSearch references,
+namespaced tools, media and mixed results keep their content blocks.
+This changes only the Messages
+representation. Tool permissions and dispatch stay with the host.
+
 Replies can be held to a JSON schema through `output_config.format`, but not to
 any JSON object. Free-form custom tools are refused before sending; a
 free-form call another model made replays as `{"input": <its text>}`, the
@@ -69,16 +86,32 @@ refuse; they take `Auto` with a prompt instead.
 
 ## Wire comparison
 
-`tests/claude_code_wire.json` is a capture of Claude Code 2.1.333 calling a
-loopback Messages endpoint: two requests and the streams that answered them.
-The unit tests replay those streams through the adapter and check that the
-next request's messages, tools, thinking display and effort match what
-Claude Code sent, with the tool renamed to this adapter's wire name. The
-deliberate differences are the API version, the betas, the user agent,
-`max_tokens`, the cache breakpoints and the thinking block binding. The
-capture script was removed with the former Claude Code adapter; it is in the
-repository history before that adapter's removal.
+The tests run offline with synthetic responses. They never launch Claude
+Code or use an Anthropic account. The comparison covers JSON bodies and
+stream handling. API-key requests use Syzygy's endpoint path, authentication,
+client identity, API version and beta headers; subscription requests use
+Claude Code's bearer authentication and request headers.
+
+- **2.1.333** — A loopback server returns both recorded streams from
+  `tests/claude_code_wire.json`. The adapter sends both requests using
+  the recorded Sonnet model and an explicit 32,000-token limit. The test
+  maps the MCP tool name, wraps the system string in a cached text block,
+  and compares the complete bodies, including the replayed thinking
+  signature, call arguments and result.
+- **2.1.347** runs the app against scripted models. The
+  [sanitized fixtures](../../../harness/tests/fixtures/PROVENANCE.md)
+  cover the working prompt, local tool declarations, generation settings,
+  environmental messages, scoped instructions, skills, review tools, agent
+  exchanges and compaction. The harness also renders the history after each
+  of 24 recorded coding calls. A separate test replays the older MCP stream
+  using its original tool identifiers through the new profile.
+
+The comparisons report request numbers and JSON paths for missing, extra,
+reordered and changed values. Host-specific differences and unsupported
+features are listed in the [profile documentation](../../../harness/README.md#claude-code).
 
 ```sh
-cargo test -p syzygy-adapter-anthropic-messages
+cargo test --locked -p syzygy-adapter-anthropic-messages --lib
+cargo test --locked -p syzygy-harness --test claude_code --test claude_code_profile
+cargo test --locked -p syzygy --bin syzygy chats::tests
 ```

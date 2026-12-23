@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     error::Error as StdError,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -245,6 +245,9 @@ impl Host for AppHost {
 /// notices as their text, and a tool result as what the tool reported.
 pub(crate) fn render(message: &SessionMessage) -> String {
     let content = message.content();
+    if let Some(report) = syzygy_harness::claude_code::delegation::report(content) {
+        return report;
+    }
     if content.correlation().is_some() {
         tool_output(content)
     } else {
@@ -387,6 +390,53 @@ impl Log for Observed {
     }
 }
 
+fn join_agents(
+    running: Vec<thread::ScopedJoinHandle<'_, Result<Finish, Error>>>,
+) -> Result<Finish, Error> {
+    let mut result = Ok(Finish::Done);
+    for worker in running {
+        let finish = worker
+            .join()
+            .unwrap_or_else(|_| Err(Error::Invalid("an agent's turn panicked".into())));
+        if matches!(result, Ok(Finish::Done)) || finish.is_err() {
+            result = finish;
+        }
+    }
+    result
+}
+
+// Export only visible conversation content. Provider replay, account settings,
+// configuration events and private reasoning stay in the durable store.
+fn record_message(out: &mut std::fs::File, event: &Event) -> std::io::Result<()> {
+    use serde_json::json;
+    use std::io::Write;
+    let (role, content) = match &event.fact {
+        Fact::Input(input) => ("user", json!(render(&input.message))),
+        Fact::Reply(reply) => {
+            let mut blocks = Vec::new();
+            if !reply.text().is_empty() {
+                blocks.push(json!({"type":"text","text":reply.text()}));
+            }
+            for call in &reply.calls {
+                let input = serde_json::from_str::<Value>(&call.arguments)
+                    .unwrap_or_else(|_| json!(call.arguments));
+                blocks.push(json!({"type":"tool_use","id":call.id,"name":call.name,"input":input}));
+            }
+            ("assistant", Value::Array(blocks))
+        }
+        Fact::CallResult(r) => (
+            "user",
+            json!([{"type":"tool_result","tool_use_id":r.call_id,"is_error":!r.ok,"content":render(&r.message.message)}]),
+        ),
+        _ => return Ok(()),
+    };
+    writeln!(
+        out,
+        "{}",
+        json!({"type":role,"agentId":event.conversation,"isSidechain":true,"message":{"role":role,"content":content}})
+    )
+}
+
 /// The app's chats in one log.
 pub(crate) struct Chats {
     engine: Engine,
@@ -419,6 +469,7 @@ impl Chats {
         // Commands a stopped or crashed app left running have no one to
         // record how they end.
         LocalShell::sweep(&engine)?;
+        engine.start_scheduler();
         Ok(Self { engine, runs, home })
     }
 
@@ -633,23 +684,69 @@ impl Chats {
         run: Run,
         input: Option<(String, String)>,
     ) -> Result<Finish, Error> {
-        let open = Open::new(&self.runs, chat, run);
         if let Some((id, text)) = input {
+            let _open = Open::new(&self.runs, chat, run.clone());
             self.engine.send(chat, &id, &text, Value::Null)?;
         }
-        self.advance(chat, &open.run)
+        self.advance(chat, &run)
+    }
+
+    /// Launch after the child and its parent's wait have committed together.
+    /// A foreground call still blocks on its result. For background calls the
+    /// parent keeps streaming and calling tools while the children work.
+    fn turn(&self, chat: &str, run: &Run) -> Result<(Turned, Finish), Error> {
+        if self.settings(chat)?.config.delegates().is_empty() {
+            let _open = Open::new(&self.runs, chat, run.clone());
+            return Ok((self.engine.turn(chat)?, Finish::Done));
+        }
+        let (send, launched) = mpsc::channel::<String>();
+        let observe = run.observe.clone();
+        let parent = chat.to_owned();
+        let current = Run {
+            observe: Arc::new(move |event| {
+                observe(event);
+                if event.conversation == parent
+                    && let Fact::Awaiting(wait) = &event.fact
+                    && wait.kind == "agent"
+                    && matches!(wait.tool.as_deref(), Some("Agent" | "SendMessage"))
+                    && wait.detail.get("request_message").is_none()
+                {
+                    let id = wait.handle.split('#').next().unwrap_or_default();
+                    let _ = send.send(id.to_owned());
+                }
+            }),
+            ..run.clone()
+        };
+        thread::scope(|scope| {
+            let workers = scope.spawn(move || {
+                let mut running = Vec::new();
+                for id in launched {
+                    running.push(scope.spawn(move || self.delegate(&id, run)));
+                }
+                join_agents(running)
+            });
+            let result = {
+                let _open = Open::new(&self.runs, chat, current);
+                self.engine.turn(chat)
+            };
+            let finish = workers
+                .join()
+                .map_err(|_| Error::Invalid("agent dispatcher panicked".into()))??;
+            Ok((result?, finish))
+        })
     }
 
     fn advance(&self, chat: &str, run: &Run) -> Result<Finish, Error> {
         loop {
             match self.engine.activity(chat)? {
-                Activity::Runnable | Activity::InFlight => match self.engine.turn(chat)? {
-                    Turned::Busy => {
+                Activity::Runnable | Activity::InFlight => match self.turn(chat, run)? {
+                    (_, finish) if finish != Finish::Done => return Ok(finish),
+                    (Turned::Busy, _) => {
                         return Err(Error::Conflict(
                             "this chat is running in another process".into(),
                         ));
                     }
-                    Turned::Ran(outcome) => match outcome.ended {
+                    (Turned::Ran(outcome), _) => match outcome.ended {
                         Ended::Yielded => return Ok(Finish::Paused),
                         Ended::Scheduled(_) => {
                             let (reason, recoverable) = self.failure(chat)?;
@@ -667,11 +764,15 @@ impl Chats {
                     if due.is_empty() {
                         return Ok(Finish::Done);
                     }
-                    for finish in self.delegate(&due, run) {
-                        let finish = finish?;
-                        if finish != Finish::Done {
-                            return Ok(finish);
-                        }
+                    let finish = thread::scope(|scope| {
+                        join_agents(
+                            due.iter()
+                                .map(|agent| scope.spawn(|| self.delegate(agent, run)))
+                                .collect(),
+                        )
+                    })?;
+                    if finish != Finish::Done {
+                        return Ok(finish);
                     }
                 }
                 _ => return Ok(Finish::Done),
@@ -679,45 +780,79 @@ impl Chats {
         }
     }
 
-    /// Run each agent in `due` side by side, with `run`'s approvals. An agent
-    /// uses the model of its own definition.
-    fn delegate(&self, due: &[String], run: &Run) -> Vec<Result<Finish, Error>> {
-        let work = |agent: &str| {
-            let session = Session::of(&self.settings(agent)?);
-            let same = run.provider.connection() == session.account.fingerprint
-                && run.provider.model_id() == Some(session.config.model());
-            let provider = if same {
-                run.provider.clone()
-            } else {
-                let opened = session.open(&self.home.accounts, agent);
-                opened.map_err(|error| Error::Invalid(error.to_string()))?
-            };
-            let quiet = Run {
-                provider,
-                output: Arc::new(|_| {}),
-                ..run.clone()
-            };
-            let open = Open::new(&self.runs, agent, quiet);
-            let finish = self.advance(agent, &open.run)?;
-            let (Finish::Blocked(reason) | Finish::Failed(reason)) = &finish else {
-                return Ok(finish);
-            };
-            // The operator can't answer for it, so whoever asked hears why.
-            let failure = serde_json::json!({"error": reason});
-            self.engine.end_agent(agent, false, failure)?;
-            Ok(Finish::Done)
+    /// Interrupted tasks come back through the same path as new ones.
+    fn delegate(&self, agent: &str, run: &Run) -> Result<Finish, Error> {
+        let session = Session::of(&self.settings(agent)?);
+        let same = run.provider.connection() == session.account.fingerprint
+            && run.provider.model_id() == Some(session.config.model());
+        let provider = if same {
+            run.provider.clone()
+        } else {
+            let opened = session.open(&self.home.accounts, agent);
+            opened.map_err(|error| Error::Invalid(error.to_string()))?
         };
-        thread::scope(|scope| {
-            let running: Vec<_> = due
-                .iter()
-                .map(|agent| scope.spawn(|| work(agent)))
-                .collect();
-            let stopped = |_| Err(Error::Invalid("an agent's turn panicked".into()));
-            let finished = running.into_iter().map(|agent| agent.join());
-            finished
-                .map(|agent| agent.unwrap_or_else(stopped))
-                .collect()
-        })
+        let mut quiet = Run {
+            provider,
+            output: Arc::new(|_| {}),
+            ..run.clone()
+        };
+        self.record_agent(agent, &mut quiet)?;
+        let finish = self.advance(agent, &quiet)?;
+        let (Finish::Blocked(reason) | Finish::Failed(reason)) = &finish else {
+            return Ok(finish);
+        };
+        // The operator can't answer for it, so whoever asked hears why.
+        let failure = serde_json::json!({"error": reason});
+        self.engine.end_agent(agent, false, failure)?;
+        Ok(Finish::Done)
+    }
+
+    fn record_agent(&self, agent: &str, run: &mut Run) -> Result<(), Error> {
+        let child = self.engine.conversation(agent)?;
+        let Some(parent) = child.parent else {
+            return Ok(());
+        };
+        let handle = if child.term > 1 {
+            format!("{agent}#{}", child.term)
+        } else {
+            agent.to_owned()
+        };
+        let Some(path) = self.events(&parent, 0)?.into_iter().rev().find_map(|e| {
+            let Fact::Awaiting(wait) = e.fact else {
+                return None;
+            };
+            if wait.handle != handle {
+                return None;
+            }
+            wait.detail.get("output_file")?.as_str().map(PathBuf::from)
+        }) else {
+            return Ok(());
+        };
+        if path.parent() != Some(tasks().as_path()) || path.is_symlink() {
+            return Err(Error::Invalid("invalid agent transcript path".into()));
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        for event in self.events(agent, 0)? {
+            record_message(&mut file, &event).map_err(|e| Error::Invalid(e.to_string()))?;
+        }
+        let file = Mutex::new(file);
+        let observe = run.observe.clone();
+        let id = agent.to_owned();
+        run.observe = Arc::new(move |event| {
+            if event.conversation == id {
+                let mut out = file.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Err(e) = record_message(&mut out, event) {
+                    eprintln!("Could not write agent transcript: {e}");
+                }
+            }
+            observe(event)
+        });
+        Ok(())
     }
 
     /// The failure the chat's newest status records, and whether automatic

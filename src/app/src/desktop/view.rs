@@ -15,6 +15,58 @@ static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
     ))
 });
 
+fn glyph(path: &str, color: &str) -> Arc<Image> {
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="{color}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="{path}"/></svg>"#
+    );
+    Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
+}
+
+static BUBBLE: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
+    ["#aaaab5", "#b6a8ff"].map(|color| {
+        glyph(
+            "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3Z",
+            color,
+        )
+    })
+});
+static FLOW: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
+    ["#aaaab5", "#b6a8ff"].map(|color| {
+        glyph(
+            "M3 3h7v6H3zM14 15h7v6h-7zM6.5 9v6q0 3 3 3H14M10 6h4q3 0 3 3v2",
+            color,
+        )
+    })
+});
+impl super::Chat {
+    pub(super) fn symbol(&self, active: bool, phase: bool) -> AnyElement {
+        let tone = if active { 0xb6a8ff } else { MUTED };
+        let (symbol, color) = if !self.approvals.is_empty() {
+            (IconName::Bell, 0xe9bc79)
+        } else if self.busy {
+            (IconName::LoaderCircle, 0x80d1ae)
+        } else if phase || self.agent {
+            (IconName::Bot, tone)
+        } else if self.fork_at.is_some() {
+            (IconName::Redo2, tone)
+        } else {
+            let glyphs = if self.workflow.is_some() {
+                &FLOW
+            } else {
+                &BUBBLE
+            };
+            return img(Arc::clone(&glyphs[usize::from(active)]))
+                .size(px(16.))
+                .flex_none()
+                .into_any_element();
+        };
+        icon(symbol, 15.)
+            .text_color(rgb(color))
+            .flex_none()
+            .into_any_element()
+    }
+}
+
 pub(super) const SURFACE: u32 = 0x181818;
 pub(super) const TEXT: u32 = 0xf1f1f1;
 pub(super) const MUTED: u32 = 0xa5a5a5;
@@ -22,10 +74,12 @@ pub(super) const LINE: u32 = 0x363636;
 pub(super) const PANEL: u32 = 0x242424;
 pub(super) const HOVER: u32 = 0x2d2d2d;
 pub(super) const SIDEBAR: u32 = 0x1c1d1e;
+pub(super) const STATUS_HEIGHT: Pixels = px(26.);
+pub(super) const HEADER_HEIGHT: Pixels = px(40.);
 const MAX_COLUMN: Pixels = px(780.);
 pub(super) const GUTTER: Pixels = px(44.);
 
-fn column_width(pane: Pixels) -> Pixels {
+pub(super) fn column_width(pane: Pixels) -> Pixels {
     (pane - GUTTER * 2.).clamp(px(0.), MAX_COLUMN)
 }
 
@@ -95,17 +149,62 @@ pub(super) fn label(text: impl Into<SharedString>, color: u32) -> Div {
 }
 
 impl Desktop {
-    pub(super) fn jump_to(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.jumped_to = Some(index);
-        self.scroll.scroll_to_top_of_item(index);
+    pub(super) fn jump_to(&mut self, id: usize, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(&id) else {
+            return;
+        };
+        tab.jumped_to = Some(index);
+        tab.scroll.scroll_to_top_of_item(index);
         cx.notify();
     }
 
+    fn status_bar(&self) -> Div {
+        let chat = &self.chats[self.active];
+        let count = self.layout.visible().len();
+        let message = if !chat.approvals.is_empty() {
+            "Approval needed"
+        } else if chat.busy {
+            "Running"
+        } else {
+            &chat.status
+        };
+        row()
+            .w_full()
+            .h(STATUS_HEIGHT)
+            .flex_none()
+            .gap_2()
+            .px_3()
+            .bg(rgb(SIDEBAR))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .font_family(".SystemUIFont")
+            .child(icon(IconName::FolderOpen, 13.).text_color(rgb(MUTED)))
+            .child(
+                label(self.workspaces[chat.workspace].name(), MUTED)
+                    .max_w(px(160.))
+                    .truncate(),
+            )
+            .child(label("/", MUTED))
+            .child(
+                label(chat.title.clone(), 0xc9cad0)
+                    .max_w(px(400.))
+                    .truncate(),
+            )
+            .when(!message.is_empty(), |el| {
+                el.child(label(message.to_owned(), 0x80d1ae))
+            })
+            .child(div().flex_1())
+            .child(label(
+                format!("{count} visible pane{}", if count == 1 { "" } else { "s" }),
+                MUTED,
+            ))
+    }
     fn header(&self, cx: &mut Context<Self>) -> TitleBar {
         let chat = &self.chats[self.active];
         let nav = row()
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.sidebar_toggle(cx))
             .child(
                 Button::new("back")
                     .small()
@@ -127,7 +226,7 @@ impl Desktop {
         TitleBar::new()
             .bg(rgb(SIDEBAR))
             .border_color(rgb(0x2b2b2b))
-            .h(px(40.))
+            .h(HEADER_HEIGHT)
             .child(
                 row()
                     .flex_1()
@@ -144,24 +243,50 @@ impl Desktop {
                     .child(div().w(px(1.)).h(px(16.)).bg(rgb(LINE)))
                     .child(nav)
                     .child(
-                        label(self.workspaces[chat.workspace].name(), MUTED)
-                            .text_size(px(13.))
-                            .max_w(px(120.))
-                            .truncate(),
+                        row().flex_1().min_w_0().justify_center().child(
+                            row()
+                                .id("quick-open")
+                                .h(px(28.))
+                                .w_full()
+                                .max_w(px(450.))
+                                .min_w_0()
+                                .gap_2()
+                                .px_2()
+                                .rounded_md()
+                                .bg(rgb(0x232427))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .cursor_pointer()
+                                .occlude()
+                                .overflow_hidden()
+                                .hover(|e| e.border_color(rgb(0x56565d)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.quick_open(&super::QuickOpen, w, cx)
+                                }))
+                                .child(
+                                    icon(IconName::Search, 15.)
+                                        .text_color(rgb(MUTED))
+                                        .flex_none(),
+                                )
+                                .child(label("Search chats and runs", 0xb9bac3).flex_1().truncate())
+                                .child(
+                                    label(
+                                        if cfg!(target_os = "macos") {
+                                            "⌘ K"
+                                        } else {
+                                            "Ctrl K"
+                                        },
+                                        MUTED,
+                                    )
+                                    .text_size(px(11.))
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgb(0x303135)),
+                                ),
+                        ),
                     )
-                    .child(label("/", MUTED))
-                    .when(chat.agent, |el| {
-                        el.child(icon(IconName::Bot, 15.).text_color(rgb(MUTED)))
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(chat.title.clone()),
-                    )
+                    .child(self.header_tools(cx))
                     .when_some(chat.parent, |el, parent| {
                         el.child(
                             Button::new("go-source")
@@ -173,59 +298,72 @@ impl Desktop {
                                 })),
                         )
                     })
-                    .when(!chat.agent && chat.options.is_none() && !chat.busy, |el| {
-                        if let Some(ids) = &chat.confirm_delete {
-                            let count = self
-                                .chats
-                                .iter()
-                                .filter(|c| {
-                                    c.fork_at.is_some() && c.id != chat.id && ids.contains(&c.id)
-                                })
-                                .count();
-                            el.child(
-                                Button::new("confirm-delete")
-                                    .small()
-                                    .danger()
-                                    .label(format!("Delete chat + {count} forks"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.delete_chat(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("keep")
-                                    .small()
-                                    .ghost()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.chats[this.active].confirm_delete = None;
-                                        cx.notify();
-                                    })),
-                            )
-                        } else {
-                            el.child(
-                                Button::new("archive")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(if chat.archived { "Restore" } else { "Archive" })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.archive_chat(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("delete")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Delete…")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.delete_chat(window, cx)
-                                    })),
-                            )
-                        }
-                    }),
+                    .when(
+                        !chat.agent
+                            && chat.options.is_none()
+                            && !chat.busy
+                            && chat.workflow.is_none(),
+                        |el| {
+                            if let Some(ids) = &chat.confirm_delete {
+                                let count = self
+                                    .chats
+                                    .iter()
+                                    .filter(|c| {
+                                        c.fork_at.is_some()
+                                            && c.id != chat.id
+                                            && ids.contains(&c.id)
+                                    })
+                                    .count();
+                                el.child(
+                                    Button::new("confirm-delete")
+                                        .small()
+                                        .danger()
+                                        .label(format!("Delete chat + {count} forks"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.delete_chat(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("keep")
+                                        .small()
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.chats[this.active].confirm_delete = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            } else {
+                                el.child(
+                                    Button::new("archive")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if chat.archived { "Restore" } else { "Archive" })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.archive_chat(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("delete")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Delete…")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.delete_chat(window, cx)
+                                        })),
+                                )
+                            }
+                        },
+                    ),
             )
     }
 
-    fn welcome(&self, column: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn welcome(
+        &self,
+        id: usize,
+        column: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut suggestions = row().gap_2().flex_wrap();
         for (i, (name, symbol, prompt)) in [
             (
@@ -256,8 +394,9 @@ impl Desktop {
                     .cursor_pointer()
                     .hover(|el| el.border_color(rgb(MUTED)))
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_tab(id, cx);
                         this.set_input(prompt.into(), window, cx);
-                        this.input.update(cx, |state, cx| state.focus(window, cx));
+                        this.focus_input(window, cx);
                     }))
                     .child(icon(symbol, 14.).text_color(rgb(MUTED)))
                     .child(name),
@@ -289,15 +428,26 @@ impl Desktop {
                             .text_size(px(15.))
                             .child(format!(
                                 "Start a conversation in {}.",
-                                self.workspaces[self.chats[self.active].workspace].name()
+                                self.workspaces[self.chats[self.tabs[&id].page.index].workspace]
+                                    .name()
                             )),
                     )
                     .child(div().mt_3().child(suggestions)),
             )
     }
 
-    fn turn(&self, i: usize, column: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let turn = &self.chats[self.active].transcript.turns[i];
+    pub(super) fn turn(
+        &self,
+        id: usize,
+        index: usize,
+        i: usize,
+        column: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tab = &self.tabs[&id];
+        let turn = &self.chats[index].transcript.turns[i];
+        let expanded = turn.expanded || tab.disclosed.contains(&i);
         let complete = turn.summary.is_some();
         let heading = row()
             .gap_2()
@@ -308,7 +458,7 @@ impl Desktop {
             })))
             .child(label(
                 format!("Turn {:02}", i + 1),
-                if self.jumped_to == Some(i) {
+                if tab.jumped_to == Some(i) {
                     TEXT
                 } else {
                     MUTED
@@ -323,19 +473,19 @@ impl Desktop {
                         .icon(IconName::Copy)
                         .tooltip("Copy reply as Markdown")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(text) = &this.chats[this.active].transcript.turns[i].summary
+                            if let Some(text) = &this.chats[index].transcript.turns[i].summary
                             {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                             }
                         })),
                 )
             })
-            .when(i < self.chats[self.active].transcript.inherited, |el| {
+            .when(i < self.chats[index].transcript.inherited, |el| {
                 el.child(label("Inherited", MUTED))
             })
             .when_some(
                 turn.through
-                    .filter(|_| i >= self.chats[self.active].transcript.inherited),
+                    .filter(|_| tab.page.index==index && i >= self.chats[index].transcript.inherited),
                 |el, position| {
                     el.child(
                         Button::new(("fork", i))
@@ -344,7 +494,7 @@ impl Desktop {
                             .label("Fork")
                             .tooltip("Use the current workspace. Running subagents stay with the original chat.")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.fork_turn(position, window, cx)
+                                this.focus_tab(id,cx);this.fork_turn(position, window, cx)
                             })),
                     )
                 },
@@ -354,25 +504,25 @@ impl Desktop {
                     Button::new(("disclose", i))
                         .xsmall()
                         .ghost()
-                        .label(if turn.expanded {
+                        .label(if expanded {
                             "Hide work"
                         } else {
                             "Show work"
                         })
-                        .icon(if turn.expanded {
+                        .icon(if expanded {
                             IconName::ChevronDown
                         } else {
                             IconName::ChevronRight
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let turn = &mut this.chats[this.active].transcript.turns[i];
-                            turn.expanded = !turn.expanded;
+                            let set=&mut this.tabs.get_mut(&id).unwrap().disclosed;
+                            if !set.remove(&i){set.insert(i);}
                             cx.notify();
                         })),
                 )
             });
         let mut body = stack().w(column).min_w_0().gap_3().child(heading);
-        if turn.expanded {
+        if expanded {
             let mut work = stack()
                 .gap_3()
                 .px_4()
@@ -383,7 +533,7 @@ impl Desktop {
                     stack()
                         .gap_1()
                         .child(label(
-                            if self.chats[self.active].agent {
+                            if self.chats[index].agent {
                                 "Assignment"
                             } else {
                                 "You"
@@ -423,7 +573,7 @@ impl Desktop {
                     body = body.child(label("Completed without a text response.", MUTED));
                 }
             } else {
-                let id = format!("summary-{}-{}", self.chats[self.active].id, turn.id);
+                let id = format!("summary-{id}-{}-{}", self.chats[index].id, turn.id);
                 let blocks = window.use_keyed_state(SharedString::from(id.clone()), cx, |_, _| {
                     Arc::new(markdown_blocks(text))
                 });
@@ -458,6 +608,7 @@ impl Desktop {
                 );
             }
         }
+        body = body.children(self.inline_runs(index, i, cx));
         if !turn.notes.is_empty() {
             let notes = turn.notes.iter().map(|note| {
                 row()
@@ -475,19 +626,29 @@ impl Desktop {
             .child(body)
     }
 
-    fn transcript(&self, column: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let turns = &self.chats[self.active].transcript.turns;
+    pub(super) fn transcript(
+        &self,
+        id: usize,
+        column: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tab = &self.tabs[&id];
+        let turns = &self.chats[tab.page.index].transcript.turns;
         let mut list = stack()
             .id("transcript")
             .size_full()
             .overflow_y_scroll()
-            .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                this.jumped_to = None;
+            .on_scroll_wheel(cx.listener(move |this, _, _, cx| {
+                this.tabs.get_mut(&id).unwrap().jumped_to = None;
                 cx.notify();
             }))
-            .track_scroll(&self.scroll);
+            .track_scroll(&tab.scroll);
+        if turns.is_empty() {
+            list = list.children(self.inline_runs(tab.page.index, 0, cx));
+        }
         for i in 0..turns.len() {
-            list = list.child(self.turn(i, column, window, cx));
+            list = list.child(self.turn(id, tab.page.index, i, column, window, cx));
         }
         div()
             .relative()
@@ -495,8 +656,8 @@ impl Desktop {
             .min_h_0()
             .flex_1()
             .child(list)
-            .child(Scrollbar::vertical(&self.scroll))
-            .child(self.selector.clone())
+            .child(Scrollbar::vertical(&tab.scroll))
+            .child(tab.selector.clone())
     }
 }
 
@@ -506,30 +667,30 @@ impl Render for Desktop {
         let sidebar_width = super::sidebar::width(self.sidebar_width, viewport);
         // Give Markdown and the composer the same definite width on every drag frame.
         let column = column_width(viewport - sidebar_width);
-        let chat = &self.chats[self.active];
         let editor = self.editor.as_ref().filter(|_| self.editing);
         let pane = if let Some(editor) = editor {
             self.editor_pane(editor, column, cx).into_any_element()
-        } else if chat.transcript.turns.is_empty() && chat.agent {
-            stack()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(label("No subagent messages yet.", MUTED))
-                .into_any_element()
-        } else if chat.transcript.turns.is_empty() {
-            self.welcome(column, cx).into_any_element()
         } else {
-            self.transcript(column, window, cx).into_any_element()
+            self.workspace_view(viewport - sidebar_width, window, cx)
+                .into_any_element()
         };
-        // Over the agent button, which ends where the column does.
-        let edge = (viewport - sidebar_width - column) / 2.;
-        let panel = self.panel.as_ref();
-        let panel = panel.map(|panel| self.panel_layer(panel, edge, cx));
+        let panel = self
+            .panel
+            .as_ref()
+            .map(|panel| self.panel_layer(panel, window.viewport_size(), cx));
+        let search = self.searching.then(|| self.search_layer(cx));
         let dialogs = Root::render_dialog_layer(window, cx);
         stack()
             .key_context("Syzygy")
-            .on_action(cx.listener(Self::send))
+            .on_action(cx.listener(Self::quick_open))
+            .on_action(cx.listener(Self::split_right))
+            .on_action(cx.listener(Self::split_down))
+            .on_action(cx.listener(Self::close_current))
+            .on_action(cx.listener(Self::group_one))
+            .on_action(cx.listener(Self::group_two))
+            .on_action(cx.listener(Self::group_three))
+            .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::previous_tab))
             .on_action(cx.listener(Self::new_chat))
             .on_action(cx.listener(Self::dismiss))
             .relative()
@@ -547,17 +708,12 @@ impl Render for Desktop {
                     .w_full()
                     .relative()
                     .child(self.sidebar(sidebar_width, cx))
-                    .child(
-                        stack()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(pane)
-                            .when(editor.is_none(), |el| el.child(self.composer(column, cx))),
-                    )
+                    .child(stack().flex_1().min_w_0().h_full().child(pane))
                     .child(self.divider(sidebar_width, cx)),
             )
+            .child(self.status_bar())
             .children(panel)
+            .children(search)
             .children(dialogs)
     }
 }

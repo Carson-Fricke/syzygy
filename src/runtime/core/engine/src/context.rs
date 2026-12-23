@@ -115,12 +115,27 @@ pub(crate) fn assemble_view(
     host: &dyn Host,
     added: &[(u64, ModelItem)],
 ) -> Result<Vec<ModelItem>, Error> {
+    assemble_matching(state, checkpoint, origin, host, added, |_, message| {
+        message.position() <= through
+    })
+}
+
+/// Summaries use model order, which can differ from append order when
+/// input arrives during a request. Both paths project tool groups alike.
+pub(crate) fn assemble_matching(
+    state: &State,
+    checkpoint: Option<&CompactionCheckpoint>,
+    origin: Origin<'_>,
+    host: &dyn Host,
+    added: &[(u64, ModelItem)],
+    include: impl Fn(&Order<'_>, &StoredMessage) -> bool,
+) -> Result<Vec<ModelItem>, Error> {
     let order = Order::new(state);
     let mut scope: Vec<&StoredMessage> = state
         .prefix
         .iter()
         .chain(&state.messages)
-        .filter(|message| message.position() <= through)
+        .filter(|message| include(&order, message))
         // A job wakeup schedules a turn. The active profile renders the
         // corresponding job end exactly once, including after a switch.
         .filter(|m| {
@@ -362,6 +377,11 @@ fn output(
     let mut output = ToolOutput::default();
     for receipt in receipts {
         let message = scope[*receipt];
+        // The start receipt settles dispatch durably. Only the child's
+        // correlated return belongs in the foreground tool result.
+        if receipts.len() > 1 && message.result("wait_for_return") == Some(&Value::Bool(true)) {
+            continue;
+        }
         shown(
             &mut output,
             message,

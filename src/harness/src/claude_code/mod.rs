@@ -8,6 +8,11 @@
 //! The profile adds the pinned Agent declaration when delegation is enabled.
 
 mod bash;
+pub(crate) mod deferred;
+pub mod delegation;
+mod pages;
+pub(crate) mod project;
+pub(crate) mod worktree;
 
 use std::{path::Path, path::PathBuf, sync::Arc};
 
@@ -28,6 +33,13 @@ use crate::{
 
 /// How the agent is told to work, in our own words.
 pub const INSTRUCTIONS: &str = include_str!("prompt.md");
+
+pub fn instructions(root: &Path) -> String {
+    INSTRUCTIONS.replace(
+        "{memory}",
+        &plain(root).join(project::MEMORY).display().to_string(),
+    )
+}
 
 /// The tools' shared setup.
 #[derive(Clone)]
@@ -59,14 +71,16 @@ pub struct Environment<'a> {
 /// The environment block, sent with the system prompt.
 pub fn environment(environment: &Environment<'_>) -> String {
     let mut text = format!(
-        "# Environment\nThis session runs here:\n - Working directory: {}\n - Git repository: {}\n - Platform: {}\n - Shell: bash\n - Operating system: {}\n - Date: {}",
+        "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: {}\n - Is a git repository: {}\n - Platform: {}\n - Shell: bash\n - OS Version: {}\n{}",
         plain(environment.cwd).display(),
-        if environment.git { "yes" } else { "no" },
+        environment.git,
         environment.platform,
         environment.os,
-        environment.date,
+        include_str!("environment.md"),
     );
-    if let Some(model) = environment.model {
+    if environment.model == Some("claude-opus-5-5") {
+        text.push_str("\n\nYou are powered by the model named Opus 5.5. The exact model ID is claude-opus-5-5. Assistant knowledge cutoff is June 2026.");
+    } else if let Some(model) = environment.model {
         text.push_str(&format!("\n\nYou are running as the model {model}."));
     }
     text
@@ -149,7 +163,12 @@ pub fn read(setup: &Setup, arguments: &Map<String, Value>) -> ToolOutcome {
         workspace,
         path,
         count(arguments, "offset"),
-        count(arguments, "limit"),
+        count(arguments, "limit")
+            .filter(|limit| *limit > 0)
+            .or_else(|| {
+                (arguments.get("allow_large").and_then(Value::as_bool) == Some(true))
+                    .then_some(usize::MAX)
+            }),
     ) {
         Ok(Read::Text(text)) => ToolOutcome::ok(text),
         Ok(Read::Image { media_type, data }) => ToolOutcome::ok("").with_part(Part::Image {
@@ -157,6 +176,10 @@ pub fn read(setup: &Setup, arguments: &Map<String, Value>) -> ToolOutcome {
             data: encode(data),
         }),
         Ok(Read::Document { media_type, data }) => {
+            if let Some(pages) = string(arguments, "pages") {
+                return pages::render(&data, pages)
+                    .unwrap_or_else(|err| ToolOutcome::failed(ToolFailure::new("Read", err)));
+            }
             let name = Path::new(path)
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned());
@@ -257,7 +280,16 @@ pub fn tools(setup: Setup) -> Result<ToolSet, Error> {
         let setup = setup.clone();
         tools.add(
             spec,
-            move |_: &ToolContext, arguments: &Map<String, Value>| Ok(call(&setup, arguments)),
+            move |context: &ToolContext, arguments: &Map<String, Value>| {
+                let result = call(&setup, arguments);
+                if result.ok
+                    && context.tool == "Read"
+                    && let Some(path) = string(arguments, "file_path")
+                {
+                    return project::after_read(&setup.workspace, context, path, result);
+                }
+                Ok(result)
+            },
         )?;
     }
     Ok(tools)

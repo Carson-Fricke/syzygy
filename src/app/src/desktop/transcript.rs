@@ -20,6 +20,8 @@ pub(super) struct Transcript {
     pub position: u64,
     /// What an automatic retry waits for, while one does.
     pub retry: Option<String>,
+    pub runs: Vec<(usize, String)>,
+    assignment: Option<runtime::engine::Binding>,
     read: read::Transcript,
     /// The settings in effect at `position`.
     settings: Option<Box<Resolution>>,
@@ -28,6 +30,7 @@ pub(super) struct Transcript {
 pub(super) struct Turn {
     pub id: String,
     pub prompt: String,
+    pub assignment: Option<runtime::engine::Binding>,
     pub through: Option<u64>,
     pub work: Vec<Work>,
     pub summary: Option<String>,
@@ -87,6 +90,12 @@ impl Transcript {
             self.usage.message(message);
         }
         match &event.fact {
+            Fact::Bound(bound) => {
+                self.assignment = bound
+                    .spec
+                    .get("workflow")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            }
             Fact::ConfigCreated(c) => self.resolve(&c.effective),
             Fact::ConfigChanged(c) => {
                 if let (Some(last), Some(turn)) = (&self.settings, self.turns.last_mut()) {
@@ -102,6 +111,7 @@ impl Transcript {
         let touched = self.read.apply(event.clone());
         for opened in &self.read.turns[self.turns.len() - self.inherited..] {
             self.turns.push(Turn {
+                assignment: self.assignment.clone(),
                 id: opened.input.id().to_owned(),
                 through: None,
                 prompt: opened.input.message.content().text().to_owned(),
@@ -119,6 +129,14 @@ impl Transcript {
         }
         if let Some(index) = touched {
             self.work(index, &event.fact);
+        }
+        if let Fact::Awaiting(pending) = &event.fact
+            && pending.kind == "workflow"
+        {
+            let at = touched
+                .map(|t| t + self.inherited)
+                .unwrap_or_else(|| self.turns.len().saturating_sub(1));
+            self.runs.push((at, pending.handle.clone()));
         }
         self.settle(touched);
     }

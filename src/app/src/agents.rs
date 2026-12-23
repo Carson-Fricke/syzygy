@@ -186,6 +186,55 @@ pub(crate) struct Agent {
     pub delegation_budget: Option<u64>,
 }
 
+/// A built-in operates under the current chat's grants, including changes
+/// made since the chat opened. It cannot delegate back into the same set.
+fn builtin(
+    parent: &AgentConfig,
+    name: &str,
+    most: PermissionMode,
+    interactive: bool,
+) -> Result<AgentConfig> {
+    use Capability::*;
+    let values = parent.values()?;
+    let mut spec = parent.spec().clone();
+    spec.name = name.into();
+    spec.metadata = serde_json::json!({"label":name});
+    spec.input = if interactive {
+        InputKind::Conversation
+    } else {
+        InputKind::OneShot
+    };
+    spec.completion = Some(CompletionMode::Text);
+    spec.delegates = Setting::Fixed(vec![]);
+    spec.delegation_budget = Setting::Fixed(0);
+    let readonly = matches!(name, "Plan" | "Explore");
+    let grants = values.capabilities.iter().filter(|c| match c {
+        OperatorInput | SubAgents => false,
+        _ if readonly => matches!(c, ReadFiles | Search),
+        _ if name == "statusline-setup" => matches!(c, ReadFiles | WriteFiles),
+        _ => true,
+    });
+    spec.capabilities = Setting::Fixed(CapabilitySet::new(grants));
+    spec.permissions = Setting::Fixed(if readonly {
+        PermissionMode::ReadOnly
+    } else {
+        values.permissions.min(most)
+    });
+    if let Some(desc) = syzygy_harness::claude_code::delegation::builtins().get(name) {
+        spec.description = desc.clone();
+        if matches!(name, "Explore" | "Plan" | "statusline-setup") {
+            spec.instructions = Instructions::OnHarness(desc.clone());
+        }
+    }
+    Ok(Arc::new(spec)
+        .default_config()
+        .with_model(parent.model().clone())?
+        .with_reasoning(values.reasoning)?
+        .with_harness(values.harness)?
+        .with_provider(parent.provider_pick()?)?
+        .with_skills(values.skills.into_iter().collect())?)
+}
+
 impl Agent {
     /// An agent that only names its model.
     pub(crate) fn plain(provider: &str, model: &str) -> Self {
@@ -199,7 +248,11 @@ impl Agent {
     /// What the agent may use: its own list, or a coding agent's tools.
     pub(crate) fn grants(&self) -> Result<Vec<Grant>> {
         let Some(tools) = &self.tools else {
-            let local = |(grant, _, _): &(Grant, _, _)| matches!(grant, Grant::Local(_));
+            let local = |(grant, _, _): &(Grant, _, _)| match grant {
+                Grant::Local(Capability::OperatorInput | Capability::ViewImages) => !self.claude(),
+                Grant::Local(_) => true,
+                _ => false,
+            };
             return Ok(GRANTS.iter().filter(|g| local(g)).map(|g| g.0).collect());
         };
         let find = |name: &String| {
@@ -207,6 +260,13 @@ impl Agent {
             Ok(known.ok_or_else(|| format!("unknown tool {name}"))?.0)
         };
         tools.iter().map(find).collect()
+    }
+
+    fn claude(&self) -> bool {
+        match self.harness.as_deref() {
+            None | Some("default") => self.model.starts_with("claude-"),
+            Some(harness) => harness == "claude-code",
+        }
     }
 
     /// The definition a chat runs. Each setting stays open to a choice in
@@ -246,12 +306,30 @@ impl Agent {
         };
         spec.capabilities = Setting::parameter(capabilities);
         spec.skills = Setting::parameter(self.skills.iter().cloned().collect());
-        spec.delegates = Setting::parameter(self.delegates.clone());
+        let mut delegates = self.delegates.clone();
+        if self.claude()
+            && self.tools.is_none()
+            && delegates.is_empty()
+            && self.delegation_budget != Some(0)
+            && name.is_none_or(|n| n == DEFAULT_AGENT)
+        {
+            let roles = syzygy_harness::claude_code::delegation::builtins();
+            delegates.push("general-purpose".into());
+            delegates.extend(
+                roles
+                    .keys()
+                    .filter(|name| *name != "general-purpose")
+                    .cloned(),
+            );
+            delegates.push("fork".into());
+            spec.metadata["builtin_delegates"] = serde_json::json!(delegates);
+        }
         spec.delegation_budget = Setting::parameter(match self.delegation_budget {
             Some(budget) => budget,
-            None if self.delegates.is_empty() => 0,
+            None if delegates.is_empty() => 0,
             None => DELEGATIONS,
         });
+        spec.delegates = Setting::parameter(delegates);
         let config = Arc::new(spec).default_config();
         config.validate()?;
         Ok(config)
@@ -467,6 +545,20 @@ impl Home {
             if registry.delegates.contains_key(&name) {
                 continue;
             }
+            if config
+                .spec()
+                .metadata
+                .get("builtin_delegates")
+                .and_then(Value::as_array)
+                .is_some_and(|names| names.iter().any(|n| n == &name))
+            {
+                let delegate = builtin(config, &name, most, self.interactive)?;
+                for (_, model) in syzygy_harness::claude_code::delegation::MODELS {
+                    providers::add(registry, account, model, None)?;
+                }
+                registry.delegates.insert(name, delegate);
+                continue;
+            }
             let missing = || format!("the agent {name} is not saved");
             let agent = saved.agents.get(&name).ok_or_else(missing)?;
             let account = if agent.provider == account.provider {
@@ -476,6 +568,11 @@ impl Home {
                     .map_err(|error| format!("agent {name}: {error}"))?
             };
             providers::add(registry, &account, &agent.model, None)?;
+            if agent.provider == "claude" {
+                for (_, model) in syzygy_harness::claude_code::delegation::MODELS {
+                    providers::add(registry, &account, model, None)?;
+                }
+            }
             let delegate = agent.delegate(&name, most, self.interactive)?;
             wanted.extend_from_slice(delegate.delegates());
             registry.delegates.insert(name, delegate);

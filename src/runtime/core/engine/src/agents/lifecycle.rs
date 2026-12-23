@@ -179,7 +179,7 @@ pub(crate) fn return_with_delivery(
         source: sources::CHILD,
         actor: None,
         wake: true,
-        answers: awaited.then_some(pending),
+        answers: awaited.then(|| pending.clone()),
     };
     if let Some(delivery) = delivery {
         let content = Arc::clone(delivery.message.content());
@@ -231,7 +231,36 @@ pub(crate) fn return_with_delivery(
         }
         format!("Sub-agent {role} ({}) ended: {status}.", child.id)
     };
-    let content = MessageContent::new(text, sources::CHILD, None, Some(fields), Vec::new())?;
+    let mut correlation = None;
+    if awaited
+        && child.kind == Kind::Agent
+        && let Some(entry) = found.iter().find(|entry| entry.id == pending)
+    {
+        let start: crate::read::Awaiting = serde_json::from_value(entry.body.clone())
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        if let (Some(call), Some(tool)) = (&start.call_id, &start.tool) {
+            fields.insert("call_id".into(), call.clone().into());
+            fields.insert("tool".into(), tool.clone().into());
+            for key in ["description", "workspace", "output_file"] {
+                if let Some(value) = start.detail.get(key) {
+                    fields.insert(key.into(), value.clone());
+                }
+            }
+            if let Some(started) = start.detail.get("started_ms").and_then(Value::as_u64) {
+                fields.insert(
+                    "duration_ms".into(),
+                    engine.now().saturating_sub(started).into(),
+                );
+            }
+            if let Some(request) = start.request_message() {
+                correlation = Some(syzygy_runtime_contracts::session::correlation(
+                    request, call, tool,
+                )?);
+                fields.insert("ok".into(), (end == Lifecycle::Completed).into());
+            }
+        }
+    }
+    let content = MessageContent::new(text, sources::CHILD, correlation, Some(fields), Vec::new())?;
     let message = SessionMessage::new(id, MessageDirection::Incoming, Arc::new(content), 0)?;
     Ok(Some(Append {
         conversation: to,
@@ -319,7 +348,23 @@ impl Turn<'_> {
         }
         match ending(&spec, &state) {
             Some(Ending::Complete(text)) => {
-                let result = json!({"summary": text});
+                let mut result = json!({"summary": text});
+                // Never substitute zero for unknown provider usage.
+                if spec.task
+                    && !state.runs.is_empty()
+                    && let Some(total) =
+                        state
+                            .runs
+                            .iter()
+                            .chain(&state.audits)
+                            .try_fold(0u64, |sum, run| {
+                                sum.checked_add(
+                                    run.end.as_ref()?.1.usage?.normalized()?.total_tokens?,
+                                )
+                            })
+                {
+                    result["usage"] = json!({"total_tokens":total,"tool_uses":state.claims.len()});
+                }
                 self.end_agent(&state, Lifecycle::Completed, &result)
             }
             Some(Ending::Repair) => self.repair(&state),

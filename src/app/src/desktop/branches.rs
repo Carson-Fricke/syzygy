@@ -1,5 +1,5 @@
 //! Chat actions keep stable sidebar indices even while another run streams.
-use super::{Chat, Desktop, Result, Uuid, sidebar};
+use super::{Chat, Desktop, Result, Uuid};
 use gpui::{Context, Window};
 use serde_json::Value;
 
@@ -47,7 +47,6 @@ impl Desktop {
         };
         match deliver() {
             Ok(root) => {
-                self.chats[index].draft.clear();
                 self.set_input(String::new(), window, cx);
                 self.chats[index].error = None;
                 if !self.chats[root].busy {
@@ -102,21 +101,13 @@ impl Desktop {
                 if ids.contains(&chat.id) {
                     chat.removed = true;
                     chat.transcript = Default::default();
-                    chat.draft.clear();
                 }
             }
-            let workspace = self.chats[index].workspace;
-            self.history = Default::default();
-            let mut options = self.options.clone();
-            options.workspace = self.workspaces[workspace].path.clone();
-            let next = sidebar::draft(&mut self.chats, workspace, options);
-            self.display_chat(next, window, cx);
+            self.remove_orphans(window, cx);
             if let Err(error) = cleanup {
-                self.chats[next].error =
+                self.chats[self.active].error =
                     Some(format!("Deleted. Cleanup will retry on startup. {error}"));
             }
-            self.chats[index].draft.clear();
-            self.history = Default::default();
             Ok(())
         })();
         if let Err(e) = result {

@@ -74,6 +74,8 @@ impl Gate {
 pub(crate) enum Step {
     Text(&'static str),
     Gate(Arc<Gate>),
+    WaitFor(Arc<Gate>),
+    Release(Arc<Gate>),
     Complete(ModelReply),
     /// The request is refused before it starts.
     Refuse(ProviderError),
@@ -87,6 +89,7 @@ pub(crate) struct Script {
     /// The model it serves, when not the one `binding` names.
     model: Option<String>,
     responses: Mutex<VecDeque<Vec<Step>>>,
+    child: Mutex<VecDeque<Vec<Step>>>,
     requests: Mutex<Vec<(Vec<ModelItem>, RequestOptions)>>,
 }
 
@@ -100,6 +103,10 @@ impl Script {
 
     pub(crate) fn then(&self, steps: Vec<Step>) {
         lock(&self.responses).push_back(steps);
+    }
+
+    pub(crate) fn child(&self, steps: Vec<Step>) {
+        lock(&self.child).push_back(steps);
     }
 
     /// Queue a reply that streams its text, then completes.
@@ -137,8 +144,14 @@ impl Transport for Script {
     ) -> Result<runtime::contracts::model::EventStream, ProviderError> {
         body.frames(account, |history, options| {
             lock(&self.requests).push((history.to_vec(), options.clone()));
-            let steps = lock(&self.responses)
-                .pop_front()
+            let child = options
+                .instructions
+                .as_deref()
+                .is_some_and(|s| s.contains("Report in one line."));
+            let steps = child
+                .then(|| lock(&self.child).pop_front())
+                .flatten()
+                .or_else(|| lock(&self.responses).pop_front())
                 .expect("the model got a request no response was scripted for");
             if let Some(Step::Refuse(error)) = steps.first() {
                 return Err(error.clone());
@@ -154,6 +167,8 @@ impl Transport for Script {
                             })));
                         }
                         Step::Gate(gate) => gate.pass(),
+                        Step::WaitFor(gate) => gate.reached(),
+                        Step::Release(gate) => gate.open(),
                         Step::Complete(reply) => return Some(Ok(Frame::Completed(reply))),
                         Step::Refuse(error) => return Some(Err(error)),
                         Step::Panic => panic!("the process stopped mid-stream"),

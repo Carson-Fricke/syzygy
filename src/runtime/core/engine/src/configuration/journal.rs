@@ -629,6 +629,8 @@ impl Resources {
         &self,
         delegate: &AgentConfig,
         facts: &Facts,
+        term: u64,
+        position: u64,
     ) -> Result<Vec<NewEntry>, ConfigError> {
         let mut facts = facts.clone();
         facts.permissions = *delegate
@@ -640,21 +642,21 @@ impl Resources {
             .compile(
                 &self.registry,
                 self.policy.as_ref(),
-                &[(4, ContextEvent::Facts(initial.clone()))],
+                &[(position, ContextEvent::Facts(initial.clone()))],
                 vec![],
                 false,
             )?
             .snapshot;
         let created = Creation {
-            term: 1,
+            term,
             by: self.actor.clone(),
             spec: delegate.spec_hash.clone(),
             selections: delegate.selections.clone(),
             effective,
         };
         Ok(vec![
-            NewEntry::new(CREATED, CREATED, json!(created)),
-            NewEntry::new("fact:4", FACT, json!(initial)),
+            NewEntry::new(format!("{CREATED}:{term}"), CREATED, json!(created)),
+            NewEntry::new(format!("fact:{position}"), FACT, json!(initial)),
         ])
     }
 }
@@ -722,6 +724,56 @@ impl Engine {
     }
 }
 impl crate::ToolContext {
+    /// A single-purpose provider request on the same admitted binding.
+    /// The caller supplies just its task, never the chat's transcript.
+    pub fn hosted(
+        &self,
+        ability: syzygy_runtime_contracts::model::ProviderTool,
+        task: String,
+    ) -> Result<String, crate::ToolError> {
+        use syzygy_runtime_contracts::model::{Frame, ModelItem, RequestOptions};
+        let saved = self.configuration().map_err(|e| e.to_string())?;
+        let offer = saved.last_request.as_ref().ok_or("missing tool request")?;
+        if !offer
+            .provider_model
+            .support
+            .provider_tools
+            .contains(&ability.kind())
+        {
+            return Err("The selected model does not support this hosted tool.".into());
+        }
+        let conversation = self
+            .engine
+            .conversation(&self.conversation)
+            .map_err(|e| e.to_string())?;
+        let host = self.engine.host();
+        let resources = host
+            .resources(&conversation, Some(&saved))
+            .map_err(|e| e.to_string())?;
+        resources.policy.check_actor(&resources.actor)?;
+        let model = resources
+            .providers
+            .get(&offer.resolved.binding)
+            .ok_or("missing admitted provider")?;
+        let options = RequestOptions {
+            provider_model: Some(Arc::new(offer.provider_model.clone())),
+            provider_tools: vec![ability],
+            ..Default::default()
+        };
+        host.reserve_request(&conversation)
+            .map_err(|e| e.to_string())?;
+        let stream = model
+            .provider
+            .request(&[ModelItem::user(task)], &options)
+            .map_err(|e| e.to_string())?;
+        for frame in stream {
+            if let Frame::Completed(reply) = frame.map_err(|e| e.to_string())? {
+                return Ok(reply.text);
+            }
+        }
+        Err("Hosted tool returned no completed answer.".into())
+    }
+
     /// The request's configuration at admission, independent of later changes.
     pub fn configuration(&self) -> Result<Configuration, Error> {
         let model = self
@@ -737,6 +789,31 @@ impl crate::ToolContext {
         let request: crate::read::RequestStart = record(model.body)?;
         self.engine
             .request_configuration(&self.conversation, request.through)
+    }
+
+    /// Commit a workspace switch with the tool result. Other settings,
+    /// especially the permission mode, are taken from the current log.
+    pub fn change_workspace(
+        &self,
+        path: std::path::PathBuf,
+        git: bool,
+    ) -> Result<crate::Append, Error> {
+        let current = self.engine.configuration_at(&self.conversation, u64::MAX)?;
+        if self.configuration()?.facts.workspace != current.facts.workspace {
+            return Err(Error::Conflict("workspace changed during the call".into()));
+        }
+        let mut next = current.facts.clone();
+        next.workspace = path;
+        next.git = git;
+        let delta = change(&next, Some(&current.facts));
+        Ok(crate::Append {
+            conversation: self.conversation.clone(),
+            entries: vec![NewEntry::new(
+                format!("fact:{}", self.idempotency_key),
+                FACT,
+                json!(delta),
+            )],
+        })
     }
 }
 

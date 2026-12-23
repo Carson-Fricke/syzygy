@@ -16,7 +16,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -399,6 +399,40 @@ struct Live {
 #[derive(Clone, Default)]
 pub struct LocalShell {
     live: Arc<Mutex<HashMap<String, Arc<Live>>>>,
+    stops: Arc<Mutex<HashMap<JobKey, mpsc::Sender<()>>>>,
+}
+
+type JobKey = (String, String, String);
+
+fn job_key(owner: &Owner, job: &str) -> JobKey {
+    (
+        owner.engine.workspace().to_owned(),
+        owner.conversation.clone(),
+        job.to_owned(),
+    )
+}
+
+fn stream_lines(mut pipe: impl Read, mut file: File, mut send: Box<dyn FnMut(String) + Send>) {
+    let mut buf = [0; 8192];
+    let mut line = Vec::new();
+    while let Ok(n @ 1..) = pipe.read(&mut buf) {
+        let _ = file.write_all(&buf[..n]);
+        for &byte in &buf[..n] {
+            if byte == b'\n' {
+                send(
+                    String::from_utf8_lossy(&line)
+                        .trim_end_matches('\r')
+                        .to_owned(),
+                );
+                line.clear();
+            } else if line.len() < 32768 {
+                line.push(byte);
+            }
+        }
+    }
+    if !line.is_empty() {
+        send(String::from_utf8_lossy(&line).into_owned());
+    }
 }
 
 /// A fresh id of `length` characters drawn from `alphabet`.
@@ -591,6 +625,12 @@ impl Shell for LocalShell {
 
     /// The command runs as a job of `owner`'s conversation, held here. When
     /// it ends the job records how, and then `task.ended` hears of it.
+    fn stop_background(&self, owner: &Owner, job: &str) -> bool {
+        lock(&self.stops)
+            .get(&job_key(owner, job))
+            .is_some_and(|stop| stop.send(()).is_ok())
+    }
+
     fn background(
         &self,
         shell: &shell::Command,
@@ -600,13 +640,18 @@ impl Shell for LocalShell {
         permitted(shell)?;
         let file = File::create(&task.output).map_err(text)?;
         let err = file.try_clone().map_err(text)?;
+        let stdout = if task.on_line.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::from(file.try_clone().map_err(text)?)
+        };
         let mut held = hold(&owner, &task.job).map_err(text)?;
         let started = Instant::now();
         let mut child = command(&shell.argv, &shell.cwd)
             .and_then(|mut command| {
                 command
                     .stdin(Stdio::null())
-                    .stdout(Stdio::from(file))
+                    .stdout(stdout)
                     .stderr(Stdio::from(err))
                     .spawn()
             })
@@ -619,20 +664,37 @@ impl Shell for LocalShell {
             stop(&mut child);
             return Err(text(error));
         }
+        let reader = task.on_line.and_then(|send| {
+            child
+                .stdout
+                .take()
+                .map(|pipe| thread::spawn(move || stream_lines(pipe, file, send)))
+        });
+        let stops = self.stops.clone();
+        let key = job_key(&owner, &task.job);
+        let (send, cancel) = mpsc::channel();
+        lock(&stops).insert(key.clone(), send);
         let deadline = started + shell.limit.duration;
         thread::spawn(move || {
             let (code, timed_out) = loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break (status.code(), false),
-                    Ok(None) if Instant::now() >= deadline => {
+                    Ok(None) if Instant::now() >= deadline || cancel.try_recv().is_ok() => {
                         stop(&mut child);
                         let _ = child.wait();
-                        break (None, true);
+                        break (None, Instant::now() >= deadline);
                     }
                     Ok(None) => thread::sleep(Duration::from_millis(50)),
                     Err(_) => break (None, false),
                 }
             };
+            lock(&stops).remove(&key);
+            if let Some(reader) = reader {
+                let drain = Instant::now() + DRAIN;
+                while !reader.is_finished() && Instant::now() < drain {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
             let elapsed = started.elapsed();
             if held.alive() {
                 finish_job(&owner, &task.job, code, elapsed);

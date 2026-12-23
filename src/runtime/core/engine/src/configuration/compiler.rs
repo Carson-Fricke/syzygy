@@ -190,18 +190,25 @@ impl RegisteredTool {
     }
 }
 
+fn skill(registry: &Registries, name: &str) -> Result<String, ConfigError> {
+    registry
+        .skills
+        .get(name)
+        .cloned()
+        .ok_or_else(|| Layer::Host.rejects(format!("missing skill {name}")))
+}
+
 /// The instructions and skills of `config`, in the order the model reads them.
-fn guidance(config: &AgentConfig, registry: &Registries) -> Result<Vec<String>, ConfigError> {
+fn guidance(
+    config: &AgentConfig,
+    registry: &Registries,
+    lazy: bool,
+) -> Result<Vec<String>, ConfigError> {
     let (instructions, skills) = config.guidance();
     let (Instructions::OnHarness(text) | Instructions::Own(text)) = instructions;
     let mut texts = vec![text.clone()];
-    for name in skills {
-        let skill = registry.skills.get(name);
-        texts.push(
-            skill
-                .ok_or_else(|| Layer::Host.rejects(format!("missing skill {name}")))?
-                .clone(),
-        );
+    for name in skills.iter().filter(|_| !lazy) {
+        texts.push(skill(registry, name)?);
     }
     texts.retain(|text| !text.is_empty());
     Ok(texts)
@@ -224,6 +231,12 @@ impl AgentConfig {
             .ok_or_else(|| Layer::Host.rejects("missing profile"))?;
         let variant = &resolved.harness.variant;
         let needs = profile.needs(variant);
+        let mut selected = BTreeMap::new();
+        for name in &resolved.skills {
+            selected.insert(name.clone(), skill(registry, name)?);
+        }
+        let skills = profile.skill_tool(self, &selected);
+        let lazy = skills.is_some();
         let mut blocks = vec![];
         let mut add = |position, block| blocks.push(PositionedBlock { position, block });
         if let Instructions::OnHarness(_) = &self.spec.instructions
@@ -236,7 +249,7 @@ impl AgentConfig {
             ContextEvent::Guidance { from, .. } => Some(from.as_ref()),
             _ => None,
         });
-        for text in guidance(head.unwrap_or(self), registry)? {
+        for text in guidance(head.unwrap_or(self), registry, lazy)? {
             add(
                 0,
                 Block {
@@ -246,7 +259,7 @@ impl AgentConfig {
             )
         }
         let appended = match head {
-            Some(_) => Some(digest(&guidance(self, registry)?)),
+            Some(_) => Some(digest(&guidance(self, registry, lazy)?)),
             None => None,
         };
         let prompt_version = digest(&blocks);
@@ -268,11 +281,11 @@ impl AgentConfig {
                 ContextEvent::Guidance { to, .. } => add(
                     *position,
                     profile.notice(&Notice::InstructionsChanged {
-                        text: guidance(to, registry)?.join("\n\n"),
+                        text: guidance(to, registry, lazy)?.join("\n\n"),
                     }),
                 ),
                 ContextEvent::Facts(change) => {
-                    for block in profile.context(&change.facts, &change.changed) {
+                    for block in profile.context(&change.facts, &change.changed, self) {
                         add(*position, block)
                     }
                 }
@@ -281,7 +294,7 @@ impl AgentConfig {
         }
         let support = &provider_model.support;
         let mut native = BTreeMap::<Capability, Vec<RegisteredTool>>::new();
-        for tool in profile.tools(variant, &resolved.capabilities, support) {
+        for tool in profile.tools_for(self, variant, &resolved.capabilities, support) {
             if !resolved.capabilities.contains(tool.capability) {
                 return Err(Layer::Host.rejects("profile offered ungranted capability"));
             }
@@ -301,15 +314,24 @@ impl AgentConfig {
             for mut tool in family {
                 if cap == Capability::SubAgents
                     && let Declaration::Function { schema, .. } = &mut tool.declaration
+                    && let Some(field) = schema.pointer_mut("/properties/role")
                 {
-                    for key in ["subagent_type", "role"] {
-                        if let Some(field) = schema.pointer_mut(&format!("/properties/{key}")) {
-                            field["enum"] = json!(self.delegates());
-                        }
-                    }
+                    field["enum"] = json!(self.delegates());
                 }
                 tools.push(tool.install(support, &mut handlers)?)
             }
+        }
+        if let Some((text, tool)) = skills {
+            let position = events.first().map_or(0, |(p, _)| *p);
+            add(
+                position,
+                Block {
+                    role: Role::Instruction,
+                    text,
+                },
+            );
+            blocks.sort_by_key(|b| b.position);
+            tools.push(tool.install(support, &mut handlers)?);
         }
         let completion = if phase {
             Some(&registry.phase_completion)

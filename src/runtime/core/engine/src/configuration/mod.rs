@@ -372,6 +372,9 @@ pub struct Agent {
     /// against the caller's delegation budget for good.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub task: bool,
+    /// The role version authorized before any per-call model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -405,8 +408,37 @@ pub trait Profile: Send + Sync {
     fn needs(&self, variant: &Variant) -> WireNeeds;
 
     fn prompt(&self, variant: &Variant) -> Option<Block>;
+    /// Specialize the working prompt for an agent launched by a parent.
+    fn child_prompt(&self, _instructions: &Instructions) -> Option<String> {
+        None
+    }
+    /// Request a summary in the original conversation, keeping its declarations.
+    fn inline_summary(&self) -> bool {
+        false
+    }
+    /// Prepare the model-visible history after the host has assembled the log.
+    fn prepare_history(&self, _history: &mut Vec<syzygy_runtime_contracts::model::ModelItem>) {}
     /// Context for the facts that changed at one log position.
-    fn context(&self, facts: &Facts, changed: &[FactKind]) -> Vec<Block>;
+    fn context(&self, facts: &Facts, changed: &[FactKind], _agent: &AgentConfig) -> Vec<Block>;
+    /// Profiles with on-demand skills offer their descriptions and a
+    /// checked invocation tool. Other profiles receive the selected text.
+    fn skill_tool(
+        &self,
+        _agent: &AgentConfig,
+        _selected: &BTreeMap<String, String>,
+    ) -> Option<(String, RegisteredTool)> {
+        None
+    }
+    /// An assigned child can have a narrower catalog than a top-level chat.
+    fn tools_for(
+        &self,
+        _agent: &AgentConfig,
+        variant: &Variant,
+        granted: &CapabilitySet,
+        support: &Support,
+    ) -> Vec<NativeTool> {
+        self.tools(variant, granted, support)
+    }
     /// Native tools for the granted capabilities. A capability it
     /// leaves out gets the system tool.
     fn tools(
@@ -558,6 +590,7 @@ pub enum AuthKind {
     Session,
     ApiKey { env: String }, // ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, ...
     ChatGptAccount,         // OpenAI's sign-in for third-party apps
+    ClaudeSubscription,     // Claude Code's subscription sign-in
     GitHubDevice,           // Copilot, once its terms are checked
 }
 

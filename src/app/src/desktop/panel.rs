@@ -32,6 +32,7 @@ enum Page {
 }
 
 pub(super) struct Panel {
+    anchor: Point<Pixels>,
     page: Page,
     /// Also show the settings that change less often.
     more: bool,
@@ -106,6 +107,7 @@ impl Desktop {
         if self.panel.take().is_none() {
             let agents = Agents::load(&self.home.catalog);
             self.panel = Some(Panel {
+                anchor: window.mouse_position(),
                 page: Page::Settings,
                 more: false,
                 agents: agents
@@ -119,7 +121,7 @@ impl Desktop {
 
     pub(super) fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panel = None;
-        self.input.update(cx, |state, cx| state.focus(window, cx));
+        self.focus_input(window, cx);
         cx.notify();
     }
 
@@ -238,7 +240,7 @@ impl Desktop {
     pub(super) fn panel_layer(
         &self,
         panel: &Panel,
-        right: Pixels,
+        viewport: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let body = match panel.page {
@@ -271,10 +273,16 @@ impl Desktop {
                 div()
                     .id("panel")
                     .absolute()
-                    .right(right)
-                    .bottom(px(44.))
+                    .right(
+                        (viewport.width - panel.anchor.x - px(120.))
+                            .clamp(px(10.), (viewport.width - px(350.)).max(px(10.))),
+                    )
+                    .bottom(
+                        (viewport.height - panel.anchor.y + px(16.))
+                            .min((viewport.height - px(340.)).max(px(10.))),
+                    )
                     .w(px(340.))
-                    .max_h(px(560.))
+                    .max_h((panel.anchor.y - px(64.)).clamp(px(280.), px(560.)))
                     .overflow_y_scroll()
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

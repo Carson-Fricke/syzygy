@@ -115,6 +115,7 @@ impl Routing {
         };
         let request = RequestOptions {
             context_management: false,
+            summarizing: false,
             provider_model: None,
             typed_tools: Default::default(),
             provider_tools: vec![],

@@ -236,15 +236,14 @@ pub(crate) fn prepare_spawn(
     build(caller, id, spec, vec![], first, dropped).map(Ok)
 }
 
-/// Check a task for a delegate and build its child, whose `settings` were
-/// compiled when it was handed over. The request that offered the delegate
+/// Check a task before setting up its workspace. The request that offered the delegate
 /// fixed its definition, so the host may refuse the task but not change that.
 pub(crate) fn prepare_delegate(
     engine: &Engine,
     caller: &Conversation,
     id: String,
     mut spec: Agent,
-    settings: Vec<NewEntry>,
+    settings: impl FnOnce() -> Result<Vec<NewEntry>, Error>,
     assignment: &Delivery,
     budget: u64,
 ) -> Result<Result<Child, Denial>, Error> {
@@ -267,7 +266,7 @@ pub(crate) fn prepare_delegate(
         }
         return Ok(Err(denial));
     }
-    build(caller, id, spec, settings, &[assignment], vec![]).map(Ok)
+    build(caller, id, spec, settings()?, &[assignment], vec![]).map(Ok)
 }
 
 fn refuse_ended(engine: &Engine, caller: &Conversation) -> Result<Option<Denial>, Error> {

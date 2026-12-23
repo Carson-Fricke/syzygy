@@ -9,6 +9,21 @@ unchanged.
 * Claude Code 2.1.347, captured with capture_results.py. Retained the
   working prompt, seven core tools and generation settings. Removed billing,
   client identity, messages, metadata, other tools and local memory paths.
+* The additional `claude-2.1.347/sessions.json` fragments came from the same
+  pinned Windows executable against the loopback mock with a new HOME,
+  synthetic key and disposable project per scenario. The mock requested
+  foreground and background helpers, an unknown helper, Read with and without
+  scoped project rules, a local Skill, ToolSearch, ReportFindings, a timed
+  Bash call, invalid PDF ranges and silent tool batches. A high synthetic
+  input count triggered a summary request. No saved conversation was copied.
+  The fixtures retain the relevant messages and declarations, using tokens
+  for paths, task identifiers, elapsed time, OS and date. The agent list
+  contains only the test helper. A further ToolSearch exchange supplied
+  the deferred declarations. Their descriptions were narrowed to active
+  local children. Client metadata, attribution, private
+  identifiers and unrelated bundled skills were omitted. The references do
+  not establish HTTP identity, account behavior or live service acceptance.
+  Keep expected data separate from the profile templates when updating it.
 * Codex rust-v0.179.0 (Apache-2.0), same script with gpt-5.5 and a separate
   gpt-5.6 first request without calls. Retained the first developer block,
   tool list and generation settings. Removed message IDs, metadata, cache

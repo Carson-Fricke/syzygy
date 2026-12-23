@@ -72,7 +72,7 @@ pub(in super::super) fn load(
 }
 
 /// Creation records arrive parent first. Keep indices stable for running turns,
-/// and attach agents in a workflow to their closest visible ancestor.
+/// including runs so their agents remain under the right owner.
 pub(in super::super) fn sync_children(store: &Chats, chats: &mut Vec<Chat>) -> Result<()> {
     let engine = store.engine();
     let mut known: HashMap<_, _> = chats
@@ -96,11 +96,12 @@ pub(in super::super) fn sync_children(store: &Chats, chats: &mut Vec<Chat>) -> R
         if known.contains_key(&id) {
             continue;
         }
-        if created.kind == Kind::Workflow {
-            known.insert(id, parent);
-            continue;
-        }
-        let title = engine.agent(&id)?.config.spec().name.clone();
+        let workflow = created.kind == Kind::Workflow;
+        let title = if workflow {
+            id.clone()
+        } else {
+            engine.agent(&id)?.config.spec().name.clone()
+        };
         let index = chats.len();
         known.insert(id.clone(), index);
         chats[parent].children.push(index);
@@ -108,10 +109,14 @@ pub(in super::super) fn sync_children(store: &Chats, chats: &mut Vec<Chat>) -> R
             id,
             title,
             workspace: chats[parent].workspace,
-            agent: true,
+            agent: !workflow,
+            workflow: workflow.then(Default::default),
             parent: Some(parent),
             ..Chat::default()
         });
+        if workflow && let Err(e) = chats[index].refresh(store) {
+            chats[index].error = Some(e.to_string())
+        }
     }
     for (id, source, through) in forks {
         if let (Some(&index), Some(&parent)) = (known.get(&id), known.get(&source)) {
@@ -135,7 +140,7 @@ pub(in super::super) fn draft(
 ) -> usize {
     if let Some(index) = chats
         .iter()
-        .position(|c| c.workspace == workspace && c.options.is_some() && !c.busy)
+        .position(|c| c.workspace == workspace && c.options.is_some() && !c.busy && !c.removed)
     {
         return index;
     }

@@ -1,7 +1,7 @@
 //! Workspace groups and the conversation trees displayed inside them.
 use super::{
     Desktop,
-    view::{HOVER, MUTED, SIDEBAR, TEXT, icon, row, stack},
+    view::{HOVER, MUTED, SIDEBAR, TEXT, icon, label, row, stack},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -34,7 +34,7 @@ pub(super) fn width(preferred: Option<Pixels>, viewport: Pixels) -> Pixels {
     let default = if viewport < px(840.) {
         px(190.)
     } else {
-        px(280.)
+        px(238.)
     };
     preferred
         .unwrap_or(default)
@@ -86,7 +86,7 @@ fn sidebar_name(text: String) -> Div {
     div()
         .flex_initial()
         .min_w_0()
-        .text_size(px(15.))
+        .text_size(px(13.5))
         .line_height(px(20.))
         .line_clamp(1)
         .text_ellipsis()
@@ -164,7 +164,7 @@ impl Desktop {
             });
         row()
             .group("workspace")
-            .h(px(26.))
+            .h(px(33.))
             .flex_none()
             .px(px(2.))
             .text_color(rgb(0xcacaca))
@@ -191,7 +191,7 @@ impl Desktop {
                         },
                         17.,
                     ))
-                    .child(sidebar_name(group.name()))
+                    .child(sidebar_name(group.name()).font_weight(FontWeight::SEMIBOLD))
                     .child(
                         icon(chevron(!group.collapsed), 14.)
                             .flex_none()
@@ -220,59 +220,72 @@ impl Desktop {
 
     fn chat_row(&self, i: usize, depth: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let chat = &self.chats[i];
-        let active = self.active == i;
-        row()
+        let active = self.active == i && self.tabs[&self.focused].page.phase.is_none();
+        let has_children = !chat.children.is_empty()
+            || chat
+                .workflow
+                .as_ref()
+                .is_some_and(|wf| !wf.phases().is_empty());
+        let mut line = row()
             .id(("chat", i))
-            .h(px(24.))
+            .h(px(32.))
             .flex_none()
             .rounded_md()
-            .pl(px(26. + depth.min(4) as f32 * 16.))
-            .pr_1()
+            .pr_2()
             .gap_1()
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| this.select(i, window, cx)))
-            .when(active, |el| el.bg(rgb(0x2e2f30)))
-            .hover(|el| el.bg(rgb(if active { 0x2e2f30 } else { HOVER })))
-            .when(chat.archived, |el| {
-                el.child(super::view::label("Archived", MUTED))
-            })
-            .when(chat.fork_at.is_some(), |el| {
-                el.child(super::view::label("↳", MUTED))
-            })
-            .when(chat.busy || chat.agent, |el| {
-                let symbol = if !chat.approvals.is_empty() {
-                    IconName::Bell
-                } else if chat.busy {
-                    IconName::LoaderCircle
-                } else {
-                    IconName::Bot
-                };
-                el.child(icon(symbol, 14.).flex_none().text_color(rgb(MUTED)))
-            })
-            .child(sidebar_name(chat.title.clone()).text_color(rgb(if active {
-                TEXT
-            } else {
-                0xcacaca
-            })))
-            .when(!chat.children.is_empty(), |el| {
-                el.child(
-                    Button::new(("children", i))
-                        .xsmall()
-                        .ghost()
-                        .child(icon(chevron(chat.expanded), 14.).text_color(rgb(MUTED)))
-                        .size(px(20.))
-                        .p_0()
-                        .tooltip(if chat.expanded {
-                            "Hide children"
-                        } else {
-                            "Show children"
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            let chat = &mut this.chats[i];
-                            chat.expanded = !chat.expanded;
-                            cx.notify();
-                        })),
+            .on_click(cx.listener(move |this, _, w, cx| {
+                this.open_page(i.into(), w.modifiers().shift, w, cx)
+            }))
+            .when(active, |el| el.bg(rgb(0x302e3c)))
+            .hover(move |el| el.bg(rgb(if active { 0x39364a } else { HOVER })));
+        for _ in 0..depth.min(5) {
+            line = line.child(
+                div()
+                    .flex_none()
+                    .ml(px(10.))
+                    .w(px(6.))
+                    .h_full()
+                    .border_l_1()
+                    .border_color(rgb(0x38393e)),
+            )
+        }
+        if has_children {
+            line = line.child(
+                Button::new(("children", i))
+                    .xsmall()
+                    .ghost()
+                    .icon(chevron(chat.expanded))
+                    .tooltip(if chat.expanded {
+                        "Hide children"
+                    } else {
+                        "Show children"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let chat = &mut this.chats[i];
+                        chat.expanded = !chat.expanded;
+                        cx.notify()
+                    })),
+            );
+        } else {
+            line = line.child(div().w(px(22.)).flex_none())
+        }
+        line.child(chat.symbol(active, false))
+            .child(
+                sidebar_name(chat.title.clone())
+                    .flex_1()
+                    .ml_1()
+                    .text_color(rgb(if active { TEXT } else { 0xcacacf })),
+            )
+            .when(chat.archived, |e| e.child(label("Archived", MUTED)))
+            .when(chat.busy || self.showing(i), |e| {
+                e.child(
+                    div()
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(if chat.busy { 0x80d1ae } else { 0xb6a8ff })),
                 )
             })
     }
@@ -293,6 +306,53 @@ impl Desktop {
             list = list.child(self.workspace_header(i, cx));
             for (index, depth) in rows_for(&self.chats, i, group, self.show_archived) {
                 list = list.child(self.chat_row(index, depth, cx));
+                let chat = &self.chats[index];
+                if chat.expanded
+                    && let Some(wf) = &chat.workflow
+                {
+                    for (n, name) in wf.phases().into_iter().enumerate() {
+                        let page = super::tabs::Page {
+                            index,
+                            phase: Some(super::tabs::PhaseView {
+                                name: name.to_owned(),
+                                attempt: None,
+                            }),
+                        };
+                        let (tone, state) = wf.phase_status(name);
+                        let active = self.active == index
+                            && self.tabs[&self.focused]
+                                .page
+                                .phase
+                                .as_ref()
+                                .is_some_and(|p| p.name == name);
+                        list = list.child(
+                            row()
+                                .id(SharedString::from(format!("phase-{index}-{n}")))
+                                .pl(px(25. + 16. * (depth + 1) as f32))
+                                .h(px(30.))
+                                .rounded_md()
+                                .flex_none()
+                                .cursor_pointer()
+                                .hover(|e| e.bg(rgb(HOVER)))
+                                .when(active, |e| e.bg(rgb(0x302e3c)))
+                                .gap_2()
+                                .pr_2()
+                                .child(
+                                    div()
+                                        .size(px(8.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .border_2()
+                                        .border_color(rgb(tone)),
+                                )
+                                .child(label(name.to_owned(), 0xc7c7ce).flex_1().truncate())
+                                .child(label(state, tone).text_size(px(10.)).truncate())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.open_page(page.clone(), w.modifiers().shift, w, cx)
+                                })),
+                        );
+                    }
+                }
             }
         }
         if self.chats.iter().any(|c| c.archived && !c.removed) {
@@ -318,8 +378,31 @@ impl Desktop {
             .flex_none()
             .bg(rgb(SIDEBAR))
             .text_color(rgb(TEXT))
-            .px(px(3.))
-            .py(px(3.))
+            .px(px(8.))
+            .py(px(9.))
+            .border_r_1()
+            .border_color(rgb(0x343538))
+            .child(
+                row()
+                    .h(px(29.))
+                    .px_2()
+                    .justify_between()
+                    .child(
+                        label("WORKSPACES", MUTED)
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        Button::new("new-chat-here")
+                            .xsmall()
+                            .ghost()
+                            .tooltip("New chat in the focused workspace")
+                            .child(img(Arc::clone(&COMPOSE)).size(px(15.)))
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.new_chat(&super::NewChat, w, cx)),
+                            ),
+                    ),
+            )
             .child(list)
             .children(crate::chats::unreadable(self.unreadable).map(|note| {
                 div()
@@ -355,8 +438,8 @@ impl Desktop {
         let width = drag.width(x, window.viewport_size().width);
         if self.sidebar_width != Some(width) {
             // Follow the last line as it wraps, unless the reader scrolled up.
-            if (self.scroll.offset().y + self.scroll.max_offset().height).abs() <= px(1.) {
-                self.scroll.scroll_to_bottom();
+            for scroll in self.following() {
+                scroll.scroll_to_bottom()
             }
             self.sidebar_width = Some(width);
             cx.notify();
@@ -372,6 +455,7 @@ impl Desktop {
 
     fn finish_resize(&mut self, cx: &mut Context<Self>) {
         self.sidebar_drag = None;
+        self.save_layout();
         cx.notify();
     }
 

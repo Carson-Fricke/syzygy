@@ -6,6 +6,7 @@ const TICK_WIDTHS: [f32; 5] = [33., 26., 18., 13., 8.];
 
 pub(super) struct TurnSelector {
     desktop: WeakEntity<Desktop>,
+    tab: usize,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     current: usize,
@@ -15,7 +16,12 @@ pub(super) struct TurnSelector {
 }
 
 impl TurnSelector {
-    pub fn new(desktop: WeakEntity<Desktop>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        desktop: WeakEntity<Desktop>,
+        tab: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle().tab_stop(true);
         cx.on_focus(&focus, window, |this, _, cx| {
             if this.pointer.is_none() {
@@ -31,6 +37,7 @@ impl TurnSelector {
         .detach();
         Self {
             desktop,
+            tab,
             scroll: UniformListScrollHandle::new(),
             focus,
             current: 0,
@@ -38,13 +45,6 @@ impl TurnSelector {
             pointer: None,
             keyboard: None,
         }
-    }
-
-    pub fn reset(&mut self) {
-        self.scroll = UniformListScrollHandle::new();
-        self.count = 0;
-        self.pointer = None;
-        self.keyboard = None;
     }
 
     fn turn_at(&self, pointer: Point<Pixels>) -> Option<usize> {
@@ -79,7 +79,7 @@ impl TurnSelector {
     fn jump(&self, index: usize, cx: &mut Context<Self>) {
         let _ = self
             .desktop
-            .update(cx, |desktop, cx| desktop.jump_to(index, cx));
+            .update(cx, |desktop, cx| desktop.jump_to(self.tab, index, cx));
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -101,7 +101,7 @@ impl TurnSelector {
                 }
                 self.pointer = None;
                 let _ = self.desktop.update(cx, |desktop, cx| {
-                    desktop
+                    desktop.tabs[&self.tab]
                         .input
                         .update(cx, |input, cx| input.focus(window, cx));
                 });
@@ -154,7 +154,7 @@ impl TurnSelector {
             && let Some(parent) = self.desktop.upgrade()
         {
             let desktop = parent.read(cx);
-            let chat = &desktop.chats[desktop.active];
+            let chat = &desktop.chats[desktop.tabs[&self.tab].page.index];
             let available = window.viewport_size().width
                 - self.scroll.0.borrow().base_handle.bounds().left()
                 - px(56.);
@@ -183,10 +183,16 @@ impl Render for TurnSelector {
             return div();
         };
         let desktop = parent.read(cx);
-        let count = desktop.chats[desktop.active].transcript.turns.len();
-        let current = desktop
+        let Some(tab) = desktop.tabs.get(&self.tab) else {
+            return div();
+        };
+        let count = desktop.chats[desktop.tabs[&self.tab].page.index]
+            .transcript
+            .turns
+            .len();
+        let current = tab
             .jumped_to
-            .unwrap_or_else(|| desktop.scroll.top_item())
+            .unwrap_or_else(|| tab.scroll.top_item())
             .min(count.saturating_sub(1));
         if (self.count != count || self.current != current)
             && self.pointer.is_none()

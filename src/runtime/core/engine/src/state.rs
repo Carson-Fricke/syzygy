@@ -138,10 +138,7 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
     };
     for entry in log.read(&here.kinds(FOLDED))? {
         if entry.kind == syzygy_runtime_storage::CONVERSATION {
-            if entry.parent().is_none()
-                && entry.metadata.get("kind").is_some_and(|k| k == "chat")
-                && let Some(origin) = crate::branching::origin(&entry.metadata)?
-            {
+            if let Some(origin) = crate::branching::history_source(&entry)? {
                 state.prefix = engine.prefix_messages(origin)?;
             }
             continue;
@@ -469,6 +466,13 @@ impl State {
         }
         if self.cancelled() {
             return Schedule::Cancelled;
+        }
+        if self
+            .awaited
+            .iter()
+            .any(|a| !a.answered && a.awaiting.request_message().is_some())
+        {
+            return Schedule::Waiting;
         }
         let pending = self.pending_input().next().is_some();
         if pending || self.model_due() {

@@ -1,0 +1,14 @@
+{
+  "code-review": "Review the current change for defects and regressions.\nRead the diff and affected callers. Check the relevant tests. For each concrete finding, give a path, line, triggering input and consequence. Use ReportFindings for the final list.",
+  "simplify": "Review changed code for duplication, clarity and efficiency.\nTrace each added responsibility to its existing owner. Reuse the shared implementation, migrate callers and remove obsolete paths. Run affected tests and check the final diff.",
+  "init": "Prepare project instructions for this repository.\nCheck existing CLAUDE.md and AGENTS.md first. Verify build, test and formatting commands in project files. Keep one authoritative set of instructions and preserve local conventions.",
+  "run": "Launch and verify the project locally.\nInspect the build and run configuration. Use the configured environment, capture actual output and check the main flow. Stop temporary services after verification unless the user wants them running.",
+  "security-review": "Review the changes for security implications.\nCheck trust boundaries, data exposure, access checks, secret handling and untrusted input. Explain how to prevent and test each identified problem.",
+  "loop": "Schedule a requested recurring check.\nResolve the interval and stopping condition from the user request. Use CronList before CronCreate to avoid duplication. Confirm the scheduled time, scope and cancellation ID.",
+  "dataviz": "Choose and verify a chart for the data.\nIdentify the question, units and honest comparison scale. Use the project's existing chart library. Label axes, distinguish missing values from zero and verify the plotted values.",
+  "update-config": "Review and update the requested project configuration.\nCheck the active settings source and schema, preserve unrelated settings, and validate the result. Ask before changing permissions or machine-wide settings.",
+  "keybindings-help": "Inspect the configured keyboard shortcuts.\nCheck platform defaults, user overrides and context conflicts before suggesting changes. Verify the selected action exists.",
+  "fewer-permission-prompts": "Review repeated permission prompts.\nIdentify exactly which operations get repeated. Report the narrowest rule for each and its effects. Never modify permissions without the user's explicit instruction.",
+  "claude-api": "Help integrate the Anthropic Messages API.\nInspect existing provider code and dependencies. Check the public API documentation and reuse the configured client. Exercise the integration with fixtures and keep secrets out of logs.",
+  "plugin-authoring": "Design or update a local plugin.\nInspect the host's existing manifest, commands and tests. Reuse shared tools and permission checks. Validate installation and invocation in an isolated workspace."
+}

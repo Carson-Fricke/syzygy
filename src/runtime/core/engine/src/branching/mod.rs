@@ -14,6 +14,27 @@ use syzygy_runtime_storage::{Hold, Metadata, NewEntry, Query, Write};
 
 const SOURCE: &str = "fork.source";
 const CUT: &str = "fork.through";
+pub(crate) const INHERIT: &str = "agent.inherit_through";
+
+/// A delegated fork inherits only the input its own parent saw. This does
+/// not change ownership, return routing or which calls the child executes.
+pub(crate) fn history_source(
+    entry: &syzygy_runtime_storage::Entry,
+) -> Result<Option<(String, u64)>, Error> {
+    if let Some(parent) = entry.parent() {
+        return entry
+            .metadata
+            .get(INHERIT)
+            .map(|cut| {
+                let through = cut
+                    .parse()
+                    .map_err(|_| Error::Invalid("invalid inherited position".into()))?;
+                Ok((parent.to_owned(), through))
+            })
+            .transpose();
+    }
+    origin(&entry.metadata)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -50,7 +71,7 @@ pub struct Capabilities {
 }
 
 pub(crate) fn reject_reserved(meta: &Metadata) -> Result<(), Error> {
-    if meta.contains_key(SOURCE) || meta.contains_key(CUT) {
+    if meta.contains_key(SOURCE) || meta.contains_key(CUT) || meta.contains_key(INHERIT) {
         return Err(Error::Invalid("use Engine::fork to create a branch".into()));
     }
     Ok(())
@@ -61,6 +82,7 @@ pub(crate) fn owned_metadata(parent: &Metadata) -> Metadata {
     let mut labels = parent.clone();
     labels.remove(SOURCE);
     labels.remove(CUT);
+    labels.remove(INHERIT);
     labels
 }
 

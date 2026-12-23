@@ -4,7 +4,7 @@
 //! half the window on, the model gets a usage notice in each new 5% band.
 //! When the model asked for a checkpoint with the compact tool, or the
 //! request would not fit, the oldest consumed history is summarised by the
-//! same model without tools, and a `checkpoint` entry stands in for it from
+//! same model without executing tools, and a `checkpoint` entry stands in for it from
 //! then on. Pending input and instructions are never retired, and only whole
 //! groups of requests and their results are. A summary that asks for tools,
 //! is empty, is longer than its budget or does not shrink the request is
@@ -621,10 +621,17 @@ fn rejection(reason: &str, reply: &ModelReply, size: usize, limit: usize) -> Val
     rejected
 }
 
+pub(crate) struct SummaryContext<'a> {
+    pub compaction: Compaction,
+    pub threshold: f32,
+    pub binding: &'a crate::configuration::ProviderBinding,
+    pub profile: &'a dyn crate::configuration::Profile,
+    pub added: &'a [(u64, ModelItem)],
+}
+
 /// What a summary request needs to know.
 struct Summary<'a, 's> {
-    binding: &'a crate::configuration::ProviderBinding,
-    compaction: &'a Compaction,
+    context: &'a SummaryContext<'a>,
     model: &'a Model,
     /// The conversation's own next request, for comparing sizes.
     options: &'a RequestOptions,
@@ -646,12 +653,17 @@ impl Turn<'_> {
         tools: &ToolSet,
         history: &[ModelItem],
         options: &RequestOptions,
-        summary: Option<(Compaction, f32, &crate::configuration::ProviderBinding)>,
+        summary: Option<SummaryContext<'_>>,
     ) -> Result<Option<Next>, Error> {
         let host = self.engine.host();
-        let Some((compaction, threshold, binding)) = summary else {
+        let Some(context) = summary else {
             return Ok(None);
         };
+        let SummaryContext {
+            ref compaction,
+            threshold,
+            ..
+        } = context;
         compaction.policy.validate()?;
         let usage = context::estimate(host, history, options);
         let at_capacity = usage >= compaction.policy.input_limit();
@@ -659,11 +671,10 @@ impl Turn<'_> {
         let trigger =
             (compaction.policy.input_limit() as f64 * f64::from(threshold)).ceil() as usize;
         if usage >= trigger || !requested.ids.is_empty() {
-            match plan(state, host, &compaction, &requested.focus) {
+            match plan(state, host, compaction, &requested.focus) {
                 Planned::Plan(plan) => {
                     let summary = Summary {
-                        binding,
-                        compaction: &compaction,
+                        context: &context,
                         model,
                         options,
                         usage,
@@ -687,73 +698,99 @@ impl Turn<'_> {
         self.notify(state, &compaction.policy, usage, tools)
     }
 
-    /// Summarise the plan's span with the conversation's own model and no
-    /// tools, then install the checkpoint if the summary is valid and the
+    /// Summarise the plan's span with the conversation's own model,
+    /// then install the checkpoint if the summary is valid and the
     /// request shrinks.
     fn summarize(&mut self, state: &State, summary: Summary<'_, '_>) -> Result<Next, Error> {
         let engine = self.engine;
         let host = engine.host();
-        let policy = &summary.compaction.policy;
+        let policy = &summary.context.compaction.policy;
         let model = summary.model;
         let focus = summary.requested.focus.as_str();
-        let mut rows: Vec<Value> = summary.plan.span.iter().map(|unit| unit.row()).collect();
-        if !focus.is_empty() {
-            let data = json!({"compaction_focus": focus});
-            rows.push(synthetic(
-                "compaction-focus",
-                "incoming",
-                FOCUS,
-                sources::RUNTIME,
-                data,
-            ));
-        }
-        let history = vec![ModelItem::user(canonical_json(
-            &json!({"transcript": rows}),
-        ))];
-        let capabilities = &model
-            .options
-            .provider_model
-            .as_ref()
-            .expect("admitted model")
-            .support;
-        let options = RequestOptions {
-            context_management: false,
-            provider_model: model.options.provider_model.clone(),
-            typed_tools: Default::default(),
-            provider_tools: vec![],
-            cancellation: None,
-            instructions: Some(summary.compaction.instructions.clone()),
-            tools: Vec::new(),
-            tool_choice: if capabilities.tool_choice {
-                ToolChoice::None
-            } else {
-                ToolChoice::Auto
-            },
-            max_output_tokens: capabilities
-                .max_output_tokens
-                .then(|| u32::try_from(policy.summary_tokens).unwrap_or(u32::MAX)),
-            output_format: None,
-            reasoning_effort: model.options.reasoning_effort.clone(),
-            fast: model.options.fast,
-            files: None,
-        };
+        let row_count = summary.plan.span.len() + usize::from(!focus.is_empty());
         let limit = policy.window_tokens.saturating_sub(policy.summary_tokens);
+        let (anchor, through, last) = summary.plan.boundary.clone();
+        let inline = if summary.context.profile.inline_summary() {
+            let added = summary.context.added;
+            let mut history = context::assemble_matching(
+                state,
+                state.checkpoints.last(),
+                Origin(summary.context.binding),
+                host,
+                &added[..added.partition_point(|(at, _)| *at <= through)],
+                |order, message| order.key(message) <= (anchor, through),
+            )?;
+            summary.context.profile.prepare_history(&mut history);
+            let mut prompt = summary.context.compaction.instructions.clone();
+            if !focus.is_empty() {
+                prompt.push_str(&format!("\n\nAdditional focus: {focus}"));
+            }
+            history.push(ModelItem::user(prompt));
+            let mut options = summary.options.clone();
+            options.summarizing = true;
+            (context::estimate(host, &history, &options) < limit).then_some((history, options))
+        } else {
+            None
+        };
+        // Use the lean transcript if the profile's declarations and replay
+        // would overflow the context window.
+        let (history, options) = inline.unwrap_or_else(|| {
+            let mut rows: Vec<_> = summary.plan.span.iter().copied().map(Unit::row).collect();
+            if !focus.is_empty() {
+                rows.push(synthetic(
+                    "compaction-focus",
+                    "incoming",
+                    FOCUS,
+                    sources::RUNTIME,
+                    json!({"compaction_focus":focus}),
+                ));
+            }
+            let history = vec![ModelItem::user(canonical_json(&json!({"transcript":rows})))];
+            let capabilities = &model
+                .options
+                .provider_model
+                .as_ref()
+                .expect("admitted model")
+                .support;
+            let options = RequestOptions {
+                context_management: false,
+                summarizing: false,
+                provider_model: model.options.provider_model.clone(),
+                typed_tools: Default::default(),
+                provider_tools: vec![],
+                cancellation: None,
+                instructions: Some(summary.context.compaction.instructions.clone()),
+                tools: Vec::new(),
+                tool_choice: if capabilities.tool_choice {
+                    ToolChoice::None
+                } else {
+                    ToolChoice::Auto
+                },
+                max_output_tokens: capabilities
+                    .max_output_tokens
+                    .then(|| u32::try_from(policy.summary_tokens).unwrap_or(u32::MAX)),
+                output_format: None,
+                reasoning_effort: model.options.reasoning_effort.clone(),
+                fast: model.options.fast,
+                files: None,
+            };
+            (history, options)
+        });
         if context::estimate(host, &history, &options) >= limit {
             let failure = failure("context_capacity", SPAN_TOO_LARGE);
             return self.overflow(state, failure, Vec::new());
         }
         let n = state.checkpoints.len() + 1;
-        let (anchor, through, last) = summary.plan.boundary.clone();
         let start = RequestStart {
             invocation: crate::entries::ids::invocation(self.newest + 1),
             through,
             snapshot: context::snapshot(&history, &options),
             profile: model.profile.clone(),
-            binding: summary.binding.clone(),
+            binding: summary.context.binding.clone(),
             purpose: Some(SUMMARY.into()),
             detail: Some(json!({
                 "checkpoint": n,
-                "rows": rows.len(),
+                "rows": row_count,
                 "requests": summary.requested.ids,
                 "focus": focus,
             })),
@@ -827,9 +864,16 @@ impl Turn<'_> {
             invocation: start.invocation.clone(),
             position: 0,
         };
-        let origin = Origin(summary.binding);
-        let view =
-            context::assemble_view(state, Some(&checkpoint), state.newest, origin, host, &[])?;
+        let origin = Origin(summary.context.binding);
+        let mut view = context::assemble_view(
+            state,
+            Some(&checkpoint),
+            state.newest,
+            origin,
+            host,
+            summary.context.added,
+        )?;
+        summary.context.profile.prepare_history(&mut view);
         let after = context::estimate(host, &view, summary.options);
         if after >= summary.usage {
             // A checkpoint the model asked for that would not help is

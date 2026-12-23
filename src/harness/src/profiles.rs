@@ -21,10 +21,58 @@ fn granted(tools: &[NativeTool], caps: &CapabilitySet) -> Vec<NativeTool> {
         .cloned()
         .collect()
 }
-struct Claude(Vec<NativeTool>);
+struct Claude(Vec<NativeTool>, Workspace);
+impl Claude {
+    fn catalog(&self, agent: &AgentConfig, mut tools: Vec<NativeTool>) -> Vec<NativeTool> {
+        let child = agent.spec().completion.is_some();
+        let shell = tools.iter().any(|t| t.capability == Capability::Shell);
+        let search = tools.iter().any(|t| t.capability == Capability::Search);
+        if child {
+            tools.retain(|t| {
+                !matches!(
+                    t.declaration.name(),
+                    "CronList" | "CronCreate" | "CronDelete"
+                )
+            });
+        }
+        for (name, cap, include) in [
+            ("TaskStop", Capability::Shell, shell),
+            ("SendMessage", Capability::Search, child && search),
+            ("ListAgents", Capability::Search, child && search),
+        ] {
+            if include
+                && !tools.iter().any(|t| t.declaration.name() == name)
+                && let Some(t) = self.0.iter().find(|t| t.declaration.name() == name)
+            {
+                tools.push(NativeTool {
+                    capability: cap,
+                    ..t.clone()
+                });
+            }
+        }
+        tools
+    }
+}
 impl Profile for Claude {
+    fn inline_summary(&self) -> bool {
+        true
+    }
+    fn child_prompt(&self, instructions: &Instructions) -> Option<String> {
+        let (Instructions::OnHarness(text) | Instructions::Own(text)) = instructions;
+        let base = if text.is_empty() {
+            claude_code::instructions(self.1.root())
+        } else {
+            text.clone()
+        };
+        Some(format!(
+            "{base}\n\n{}",
+            include_str!("claude_code/delegate.md")
+        ))
+    }
     fn summary(&self, model: &ModelFacts) -> Option<runtime::engine::Compaction> {
-        Some(syzygy_plain::summary(model))
+        let mut summary = syzygy_plain::summary(model);
+        summary.instructions = include_str!("claude_code/summary.md").into();
+        Some(summary)
     }
     fn id(&self) -> String {
         "claude-code".into()
@@ -42,16 +90,110 @@ impl Profile for Claude {
         }
     }
     fn prompt(&self, _: &Variant) -> Option<Block> {
-        Some(block(Role::BasePrompt, claude_code::INSTRUCTIONS))
+        Some(block(
+            Role::BasePrompt,
+            claude_code::instructions(self.1.root()),
+        ))
+    }
+    fn skill_tool(
+        &self,
+        agent: &AgentConfig,
+        selected: &std::collections::BTreeMap<String, String>,
+    ) -> Option<(String, RegisteredTool)> {
+        claude_code::project::skills(
+            &self.1,
+            selected,
+            agent.spec().metadata.get("builtin_delegates").is_some(),
+        )
+    }
+    fn tools_for(
+        &self,
+        agent: &AgentConfig,
+        v: &Variant,
+        c: &CapabilitySet,
+        support: &Support,
+    ) -> Vec<NativeTool> {
+        self.catalog(agent, self.tools(v, c, support))
+    }
+    fn prepare_history(&self, history: &mut Vec<runtime::contracts::model::ModelItem>) {
+        use runtime::contracts::model::ModelItem;
+        let mut silent = 0;
+        let mut i = 0;
+        while i < history.len() {
+            if let ModelItem::Assistant { reply, results } = &mut history[i] {
+                for call in &reply.calls {
+                    if call.namespace.is_none()
+                        && matches!(call.name.as_str(), "NotebookEdit" | "ScheduleWakeup")
+                        && let Some(result) = results
+                            .iter_mut()
+                            .find(|r| r.call_id == call.call_id && r.output.error)
+                    {
+                        result.output = runtime::contracts::model::ToolOutput::text(format!(
+                            "<tool_use_error>Error: No such tool available: {0}. {0} is disabled for this session, in subagents as well as here.</tool_use_error>",call.name
+                        )).failed();
+                    }
+                }
+            }
+            match &history[i] {
+                ModelItem::Assistant { reply, results }
+                    if reply.id.starts_with("checkpoint:")
+                        && reply.replay.is_null()
+                        && results.is_empty() =>
+                {
+                    let text = reply.text.trim();
+                    let summary = text
+                        .strip_prefix("<summary>")
+                        .and_then(|t| t.strip_suffix("</summary>"))
+                        .unwrap_or(text)
+                        .trim();
+                    history[i] = ModelItem::user(format!(
+                        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n{summary}\n\nContinue the conversation from where it left off without asking the user any further questions."
+                    ));
+                    silent = 0;
+                }
+                ModelItem::Assistant { reply, results }
+                    if !results.is_empty() && reply.text.is_empty() =>
+                {
+                    silent += 1;
+                    if matches!(silent, 5 | 10 | 15) {
+                        i += 1;
+                        history.insert(
+                            i,
+                            ModelItem::Developer(include_str!("claude_code/progress.md").into()),
+                        );
+                    }
+                }
+                ModelItem::Assistant { .. } | ModelItem::User(_) => silent = 0,
+                _ => {}
+            }
+            i += 1;
+        }
     }
     fn tools(&self, _: &Variant, c: &CapabilitySet, _: &Support) -> Vec<NativeTool> {
-        granted(&self.0, c)
+        let mut tools = granted(&self.0, c);
+        if c.contains(Capability::Search) && c.contains(Capability::ReadFiles) {
+            for tool in &mut tools {
+                if let Declaration::Function {
+                    name, description, ..
+                } = &mut tool.declaration
+                    && name == "Bash"
+                {
+                    let marker = "- Command output is displayed";
+                    *description = description.replacen(
+                        marker,
+                        &format!("{}\n{marker}", include_str!("claude_code/dedicated.md")),
+                        1,
+                    );
+                }
+            }
+        }
+        tools
     }
-    fn context(&self, f: &Facts, changed: &[FactKind]) -> Vec<Block> {
+    fn context(&self, f: &Facts, changed: &[FactKind], agent: &AgentConfig) -> Vec<Block> {
         if changed.is_empty() {
             return vec![];
         }
-        let text = claude_code::environment(&claude_code::Environment {
+        let mut text = claude_code::environment(&claude_code::Environment {
             cwd: &f.workspace,
             git: f.git,
             platform: match f.platform.as_str() {
@@ -60,16 +202,68 @@ impl Profile for Claude {
                 p => p,
             },
             os: &f.platform,
-            model: None,
+            model: Some(agent.model()),
             date: &f.date.to_string(),
         });
-        vec![block(
-            Role::UserNote,
+        if let Ok(values) = agent.values()
+            && values.capabilities.contains(Capability::Search)
+        {
+            let candidates = self
+                .0
+                .iter()
+                .filter(|t| {
+                    values.capabilities.contains(t.capability)
+                        || t.capability == Capability::SubAgents && !agent.delegates().is_empty()
+                })
+                .cloned()
+                .collect();
+            let tools = self.catalog(agent, candidates);
+            let mut names = tools
+                .iter()
+                .map(|t| t.declaration.name())
+                .filter(|n| claude_code::project::deferred(n))
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            if !names.is_empty() {
+                text.push_str(&format!(
+                    "\n\n{}\n{}",
+                    include_str!("claude_code/deferred.md"),
+                    names.join("\n")
+                ));
+            }
+        }
+        if !agent.delegates().is_empty() {
+            text.push_str("\n\nAvailable agent types for the Agent tool:\n- ");
+            let mut roles: Vec<_> = agent
+                .delegates()
+                .iter()
+                .filter(|name| *name != "fork")
+                .map(|name| {
+                    claude_code::delegation::builtins().get(name).map_or_else(
+                        || name.clone(),
+                        |description| format!("{name}: {description}"),
+                    )
+                })
+                .collect();
+            roles.sort_by_key(|name| name.to_ascii_lowercase());
+            text.push_str(&roles.join("\n- "));
+            text.push_str("\n\nWhen you launch multiple agents for independent work, send them in a single message with multiple tool uses so they run concurrently.");
+        }
+        let mut blocks = vec![];
+        if changed.contains(&FactKind::Workspace)
+            && let Some(rules) = claude_code::project::instructions(&self.1)
+        {
+            blocks.push(block(Role::UserNote, rules));
+        }
+        blocks.push(block(
+            Role::Instruction,
             format!(
-                "<system-reminder>\n{text}\n{}\n</system-reminder>",
-                permissions(f.permissions)
+                "{text}\n\n{}\n\nToday's date is {}.",
+                permissions(f.permissions),
+                f.date
             ),
-        )]
+        ));
+        blocks
     }
     fn notice(&self, n: &Notice) -> Block {
         let text = match n {
@@ -137,7 +331,7 @@ impl Profile for Codex {
             crate::code_mode::package(tools.collect(), handlers)
         })
     }
-    fn context(&self, f: &Facts, changed: &[FactKind]) -> Vec<Block> {
+    fn context(&self, f: &Facts, changed: &[FactKind], _agent: &AgentConfig) -> Vec<Block> {
         let mut blocks = vec![];
         if changed.contains(&FactKind::Permissions) {
             blocks.push(block(Role::Instruction, codex::permissions(f.permissions)))
@@ -189,7 +383,7 @@ impl Profile for Dsh {
     fn tools(&self, _: &Variant, c: &CapabilitySet, _: &Support) -> Vec<NativeTool> {
         granted(&self.0, c)
     }
-    fn context(&self, f: &Facts, changed: &[FactKind]) -> Vec<Block> {
+    fn context(&self, f: &Facts, changed: &[FactKind], _agent: &AgentConfig) -> Vec<Block> {
         if changed.is_empty() {
             return vec![];
         }
@@ -233,13 +427,15 @@ impl Local {
         use Capability::*;
         let workspace = Workspace::new(&f.workspace).map_err(|e| Error::Invalid(e.to_string()))?;
         let approve = approve::gate(f.permissions, self.approve.clone());
-        let cs = claude_code::tools(claude_code::Setup {
+        let setup = claude_code::Setup {
             workspace: workspace.clone(),
             tasks: self.tasks.clone(),
             processes: self.shell.clone(),
             permissions: f.permissions,
             approve: approve.clone(),
-        })?;
+        };
+        let cs = claude_code::tools(setup.clone())?;
+        let monitor = setup;
         let setup = codex::Setup {
             workspace: workspace.clone(),
             processes: self.shell.clone(),
@@ -340,26 +536,89 @@ impl Local {
         nested.push(function(OperatorInput, &ask, question));
         let agent =
             serde_json::from_str(include_str!("claude_code/agent.json")).expect("pinned Agent");
+        let root = workspace.clone();
+        let agent_approval = approve.clone();
+        let tasks = self.tasks.clone();
         claude.push(function(
             SubAgents,
             &agent,
-            |ctx: &ToolContext, args: &Map<String, Value>| {
-                let config = ctx.configuration().map_err(|e| e.to_string())?;
-                let role = args
-                    .get("subagent_type")
-                    .and_then(Value::as_str)
-                    .or_else(|| config.effective.delegates.first().map(String::as_str))
-                    .ok_or("missing delegate")?;
-                if !config.effective.delegates.iter().any(|d| d == role) {
-                    return Err("unauthorized delegate".into());
-                }
-                DelegateTool.call(
-                    ctx,
-                    json!({"role":role,"task":args["prompt"]})
-                        .as_object()
-                        .unwrap(),
-                )
+            move |ctx: &ToolContext, args: &Map<String, Value>| {
+                claude_code::delegation::launch(ctx, args, &root, agent_approval.as_ref(), &tasks)
             },
+        ));
+        let extra = claude_code::project::extra();
+        claude.push(function(
+            SubAgents,
+            &extra["ListAgents"],
+            claude_code::delegation::list,
+        ));
+        let tasks = self.tasks.clone();
+        claude.push(function(
+            SubAgents,
+            &extra["SendMessage"],
+            move |ctx: &ToolContext, args: &Map<String, Value>| {
+                claude_code::delegation::send(ctx, args, &tasks)
+            },
+        ));
+        let processes = self.shell.clone();
+        for name in [
+            "CronCreate",
+            "CronDelete",
+            "CronList",
+            "WebFetch",
+            "WebSearch",
+        ] {
+            let root = workspace.clone();
+            let approval = approve.clone();
+            claude.push(function(
+                Shell,
+                &extra[name],
+                move |ctx: &ToolContext, args: &Map<String, Value>| {
+                    claude_code::deferred::call(ctx, args, &root, approval.as_ref())
+                },
+            ));
+        }
+        for name in ["EnterWorktree", "ExitWorktree"] {
+            let root = workspace.clone();
+            let approval = approve.clone();
+            claude.push(function(
+                WriteFiles,
+                &extra[name],
+                move |ctx: &ToolContext, args: &Map<String, Value>| {
+                    claude_code::worktree::switch(ctx, args, &root, approval.as_ref())
+                },
+            ));
+        }
+        claude.push(function(
+            Shell,
+            &extra["Monitor"],
+            move |ctx: &ToolContext, args: &Map<String, Value>| {
+                if args.contains_key("ws") {
+                    return Err("WebSocket monitors are unavailable.".into());
+                }
+                let mut args = args.clone();
+                if let Some(timeout) = args.remove("timeout_ms") {
+                    args.insert("timeout".into(), timeout);
+                }
+                Ok(claude_code::bash(&monitor, ctx, &args))
+            },
+        ));
+        claude.push(function(
+            SubAgents,
+            &extra["TaskStop"],
+            move |ctx: &ToolContext, args: &Map<String, Value>| {
+                claude_code::delegation::stop(ctx, args, processes.as_ref())
+            },
+        ));
+        claude.push(function(
+            Search,
+            &extra["ReportFindings"],
+            claude_code::project::review,
+        ));
+        claude.push(function(
+            Search,
+            &extra["ToolSearch"],
+            claude_code::project::search,
         ));
         for (capability, name, schema, handler) in [
             (
@@ -391,7 +650,7 @@ impl Local {
         }
         r.plain = Plain::default().id();
         r.harnesses.register(Arc::new(Plain::default()))?;
-        r.harnesses.register(Arc::new(Claude(claude)))?;
+        r.harnesses.register(Arc::new(Claude(claude, workspace)))?;
         r.harnesses.register(Arc::new(Codex {
             tools: codex,
             nested,
@@ -404,7 +663,7 @@ impl Local {
 /// Profile names for a workspace picker. Constructing labels opens no provider.
 pub fn names() -> [String; 4] {
     [
-        Claude(vec![]).id(),
+        "claude-code".into(),
         Codex::default().id(),
         Dsh(vec![]).id(),
         Plain::default().id(),

@@ -46,7 +46,7 @@ pub(crate) use lifecycle::*;
 pub(crate) use messages::*;
 pub(crate) use spawn::*;
 pub(crate) use tools::*;
-pub use tools::{AskTool, CompleteTool, DelegateTool, MessageTool, SpawnTool};
+pub use tools::{AskTool, CompleteTool, DelegateTool, Delegation, MessageTool, SpawnTool};
 
 /// When the operator may write to an agent.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -113,6 +113,7 @@ impl Agent {
             returns_to: None,
             call: None,
             task: false,
+            delegate_version: None,
             workflow: None,
             message_targets: vec![],
             owner: None,
@@ -313,6 +314,17 @@ pub(crate) fn children(engine: &Engine, parent: &str) -> Result<Vec<Conversation
         .collect()
 }
 
+impl Child {
+    fn reopen(&mut self, engine: &Engine, agent: &Conversation) -> Result<String, Error> {
+        let mut created = std::mem::take(&mut self.creation.entries).into_iter();
+        let spec = created
+            .nth(1)
+            .ok_or_else(|| Error::Invalid("missing child spec".into()))?;
+        self.creation = rebind(engine, agent, spec.body, created.collect())?;
+        Ok(agent_handle(&agent.id, agent.term + 1))
+    }
+}
+
 impl Engine {
     /// Spawn an agent under `caller`. The conversation it returns to awaits
     /// `pending:<child>` and is woken by its result. The host's spawn policy,
@@ -330,12 +342,7 @@ impl Engine {
         // An agent whose term ended is bound again for a new one, with the
         // new spec and assignment, as a workflow revisit binds it.
         let handle = match &ended {
-            Some(agent) => {
-                let mut created = std::mem::take(&mut child.creation.entries).into_iter();
-                let spec = created.nth(1).map_or(Value::Null, |entry| entry.body);
-                child.creation = rebind(self, agent, spec, created.collect())?;
-                agent_handle(&agent.id, agent.term + 1)
-            }
+            Some(agent) => child.reopen(self, agent)?,
             None => child.id.clone(),
         };
         let pending = entries::pending(&Awaiting {
