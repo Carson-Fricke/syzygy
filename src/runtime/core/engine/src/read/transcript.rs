@@ -11,7 +11,7 @@ use super::{
     Reply, RequestEnd, RequestOutcome, RequestStart, Returned, Status,
 };
 use crate::{
-    Checkpoint, Lifecycle,
+    CompactionCheckpoint, Lifecycle,
     entries::{StoredEffect, StoredMessage},
     ids,
 };
@@ -46,7 +46,7 @@ pub struct Transcript {
     /// The automatic retry the conversation waits for, while it waits.
     pub retry: Option<Retry>,
     /// The newest checkpoint.
-    pub checkpoint: Option<Checkpoint>,
+    pub checkpoint: Option<CompactionCheckpoint>,
     /// The newest position a host marked consumed without a model request.
     pub acknowledged: Option<u64>,
     /// Events that belong to no turn: the conversation's creation, binding

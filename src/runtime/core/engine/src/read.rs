@@ -31,8 +31,8 @@ pub use follow::Follow;
 pub use transcript::{Call, Cause, Request, Retry, Return, Transcript, Turn, TurnEnd};
 
 use crate::{
-    Certainty, Checkpoint, Deleted, Engine, Error, Job, JobEnd, JobStart, Kind, Lifecycle,
-    Operation, Window,
+    Certainty, CompactionCheckpoint, Deleted, Engine, Error, Job, JobEnd, JobStart, Kind,
+    Lifecycle, Operation, Window,
     entries::{StoredEffect, StoredMessage, ids, kinds::*, sources},
     time,
 };
@@ -138,7 +138,7 @@ pub enum Fact {
     /// A request to stop, cancel, steer or start.
     Control(ControlRequest),
     /// A context checkpoint.
-    Checkpoint(Checkpoint),
+    Checkpoint(CompactionCheckpoint),
     /// A host marked input through this position consumed without a model
     /// request.
     Acknowledged(u64),
@@ -1276,7 +1276,7 @@ pub(crate) fn decode(entry: &Entry) -> Result<Option<Fact>, Error> {
         MODEL_END => Fact::RequestEnded(body_of(entry)?),
         CALL => Fact::CallStarted(body_of(entry)?),
         PENDING => Fact::Awaiting(body_of(entry)?),
-        CHECKPOINT => Fact::Checkpoint(body_of::<Checkpoint>(entry)?.at(entry.position)),
+        CHECKPOINT => Fact::Checkpoint(body_of::<CompactionCheckpoint>(entry)?.at(entry.position)),
         _ => return Ok(lenient(entry)),
     }))
 }

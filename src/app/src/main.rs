@@ -292,7 +292,8 @@ fn entry(cli: Cli) -> Result<()> {
         }
         #[cfg(feature = "desktop")]
         Action::Ui { options, chat } => {
-            let home = Home::new(accounts, options.config.clone());
+            let mut home = Home::new(accounts, options.config.clone());
+            home.interactive = true;
             let chats = open_chats(&home)?;
             desktop::open(home, options, chat, chats)
         }
@@ -351,6 +352,11 @@ fn entry(cli: Cli) -> Result<()> {
 
 fn show(chats: &Chats, chat: &str) -> Result<()> {
     chats.binding(chat)?;
+    for segment in chats.inherited(chat)? {
+        for event in segment {
+            show_event(&event)?;
+        }
+    }
     for event in chats.events(chat, 0)? {
         show_event(&event)?;
     }

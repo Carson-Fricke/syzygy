@@ -124,8 +124,20 @@ impl Engine {
         &self,
         id: &str,
         config: &AgentConfig,
+        facts: Facts,
+        authority: &Authority<'_>,
+    ) -> Result<(), Error> {
+        self.configured_root(id, config, facts, authority, Metadata::new(), None)
+    }
+
+    pub(crate) fn configured_root(
+        &self,
+        id: &str,
+        config: &AgentConfig,
         mut facts: Facts,
         authority: &Authority<'_>,
+        mut metadata: Metadata,
+        hold: Option<&mut syzygy_runtime_storage::Hold>,
     ) -> Result<(), Error> {
         if id.trim().is_empty()
             || id.trim() != id
@@ -147,18 +159,14 @@ impl Engine {
             selections: config.selections.clone(),
             effective,
         };
+        metadata.insert("kind".into(), "chat".into());
+        metadata.insert("actor".into(), authority.actor.into());
         let start = [
-            NewEntry::conversation(
-                None,
-                Metadata::from([
-                    ("kind".into(), "chat".into()),
-                    ("actor".into(), authority.actor.into()),
-                ]),
-            ),
+            NewEntry::conversation(None, metadata),
             NewEntry::new(CREATED, CREATED, json!(created)),
             NewEntry::new("fact:3", FACT, json!(initial)),
         ];
-        self.append_config(id, 0, &start, config, authority)
+        self.append_config(id, 0, &start, config, authority, hold)
     }
     fn append_config(
         &self,
@@ -167,6 +175,7 @@ impl Engine {
         entries: &[NewEntry],
         config: &AgentConfig,
         authority: &Authority<'_>,
+        mut hold: Option<&mut syzygy_runtime_storage::Hold>,
     ) -> Result<(), Error> {
         // Keep every referenced definition in the same atomic write as the parent.
         let mut referenced = vec![];
@@ -204,7 +213,11 @@ impl Engine {
                     entries: &missing,
                 })
             }
-            match self.log().append(self.workspace(), &writes) {
+            let result = match hold.as_deref_mut() {
+                Some(guard) => self.log().append_held(self.workspace(), &writes, guard),
+                None => self.log().append(self.workspace(), &writes),
+            };
+            match result {
                 Ok(_) => return Ok(()),
                 Err(LogError::Reused) => missing = self.still_unsaved(missing)?,
                 Err(err) => return Err(err.into()),
@@ -473,7 +486,7 @@ impl Engine {
                 json!(delta),
             ))
         }
-        self.append_config(id, expected, &entries, candidate, authority)
+        self.append_config(id, expected, &entries, candidate, authority, None)
     }
     /// Why the next request would process the conversation again if it
     /// changed to `candidate`. Nothing is saved.

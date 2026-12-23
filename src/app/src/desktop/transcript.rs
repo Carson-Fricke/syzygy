@@ -14,6 +14,7 @@ use super::super::{
 #[derive(Default)]
 pub(super) struct Transcript {
     pub turns: Vec<Turn>,
+    pub inherited: usize,
     pub usage: super::context_usage::Usage,
     /// The newest log position applied.
     pub position: u64,
@@ -27,6 +28,7 @@ pub(super) struct Transcript {
 pub(super) struct Turn {
     pub id: String,
     pub prompt: String,
+    pub through: Option<u64>,
     pub work: Vec<Work>,
     pub summary: Option<String>,
     /// Why the turn ended without a completed reply.
@@ -60,6 +62,17 @@ impl Turn {
 }
 
 impl Transcript {
+    pub fn inherit(&mut self, segments: Vec<Vec<Event>>) {
+        for segment in segments {
+            let mut source = Self::default();
+            for event in segment {
+                source.apply(&event);
+            }
+            self.turns.extend(source.turns);
+        }
+        self.inherited = self.turns.len();
+    }
+
     /// Apply the chat's next event. The engine's fold decides which turn it
     /// belongs to and when a turn ends: with a reply that asks for nothing,
     /// including when a provider finishes without text, or with a stop, a
@@ -87,9 +100,10 @@ impl Transcript {
             _ => {}
         }
         let touched = self.read.apply(event.clone());
-        for opened in &self.read.turns[self.turns.len()..] {
+        for opened in &self.read.turns[self.turns.len() - self.inherited..] {
             self.turns.push(Turn {
                 id: opened.input.id().to_owned(),
+                through: None,
                 prompt: opened.input.message.content().text().to_owned(),
                 work: Vec::new(),
                 summary: None,
@@ -117,12 +131,12 @@ impl Transcript {
     /// The turn that streamed output from the running request belongs to.
     pub fn streaming(&mut self) -> Option<&mut Turn> {
         let index = self.read.current()?;
-        self.turns.get_mut(index)
+        self.turns.get_mut(index + self.inherited)
     }
 
     /// What `fact` adds to the work turn `index` shows.
     fn work(&mut self, index: usize, fact: &Fact) {
-        let turn = &mut self.turns[index];
+        let turn = &mut self.turns[index + self.inherited];
         let technical = |label: String, text: String| Work {
             label,
             text,
@@ -202,13 +216,23 @@ impl Transcript {
     /// Show how turns ended: every turn still showing as open, and the turn
     /// the newest event touched.
     fn settle(&mut self, touched: Option<usize>) {
-        for (index, (turn, read)) in self.turns.iter_mut().zip(&self.read.turns).enumerate() {
+        for (index, (turn, read)) in self.turns[self.inherited..]
+            .iter_mut()
+            .zip(&self.read.turns)
+            .enumerate()
+        {
             let Some(end) = read.end else {
                 continue;
             };
             if turn.summary.is_some() && touched != Some(index) {
                 continue;
             }
+            // A reply and its model.end commit together. The end closes the request.
+            turn.through = match end.cause {
+                Cause::Replied => Some(end.position + 1),
+                Cause::Completed => Some(end.position),
+                _ => None,
+            };
             let answer = || read.answer().map(|reply| reply.text().to_owned());
             let (summary, ending) = match end.cause {
                 Cause::Replied => (answer(), None),

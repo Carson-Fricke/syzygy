@@ -110,6 +110,9 @@ fn repr_fields(name: &str, fields: &Bound<'_, PyDict>) -> PyResult<String> {
     Ok(format!("{name}({})", rendered.join(", ")))
 }
 
+#[cfg(feature = "evals")]
+pub mod evals;
+
 pub fn register(module: &Bound<'_, PyModule>, config: Binding) -> PyResult<()> {
     if *BINDING.get_or_init(|| config) != config {
         return Err(invalid_input(

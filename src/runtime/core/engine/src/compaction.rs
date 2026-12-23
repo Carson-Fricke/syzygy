@@ -159,7 +159,7 @@ pub trait EvidenceRanker: Send + Sync {
 /// retired. The newest decides what the model sees: the instructions, this
 /// summary, the retired messages it kept, then every message after it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Checkpoint {
+pub struct CompactionCheckpoint {
     /// Its number: the entry is `checkpoint:<n>`.
     pub n: usize,
     pub summary: String,
@@ -190,7 +190,7 @@ pub struct Checkpoint {
     pub position: u64,
 }
 
-impl Checkpoint {
+impl CompactionCheckpoint {
     pub(crate) fn at(mut self, position: u64) -> Self {
         self.position = position;
         self
@@ -207,7 +207,7 @@ impl Checkpoint {
 
 impl Engine {
     /// The conversation's checkpoints, oldest first.
-    pub fn checkpoints(&self, conversation: &str) -> Result<Vec<Checkpoint>, Error> {
+    pub fn checkpoints(&self, conversation: &str) -> Result<Vec<CompactionCheckpoint>, Error> {
         self.conversation(conversation)?;
         let query = Query::conversation(self.workspace(), conversation).kinds(&[CHECKPOINT]);
         self.log()
@@ -395,7 +395,7 @@ fn synthetic(id: &str, direction: &str, text: &str, source: &str, result: Value)
 #[derive(Clone, Copy)]
 enum Unit<'s> {
     /// The newest checkpoint's summary, standing in for what it retired.
-    Summary(&'s Checkpoint),
+    Summary(&'s CompactionCheckpoint),
     Message(&'s StoredMessage),
 }
 
@@ -458,8 +458,9 @@ fn plan<'s>(
     let order = Order::new(state);
     let previous = state.checkpoints.last();
     let mut messages: Vec<&StoredMessage> = state
-        .messages
+        .prefix
         .iter()
+        .chain(&state.messages)
         .filter(|message| previous.is_none_or(|checkpoint| checkpoint.keeps(message, &order)))
         .collect();
     messages.sort_by_key(|message| order.key(message));
@@ -587,8 +588,9 @@ fn requested(state: &State) -> Requested {
 /// Every call id requested at or before `boundary` in the model's order.
 fn reserved(state: &State, order: &Order<'_>, boundary: (u64, u64)) -> Vec<String> {
     let ids: BTreeSet<&str> = state
-        .messages
+        .prefix
         .iter()
+        .chain(&state.messages)
         .filter(|message| order.key(message) <= boundary)
         .flat_map(|message| message.message.content().requests())
         .map(|request| request.id())
@@ -812,7 +814,7 @@ impl Turn<'_> {
         let mut retained = self.select(&summary.plan, &start.invocation, focus, policy)?;
         retained.extend(summary.plan.kept.iter().cloned());
         let order = Order::new(state);
-        let checkpoint = Checkpoint {
+        let checkpoint = CompactionCheckpoint {
             n,
             summary: reply.text.clone(),
             through,

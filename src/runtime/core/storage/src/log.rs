@@ -36,7 +36,7 @@ pub const CONVERSATION: &str = "syzygy.conversation";
 pub type Metadata = BTreeMap<String, String>;
 
 /// An entry a writer proposes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NewEntry {
     pub id: String,
     pub kind: String,

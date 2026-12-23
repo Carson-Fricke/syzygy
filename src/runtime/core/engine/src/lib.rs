@@ -27,6 +27,7 @@ use syzygy_runtime_storage::{FileStore, Log, LogError, Metadata};
 
 mod admission;
 mod agents;
+mod branching;
 mod compaction;
 pub mod configuration;
 mod context;
@@ -48,9 +49,10 @@ pub use agents::{
     AgentMessage, AskTool, Binding, CompleteTool, CompletionMode, DelegateTool, InputKind,
     Lifecycle, MessageTool, Participant, Spawn, SpawnTool, Spawned, TreeEntry,
 };
+pub use branching::{Capabilities, Checkpoint, DurableCheckpoint, Parent};
 pub use compaction::{
-    Checkpoint, Compaction, ContextPolicy, EvidenceRanker, estimate_tokens, retiring_prefix,
-    select_evidence,
+    Compaction, CompactionCheckpoint, ContextPolicy, EvidenceRanker, estimate_tokens,
+    retiring_prefix, select_evidence,
 };
 pub use configuration::Agent;
 pub use context::{canonical_json, render};

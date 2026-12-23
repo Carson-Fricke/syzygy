@@ -429,7 +429,7 @@ impl Engine {
     /// cancelled; ones that had already ended are left as they are.
     pub fn cancel_tree(&self, root: &str) -> Result<Vec<String>, Error> {
         let mut cancelled = Vec::new();
-        for id in self.tree(root)? {
+        for id in self.execution_tree(root)? {
             if self.cancel_one(&id)? {
                 cancelled.push(id);
             }

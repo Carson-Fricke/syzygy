@@ -585,7 +585,7 @@ impl Engine {
 
     /// Handles of the jobs the run's conversations await.
     fn awaited_jobs(&self, run: &str) -> Result<Vec<String>, Error> {
-        let tree: BTreeSet<String> = self.tree(run)?.into_iter().collect();
+        let tree: BTreeSet<String> = self.execution_tree(run)?.into_iter().collect();
         let pending = self
             .log()
             .read(&Query::workspace(self.workspace()).kinds(&[PENDING]))?;

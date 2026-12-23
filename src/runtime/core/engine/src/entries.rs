@@ -481,7 +481,7 @@ pub(crate) fn chat(update: &str, changes: Map<String, Value>) -> NewEntry {
 }
 
 /// A context checkpoint: the summary that stands in for what it retired.
-pub(crate) fn checkpoint(checkpoint: &crate::Checkpoint) -> NewEntry {
+pub(crate) fn checkpoint(checkpoint: &crate::CompactionCheckpoint) -> NewEntry {
     NewEntry::new(
         format!("checkpoint:{}", checkpoint.n),
         CHECKPOINT,

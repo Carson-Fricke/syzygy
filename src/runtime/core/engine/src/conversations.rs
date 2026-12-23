@@ -251,6 +251,7 @@ impl Engine {
     }
 
     fn create_with(&self, new: NewConversation, extra: Vec<NewEntry>) -> Result<bool, Error> {
+        crate::branching::reject_reserved(&new.metadata)?;
         let id = new.id.trim();
         if id.is_empty() || id != new.id {
             return Err(Error::Invalid(
@@ -422,12 +423,28 @@ impl Engine {
     /// The conversation and its descendants, each parent before its
     /// children.
     pub fn tree(&self, root: &str) -> Result<Vec<String>, Error> {
+        self.descendants(root, true)
+    }
+
+    /// The root and only the work that it owns. Forks run independently.
+    pub fn execution_tree(&self, root: &str) -> Result<Vec<String>, Error> {
+        self.descendants(root, false)
+    }
+
+    fn descendants(&self, root: &str, structural: bool) -> Result<Vec<String>, Error> {
         let created = self
             .log()
             .read(&Query::workspace(self.workspace()).kinds(&[CONVERSATION]))?;
         let records: Vec<(&str, Option<&str>)> = created
             .iter()
-            .map(|entry| (entry.conversation.as_str(), entry.parent()))
+            .map(|entry| {
+                let parent = entry.parent().or_else(|| {
+                    structural
+                        .then(|| crate::branching::source(&entry.metadata))
+                        .flatten()
+                });
+                (entry.conversation.as_str(), parent)
+            })
             .collect();
         let order = subtree_order(records, std::iter::once(root));
         if order.is_empty() {
@@ -444,6 +461,15 @@ impl Engine {
     ///
     /// [`delete`]: Engine::delete
     pub fn mark_deleted(&self, conversation: &str) -> Result<Deleted, Error> {
+        let mut guard = self.branch_guard()?;
+        self.mark_tree(conversation, &mut guard)
+    }
+
+    pub(crate) fn mark_tree(
+        &self,
+        conversation: &str,
+        guard: &mut syzygy_runtime_storage::Hold,
+    ) -> Result<Deleted, Error> {
         if let Some(record) = self.deleted(conversation)? {
             return Ok(record);
         }
@@ -467,15 +493,34 @@ impl Engine {
             NewEntry::new(format!("deleted:{conversation}"), DELETED, json!(record))
                 .with("deleted", conversation),
         );
-        self.log().append(
+        let tree = self.tree(conversation)?;
+        // Every chat is independently addressable. Tombstone them together
+        // before any cancellation or physical removal, including after a crash.
+        for id in tree.iter().skip(1) {
+            if self.conversation(id)?.kind != Kind::Chat || self.deleted(id)?.is_some() {
+                continue;
+            }
+            let chat = self.chat_as_it_stands(id)?;
+            let child = Deleted {
+                id: id.clone(),
+                kind: "chat".into(),
+                metadata: chat.metadata,
+                attributes: chat.attributes,
+            };
+            entries.push(
+                NewEntry::new(format!("deleted:{id}"), DELETED, json!(child)).with("deleted", id),
+            );
+        }
+        self.log().append_held(
             self.workspace(),
             &[Write {
                 conversation: DELETIONS,
                 after: None,
                 entries: &entries,
             }],
+            guard,
         )?;
-        for id in self.tree(conversation)? {
+        for id in tree {
             self.control(&id, Control::new(Action::Cancel).with_id("delete"))?;
         }
         Ok(record)

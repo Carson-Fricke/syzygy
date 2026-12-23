@@ -259,11 +259,15 @@ impl Agent {
 
     /// The definition that runs one task for another agent. It asks the
     /// operator nothing and gets no more permission than `most`.
-    fn delegate(&self, name: &str, most: PermissionMode) -> Result<AgentConfig> {
+    fn delegate(&self, name: &str, most: PermissionMode, interactive: bool) -> Result<AgentConfig> {
         let config = self.definition(Some(name))?;
         let values = config.values()?;
         let mut spec = config.spec().clone();
-        spec.input = InputKind::OneShot;
+        spec.input = if interactive {
+            InputKind::Conversation
+        } else {
+            InputKind::OneShot
+        };
         spec.completion = Some(CompletionMode::Text);
         spec.permissions = Setting::Fixed(values.permissions.min(most));
         let unattended = |capability: &Capability| *capability != Capability::OperatorInput;
@@ -408,12 +412,17 @@ pub(crate) fn unreadable(path: &Path, error: &io::Error) -> Box<dyn std::error::
 pub(crate) struct Home {
     pub accounts: AccountStore,
     pub catalog: PathBuf,
+    pub interactive: bool,
 }
 
 impl Home {
     pub(crate) fn new(accounts: AccountStore, catalog: Option<PathBuf>) -> Self {
         let catalog = catalog.unwrap_or_else(|| accounts.directory().join("agents.json"));
-        Self { accounts, catalog }
+        Self {
+            accounts,
+            catalog,
+            interactive: false,
+        }
     }
 
     /// The saved skills: the text of each Markdown file in `skills`, by name.
@@ -467,7 +476,7 @@ impl Home {
                     .map_err(|error| format!("agent {name}: {error}"))?
             };
             providers::add(registry, &account, &agent.model, None)?;
-            let delegate = agent.delegate(&name, most)?;
+            let delegate = agent.delegate(&name, most, self.interactive)?;
             wanted.extend_from_slice(delegate.delegates());
             registry.delegates.insert(name, delegate);
         }

@@ -1,0 +1,10 @@
+[package]
+name = "syzygy-runtime-evals"
+edition.workspace = true
+rust-version.workspace = true
+version = "0.1.0"
+
+[dependencies]
+syzygy-runtime-engine.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true

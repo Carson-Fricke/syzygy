@@ -19,7 +19,10 @@ impl Desktop {
         if let Some(error) = &chat.error {
             panel = panel.child(notice("chat-error", error, 0xf0aaa2));
         }
-        if let Some(parent) = chat.parent {
+        if let Some(parent) = chat.parent
+            && chat.agent
+            && !chat.accepts_input
+        {
             return container.py_3().child(
                 panel.child(
                     row()
@@ -98,7 +101,10 @@ impl Desktop {
             .justify_end()
             .gap_2()
             .font_family(".SystemUIFont")
-            .child(self.agent_picker(cx))
+            .when(chat.agent, |el| {
+                el.child(label(format!("Message agent · {}", chat.status), MUTED))
+            })
+            .when(!chat.agent, |el| el.child(self.agent_picker(cx)))
             .child(self.context_meter());
         container.py_2().child(panel.child(box_).child(footer))
     }
@@ -125,7 +131,7 @@ impl Desktop {
             .h(px(18.))
             .max_w(px(320.))
             .truncate();
-        if chat.busy || chat.parent.is_some() {
+        if chat.busy || chat.agent {
             return row()
                 .gap_1()
                 .child(icon(IconName::Bot, 15.).text_color(rgb(MUTED)))

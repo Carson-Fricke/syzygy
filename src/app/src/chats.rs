@@ -443,6 +443,33 @@ impl Chats {
         )?;
         Ok(())
     }
+    pub(crate) fn inherited(&self, id: &str) -> Result<Vec<Vec<Event>>, Error> {
+        self.engine.inherited_events(id)
+    }
+
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn fork(&self, source: &str, through: u64, id: &str) -> Result<(), Error> {
+        let at = self.engine.checkpoint(source, through)?;
+        // A delegate's private spec, completion policy and return path cannot
+        // become the definition of a new operator chat.
+        let root = self.engine.execution_root(source)?;
+        let config = self
+            .engine
+            .configuration_at(&root, if source == root { through } else { u64::MAX })?;
+        let binding = Session::of(&config);
+        let registries = registry(&self.home, &binding, unasked(), Some(&config.effective))?;
+        self.engine.fork_configured(
+            &at,
+            id,
+            &config,
+            &Authority {
+                actor: "operator",
+                policy: &Operator,
+                registries: &registries,
+            },
+        )
+    }
+
     pub fn settings(&self, chat: &str) -> Result<Configuration, Error> {
         self.engine.configuration_at(chat, u64::MAX)
     }

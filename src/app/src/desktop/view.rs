@@ -150,7 +150,7 @@ impl Desktop {
                             .truncate(),
                     )
                     .child(label("/", MUTED))
-                    .when(chat.parent.is_some(), |el| {
+                    .when(chat.agent, |el| {
                         el.child(icon(IconName::Bot, 15.).text_color(rgb(MUTED)))
                     })
                     .child(
@@ -161,7 +161,67 @@ impl Desktop {
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .child(chat.title.clone()),
-                    ),
+                    )
+                    .when_some(chat.parent, |el, parent| {
+                        el.child(
+                            Button::new("go-source")
+                                .xsmall()
+                                .ghost()
+                                .label(if chat.agent { "Owner" } else { "Source" })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select(parent, window, cx)
+                                })),
+                        )
+                    })
+                    .when(!chat.agent && chat.options.is_none() && !chat.busy, |el| {
+                        if let Some(ids) = &chat.confirm_delete {
+                            let count = self
+                                .chats
+                                .iter()
+                                .filter(|c| {
+                                    c.fork_at.is_some() && c.id != chat.id && ids.contains(&c.id)
+                                })
+                                .count();
+                            el.child(
+                                Button::new("confirm-delete")
+                                    .small()
+                                    .danger()
+                                    .label(format!("Delete chat + {count} forks"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.delete_chat(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("keep")
+                                    .small()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.chats[this.active].confirm_delete = None;
+                                        cx.notify();
+                                    })),
+                            )
+                        } else {
+                            el.child(
+                                Button::new("archive")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if chat.archived { "Restore" } else { "Archive" })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.archive_chat(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("delete")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Delete…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.delete_chat(window, cx)
+                                    })),
+                            )
+                        }
+                    }),
             )
     }
 
@@ -270,6 +330,25 @@ impl Desktop {
                         })),
                 )
             })
+            .when(i < self.chats[self.active].transcript.inherited, |el| {
+                el.child(label("Inherited", MUTED))
+            })
+            .when_some(
+                turn.through
+                    .filter(|_| i >= self.chats[self.active].transcript.inherited),
+                |el, position| {
+                    el.child(
+                        Button::new(("fork", i))
+                            .xsmall()
+                            .ghost()
+                            .label("Fork")
+                            .tooltip("Start a new chat here using the current workspace")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.fork_turn(position, window, cx)
+                            })),
+                    )
+                },
+            )
             .when(complete, |el| {
                 el.child(
                     Button::new(("disclose", i))
@@ -304,7 +383,7 @@ impl Desktop {
                     stack()
                         .gap_1()
                         .child(label(
-                            if self.chats[self.active].parent.is_some() {
+                            if self.chats[self.active].agent {
                                 "Assignment"
                             } else {
                                 "You"
@@ -431,7 +510,7 @@ impl Render for Desktop {
         let editor = self.editor.as_ref().filter(|_| self.editing);
         let pane = if let Some(editor) = editor {
             self.editor_pane(editor, column, cx).into_any_element()
-        } else if chat.transcript.turns.is_empty() && chat.parent.is_some() {
+        } else if chat.transcript.turns.is_empty() && chat.agent {
             stack()
                 .flex_1()
                 .items_center()

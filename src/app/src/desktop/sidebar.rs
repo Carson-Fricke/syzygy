@@ -110,11 +110,19 @@ pub(super) fn load(store: &Chats, initial: &Path) -> Result<(Vec<Workspace>, Vec
     workspace(&mut groups, initial);
     let mut chats = vec![];
     let (saved, unreadable) = store.list()?;
+    let archived: std::collections::HashSet<_> = store
+        .engine()
+        .chats()?
+        .into_iter()
+        .filter(|c| c.attributes.get("archived").and_then(|v| v.as_bool()) == Some(true))
+        .map(|c| c.id)
+        .collect();
     for (id, binding) in saved {
         let title = store
             .opening(&id)?
             .map_or_else(|| "Untitled chat".into(), |text| preview(&text));
         chats.push(Chat {
+            archived: archived.contains(&id),
             workspace: workspace(&mut groups, &binding.facts.workspace),
             id,
             title,
@@ -137,10 +145,19 @@ pub(super) fn sync_children(store: &Chats, chats: &mut Vec<Chat>) -> Result<()> 
     let created = engine
         .log()
         .read(&Query::workspace(engine.workspace()).kinds(&[CONVERSATION]))?;
+    let mut forks = vec![];
     for event in created.into_iter().map(Event::read) {
         let Fact::Created(created) = &event.fact else {
             continue;
         };
+        if let Some(runtime::engine::Parent::Fork {
+            conversation,
+            through,
+        }) = created.relationship()?
+        {
+            forks.push((event.conversation, conversation, through));
+            continue;
+        }
         let Some(&parent) = created.parent.as_ref().and_then(|id| known.get(id)) else {
             continue;
         };
@@ -160,9 +177,22 @@ pub(super) fn sync_children(store: &Chats, chats: &mut Vec<Chat>) -> Result<()> 
             id,
             title,
             workspace: chats[parent].workspace,
+            agent: true,
             parent: Some(parent),
             ..Chat::default()
         });
+    }
+    for (id, source, through) in forks {
+        if let (Some(&index), Some(&parent)) = (known.get(&id), known.get(&source)) {
+            chats[index].fork_at = Some(through);
+            chats[index].parent = Some(parent);
+            if chats[index].title == "Untitled chat" {
+                chats[index].title = format!("Fork of {}", chats[parent].title);
+            }
+            if !chats[parent].children.contains(&index) {
+                chats[parent].children.push(index);
+            }
+        }
     }
     Ok(())
 }
@@ -178,7 +208,17 @@ pub(super) fn draft(chats: &mut Vec<Chat>, workspace: usize, options: ChatOption
     chats.len() - 1
 }
 
+#[cfg(test)]
 fn visible(chats: &[Chat], group: usize, workspace: &Workspace) -> Vec<(usize, usize)> {
+    rows_for(chats, group, workspace, false)
+}
+
+fn rows_for(
+    chats: &[Chat],
+    group: usize,
+    workspace: &Workspace,
+    archived: bool,
+) -> Vec<(usize, usize)> {
     if workspace.collapsed {
         return vec![];
     }
@@ -190,6 +230,9 @@ fn visible(chats: &[Chat], group: usize, workspace: &Workspace) -> Vec<(usize, u
         .collect();
     let mut rows = vec![];
     while let Some((i, depth)) = roots.pop() {
+        if chats[i].removed || (chats[i].archived && !archived) {
+            continue;
+        }
         rows.push((i, depth));
         if chats[i].expanded {
             roots.extend(
@@ -364,7 +407,13 @@ impl Desktop {
             .on_click(cx.listener(move |this, _, window, cx| this.select(i, window, cx)))
             .when(active, |el| el.bg(rgb(0x2e2f30)))
             .hover(|el| el.bg(rgb(if active { 0x2e2f30 } else { HOVER })))
-            .when(chat.busy || depth > 0, |el| {
+            .when(chat.archived, |el| {
+                el.child(super::view::label("Archived", MUTED))
+            })
+            .when(chat.fork_at.is_some(), |el| {
+                el.child(super::view::label("↳", MUTED))
+            })
+            .when(chat.busy || chat.agent, |el| {
                 let symbol = if !chat.approvals.is_empty() {
                     IconName::Bell
                 } else if chat.busy {
@@ -388,9 +437,9 @@ impl Desktop {
                         .size(px(20.))
                         .p_0()
                         .tooltip(if chat.expanded {
-                            "Hide subagents"
+                            "Hide children"
                         } else {
-                            "Show subagents"
+                            "Show children"
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -416,9 +465,25 @@ impl Desktop {
                 list = list.child(div().h(px(4.)).flex_none());
             }
             list = list.child(self.workspace_header(i, cx));
-            for (index, depth) in visible(&self.chats, i, group) {
+            for (index, depth) in rows_for(&self.chats, i, group, self.show_archived) {
                 list = list.child(self.chat_row(index, depth, cx));
             }
+        }
+        if self.chats.iter().any(|c| c.archived && !c.removed) {
+            list = list.child(
+                Button::new("show-archived")
+                    .ghost()
+                    .small()
+                    .label(if self.show_archived {
+                        "Hide archived"
+                    } else {
+                        "Show archived"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_archived = !this.show_archived;
+                        cx.notify();
+                    })),
+            );
         }
         stack()
             .w(width)

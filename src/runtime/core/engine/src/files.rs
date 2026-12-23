@@ -29,7 +29,7 @@ impl Engine {
         Self(Arc::new(inner))
     }
 
-    fn file_store(&self) -> Result<&Arc<dyn FileStore>, Error> {
+    pub(crate) fn file_store(&self) -> Result<&Arc<dyn FileStore>, Error> {
         self.0
             .files
             .as_ref()

@@ -5720,6 +5720,7 @@ dependencies = [
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
  "syzygy-runtime-engine",
+ "syzygy-runtime-evals",
  "syzygy-runtime-storage",
  "syzygy-session-policy",
  "syzygy-subagent-tree",
@@ -7016,6 +7017,15 @@ dependencies = [
  "syzygy-workflow-graph",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "syzygy-runtime-evals"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "syzygy-runtime-engine",
 ]
 
 [[package]]

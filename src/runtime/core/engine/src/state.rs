@@ -21,7 +21,7 @@ use syzygy_runtime_contracts::session::ToolRequest;
 use syzygy_runtime_storage::{Entry, Query};
 
 use crate::{
-    Checkpoint, Engine, Error,
+    CompactionCheckpoint, Engine, Error,
     entries::{RECOVERED, StoredMessage, kinds::*, sources},
     millis,
     read::{self, Awaiting, CallStart, ControlAction, Fact, RequestEnd, RequestStart, Status},
@@ -69,6 +69,8 @@ pub(crate) struct State {
     pub newest: u64,
     newest_id: String,
     pub configuration_term: Option<u64>,
+    /// History for projection and compaction only. Never schedules a call or wakes a turn.
+    pub prefix: Vec<StoredMessage>,
     pub messages: Vec<StoredMessage>,
     pub claims: Vec<CallStart>,
     pub awaited: Vec<Awaited>,
@@ -80,7 +82,7 @@ pub(crate) struct State {
     /// Each control's position and action.
     pub controls: Vec<(u64, ControlAction)>,
     /// Context checkpoints, oldest first.
-    pub checkpoints: Vec<Checkpoint>,
+    pub checkpoints: Vec<CompactionCheckpoint>,
     /// The newest input position a host marked consumed.
     pub acknowledged: u64,
     /// Every pending entry's handle that something answered.
@@ -89,6 +91,7 @@ pub(crate) struct State {
 
 /// The entries a state is read from.
 const FOLDED: &[&str] = &[
+    syzygy_runtime_storage::CONVERSATION,
     crate::configuration::CREATED,
     MESSAGE,
     CALL,
@@ -134,6 +137,12 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
         ..State::default()
     };
     for entry in log.read(&here.kinds(FOLDED))? {
+        if entry.kind == syzygy_runtime_storage::CONVERSATION {
+            if let Some(origin) = crate::branching::origin(&entry.metadata)? {
+                state.prefix = engine.prefix_messages(origin)?;
+            }
+            continue;
+        }
         state.apply(&entry)?;
     }
     Ok(state)
@@ -165,7 +174,7 @@ impl State {
         Ok(self)
     }
 
-    fn apply(&mut self, entry: &Entry) -> Result<(), Error> {
+    pub(crate) fn apply(&mut self, entry: &Entry) -> Result<(), Error> {
         let position = entry.position;
         if position > self.newest {
             self.newest = position;

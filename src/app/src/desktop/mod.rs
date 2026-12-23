@@ -1,4 +1,5 @@
 //! GPUI host for the same conversations and provider bindings as the CLI.
+mod branches;
 mod composer;
 mod context_usage;
 mod editor;
@@ -62,6 +63,12 @@ fn shortcuts() -> [KeyBinding; 6] {
 struct Chat {
     workspace: usize,
     parent: Option<usize>,
+    agent: bool,
+    accepts_input: bool,
+    fork_at: Option<u64>,
+    archived: bool,
+    removed: bool,
+    confirm_delete: Option<Vec<String>>,
     children: Vec<usize>,
     expanded: bool,
     /// How a draft starts, until its first message saves the chat.
@@ -178,11 +185,16 @@ impl Chat {
     /// Apply what landed in the chat's log since the transcript last looked.
     /// While no run is going, also look whether one could continue the chat.
     fn refresh(&mut self, chats: &Chats) -> Result<()> {
-        let untitled = self.transcript.turns.is_empty();
+        if self.transcript.position == 0 && self.fork_at.is_some() && self.transcript.inherited == 0
+        {
+            self.transcript.inherit(chats.inherited(&self.id)?);
+        }
+        let untitled = self.transcript.turns.len() == self.transcript.inherited;
         for event in chats.events(&self.id, self.transcript.position)? {
             self.transcript.apply(&event);
         }
-        if self.parent.is_some() {
+        if self.agent {
+            self.accepts_input = chats.engine().tree_entry(&self.id)?.accepts_input;
             self.status = chats
                 .engine()
                 .agent(&self.id)?
@@ -191,7 +203,7 @@ impl Chat {
                 .replace('_', " ");
             return Ok(());
         }
-        if untitled && let Some(first) = self.transcript.turns.first() {
+        if untitled && let Some(first) = self.transcript.turns.get(self.transcript.inherited) {
             self.title = preview(&first.prompt);
         }
         if !self.busy {
@@ -230,6 +242,7 @@ impl History {
 
 struct Desktop {
     history: History,
+    show_archived: bool,
     sidebar_width: Option<Pixels>,
     sidebar_drag: Option<sidebar::ResizeSidebar>,
     home: Home,
@@ -340,6 +353,7 @@ pub(super) fn open(
                         let selector = cx.new(|cx| TurnSelector::new(parent, window, cx));
                         Desktop {
                             history: History::default(),
+                            show_archived: false,
                             sidebar_width: None,
                             sidebar_drag: None,
                             selector,
@@ -402,6 +416,10 @@ impl Desktop {
     }
 
     fn display_chat(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chats[index].removed {
+            return;
+        }
+        self.chats[self.active].confirm_delete = None;
         self.chats[self.active].draft = self.input.read(cx).value().to_string();
         self.workspaces[self.chats[index].workspace].collapsed = false;
         let mut ancestor = self.chats[index].parent;
@@ -462,7 +480,13 @@ impl Desktop {
         let text = self.input.read(cx).value().to_string();
         let chat = &mut self.chats[index];
         let starting = chat.busy && chat.options.is_some();
-        if chat.parent.is_some() || chat.configuring || starting {
+        if chat.agent {
+            if chat.accepts_input && !text.trim().is_empty() {
+                self.steer_agent(index, text, window, cx);
+            }
+            return;
+        }
+        if chat.configuring || starting || chat.removed {
             return;
         }
         if chat.busy {

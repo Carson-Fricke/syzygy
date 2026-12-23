@@ -4,6 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+evals = ["runtime/evals"]
+
 [dependencies]
 syzygy-plain.workspace = true
 pyo3 = "0.30.1"

@@ -27,7 +27,7 @@ use syzygy_runtime_contracts::{
 };
 
 use crate::{
-    Checkpoint, Error, Host,
+    CompactionCheckpoint, Error, Host,
     entries::{PARTS, StoredMessage},
     state::{Run, State},
 };
@@ -60,6 +60,7 @@ pub(crate) struct Origin<'a>(pub &'a syzygy_runtime_contracts::model::ProviderBi
 /// key is (its anchor, its position).
 pub(crate) struct Order<'s> {
     requests: HashMap<&'s str, &'s Run>,
+    prefix: HashMap<&'s str, u64>,
 }
 
 impl<'s> Order<'s> {
@@ -69,7 +70,13 @@ impl<'s> Order<'s> {
             .iter()
             .map(|run| (run.start.invocation.as_str(), run))
             .collect();
-        Self { requests }
+        let prefix = state
+            .prefix
+            .iter()
+            .enumerate()
+            .map(|(index, m)| (m.id(), index as u64 + 1))
+            .collect();
+        Self { requests, prefix }
     }
 
     /// The request `message` replies to.
@@ -80,6 +87,9 @@ impl<'s> Order<'s> {
     }
 
     pub fn key(&self, message: &StoredMessage) -> (u64, u64) {
+        if message.position() == 0 {
+            return (0, self.prefix.get(message.id()).copied().unwrap_or(0));
+        }
         let request = self.request(message);
         let anchor = request.map_or(message.position(), |run| run.start.through);
         (anchor, message.position())
@@ -99,7 +109,7 @@ impl<'s> Order<'s> {
 /// followed it, so a request's own changes stay ahead of its reply.
 pub(crate) fn assemble_view(
     state: &State,
-    checkpoint: Option<&Checkpoint>,
+    checkpoint: Option<&CompactionCheckpoint>,
     through: u64,
     origin: Origin<'_>,
     host: &dyn Host,
@@ -107,8 +117,9 @@ pub(crate) fn assemble_view(
 ) -> Result<Vec<ModelItem>, Error> {
     let order = Order::new(state);
     let mut scope: Vec<&StoredMessage> = state
-        .messages
+        .prefix
         .iter()
+        .chain(&state.messages)
         .filter(|message| message.position() <= through)
         // A job wakeup schedules a turn. The active profile renders the
         // corresponding job end exactly once, including after a switch.

@@ -14,6 +14,7 @@ members = [
     "src/runtime/core",
     "src/runtime/core/contracts",
     "src/runtime/core/engine",
+    "src/runtime/core/evals",
     "src/runtime/core/scheduling",
     "src/runtime/core/sessions",
     "src/runtime/core/storage",
@@ -43,6 +44,7 @@ syzygy-harness = { path = "src/harness" }
 syzygy-provider-http = { path = "src/runtime/adapters/shared/http" }
 syzygy-provider-projection = { path = "src/runtime/adapters/shared/projection" }
 syzygy-runtime-contracts = { path = "src/runtime/core/contracts" }
+syzygy-runtime-evals = { path = "src/runtime/core/evals" }
 syzygy-runtime-engine = { path = "src/runtime/core/engine" }
 syzygy-runtime-storage = { path = "src/runtime/core/storage" }
 syzygy-session-policy = { path = "src/runtime/core/sessions" }
