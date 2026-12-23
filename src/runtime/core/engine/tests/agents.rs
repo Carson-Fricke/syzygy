@@ -940,3 +940,46 @@ fn a_spawned_child_gives_back_its_grant_when_it_ends() {
         assert_eq!(spent(), 0);
     }
 }
+
+#[test]
+fn branching_while_waiting_leaves_the_only_researcher_and_its_return_with_the_original() {
+    let f = fixture(memory());
+    let child = researcher(&f);
+    let through = f.engine.transcript("chat").unwrap().turns[0]
+        .end
+        .unwrap()
+        .position
+        + 1;
+    let cut = f.engine.checkpoint("chat", through).unwrap();
+    f.engine.fork(&cut, "alternate").unwrap();
+    assert_eq!(
+        f.engine.execution_tree("chat").unwrap(),
+        ["chat", child.as_str()]
+    );
+    assert_eq!(f.engine.execution_tree("alternate").unwrap(), ["alternate"]);
+    assert_eq!(f.engine.activity("alternate").unwrap(), Activity::Idle);
+    f.engine
+        .send("alternate", "new", "Continue separately", Value::Null)
+        .unwrap();
+    f.script.reply("branch", "My own answer.", &[]);
+    assert_eq!(f.turn("alternate").ended, Ended::Idle);
+    assert!(
+        f.seen()
+            .iter()
+            .any(|text| text.contains("Pending subagents belong to the source"))
+    );
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Waiting);
+    assert_eq!(f.engine.activity(&child).unwrap(), Activity::Runnable);
+    let before = f.texts("alternate");
+    f.script.reply("r3", "The answer is 42.", &[]);
+    assert_eq!(f.turn(&child).ended, Ended::Completed);
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+    assert_eq!(f.engine.activity("alternate").unwrap(), Activity::Idle);
+    assert_eq!(f.texts("alternate"), before);
+    assert_eq!(
+        f.result("chat", &format!("return:{child}"))["result"]["summary"],
+        "The answer is 42."
+    );
+    f.engine.delete("alternate").unwrap();
+    assert!(f.engine.agent(&child).is_ok());
+}

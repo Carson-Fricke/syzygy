@@ -63,6 +63,29 @@ impl Engine {
             for message in view {
                 messages.push(historical(message, index)?);
             }
+            if state.awaited.iter().any(|a| !a.answered) {
+                let source = crate::entries::sources::RUNTIME;
+                let note = MessageContent::new(
+                    "Pending subagents belong to the source chat. Their results will only be delivered there.",
+                    source,
+                    None,
+                    None,
+                    vec![],
+                )?;
+                messages.push(StoredMessage {
+                    message: SessionMessage::new(
+                        format!("fork_notice_{index}"),
+                        MessageDirection::Incoming,
+                        Arc::new(note),
+                        0,
+                    )?,
+                    wake: false,
+                    answers: None,
+                    source: source.into(),
+                    actor: None,
+                    data: serde_json::Value::Null,
+                });
+            }
         }
         Ok(messages)
     }

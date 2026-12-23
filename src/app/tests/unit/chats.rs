@@ -585,3 +585,47 @@ fn a_configured_fork_reuses_the_workspace_and_reads_but_does_not_execute_prior_t
     chats.engine().delete("fork").unwrap();
     assert!(chats.binding("chat").is_ok());
 }
+
+#[test]
+fn a_fork_during_a_live_delegate_request_has_no_stake_in_that_request() {
+    let directory = tempdir().unwrap();
+    let (chats, binding) = delegating(directory.path(), "ask");
+    let chats = Arc::new(chats);
+    let script = Arc::new(Script::default());
+    let gate = Gate::new();
+    script.reply("r1", "I'll ask.", &[("c1", "Agent", TASK)]);
+    script.reply("r2", "Waiting for the count.", &[]);
+    script.then(vec![
+        Step::Gate(Arc::clone(&gate)),
+        Step::Complete(support::reply("r3", "Four files.", &[])),
+    ]);
+    script.reply("r4", "There are four files.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    let driving = {
+        let chats = Arc::clone(&chats);
+        thread::spawn(move || chats.drive("chat", run, input("input", "How many files?")))
+    };
+    gate.reached();
+    let position = chats.engine().transcript("chat").unwrap().turns[0]
+        .end
+        .unwrap()
+        .position
+        + 1;
+    let branch = chats.fork("chat", position, "fork");
+    gate.open();
+    driving.join().unwrap().unwrap();
+    branch.unwrap();
+    assert_eq!(script.requests().len(), 4);
+    assert_eq!(chats.engine().agents("chat").unwrap().len(), 1);
+    assert!(chats.engine().agents("fork").unwrap().is_empty());
+    assert!(!chats.resumable("fork").unwrap());
+    script.reply("r5", "Different answer.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    chats
+        .drive("fork", run, input("ask", "Continue here."))
+        .unwrap();
+    let text = texts(&script.requests()[4].0).join(" ");
+    assert!(text.contains("Waiting for the count."));
+    assert!(!text.contains("Four files."));
+    assert!(!text.contains("There are four files."));
+}

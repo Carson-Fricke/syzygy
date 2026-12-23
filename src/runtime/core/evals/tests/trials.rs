@@ -62,7 +62,7 @@ fn paired_plans_cover_every_seed_and_fail_on_collisions() {
     let variants = ["current".into(), "modified".into()];
     let rows = plan(&cases, &variants, 5, 2).unwrap();
     assert_eq!(rows.len(), 8);
-    for pair in rows.chunks_exact(2) {
+    for pair in rows.as_chunks::<2>().0 {
         assert_eq!(pair[0].seed, pair[1].seed);
         assert_eq!(pair[0].case, pair[1].case);
         assert_eq!(pair[0].seed, 5 + u64::from(pair[0].replica));

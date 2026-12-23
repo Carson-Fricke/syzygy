@@ -230,7 +230,7 @@ impl Transcript {
             // A reply and its model.end commit together. The end closes the request.
             turn.through = match end.cause {
                 Cause::Replied => Some(end.position + 1),
-                Cause::Completed => Some(end.position),
+                Cause::Completed | Cause::Terminal => Some(end.position),
                 _ => None,
             };
             let answer = || read.answer().map(|reply| reply.text().to_owned());

@@ -342,7 +342,7 @@ impl Desktop {
                             .xsmall()
                             .ghost()
                             .label("Fork")
-                            .tooltip("Start a new chat here using the current workspace")
+                            .tooltip("Use the current workspace. Running subagents stay with the original chat.")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.fork_turn(position, window, cx)
                             })),

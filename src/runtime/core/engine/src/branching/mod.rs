@@ -156,14 +156,36 @@ impl Engine {
         }
         let boundary =
             boundary.ok_or_else(|| Error::Invalid("missing checkpoint position".into()))?;
-        if !state.open_runs().is_empty()
-            || state.outstanding()
+        // A completed delegation call is history. The agent's future return
+        // stays with its original owner, even at a waiting turn. An unanswered
+        // synchronous tool request, including a deferred call, cannot be split.
+        let awaiting_call = state.awaited.iter().any(|a| {
+            !a.answered && (a.awaiting.kind != Kind::Agent.as_str() || a.awaiting.call_id.is_some())
+        });
+        let complete = state
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.outgoing())
+            .is_some_and(|reply| {
+                !reply.interrupted()
+                    && (reply.message.content().requests().is_empty()
+                        || state.messages.iter().any(|result| {
+                            result.result("terminal") == Some(&serde_json::Value::Bool(true))
+                                && result
+                                    .message
+                                    .content()
+                                    .correlation()
+                                    .is_some_and(|link| link.request_message_id == reply.id())
+                        }))
+            });
+        if !complete
+            || !state.open_runs().is_empty()
+            || !state.open_calls().is_empty()
+            || awaiting_call
             || state.unstarted().is_some()
             || state.pending_input().next().is_some()
             || state.model_due()
-            || !state.messages.iter().any(|m| {
-                m.outgoing() && !m.interrupted() && m.message.content().requests().is_empty()
-            })
         {
             return Err(Error::Invalid("select a completed turn".into()));
         }
