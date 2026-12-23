@@ -135,17 +135,30 @@ impl Bash {
         context: &ToolContext,
         arguments: &Map<String, Value>,
     ) -> ToolOutcome {
-        let command = arguments
-            .get("command")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let monitor = context.tool == "Monitor";
+        let socket = match arguments.get("ws") {
+            Some(ws) if monitor && !arguments.contains_key("command") => {
+                match serde_json::from_value::<crate::shell::WebSocket>(ws.clone()) {
+                    Ok(socket) => Some(socket),
+                    Err(e) => return failed(e.to_string()),
+                }
+            }
+            Some(_) => return failed("Specify either command or ws."),
+            None => None,
+        };
+        let display;
+        let command = if let Some(ws) = &socket {
+            display = format!("Monitor WebSocket {}", ws.url);
+            display.as_str()
+        } else {
+            arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        };
         if command.trim().is_empty() {
             return failed("<tool_use_error>The command is empty.</tool_use_error>");
         }
-        let shell = match Interpreter::bash() {
-            Ok(shell) => shell,
-            Err(error) => return failed(error.to_string()),
-        };
         let cwd = plain(self.workspace.root());
         match self.approve.approve(Approval::Command {
             directory: &cwd,
@@ -155,8 +168,14 @@ impl Bash {
             Ok(false) => return failed("The user declined this command, so it did not run."),
             Err(error) => return failed(format!("The command could not be approved: {error}")),
         }
-        let argv = shell.argv(command, false);
-        let monitor = context.tool == "Monitor";
+        let argv = if socket.is_some() {
+            Vec::new()
+        } else {
+            match Interpreter::bash() {
+                Ok(shell) => shell.argv(command, false),
+                Err(error) => return failed(error.to_string()),
+            }
+        };
         let background = monitor
             || arguments
                 .get("run_in_background")
@@ -210,6 +229,7 @@ impl Bash {
             }) as Box<dyn FnMut(String)+Send>
         });
         let task = Background {
+            socket,
             on_line,
             job: id.clone(),
             output: output.clone(),

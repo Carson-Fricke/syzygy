@@ -25,6 +25,8 @@ pub struct Limit {
 
 /// Where a command that outlives its call reports to.
 pub struct Background {
+    /// An approved event source in place of a command.
+    pub socket: Option<WebSocket>,
     /// The job that records it.
     pub job: String,
     /// The file both output streams are written to.
@@ -33,6 +35,14 @@ pub struct Background {
     pub on_line: Option<Box<dyn FnMut(String) + Send>>,
     /// Told how it ended.
     pub ended: Box<dyn FnOnce(Ended) + Send>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSocket {
+    pub url: String,
+    #[serde(default)]
+    pub protocols: Vec<String>,
 }
 
 pub trait Shell: Send + Sync {

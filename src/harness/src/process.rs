@@ -30,6 +30,8 @@ use serde_json::json;
 
 use crate::shell::{self, Background, Shell};
 
+mod socket;
+
 /// The job kinds of processes that outlive their call.
 pub const BACKGROUND: &str = "shell.background";
 pub const SESSION: &str = "shell.session";
@@ -462,10 +464,10 @@ fn hold(owner: &Owner, id: &str) -> Result<Hold, Error> {
 }
 
 /// Record a process past its call as a started job, whose hold is taken.
-fn start_job(owner: &Owner, job: Job, pid: u32) -> Result<(), Error> {
+fn start_job(owner: &Owner, job: Job, pid: Option<u32>) -> Result<(), Error> {
     let id = job.id.clone();
     owner.engine.submit(&owner.conversation, job)?;
-    let detail = json!({"pid": pid});
+    let detail = pid.map_or_else(|| json!({"source":"websocket"}), |pid| json!({"pid":pid}));
     owner.engine.start_job(JobStart { id, detail })?;
     Ok(())
 }
@@ -616,6 +618,37 @@ fn permitted(command: &shell::Command) -> Result<(), String> {
     Ok(())
 }
 
+impl LocalShell {
+    fn supervise(
+        &self,
+        owner: Owner,
+        task: Background,
+        mut held: Hold,
+        started: Instant,
+        work: impl FnOnce(mpsc::Receiver<()>) -> (Option<i32>, bool) + Send + 'static,
+    ) {
+        let stops = self.stops.clone();
+        let key = job_key(&owner, &task.job);
+        let (send, cancel) = mpsc::channel();
+        lock(&stops).insert(key.clone(), send);
+        thread::spawn(move || {
+            let (code, timed_out) = work(cancel);
+            lock(&stops).remove(&key);
+            let elapsed = started.elapsed();
+            if held.alive() {
+                finish_job(&owner, &task.job, code, elapsed);
+            }
+            drop(held);
+            (task.ended)(Ended {
+                id: task.job,
+                code,
+                timed_out,
+                elapsed,
+            });
+        });
+    }
+}
+
 impl Shell for LocalShell {
     fn run(&self, command: &shell::Command) -> Result<Ran, String> {
         permitted(command)?;
@@ -635,18 +668,33 @@ impl Shell for LocalShell {
         &self,
         shell: &shell::Command,
         owner: Owner,
-        task: Background,
+        mut task: Background,
     ) -> Result<(), String> {
         permitted(shell)?;
+        let held = hold(&owner, &task.job).map_err(text)?;
+        let started = Instant::now();
+        let deadline = started + shell.limit.duration;
         let file = File::create(&task.output).map_err(text)?;
+        if let Some(source) = task.socket.take() {
+            let send = task
+                .on_line
+                .take()
+                .ok_or("websocket needs an event consumer")?;
+            let watch = socket::open(source, deadline)?;
+            let job = Job::new(&task.job, BACKGROUND)
+                .with_detail(json!({"output":task.output,"source":"websocket"}));
+            start_job(&owner, job, None).map_err(text)?;
+            self.supervise(owner, task, held, started, move |cancel| {
+                watch.run(file, send, cancel, deadline)
+            });
+            return Ok(());
+        }
         let err = file.try_clone().map_err(text)?;
         let stdout = if task.on_line.is_some() {
             Stdio::piped()
         } else {
             Stdio::from(file.try_clone().map_err(text)?)
         };
-        let mut held = hold(&owner, &task.job).map_err(text)?;
-        let started = Instant::now();
         let mut child = command(&shell.argv, &shell.cwd)
             .and_then(|mut command| {
                 command
@@ -660,22 +708,17 @@ impl Shell for LocalShell {
             "command": shell.argv,
             "output": task.output.to_string_lossy(),
         }));
-        if let Err(error) = start_job(&owner, job, child.id()) {
+        if let Err(error) = start_job(&owner, job, Some(child.id())) {
             stop(&mut child);
             return Err(text(error));
         }
-        let reader = task.on_line.and_then(|send| {
+        let reader = task.on_line.take().and_then(|send| {
             child
                 .stdout
                 .take()
                 .map(|pipe| thread::spawn(move || stream_lines(pipe, file, send)))
         });
-        let stops = self.stops.clone();
-        let key = job_key(&owner, &task.job);
-        let (send, cancel) = mpsc::channel();
-        lock(&stops).insert(key.clone(), send);
-        let deadline = started + shell.limit.duration;
-        thread::spawn(move || {
+        self.supervise(owner, task, held, started, move |cancel| {
             let (code, timed_out) = loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break (status.code(), false),
@@ -688,24 +731,13 @@ impl Shell for LocalShell {
                     Err(_) => break (None, false),
                 }
             };
-            lock(&stops).remove(&key);
             if let Some(reader) = reader {
                 let drain = Instant::now() + DRAIN;
                 while !reader.is_finished() && Instant::now() < drain {
                     thread::sleep(Duration::from_millis(5));
                 }
             }
-            let elapsed = started.elapsed();
-            if held.alive() {
-                finish_job(&owner, &task.job, code, elapsed);
-            }
-            drop(held);
-            (task.ended)(Ended {
-                id: task.job,
-                code,
-                timed_out,
-                elapsed,
-            });
+            (code, timed_out)
         });
         Ok(())
     }
@@ -765,7 +797,7 @@ impl Shell for LocalShell {
         let pid = lock(&live.child).id();
         let held = hold(owner, &job).and_then(|hold| {
             let job = Job::new(job, SESSION).with_detail(json!({"command": shell.argv}));
-            start_job(owner, job, pid).map(|()| hold)
+            start_job(owner, job, Some(pid)).map(|()| hold)
         });
         match held {
             Ok(hold) => self.watch(owner.clone(), id.clone(), Arc::clone(&live), hold),

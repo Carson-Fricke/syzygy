@@ -608,9 +608,6 @@ impl Local {
             Shell,
             &extra["Monitor"],
             move |ctx: &ToolContext, args: &Map<String, Value>| {
-                if args.contains_key("ws") {
-                    return Err("WebSocket monitors are unavailable.".into());
-                }
                 let mut args = args.clone();
                 if let Some(timeout) = args.remove("timeout_ms") {
                     args.insert("timeout".into(), timeout);

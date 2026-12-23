@@ -127,6 +127,7 @@ fn a_background_command_is_a_job_its_runner_holds() {
             &command("sleep 1; echo done", dir.path(), Duration::from_secs(60)),
             owner(&engine),
             Background {
+                socket: None,
                 on_line: None,
                 job: "task1".into(),
                 output: output.clone(),
@@ -154,6 +155,45 @@ fn a_background_command_is_a_job_its_runner_holds() {
 }
 
 #[test]
+fn websocket_monitors_emit_frames_and_close_without_running_a_command() {
+    use tungstenite::Message;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("ws://{}/events", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        socket.send(Message::Text("ready".into())).unwrap();
+        socket.send(Message::Binary(vec![1, 2].into())).unwrap();
+        socket.close(None).unwrap();
+    });
+    let engine = engine();
+    let dir = tempdir().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    let timeout = Duration::from_secs(8);
+    LocalShell::default()
+        .background(
+            &command("exit 1", dir.path(), timeout),
+            owner(&engine),
+            Background {
+                job: "socket".into(),
+                output: dir.path().join("socket.output"),
+                socket: Some(syzygy_harness::shell::WebSocket {
+                    url,
+                    protocols: vec![],
+                }),
+                on_line: Some(Box::new(move |line| tx.send(line).unwrap())),
+                ended: Box::new(move |end| finished.send(end).unwrap()),
+            },
+        )
+        .unwrap();
+    assert_eq!(rx.recv_timeout(timeout).unwrap(), "ready");
+    assert_eq!(rx.recv_timeout(timeout).unwrap(), "[binary frame: 2 bytes]");
+    assert_eq!(done.recv_timeout(timeout).unwrap().code, Some(0));
+    server.join().unwrap();
+}
+
+#[test]
 fn a_monitor_emits_lines_before_exit_and_only_its_owner_can_stop_it() {
     let engine = engine();
     let dir = tempdir().unwrap();
@@ -169,6 +209,7 @@ fn a_monitor_emits_lines_before_exit_and_only_its_owner_can_stop_it() {
             ),
             owner(&engine),
             Background {
+                socket: None,
                 job: "watch1".into(),
                 output: dir.path().join("watch1.output"),
                 on_line: Some(Box::new(move |line| events.send(line).unwrap())),
@@ -319,6 +360,7 @@ fn a_background_command_past_its_limit_is_stopped() {
             ),
             owner(&engine),
             Background {
+                socket: None,
                 on_line: None,
                 job: "slow".into(),
                 output: dir.path().join("slow.output"),

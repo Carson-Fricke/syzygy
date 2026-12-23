@@ -20,6 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9"
 tempfile = "3"
+tungstenite = {version="0.30",features=["rustls-tls-webpki-roots"]}
 
 [dev-dependencies]
 runtime = { workspace = true, features = ["anthropic"] }
