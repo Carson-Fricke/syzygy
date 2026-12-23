@@ -159,7 +159,7 @@ impl Desktop {
     pub(super) fn edit(&mut self, edits: Vec<Edit>, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.active;
         let chat = &mut self.chats[index];
-        if chat.busy || chat.configuring || chat.agent {
+        if chat.busy || chat.configuring || (chat.options.is_none() && !chat.can_configure) {
             return;
         }
         chat.error = None;

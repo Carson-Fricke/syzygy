@@ -1,6 +1,6 @@
 //! Workspace groups and the conversation trees displayed inside them.
 use super::{
-    Chat, ChatOptions, Chats, Desktop, Result, preview,
+    Desktop,
     view::{HOVER, MUTED, SIDEBAR, TEXT, icon, row, stack},
 };
 use gpui::{prelude::*, *};
@@ -9,12 +9,14 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
 };
+use std::sync::{Arc, LazyLock};
+mod tree;
+#[cfg(test)]
 use runtime::engine::Kind;
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::{Arc, LazyLock},
-};
+#[cfg(test)]
+use tree::visible;
+pub(super) use tree::{Workspace, draft, load, sync_children};
+use tree::{rows_for, workspace};
 
 static COMPOSE: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
@@ -69,176 +71,6 @@ impl ResizeSidebar {
             width(Some(x.max(MIN_WIDTH)), viewport)
         }
     }
-}
-
-#[derive(Default)]
-pub(super) struct Workspace {
-    pub path: PathBuf,
-    pub collapsed: bool,
-}
-
-impl Workspace {
-    pub fn name(&self) -> String {
-        self.path
-            .file_name()
-            .unwrap_or(self.path.as_os_str())
-            .to_string_lossy()
-            .into_owned()
-    }
-}
-
-fn workspace(groups: &mut Vec<Workspace>, path: &Path) -> usize {
-    if let Some(index) = groups.iter().position(|w| w.path == path) {
-        return index;
-    }
-    groups.push(Workspace {
-        path: path.into(),
-        ..Workspace::default()
-    });
-    groups.len() - 1
-}
-
-/// The workspaces, their chats, and how many chats could not be read.
-pub(super) fn load(store: &Chats, initial: &Path) -> Result<(Vec<Workspace>, Vec<Chat>, usize)> {
-    let mut groups = vec![];
-    workspace(&mut groups, initial);
-    let mut chats = vec![];
-    let pending = store.engine().resume_deletions()?;
-    if !pending.is_empty() {
-        eprintln!(
-            "Deletion cleanup is pending for {} conversations",
-            pending.len()
-        );
-    }
-    let (saved, unreadable) = store.list()?;
-    let archived: std::collections::HashSet<_> = store
-        .engine()
-        .chats()?
-        .into_iter()
-        .filter(|c| c.attributes.get("archived").and_then(|v| v.as_bool()) == Some(true))
-        .map(|c| c.id)
-        .collect();
-    for (id, binding) in saved {
-        let title = store
-            .opening(&id)?
-            .map_or_else(|| "Untitled chat".into(), |text| preview(&text));
-        chats.push(Chat {
-            archived: archived.contains(&id),
-            workspace: workspace(&mut groups, &binding.facts.workspace),
-            id,
-            title,
-            ..Chat::default()
-        });
-    }
-    sync_children(store, &mut chats)?;
-    Ok((groups, chats, unreadable))
-}
-
-/// Creation records arrive parent first. Keep indices stable for running turns,
-/// and attach agents in a workflow to their closest visible ancestor.
-pub(super) fn sync_children(store: &Chats, chats: &mut Vec<Chat>) -> Result<()> {
-    let engine = store.engine();
-    let mut known: HashMap<_, _> = chats
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.id.clone(), i))
-        .collect();
-    let mut forks = vec![];
-    for (id, created) in engine.hierarchy()? {
-        if let Some(runtime::engine::Parent::Fork {
-            conversation,
-            through,
-        }) = created.relationship()?
-        {
-            forks.push((id, conversation, through));
-            continue;
-        }
-        let Some(&parent) = created.parent.as_ref().and_then(|id| known.get(id)) else {
-            continue;
-        };
-        if known.contains_key(&id) {
-            continue;
-        }
-        if created.kind == Kind::Workflow {
-            known.insert(id, parent);
-            continue;
-        }
-        let title = engine.agent(&id)?.config.spec().name.clone();
-        let index = chats.len();
-        known.insert(id.clone(), index);
-        chats[parent].children.push(index);
-        chats.push(Chat {
-            id,
-            title,
-            workspace: chats[parent].workspace,
-            agent: true,
-            parent: Some(parent),
-            ..Chat::default()
-        });
-    }
-    for (id, source, through) in forks {
-        if let (Some(&index), Some(&parent)) = (known.get(&id), known.get(&source)) {
-            chats[index].fork_at = Some(through);
-            chats[index].parent = Some(parent);
-            if chats[index].title == "Untitled chat" {
-                chats[index].title = format!("Fork of {}", chats[parent].title);
-            }
-            if !chats[parent].children.contains(&index) {
-                chats[parent].children.push(index);
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn draft(chats: &mut Vec<Chat>, workspace: usize, options: ChatOptions) -> usize {
-    if let Some(index) = chats
-        .iter()
-        .position(|c| c.workspace == workspace && c.options.is_some() && !c.busy)
-    {
-        return index;
-    }
-    chats.push(Chat::draft(workspace, options));
-    chats.len() - 1
-}
-
-#[cfg(test)]
-fn visible(chats: &[Chat], group: usize, workspace: &Workspace) -> Vec<(usize, usize)> {
-    rows_for(chats, group, workspace, false)
-}
-
-fn rows_for(
-    chats: &[Chat],
-    group: usize,
-    workspace: &Workspace,
-    archived: bool,
-) -> Vec<(usize, usize)> {
-    if workspace.collapsed {
-        return vec![];
-    }
-    let mut roots: Vec<_> = chats
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.workspace == group && c.parent.is_none())
-        .map(|(i, _)| (i, 0))
-        .collect();
-    let mut rows = vec![];
-    while let Some((i, depth)) = roots.pop() {
-        if chats[i].removed || (chats[i].archived && !archived) {
-            continue;
-        }
-        rows.push((i, depth));
-        if chats[i].expanded {
-            roots.extend(
-                chats[i]
-                    .children
-                    .iter()
-                    .rev()
-                    .map(|child| (*child, depth + 1)),
-            );
-        }
-    }
-    rows
 }
 
 fn chevron(open: bool) -> IconName {

@@ -131,7 +131,7 @@ impl Desktop {
             .h(px(18.))
             .max_w(px(320.))
             .truncate();
-        if chat.busy || chat.agent {
+        if chat.busy || (chat.options.is_none() && !chat.can_configure) {
             return row()
                 .gap_1()
                 .child(icon(IconName::Bot, 15.).text_color(rgb(MUTED)))

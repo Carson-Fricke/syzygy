@@ -65,6 +65,7 @@ struct Chat {
     parent: Option<usize>,
     agent: bool,
     accepts_input: bool,
+    can_configure: bool,
     fork_at: Option<u64>,
     archived: bool,
     removed: bool,
@@ -196,8 +197,13 @@ impl Chat {
         for event in chats.events(&self.id, self.transcript.position)? {
             self.transcript.apply(&event);
         }
+        if !self.busy || self.agent {
+            let capabilities = chats.engine().capabilities(&self.id, 0)?;
+            self.accepts_input = capabilities.can_message;
+            self.can_configure = capabilities.can_configure;
+            self.resumable = capabilities.can_resume;
+        }
         if self.agent {
-            self.accepts_input = chats.engine().capabilities(&self.id, 0)?.can_message;
             self.status = chats
                 .engine()
                 .agent(&self.id)?
@@ -208,9 +214,6 @@ impl Chat {
         }
         if untitled && let Some(first) = self.transcript.turns.get(self.transcript.inherited) {
             self.title = preview(&first.prompt);
-        }
-        if !self.busy {
-            self.resumable = chats.resumable(&self.id)?;
         }
         Ok(())
     }
