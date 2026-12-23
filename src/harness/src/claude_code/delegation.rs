@@ -53,6 +53,23 @@ pub(crate) fn launch(
         }
     };
     let fork = string("subagent_type") == Some("fork");
+    if let Some(role) = string("subagent_type") {
+        let saved = context.configuration().map_err(|e| e.to_string())?;
+        let mut names = saved.last_request.ok_or("unrecorded delegation")?.delegates;
+        if !names.iter().any(|n| n == role) {
+            names.retain(|n| n != "fork");
+            names.sort_by_key(|n| n.to_ascii_lowercase());
+            let mut error = ToolFailure::new(
+                "role",
+                format!(
+                    "Agent type '{role}' not found. Available agents: {}",
+                    names.join(", ")
+                ),
+            );
+            error.certainty = Some(Certainty::NotStarted);
+            return Ok(ToolOutcome::failed(error));
+        }
+    }
     let model = string("model")
         .filter(|_| !fork)
         .map(|name| {
@@ -78,6 +95,15 @@ pub(crate) fn launch(
         string("prompt").ok_or("missing prompt")?,
         choices,
     )?;
+    if let Some(failure)=&mut outcome.failure && failure.detail.get("code").and_then(Value::as_str)==Some("role")
+        && let Some(role)=string("subagent_type") {
+        let saved=context.configuration().map_err(|e|e.to_string())?;
+        let mut names=saved.last_request.ok_or("unrecorded delegation")?.delegates;
+        names.retain(|n|n!="fork");
+        names.sort_by_key(|n|n.to_ascii_lowercase());
+        failure.message=format!("Agent type '{role}' not found. Available agents: {}",names.join(", "));
+        outcome.text.clone_from(&failure.message);
+    }
     if !wait {
         receipt(&mut outcome, tasks)?;
     }
@@ -133,6 +159,9 @@ pub fn list(ctx: &ToolContext, args: &Map<String, Value>) -> Result<ToolOutcome,
             )
         })
         .collect::<Vec<_>>();
+    if ctx.agent.is_some() && cursor == 0 {
+        page.insert(0, "main (parent)".into());
+    }
     if page.len() > 50 {
         page[50] = format!("Next cursor: {}", cursor + 50);
     }

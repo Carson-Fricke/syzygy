@@ -78,10 +78,19 @@ pub fn environment(environment: &Environment<'_>) -> String {
         environment.os,
         include_str!("environment.md"),
     );
-    if environment.model == Some("claude-opus-5-5") {
-        text.push_str("\n\nYou are powered by the model named Opus 5.5. The exact model ID is claude-opus-5-5. Assistant knowledge cutoff is June 2026.");
-    } else if let Some(model) = environment.model {
-        text.push_str(&format!("\n\nYou are running as the model {model}."));
+    if let Some(model) = environment.model {
+        if let Some((family, _)) = delegation::MODELS.iter().find(|(_, id)| *id == model) {
+            let (major, minor) = model.rsplit_once('-').expect("versioned model");
+            let major = major.rsplit('-').next().unwrap_or_default();
+            let name = format!(
+                "{}{} {major}.{minor}",
+                family[..1].to_ascii_uppercase(),
+                &family[1..]
+            );
+            text.push_str(&format!("\n\nYou are powered by the model named {name}. The exact model ID is {model}. Assistant knowledge cutoff is June 2026."));
+        } else {
+            text.push_str(&format!("\n\nYou are running as the model {model}."));
+        }
     }
     text
 }
