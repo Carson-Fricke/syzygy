@@ -546,3 +546,42 @@ fn a_stop_also_ends_the_work_handed_out() {
     assert_eq!(script.requests().len(), 3);
     assert!(!chats.resumable("chat").unwrap());
 }
+
+#[test]
+fn a_configured_fork_reuses_the_workspace_and_reads_but_does_not_execute_prior_tools() {
+    let workspace = tempdir().unwrap();
+    let binding = support::binding(workspace.path());
+    let chats = support::chats();
+    chats.create("chat", &binding).unwrap();
+    let seen = Arc::new(Seen::default());
+    let script = Arc::new(Script::default());
+    script.reply(
+        "r1",
+        "Checking.",
+        &[("check", "Glob", r#"{"pattern":"*"}"#)],
+    );
+    script.reply("r2", "Checked.", &[]);
+    let run = support::run(&binding, &script, &seen, false);
+    chats.drive("chat", run, input("ask", "Check it")).unwrap();
+    let position = chats.engine().transcript("chat").unwrap().turns[0]
+        .end
+        .unwrap()
+        .position
+        + 1;
+    chats.fork("chat", position, "fork").unwrap();
+    assert_eq!(chats.binding("fork").unwrap(), binding);
+    assert!(!chats.resumable("fork").unwrap());
+    script.reply("r3", "Yes.", &[]);
+    let run = support::run(&binding, &script, &seen, false);
+    chats.drive("fork", run, input("follow", "Sure?")).unwrap();
+    let history = &script.requests()[2].0;
+    assert!(texts(history).iter().any(|s| s == "Checked."));
+    assert!(
+        history
+            .iter()
+            .any(|i| matches!(i,ModelItem::Assistant{results,..} if results.len()==1))
+    );
+    assert!(chats.engine().transcript("fork").unwrap().calls.is_empty());
+    chats.engine().delete("fork").unwrap();
+    assert!(chats.binding("chat").is_ok());
+}

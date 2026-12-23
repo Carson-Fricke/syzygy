@@ -1,24 +1,27 @@
 """Offline planning, process supervision and paired evidence."""
 
+import hashlib
 import json
 import os
 import signal
 import subprocess
 import sys
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
 
 from . import compare, plan
 from .bindings import Bindings, merge
-from .evidence import describe, digest, resource_metrics, write_json
-from .runner import evaluate
+from .evidence import Journal, describe, digest, resource_metrics, write_json
+from .runner import Budget, RunContext, evaluate
 
 
 def run_worker(request, path, module):
     write_json(path, request)
     destination = Path(request["destination"])
+    identity = {key: request[key] for key in ("case", "variant", "seed", "replica")}
+    identity.update(mode="full", checkpoint=None, variant_exercised=False)
     started = monotonic()
     with path.with_suffix(".log").open("x", encoding="utf-8") as log:
         process = subprocess.Popen(
@@ -46,9 +49,7 @@ def run_worker(request, path, module):
                 process.kill()
                 process.wait(timeout=5)
             result = {
-                "case": request["case"],
-                "variant": request["variant"],
-                "seed": request["seed"],
+                **identity,
                 "status": "incomplete",
                 "termination": "hard_wall_time",
                 "passed": False,
@@ -60,9 +61,7 @@ def run_worker(request, path, module):
     result_path = destination / "result.json"
     if process.returncode or not result_path.exists():
         result = {
-            "case": request["case"],
-            "variant": request["variant"],
-            "seed": request["seed"],
+            **identity,
             "status": "error",
             "termination": "worker_error",
             "passed": False,
@@ -151,6 +150,47 @@ def run_workers(
     write_json(directory / "summary.json", report(results, variants[0]))
 
 
+@dataclass(frozen=True)
+class Checkpoint:
+    """Trusted, durable engine snapshot and eligibility receipt."""
+
+    payload: bytes
+    receipt: dict
+    digest: str
+
+    def verify(self):
+        if (
+            digest(self.receipt) != self.digest
+            or hashlib.sha256(self.payload).hexdigest() != self.receipt["snapshot"]
+        ):
+            raise ValueError("checkpoint digest mismatch")
+
+    def validate(self, study, case, seed, arm):
+        self.verify()
+        if self.receipt["key"] != [study, case, seed, self.receipt["before"]]:
+            raise ValueError("checkpoint belongs to a different study, case or seed")
+        if self.receipt["prefix"] != prefix(arm, case, self.receipt["editable"]):
+            raise ValueError(
+                "edit could affect the checkpoint prefix, run a full trial"
+            )
+
+    def restore(self, engine):
+        self.verify()
+        return json.loads(engine.restore(self.payload, self.receipt["snapshot"]))
+
+
+def prefix(arm, case, editable):
+    fixed = replace(
+        arm.controls,
+        prompts=tuple(
+            item
+            for item in arm.controls.prompts
+            if item.slot not in editable and item.case in (case, None)
+        ),
+    )
+    return digest([arm.model, arm.settings, fixed])
+
+
 class Study:
     """A trusted experiment bound to one immutable study revision and output."""
 
@@ -221,14 +261,78 @@ class Study:
         target = self.cases[case]
         if target.capture is None:
             raise ValueError("target does not support checkpoint capture")
-        return target.capture(self, target, before, seed)
+        arm = self.variants[self.baseline]
+        self.plan(cases=[case], candidates=[self.baseline], seed=seed)
+        key = [self.identity, case, seed, before]
+        folder = self.directory / ("checkpoint-" + digest(key))
+        manifest = folder / "checkpoint.json"
+        artifact = folder / "engine.json"
+        if not manifest.is_file():
+            folder.mkdir()
+            journal = Journal(folder / "events.jsonl")
+            bindings = Bindings(
+                merge(self.experiment.controls, arm.controls),
+                target.surfaces,
+                journal,
+                case,
+            )
+            budget = Budget(target.limits)
+            context = RunContext(
+                folder,
+                arm,
+                seed,
+                target.limits,
+                journal,
+                budget,
+                bindings,
+                self.provider(arm, target.limits)
+                if self.provider and target.requires_model
+                else None,
+            )
+            engine, host, editable = target.capture(
+                context, target.arrange(context), before
+            )
+            if set(editable) - set(target.surfaces.prompts) or any(
+                event["event"] == "prompt_resolved" and event["slot"] in editable
+                for event in journal.events
+            ):
+                raise ValueError("invalid or already resolved checkpoint edits")
+            payload, checksum = engine.durable_checkpoint(
+                json.dumps(host, sort_keys=True, allow_nan=False).encode()
+            )
+            budget.check()
+            elapsed = monotonic() - budget.started
+            receipt = {
+                "key": key,
+                "before": before,
+                "snapshot": checksum,
+                "prefix": prefix(arm, case, editable),
+                "editable": editable,
+                "counts": budget.counts,
+                "elapsed": elapsed,
+                "metrics": resource_metrics(folder, elapsed),
+            }
+            with artifact.open("xb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            write_json(manifest, {"receipt": receipt, "digest": digest(receipt)})
+        checkpoint = Checkpoint(
+            artifact.read_bytes(), **json.loads(manifest.read_text(encoding="utf8"))
+        )
+        checkpoint.validate(self.identity, case, seed, arm)
+        if key != checkpoint.receipt["key"]:
+            raise ValueError("incompatible checkpoint")
+        return checkpoint
 
     def run(self, batch, *, checkpoint=None):
+        batch = list(batch)
+        if checkpoint is not None:
+            for case, variant, seed, _ in batch:
+                checkpoint.validate(self.identity, case, seed, self.variants[variant])
         for case, variant, seed, replica in batch:
             arm = self.variants[variant]
             target = self.cases[case]
-            if checkpoint is not None:
-                checkpoint.validate(self.identity, case, seed, arm)
             key = digest(
                 [
                     self.identity,

@@ -1,0 +1,102 @@
+use serde_json::json;
+use syzygy_runtime_evals::{Outcome, Target, compare, evaluate, plan};
+
+struct Counter {
+    count: u32,
+    limit: u32,
+    closed: bool,
+}
+
+impl Target for Counter {
+    type Fault = &'static str;
+    fn start(&mut self) -> Result<(), Self::Fault> {
+        Ok(())
+    }
+    fn finished(&self) -> Result<bool, Self::Fault> {
+        Ok(self.count == 2)
+    }
+    fn step(&mut self) -> Result<bool, Self::Fault> {
+        if self.count == self.limit {
+            return Ok(false);
+        }
+        self.count += 1;
+        Ok(true)
+    }
+    fn close(&mut self) -> Result<(), Self::Fault> {
+        self.closed = true;
+        Ok(())
+    }
+}
+
+#[test]
+fn closes_after_completion_exhaustion_or_grader_fault() {
+    for limit in [1, 2, 3] {
+        let mut target = Counter {
+            count: 0,
+            limit,
+            closed: false,
+        };
+        let outcome = evaluate(&mut target, |t, done| {
+            assert!(!t.closed);
+            if limit == 3 {
+                Err("grader fault")
+            } else {
+                Ok(done)
+            }
+        });
+        assert_eq!(
+            outcome,
+            match limit {
+                1 => Ok(false),
+                2 => Ok(true),
+                _ => Err("grader fault"),
+            }
+        );
+        assert!(target.closed);
+    }
+}
+
+#[test]
+fn paired_plans_cover_every_seed_and_fail_on_collisions() {
+    let cases = ["one".into(), "two".into()];
+    let variants = ["current".into(), "modified".into()];
+    let rows = plan(&cases, &variants, 5, 2).unwrap();
+    assert_eq!(rows.len(), 8);
+    for pair in rows.chunks_exact(2) {
+        assert_eq!(pair[0].seed, pair[1].seed);
+        assert_eq!(pair[0].case, pair[1].case);
+        assert_eq!(pair[0].seed, 5 + u64::from(pair[0].replica));
+    }
+    assert!(plan(&cases, &variants, u64::MAX, 2).is_err());
+    assert!(plan(&cases, &["x".into(), "x".into()], 0, 1).is_err());
+}
+
+fn result(name: &str, status: &str, used: bool, passed: bool) -> Outcome {
+    serde_json::from_value(json!({
+        "case":"verify", "seed":7, "variant": name, "status":status,
+        "passed":passed,"variant_exercised":used, "mode":"checkpoint",
+        "checkpoint":"saved", "metrics":{"requests":if passed {2} else {4}}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn report_distinguishes_unusable_results_from_a_regression() {
+    let mut rows = vec![
+        result("base", "completed", true, true),
+        result("change", "completed", true, false),
+        result("absent", "completed", false, false),
+        result("timeout", "incomplete", true, false),
+    ];
+    let pairs = compare(&rows, "base").unwrap();
+    assert_eq!(pairs[0].outcome, "regressed");
+    assert_eq!(pairs[0].metric_deltas["requests"], 2.0);
+    assert_eq!(pairs[1].outcome, "unexercised");
+    assert_eq!(pairs[2].outcome, "incomplete");
+    assert!(pairs[2].pass_delta.is_none());
+    rows[1].checkpoint = Some("different".into());
+    assert!(compare(&rows, "base").is_err());
+    rows[1].checkpoint = Some("saved".into());
+    rows.push(result("change", "completed", true, false));
+    assert!(compare(&rows, "base").is_err());
+}

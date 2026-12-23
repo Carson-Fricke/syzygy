@@ -32,3 +32,26 @@ fn an_asynchronous_result_wakes_the_conversation_on_postgres() {
     let schema = Schema::new();
     support::async_result(Arc::new(schema.log()));
 }
+
+#[test]
+fn linked_history_survives_reopen_and_cascades_on_postgres() {
+    let schema = Schema::new();
+    let f = support::fixture(Arc::new(schema.log()));
+    f.chat("source");
+    f.engine
+        .send("source", "input", "Hello", serde_json::Value::Null)
+        .unwrap();
+    f.script.reply("answer", "From the source", &[]);
+    f.turn("source");
+    let at = f
+        .engine
+        .checkpoint("source", f.engine.transcript("source").unwrap().position)
+        .unwrap();
+    f.engine.fork(&at, "fork").unwrap();
+    drop(f);
+    let g = support::fixture(Arc::new(schema.log()));
+    assert_eq!(g.engine.tree("source").unwrap(), ["source", "fork"]);
+    assert_eq!(g.engine.inherited_events("fork").unwrap().len(), 1);
+    g.engine.delete("source").unwrap();
+    assert!(g.engine.chat("fork").is_err());
+}

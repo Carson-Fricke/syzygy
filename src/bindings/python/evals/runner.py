@@ -66,6 +66,7 @@ class RunContext:
         return replace(
             self,
             _pending=deque(),
+            checkpoint=None,
             journal=journal,
             variant=Variant(),
             bindings=Bindings(
@@ -146,6 +147,12 @@ def evaluate(
         provider,
         checkpoint,
     )
+    if checkpoint is not None:
+        # Charge the shared prefix against limits. Report its physical cost once
+        # in the checkpoint receipt and only new work in each trial.
+        context.budget.counts.update(checkpoint.receipt["counts"])
+        context.budget.started -= checkpoint.receipt["elapsed"]
+    started = monotonic()
     target, environment, outcome, faults, grade = (
         None,
         None,
@@ -164,6 +171,7 @@ def evaluate(
     )
     try:
         if applicable:
+            context.budget.check()
             environment = case.arrange(context)
             target = case.build(context, environment)
             finished = context.drive(target, record=True)
@@ -219,13 +227,16 @@ def evaluate(
         "checks": dict(grade.checks),
         "metrics": {
             **grade.metrics,
-            **resource_metrics(destination, monotonic() - context.budget.started),
+            **resource_metrics(destination, monotonic() - started),
         },
         "findings": grade.findings,
         "passed": status == "completed" and all(grade.checks.values()) and exercised,
         "variant_exercised": exercised,
         "variant_applicable": applicable,
-        "counts": context.budget.counts,
+        "counts": {
+            k: v - (checkpoint.receipt["counts"][k] if checkpoint else 0)
+            for k, v in context.budget.counts.items()
+        },
         "outcome": outcome,
         "bindings": rows,
         "faults": faults,

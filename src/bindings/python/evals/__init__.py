@@ -17,7 +17,7 @@ from .contracts import (
 )
 from .evidence import MODEL_USAGE_JOURNAL, digest, write_json
 from .runner import RunContext, evaluate
-from .study import Study, report, run_workers
+from .study import Checkpoint, Study, report, run_workers
 
 __all__ = [
     "MODEL_USAGE_JOURNAL",
@@ -26,6 +26,7 @@ __all__ = [
     "report",
     "run_workers",
     "Study",
+    "Checkpoint",
     "Case",
     "Controls",
     "Experiment",
