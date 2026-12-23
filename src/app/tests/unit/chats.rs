@@ -1296,12 +1296,89 @@ fn a_completed_agent_resumes_with_the_same_history_and_a_new_return() {
         .unwrap()
         .0;
     let transcript = fs::read_to_string(out).unwrap();
+    let wire = bodies(&script, &binding);
+    let text = wire
+        .iter()
+        .flat_map(|b| b["messages"].as_array().unwrap())
+        .find_map(|m| {
+            let block = &m["content"][0];
+            if block["tool_use_id"] == "c" {
+                block["content"][0]["text"].as_str()
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let actual: Value = serde_json::from_str(text).unwrap();
+    let mut expected: Value = serde_json::from_str(
+        restricted()["resumed"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let id = tree[0].id();
+    let short = id.strip_prefix("agent-").unwrap();
+    expected["message"] = format!("Resuming agent {}", &short[..7]).into();
+    expected["resumedAgentId"] = id.into();
+    expected["pin"] = json!({"id":id,"name":id,"ref":&short[..6]});
+    assert_eq!(actual, expected);
     for line in transcript.lines() {
         let record: Value = serde_json::from_str(line).unwrap();
         assert_eq!(record["agentId"], tree[0].id());
     }
     assert!(transcript.contains("Four files.") && transcript.contains("Five files."));
     assert!(!transcript.contains("test-connection"));
+}
+
+#[test]
+fn an_assigned_child_can_send_a_progress_message_to_its_parent() {
+    let dir = tempdir().unwrap();
+    let (chats, binding) = delegating(dir.path(), "ask");
+    let script = Arc::new(Script::default());
+    let mut args: Value = serde_json::from_str(TASK).unwrap();
+    args["run_in_background"] = false.into();
+    script.reply("1", "", &[("a", "Agent", &args.to_string())]);
+    script.child(vec![Step::Complete(support::reply(
+        "child-1",
+        "",
+        &[("load", "ToolSearch", r#"{"query":"select:SendMessage"}"#)],
+    ))]);
+    script.child(vec![Step::Complete(support::reply(
+        "child-2",
+        "",
+        &[(
+            "msg",
+            "SendMessage",
+            r#"{"to":"main","message":"Found <three>","summary":"Update on the file count"}"#,
+        )],
+    ))]);
+    script.child(vec![Step::Complete(support::reply(
+        "child-3",
+        "Finished",
+        &[],
+    ))]);
+    script.reply("2", "Done", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    assert_eq!(
+        chats.drive("chat", run, input("start", "Count")).unwrap(),
+        Finish::Done
+    );
+    let inputs = chats.engine().messages("chat", Window::default()).unwrap();
+    let message = inputs
+        .iter()
+        .find(|m| m.source == runtime::engine::sources::AGENT)
+        .unwrap();
+    assert!(
+        message
+            .message
+            .content()
+            .text()
+            .contains("Found &lt;three&gt;")
+    );
+    assert_eq!(
+        message.actor.as_deref(),
+        Some(chats.engine().agents("chat").unwrap()[0].id())
+    );
 }
 
 #[test]
