@@ -33,45 +33,81 @@ formats, and supplies its prompt and context blocks.
 
 ## Claude Code
 
-`claude_code` offers Bash, Read, Write, Edit, Glob and Grep at the top level.
-Their names, schemas and result texts follow Claude Code 2.1.347 as captured on
-the wire.
+The [reference settings](tests/fixtures/claude-2.1.347/settings.json) pin
+the scope used with Claude Code 2.1.347. They disable JavaScript workflows,
+ScheduleWakeup and NotebookEdit, deny remote isolation, and refuse inbound
+cross-session messages. The Agent schema still includes remote isolation.
+Calls requesting it receive a denial. Ordinary file and shell grants still
+allow access to notebook files.
 
-- Bash runs in bash: Git Bash on Windows, never WSL. A detached command
-  writes its output to a file that Read can open. When the command ends, a
-  `<task-notification>` wakes the conversation.
-- Read supports explicit large text reads and PDF ranges of 1 to 20 pages.
-  Page rendering needs Poppler's `pdftoppm` on PATH. Whole PDFs do not.
-- The profile loads project instructions from the workspace root. It reads
-  `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md`, falling back to
-  `AGENTS.md` and `.claude/AGENTS.md`. A successful Read brings in matching
-  `.claude/rules` path globs and nested instructions once. The memory index
-  lives in `.claude/memory/MEMORY.md` and is limited to 200 lines and 25 KB.
-  Local `.claude/skills/*/SKILL.md` files and selected saved skills appear
-  by description. Skill invocation supplies the body and arguments.
-- Search grants include ToolSearch for tools in the recorded request and
-  ReportFindings for structured review results in the conversation log.
-- The compiler restricts Agent to saved delegates. ListAgents enumerates
-  active direct children. ToolSearch loads SendMessage and TaskStop for
-  addressing or cancelling an active child by ID or unique name.
-  Without an explicit foreground request the parent gets a
-  receipt and a later notification. Foreground results wait for the original
-  call to settle. The app runs ready children in parallel when the parent
-  yields. Model and effort changes go through the configured provider and
-  policy. A local worktree starts at HEAD after command approval. Its path
-  under `.claude/worktrees` is reported and retained for inspection or resume.
-- At a checkpoint the profile sends the completed span with the original
-  declarations and a summary instruction. The engine rejects tool calls
-  from that request and retains pending input. If replay would exceed the
-  available context, it uses the compact transcript format.
+Syzygy runs the profile locally. Neither the app nor CI launches Claude Code.
+Native Syzygy workflows remain responsible for deterministic orchestration.
 
-The parity tests cover selected Messages exchanges. Syzygy uses its own
-permissions, saved delegates, project-local memory, task IDs and log. The
-local catalog depends on grants and installed skills. It does not implement
-Claude's cloud agents, cross-session messaging, background transcript files,
-dynamic loop scheduling, JavaScript Workflow scripts or the full deferred
-tool catalog. Syzygy workflows remain separate. No Claude Code executable
-is required by the runtime or CI.
+### Tool grants and context
+
+- The default Claude coding chat uses Bash, Read, Write, Edit, Glob, Grep,
+  Agent, ListAgents, ReportFindings, Skill and ToolSearch. The twelfth
+  opening declaration is the deferred tool placeholder. Explicit tool and
+  delegate choices constrain a chat's catalog.
+- Bash uses Git Bash on Windows. Read can open task output, large text files
+  and PDF ranges of 1 to 20 pages. Page rendering needs Poppler's `pdftoppm`
+  on PATH. Whole PDFs can be supplied directly.
+- Project instructions come from `CLAUDE.md`, `.claude/CLAUDE.md` and
+  `CLAUDE.local.md` with a fallback to `AGENTS.md` and `.claude/AGENTS.md`.
+  Read activates matching rules and nested instructions once. Project memory
+  lives in `.claude/memory/MEMORY.md` and is capped at 200 lines and 25 KB.
+- The app provides local skill instructions. A project can supply
+  `.claude/commands/*.md` and `.claude/skills/*/SKILL.md`, and the chat
+  can select saved skills. The handler substitutes arguments when invoked.
+- ToolSearch resolves names against the recorded offer. An explicit
+  selection preserves request order. Keyword search ranks names and
+  descriptions. The adapter includes selected schemas in later requests.
+
+### Local execution
+
+- Default Claude chats have general-purpose, claude, Explore, Plan and
+  statusline-setup delegates. Explore and Plan are read-only. The fork
+  option shares the history visible to the requesting model and stays on
+  that model. It inherits no pending executions. An explicit delegate list
+  limits the available roles. Model and effort overrides use the configured
+  provider and host policy.
+- Background agents start as soon as their launch commits. The parent
+  receives a receipt, then a completion notification. Foreground calls
+  wait for their result. ListAgents shows active children. SendMessage
+  delivers progress to the parent, steers a live child or reopens a completed
+  or failed child in a new term. Cancellation is final. Messaging stays
+  within the owning chat.
+- EnterWorktree and ExitWorktree switch the chat's recorded workspace.
+  A named checkout starts from HEAD. Existing checkouts must be registered
+  with Git and inside the workspace. Removal is limited to a worktree the
+  session created. Agent worktrees remain available for inspection.
+- Monitor streams command output lines or WebSocket events. TaskStop
+  addresses a local child or a background job of the requesting conversation.
+  WebFetch and WebSearch use separate, approved requests to the configured
+  provider with the relevant hosted capability. They do not send chat history.
+- CronCreate, CronList and CronDelete use the runtime scheduler. A running
+  app enqueues prompts for the owning chat on local-time minute boundaries.
+  Missed firings coalesce. Durable jobs survive restart in the Syzygy log.
+  Session jobs expire with the process. The model runs when the chat is
+  driven. A closed app does not run jobs or wake the machine.
+- An inline summary uses the original declarations and excludes pending
+  input. The engine rejects summary tool calls. When replay exceeds the
+  context budget, it falls back to the compact transcript representation.
+  The app projects visible messages, calls and results to JSONL for
+  background agents and checkpoint references in the system temporary
+  directory under `syzygy/tasks`. These files may contain project data.
+  The durable log remains the source of conversation history.
+
+### Verification scope
+
+[Restricted captures](tests/fixtures/claude-2.1.347/restricted.json) cover
+the 12 opening declarations and all 10 loaded schemas. Conversation tests
+exercise foreground and background handoffs, concurrent work, cancellation,
+agent resumption, file isolation, checkpoint replay and excluded tools.
+These are specific Messages comparisons. Host permissions, identifiers,
+skill bodies, memory locations, keyword ranking, scheduling times, token
+estimation, failure recovery and provider results can differ. These tests
+do not establish HTTP identity or every model and platform combination.
 
 ## Codex
 

@@ -95,13 +95,18 @@ pub(crate) fn launch(
         string("prompt").ok_or("missing prompt")?,
         choices,
     )?;
-    if let Some(failure)=&mut outcome.failure && failure.detail.get("code").and_then(Value::as_str)==Some("role")
-        && let Some(role)=string("subagent_type") {
-        let saved=context.configuration().map_err(|e|e.to_string())?;
-        let mut names=saved.last_request.ok_or("unrecorded delegation")?.delegates;
-        names.retain(|n|n!="fork");
-        names.sort_by_key(|n|n.to_ascii_lowercase());
-        failure.message=format!("Agent type '{role}' not found. Available agents: {}",names.join(", "));
+    if let Some(failure) = &mut outcome.failure
+        && failure.detail.get("code").and_then(Value::as_str) == Some("role")
+        && let Some(role) = string("subagent_type")
+    {
+        let saved = context.configuration().map_err(|e| e.to_string())?;
+        let mut names = saved.last_request.ok_or("unrecorded delegation")?.delegates;
+        names.retain(|n| n != "fork");
+        names.sort_by_key(|n| n.to_ascii_lowercase());
+        failure.message = format!(
+            "Agent type '{role}' not found. Available agents: {}",
+            names.join(", ")
+        );
         outcome.text.clone_from(&failure.message);
     }
     if !wait {

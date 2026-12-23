@@ -24,6 +24,18 @@ unchanged.
   identifiers and unrelated bundled skills were omitted. The references do
   not establish HTTP identity, account behavior or live service acceptance.
   Keep expected data separate from the profile templates when updating it.
+* The [restricted profile](claude-2.1.347/restricted.json) was recorded
+  against the same loopback server with Opus 5.5, default permissions,
+  a synthetic helper and [these settings](claude-2.1.347/settings.json)
+  supplied via `--settings`. It retains the complete opening tool array.
+  The mock requested `select:NotebookEdit`, tried to insert a cell in an
+  empty notebook and selected all ten deferred tools in one call. The
+  notebook was unchanged. The loaded schemas are in provider order and
+  tool references are in selection order. Separate exchanges supplied
+  the missing-recipient results and a completed agent's resume receipt.
+  The continuation comes from the synthetic high-token session, with
+  placeholders for its retired tool names, summary and transcript path.
+  No global Claude settings participate in capture or replay.
 * Codex rust-v0.179.0 (Apache-2.0), same script with gpt-5.5 and a separate
   gpt-5.6 first request without calls. Retained the first developer block,
   tool list and generation settings. Removed message IDs, metadata, cache

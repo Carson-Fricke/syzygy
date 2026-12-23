@@ -70,9 +70,9 @@ no namespace, so the host can tell the model. Top-level tools, the unnamed
 namespace's, go by their own names, as Claude Code's native tools do.
 
 The Claude Code profile requests `context_management`. In this mode the
-adapter orders the local declarations by name and loads deferred agent
-controls on request. A single nonblank text result from a top-level tool
-usually becomes a string. Successful Agent results, ToolSearch references,
+adapter orders the local declarations by name and loads deferred tools
+on request. A single nonblank text result from a top-level tool usually
+becomes a string. Successful Agent and SendMessage results, ToolSearch references,
 namespaced tools, media and mixed results keep their content blocks.
 This changes only the Messages
 representation. Tool permissions and dispatch stay with the host.
