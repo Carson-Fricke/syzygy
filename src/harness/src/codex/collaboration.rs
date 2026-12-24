@@ -57,12 +57,63 @@ fn field<'a>(args: &'a Args, key: &str) -> Result<&'a str> {
         .ok_or_else(|| format!("missing {key}").into())
 }
 
+/// Recover names from committed pending entries. Reopening a task keeps its path.
+fn path(ctx: &ToolContext, id: &str) -> Result<String> {
+    let mut segments = vec![];
+    let mut child = id.to_owned();
+    while child != ctx.chat {
+        let Some(parent) = ctx
+            .engine
+            .conversation(&child)
+            .map_err(|e| e.to_string())?
+            .parent
+        else {
+            break;
+        };
+        let Some((name, _)) = names_of(ctx, &parent)?
+            .into_iter()
+            .find(|(_, id)| id == &child)
+        else {
+            break;
+        };
+        segments.push(name);
+        child = parent;
+    }
+    let mut path = "/root".to_owned();
+    for segment in segments.into_iter().rev() {
+        path.push('/');
+        path.push_str(&segment);
+    }
+    Ok(path)
+}
+
+fn route(author: &str, recipient: &str) -> Value {
+    json!({"author":author,"recipient":recipient})
+}
+
+fn envelope(kind: &str, author: &str, recipient: &str, text: &str) -> String {
+    format!("Message Type: {kind}\nTask name: {recipient}\nSender: {author}\nPayload:\n{text}")
+}
+
+// Preserve the provider's opaque tool argument byte-for-byte. Only the
+// header is readable input. Final reports use ordinary text throughout.
+fn assignment(kind: &str, author: &str, recipient: &str, body: &str) -> (String, Value) {
+    let mut text = envelope(kind, author, recipient, "");
+    let mut address = route(author, recipient);
+    address["payload_start"] = text.len().into();
+    text.push_str(body);
+    (text, json!({"agent_route":address}))
+}
+
+pub const MAX_WORKERS: usize = 3;
+
 fn check_slot(ctx: &ToolContext) -> Result<()> {
-    let active = delegation::children(ctx)?
-        .iter()
-        .filter(|a| !a.status.terminal())
-        .count();
-    if active >= 3 {
+    use runtime::engine::Participant;
+    let tree = ctx.engine.agents(&ctx.chat).map_err(|e| e.to_string())?;
+    let active = tree.iter().filter(|entry| {
+        matches!(&entry.participant, Participant::Agent(a) if a.task && !a.status.terminal())
+    }).count();
+    if active >= MAX_WORKERS {
         return Err("no free agent slots".into());
     }
     Ok(())
@@ -149,11 +200,15 @@ pub fn invoke(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
                 .ok_or("missing offer")?
                 .delegates;
             let role = roles.into_iter().find(|r| r == task);
+            let parent = path(ctx, &ctx.conversation)?;
+            let child = format!("{parent}/{task}");
+            let (message, data) = assignment("NEW_TASK", &parent, &child, field(args, "message")?);
             let mut outcome = DelegateTool::launch(
                 ctx,
                 role,
-                field(args, "message")?,
+                &message,
                 Delegation {
+                    data,
                     inherit_history: inherit,
                     model: choice("model"),
                     reasoning: choice("reasoning_effort"),
@@ -163,45 +218,52 @@ pub fn invoke(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
             )?;
             if let Some(p) = &mut outcome.pending {
                 p.detail["task_name"] = task.into();
-                outcome.text = json!({"task_name":format!("/root/{task}")}).to_string();
+                p.detail["agent_route"] = route(&child, &parent);
+                outcome.text = json!({"task_name":child}).to_string();
             }
             Ok(outcome)
         }
         "list_agents" => {
-            let names = names(ctx)?;
-            let mut agents = vec![json!({"agent_name":"/root","agent_status":"running"})];
-            for (name, id) in names {
-                let agent = ctx.engine.agent(&id).map_err(|e| e.to_string())?;
-                agents.push(json!({"agent_name":format!("/root/{name}"),"agent_status":agent.status.as_str()}));
+            use runtime::engine::Participant;
+            let prefix = args
+                .get("path_prefix")
+                .and_then(Value::as_str)
+                .unwrap_or("/root");
+            let mut agents = Vec::new();
+            let mut add = |name: &str, status: &str| {
+                if name == prefix
+                    || name
+                        .strip_prefix(prefix)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+                {
+                    agents.push(json!({"agent_name":name,"agent_status":status}));
+                }
+            };
+            add("/root", "running");
+            for entry in ctx.engine.agents(&ctx.chat).map_err(|e| e.to_string())? {
+                if let Participant::Agent(agent) = entry.participant
+                    && agent.task
+                {
+                    let name = path(ctx, &agent.id)?;
+                    if name != "/root" {
+                        add(&name, agent.status.as_str());
+                    }
+                }
             }
             Ok(ToolOutcome::ok(json!({"agents":agents}).to_string()))
         }
         "send_message" | "followup_task" | "interrupt_agent" => {
             let target = field(args, "target")?;
-            if ctx.agent.is_some() && target == "/root" && name == "send_message" {
-                let body = field(args, "message")?;
-                let parent = ctx
-                    .engine
-                    .conversation(&ctx.conversation)
-                    .map_err(|e| e.to_string())?
-                    .parent
-                    .ok_or("missing parent")?;
-                let sender = names_of(ctx, &parent)?
-                    .into_iter()
-                    .find(|(_, id)| *id == ctx.conversation)
-                    .ok_or("missing task name")?
-                    .0;
-                return delegation::parent(
-                    ctx,
-                    |_| {
-                        format!(
-                            "Message Type: MESSAGE\nTask name: /root\nSender: /root/{sender}\nPayload:\n{body}"
-                        )
-                    },
-                    "Message delivered.",
-                );
+            let caller = path(ctx, &ctx.conversation)?;
+            if name == "send_message"
+                && let Some((parent, _)) = caller.rsplit_once('/')
+                && !parent.is_empty()
+                && target == parent
+            {
+                let (text, data) = assignment("MESSAGE", &caller, parent, field(args, "message")?);
+                return delegation::parent(ctx, data, |_| text, "Message delivered.");
             }
-            let target = target.strip_prefix("/root/").unwrap_or(target);
+            let target = target.strip_prefix(&format!("{caller}/")).unwrap_or(target);
             let names = names(ctx)?;
             let (task, id) = names
                 .iter()
@@ -232,12 +294,20 @@ pub fn invoke(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
             {
                 check_slot(ctx)?;
             }
-            let mut outcome = DelegateTool::steer(ctx, &id, field(args, "message")?)?;
+            let child = format!("{caller}/{task}");
+            let kind = if name == "followup_task" {
+                "NEW_TASK"
+            } else {
+                "MESSAGE"
+            };
+            let (text, data) = assignment(kind, &caller, &child, field(args, "message")?);
+            let mut outcome = DelegateTool::steer_with(ctx, &id, &text, data)?;
             if outcome.ok {
                 outcome.text.clear();
             }
             if let Some(p) = &mut outcome.pending {
                 p.detail["description"] = task.clone().into();
+                p.detail["agent_route"] = route(&child, &caller);
                 p.detail["task_name"] = task.clone().into();
             }
             Ok(outcome)
@@ -327,10 +397,11 @@ fn wait(ctx: &ToolContext, args: &Args, sleep: bool) -> Result<ToolOutcome> {
 pub fn report(content: &MessageContent) -> Option<String> {
     let fields = content.result()?;
     if content.source() != sources::CHILD
-        || !matches!(
-            fields.get("tool")?.as_str()?,
-            "spawn_agent" | "followup_task"
-        )
+        || (!fields.contains_key("agent_route")
+            && !matches!(
+                fields.get("tool")?.as_str()?,
+                "spawn_agent" | "followup_task"
+            ))
     {
         return None;
     }
@@ -345,7 +416,13 @@ pub fn report(content: &MessageContent) -> Option<String> {
                 .unwrap_or_else(|| v.to_string())
         })
         .unwrap_or_else(|| content.text().to_owned());
-    Some(format!(
-        "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/{name}\nPayload:\n{text}"
-    ))
+    let route = fields.get("agent_route");
+    let fallback = format!("/root/{name}");
+    let sender = route
+        .and_then(|r| r["author"].as_str())
+        .unwrap_or(&fallback);
+    let parent = route
+        .and_then(|r| r["recipient"].as_str())
+        .unwrap_or("/root");
+    Some(envelope("FINAL_ANSWER", sender, parent, &text))
 }

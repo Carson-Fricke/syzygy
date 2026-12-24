@@ -60,6 +60,9 @@ pub(crate) fn call(
             None => failure(format!("No scheduled job with id '{id}'")),
         });
     }
+    if ctx.tool == "WebSearch" {
+        return crate::web::search(ctx, args, approve, ws.root()).map(ToolOutcome::ok);
+    }
     let command = format!("{} {}", ctx.tool, Value::Object(args.clone()));
     if !approve
         .approve(Approval::Command {
@@ -115,7 +118,6 @@ pub(crate) fn call(
                 ),
             )
         }
-        "WebSearch" => return crate::web::hosted_search(ctx, args).map(ToolOutcome::ok),
         _ => return Err("Unknown deferred tool".into()),
     };
     ctx.hosted(tool, task).map(ToolOutcome::ok)

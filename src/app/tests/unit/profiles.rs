@@ -238,9 +238,9 @@ fn an_agent_starts_chats_from_its_own_settings() {
     assert_eq!(values.skills, ["release"]);
     let granted = GRANTS
         .iter()
-        .filter(|(g, ..)| agents::granted(&values, &[], *g));
+        .filter(|(g, ..)| agents::granted(&values, config.application_tools(), *g));
     let granted: Vec<_> = granted.map(|(_, id, _)| *id).collect();
-    assert_eq!(granted, ["read-files", "search", "web-search"]);
+    assert_eq!(granted, ["read-files", "search", "search_web"]);
     assert_eq!(config.delegates(), ["research"]);
     assert_eq!(config.delegation_budget(), 16);
     assert_eq!(

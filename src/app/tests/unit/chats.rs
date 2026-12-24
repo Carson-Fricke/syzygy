@@ -26,7 +26,7 @@ fn texts(history: &[ModelItem]) -> Vec<String> {
         .iter()
         .map(|item| match item {
             ModelItem::Developer(text) => text.clone(),
-            ModelItem::User(parts) => parts
+            ModelItem::User(parts) | ModelItem::Agent { parts, .. } => parts
                 .iter()
                 .map(Part::to_text)
                 .collect::<Vec<_>>()

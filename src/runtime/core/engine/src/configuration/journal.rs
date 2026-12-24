@@ -850,10 +850,32 @@ impl Engine {
         delta: Option<FactChange>,
     ) -> Result<Journal, Error> {
         let config = &resources.config;
-        let mut unsaved = vec![];
+        // A worker can offer a different, smaller delegation budget than
+        // its parent. Journal any newly offered definitions with the request
+        // that first references them, before a child can be dispatched.
+        let last = previous.and_then(|c| c.last_request.as_ref());
+        let mut referenced = Vec::new();
+        if previous.is_none() {
+            referenced.push(config);
+        }
+        for (role, version) in &snapshot.delegate_versions {
+            if last.and_then(|s| s.delegate_versions.get(role)) != Some(version) {
+                referenced.push(
+                    resources
+                        .registry
+                        .delegates
+                        .get(role)
+                        .ok_or_else(|| Error::Invalid(format!("missing delegate {role}")))?,
+                );
+            }
+        }
+        let unsaved = if referenced.is_empty() {
+            vec![]
+        } else {
+            self.unsaved(definitions(&referenced))?
+        };
         let mut entries = vec![];
         if previous.is_none() {
-            unsaved = self.unsaved(definitions(&[config]))?;
             let creation = Creation {
                 by: resources.actor.clone(),
                 term,
@@ -874,7 +896,7 @@ impl Engine {
                 json!(delta),
             ));
         }
-        if previous.and_then(|p| p.last_request.as_ref()) != Some(snapshot) {
+        if last != Some(snapshot) {
             entries.push(NewEntry::new(
                 format!("{RESOLVED}:{position}"),
                 RESOLVED,

@@ -405,6 +405,9 @@ impl Profile for Codex {
             tools.retain(|t| t.declaration.name() != "message_user__request_user_input");
         }
         for (name, spec) in codex::collaboration::DIRECT.iter() {
+            if name == "send_message_to_user_async" && !codex::models::operator_messages(v) {
+                continue;
+            }
             let capability = match name.as_str() {
                 "sleep" => Capability::Shell,
                 "request_user_input_async" | "send_message_to_user_async" => {
@@ -464,16 +467,18 @@ impl Profile for Codex {
     ) -> Option<Vec<RegisteredTool>> {
         (codex::models::code_mode(v) && !tools.is_empty()).then(|| {
             let own = || self.nested.iter().map(|tool| &tool.declaration);
-            let direct = &*codex::collaboration::DIRECT;
+            let direct = |name: &str| {
+                !codex::models::script_only(v) && codex::collaboration::DIRECT.contains_key(name)
+            };
             let nested = tools
                 .iter()
-                .filter(|t| !direct.contains_key(t.name()))
+                .filter(|t| !direct(t.name()))
                 .map(|t| codex::nested(t, own()))
                 .collect();
             let mut exposed = crate::code_mode::package(nested, handlers.clone());
             let mut outside = handlers
                 .registered()
-                .filter(|t| direct.contains_key(t.declaration.name()))
+                .filter(|t| direct(t.declaration.name()))
                 .collect::<Vec<_>>();
             outside.sort_by_key(|t| match t.declaration.name() {
                 "request_user_input_async" => 0,
@@ -516,7 +521,7 @@ impl Profile for Codex {
                     blocks.push(block(Role::Instruction,
                         "<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n</tools>".to_owned()));
                 }
-                if !agent.delegates().is_empty() {
+                if agent.spec().completion.is_none() && !agent.delegates().is_empty() {
                     blocks.push(block(
                         Role::Instruction,
                         include_str!("codex/vendor/role.md").to_owned(),
@@ -527,7 +532,7 @@ impl Profile for Codex {
                     ));
                 } else if agent.spec().completion.is_some() {
                     blocks.push(block(Role::Instruction, concat!(
-                        "<multi_agent_role>You are a delegated agent. Report to /root. ",
+                        "<multi_agent_role>You are a delegated agent. Use the recipient of your task as your path and report to its sender. ",
                         "You can send progress with send_message. Your final answer is returned to the parent.",
                         "</multi_agent_role>"
                     ).to_owned()));
@@ -608,6 +613,11 @@ impl Profile for Dsh {
         block(Role::UserNote, notice(n))
     }
 }
+pub(crate) fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"name":name,"description":description,
+        "parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+}
+
 fn function(capability: Capability, d: &Value, handler: impl Tool + 'static) -> NativeTool {
     NativeTool {
         capability,
@@ -697,23 +707,23 @@ impl Local {
                 handler: call.handler,
             })
             .collect();
-        for spec in codex::resources::specs() {
+        let configured = mcp.as_ref().is_some_and(|p| p.is_file());
+        for spec in crate::mcp::specs(configured) {
             let config = mcp.clone();
             let ws = workspace.clone();
             let approval = approve.clone();
-            nested.push(function(
+            let tool = function(
                 Shell,
                 &spec,
                 move |ctx: &ToolContext, args: &Map<String, Value>| {
-                    codex::resources::call(
-                        config.as_deref(),
-                        &ws,
-                        approval.as_ref(),
-                        &ctx.tool,
-                        args,
-                    )
+                    crate::mcp::call(config.as_deref(), &ws, approval.as_ref(), &ctx.tool, args)
                 },
-            ));
+            );
+            if configured {
+                claude.push(tool.clone());
+                codex.push(tool.clone());
+            }
+            nested.push(tool);
         }
         for spec in codex::tools::specs() {
             let cap = if spec["name"] == "update_plan" {
@@ -822,6 +832,13 @@ impl Local {
                     claude_code::deferred::call(ctx, args, &root, approval.as_ref())
                 },
             ));
+        }
+        if r.tools.contains_key(crate::web::SEARCH) {
+            let search = claude
+                .iter()
+                .find(|t| t.declaration.name() == "WebSearch")
+                .expect("Claude web search");
+            r.tools.insert("WebSearch".into(), search.clone().into());
         }
         for name in ["EnterWorktree", "ExitWorktree"] {
             let root = workspace.clone();

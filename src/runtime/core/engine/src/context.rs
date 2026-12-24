@@ -257,7 +257,25 @@ fn ordinary(message: &StoredMessage, origin: Origin<'_>, host: &dyn Host) -> Mod
         MessageDirection::Incoming => {
             let mut output = ToolOutput::default();
             shown(&mut output, message, host.render(&message.message, None));
-            ModelItem::User(output.parts)
+            // Only trusted deliveries can supply routing. User text is never parsed as an envelope.
+            if let Some(route) = match message.source.as_str() {
+                crate::sources::AGENT | crate::sources::PARENT => message.data.get("agent_route"),
+                crate::sources::CHILD => message.result("agent_route"),
+                _ => None,
+            } && let (Some(author), Some(recipient)) =
+                (route["author"].as_str(), route["recipient"].as_str())
+            {
+                ModelItem::Agent {
+                    author: author.into(),
+                    recipient: recipient.into(),
+                    parts: output.parts,
+                    payload_start: route["payload_start"]
+                        .as_u64()
+                        .and_then(|v| v.try_into().ok()),
+                }
+            } else {
+                ModelItem::User(output.parts)
+            }
         }
         MessageDirection::Outgoing => {
             let text = if message.interrupted() && replayable(message, origin) {
@@ -480,6 +498,16 @@ fn request(history: &[ModelItem], options: &RequestOptions, bytes: bool) -> (Str
         .map(|item| match item {
             ModelItem::Developer(text) => json!({"developer": text}),
             ModelItem::Reasoning(effort) => json!({"reasoning": effort}),
+            ModelItem::Agent {
+                author,
+                recipient,
+                parts,
+                ..
+            } => {
+                let mut parts = json!(parts);
+                media += elide(parts.as_array_mut(), bytes);
+                json!({"agent_message":{"author":author,"recipient":recipient,"content":parts}})
+            }
             ModelItem::User(parts) => {
                 let mut parts = json!(parts);
                 media += elide(parts.as_array_mut(), bytes);

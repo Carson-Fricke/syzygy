@@ -100,6 +100,16 @@ pub fn instructions(variant: &str) -> &'static str {
         .instructions
 }
 
+/// The 5.6 family exposes only the two script entry points. Later
+/// families place collaboration and operator actions alongside them.
+pub(crate) fn script_only(variant: &str) -> bool {
+    variant == GPT_5_6.variant
+}
+
+pub(crate) fn operator_messages(variant: &str) -> bool {
+    variant == GPT_6_2.variant || variant == GPT_6_3_ASTRA.variant
+}
+
 /// Whether `variant` reaches its tools through `exec` and `wait`.
 pub fn code_mode(variant: &str) -> bool {
     variant == GPT_5_6.variant || variant.starts_with("code-mode/")

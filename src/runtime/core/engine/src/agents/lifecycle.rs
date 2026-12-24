@@ -241,7 +241,7 @@ pub(crate) fn return_with_delivery(
         if let (Some(call), Some(tool)) = (&start.call_id, &start.tool) {
             fields.insert("call_id".into(), call.clone().into());
             fields.insert("tool".into(), tool.clone().into());
-            for key in ["description", "workspace", "output_file"] {
+            for key in ["description", "workspace", "output_file", "agent_route"] {
                 if let Some(value) = start.detail.get(key) {
                     fields.insert(key.into(), value.clone());
                 }

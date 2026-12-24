@@ -258,11 +258,11 @@ To use Claude with an API key, set `ANTHROPIC_API_KEY` to a key from the
 syzygy chat --provider claude --model claude-opus-5-5 --workspace .
 ```
 
-To use a Claude Code subscription, sign in with `syzygy login --provider
-claude-subscription` (or use an existing `claude auth login`), or set
-`CLAUDE_CODE_OAUTH_TOKEN` to a token from `claude setup-token`. Syzygy reads the
-Claude Code credential file under `CLAUDE_CONFIG_DIR` or `~/.claude` and calls
-the Messages API with that subscription:
+To use a Claude Code subscription, sign in with `claude auth login` first if
+needed, then run `syzygy login --provider claude-subscription` to copy that
+sign-in into Syzygy's own grant (or set `CLAUDE_CODE_OAUTH_TOKEN` to a token from
+`claude setup-token` before running that login). Syzygy calls the Messages API
+with that subscription and never writes Claude Code's files:
 
 ```text
 syzygy chat --provider claude-subscription --model claude-opus-5-5 --workspace .
@@ -276,10 +276,11 @@ describes the requests and the comparison with Claude Code's.
 
 The default data directory is `~/.syzygy`. Set `SYZYGY_HOME` to use another
 private directory. It contains the optional agent catalog, a `skills` folder,
-the ChatGPT grant and the Codex link. The grant and link have separate locks.
-Windows protects both with current-user DPAPI. Unix uses an owner-only
-directory. Chats live in the database. `syzygy logout` defaults to ChatGPT.
-Use `syzygy logout --provider claude-subscription` for the Claude Code sign-in.
+the ChatGPT and Claude grants, and the Codex link. The ChatGPT grant and Codex
+link have separate locks. Windows protects the grants and link with current-user
+DPAPI. Unix uses an owner-only directory. Chats live in the database. `syzygy
+logout` defaults to ChatGPT. `syzygy logout --provider claude-subscription`
+removes only Syzygy's grant and leaves Claude Code signed in.
 
 ## Configure agents
 
@@ -324,7 +325,13 @@ OpenRouter. The coding agent uses Claude.
 
 `tools` takes `shell`, `read-files`, `write-files`, `search`, `view-images`, `ask-operator`, `plan-mode`,
 `search_web`, `fetch_url`, `browser`, and the provider's own
-`web-search`, `web-fetch` and `code-execution` for a model that has them.
+`web-fetch` and `code-execution` for a model that has them. The older
+`web-search` name selects `search_web`. Codex and Claude Code share the
+[web search and MCP configuration](src/harness/README.md#web-search-and-mcp).
+
+The primary Codex agent can delegate even with an explicit tool list.
+Set `"delegation_budget": 0` to turn off built-in delegation. Custom
+delegates take precedence over the built-in worker.
 
 One agent must be named `primary`: it is the default for chats without
 `--agent`. Start another with `syzygy chat --agent research --workspace .`. A

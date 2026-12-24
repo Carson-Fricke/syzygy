@@ -90,6 +90,7 @@ pub(crate) struct Script {
     model: Option<String>,
     responses: Mutex<VecDeque<Vec<Step>>>,
     child: Mutex<VecDeque<Vec<Step>>>,
+    pub(crate) grandchild: Mutex<VecDeque<Vec<Step>>>,
     requests: Mutex<Vec<(Vec<ModelItem>, RequestOptions)>>,
 }
 
@@ -148,12 +149,16 @@ impl Transport for Script {
     ) -> Result<runtime::contracts::model::EventStream, ProviderError> {
         body.frames(account, |history, options| {
             lock(&self.requests).push((history.to_vec(), options.clone()));
-            let child = options
-                .instructions
-                .as_deref()
-                .is_some_and(|s| s.contains("Report in one line.")) || history.iter().any(|item|matches!(item,ModelItem::Developer(s) if s.contains("You are a delegated agent.")));
+            let child = options.instructions.as_deref().is_some_and(|s| s.contains("Report in one line."))
+                || history.iter().any(|item| {
+                    matches!(item, ModelItem::Developer(s) if s.contains("You are a delegated agent."))
+                });
+            let nested = history.iter().any(|item| {
+                matches!(item, ModelItem::Agent { recipient, .. } if recipient.matches('/').count() >= 3)
+            });
+            let queue = if nested { &self.grandchild } else { &self.child };
             let steps = child
-                .then(|| lock(&self.child).pop_front())
+                .then(|| lock(queue).pop_front())
                 .flatten()
                 .or_else(|| lock(&self.responses).pop_front())
                 .expect("the model got a request no response was scripted for");

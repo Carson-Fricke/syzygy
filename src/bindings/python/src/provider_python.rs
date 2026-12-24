@@ -114,7 +114,7 @@ fn provider_messages<'py>(
                 ));
             }
             // A provider message takes text alone: media as notes naming it.
-            ModelItem::User(parts) => {
+            ModelItem::User(parts) | ModelItem::Agent { parts, .. } => {
                 let text: Vec<String> = parts.iter().map(Part::to_text).collect();
                 messages.push(message.call1(("user", text.join("\n")))?);
             }

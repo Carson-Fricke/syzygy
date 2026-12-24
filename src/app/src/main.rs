@@ -303,13 +303,17 @@ fn sign_in_claude_code() -> Result<()> {
         .ok()
         .is_some_and(|token| !token.trim().is_empty())
     {
-        anthropic::claude_subscription::subscription_scope()?;
+        anthropic::claude_subscription::connect()?;
+        println!("Claude Code account connected.");
+        return Ok(());
+    }
+    if anthropic::claude_subscription::connect().is_ok() {
         println!("Claude Code account connected.");
         return Ok(());
     }
     match Command::new("claude").args(["auth", "login"]).status() {
         Ok(status) if status.success() => {
-            anthropic::claude_subscription::subscription_scope()?;
+            anthropic::claude_subscription::connect()?;
             println!("Claude Code account connected.");
             return Ok(());
         }
@@ -473,11 +477,17 @@ fn show_event(event: &Event) -> Result<()> {
                 );
             }
         }
-        Fact::CallResult(result) => println!(
-            "Result {}: {}",
-            printable(&result.call_id),
-            serde_json::to_string(&tool_output(result.message.message.content()))?
-        ),
+        Fact::CallResult(result) => {
+            let mut output = runtime::contracts::model::ToolOutput::text(tool_output(
+                result.message.message.content(),
+            ));
+            output.parts.extend(result.message.parts());
+            println!(
+                "Result {}: {}",
+                printable(&result.call_id),
+                serde_json::to_string(&output.to_text())?
+            );
+        }
         fact => {
             if let Some(message) = fact.message() {
                 let text = printable(message.message.content().text());

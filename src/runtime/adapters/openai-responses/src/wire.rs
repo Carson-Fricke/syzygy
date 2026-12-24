@@ -69,7 +69,12 @@ fn cell_call(call: &ToolCall, options: &RequestOptions) -> bool {
     matches!(call.name.as_str(), "exec" | "wait")
         && match call.namespace.as_deref() {
             Some(group) => group == "functions",
-            None => code_mode(options),
+            // A settled custom exec remains a cell when permissions change
+            // and its declaration disappears from the current offer.
+            None => {
+                code_mode(options)
+                    || (call.name == "exec" && matches!(call.input, ToolInput::Custom { .. }))
+            }
         }
 }
 
@@ -102,7 +107,26 @@ pub(crate) fn prepare(
         match item {
             ModelItem::Developer(text) => input.push(text_message("developer", text)),
             ModelItem::Reasoning(next) => effort = Some(next),
-            ModelItem::User(parts) => input.push(json!({
+            ModelItem::Agent {
+                author,
+                recipient,
+                parts,
+                payload_start,
+            } if settings.additional_tools => {
+                let mut blocks = content(parts, options.files.as_ref())?;
+                if let Some(offset) = payload_start {
+                    let [Part::Text { text }] = parts.as_slice() else {
+                        return Err(Error::Invalid("Invalid task delivery"));
+                    };
+                    let (header, payload) = text
+                        .split_at_checked(*offset)
+                        .ok_or(Error::Invalid("Invalid task payload boundary"))?;
+                    blocks[0]["text"] = json!(header);
+                    blocks.push(json!({"type":"encrypted_content","encrypted_content":payload}));
+                }
+                input.push(json!({"type":"agent_message","author":author,"recipient":recipient,"content":blocks}));
+            }
+            ModelItem::User(parts) | ModelItem::Agent { parts, .. } => input.push(json!({
                 "type": "message", "role": "user",
                 "content": content(parts, options.files.as_ref())?,
             })),
@@ -166,7 +190,7 @@ pub(crate) fn prepare(
 }
 
 /// The retained output items of a reply produced for this model and account.
-fn native_output<'a>(
+pub(crate) fn native_output<'a>(
     binding: &ProviderBinding,
     reply: &'a ModelReply,
 ) -> Result<&'a Vec<Value>, Error> {

@@ -97,7 +97,7 @@ pub(crate) fn prepare(
                 transcript.text(&format!("<system-reminder>\n{text}\n</system-reminder>"))
             }
             ModelItem::Reasoning(effort) => transcript.effort(effort),
-            ModelItem::User(parts) => {
+            ModelItem::User(parts) | ModelItem::Agent { parts, .. } => {
                 for block in sources.blocks(parts)? {
                     transcript.user(block);
                 }

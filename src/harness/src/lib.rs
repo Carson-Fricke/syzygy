@@ -16,6 +16,7 @@ mod delegation;
 pub mod diff;
 mod dsh;
 pub mod files;
+mod mcp;
 pub mod patch;
 pub mod process;
 pub mod profiles;

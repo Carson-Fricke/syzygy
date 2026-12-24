@@ -1,4 +1,12 @@
-﻿use std::{
+//! Claude Code subscription OAuth and Syzygy's own grant.
+//!
+//! Syzygy keeps the Claude subscription tokens and account scope in its own
+//! protected `claude.grant` under `SYZYGY_HOME`. Claude Code's configuration
+//! files are read only when `syzygy login --provider claude-subscription`
+//! imports an existing sign-in, and are never written. Signing out removes only
+//! Syzygy's grant.
+
+use std::{
     env, fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -8,10 +16,12 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Url};
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use syzygy_provider_http::deliver;
 use syzygy_runtime_contracts::model::ProviderError;
+use syzygy_runtime_storage::{read_projection, replace_projection};
 
 pub(crate) const REQUEST_VERSION: &str = "2023-06-01";
 pub(crate) const BETAS: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11";
@@ -23,19 +33,33 @@ const OAUTH_AUTHORIZE: &str = "https://claude.ai/oauth/authorize";
 const OAUTH_TOKEN: &str = "https://console.anthropic.com/v1/oauth/token";
 const OAUTH_REDIRECT: &str = "https://console.anthropic.com/oauth/code/callback";
 const OAUTH_SCOPE: &str = "org:create_api_key user:profile user:inference";
+const GRANT_FILE: &str = "claude.grant";
+
+fn not_connected() -> ProviderError {
+    ProviderError::auth(
+        "Claude Code subscription is not connected; run `syzygy login --provider \
+         claude-subscription` to sign in",
+    )
+}
 
 fn not_signed_in() -> ProviderError {
     ProviderError::auth(
-        "Claude Code subscription is not signed in; run `claude auth login` (install the Claude \
-         Code executable and put `claude` on PATH), sign in with `syzygy login --provider \
-         claude-subscription`, or set CLAUDE_CODE_OAUTH_TOKEN",
+        "Claude Code is not signed in; run `claude auth login` or sign in with `syzygy login \
+         --provider claude-subscription`, or set CLAUDE_CODE_OAUTH_TOKEN",
     )
 }
 
 fn expired() -> ProviderError {
     ProviderError::auth(
-        "Claude Code subscription sign-in expired; run `claude auth login` or sign in again with \
+        "Claude Code subscription sign-in expired; run `claude auth login` and reconnect with \
          `syzygy login --provider claude-subscription`",
+    )
+}
+
+fn unreadable_grant() -> ProviderError {
+    ProviderError::auth(
+        "the Claude Code subscription grant is unreadable; run `syzygy login --provider \
+         claude-subscription` to sign in again",
     )
 }
 
@@ -59,29 +83,77 @@ fn explicit_config_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn config_dir() -> Option<PathBuf> {
-    explicit_config_dir().or_else(|| home_dir().map(|home| home.join(".claude")))
+fn syzygy_home() -> Option<PathBuf> {
+    env::var_os("SYZYGY_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join(".syzygy")))
 }
 
-fn credentials_path() -> Option<PathBuf> {
-    config_dir().map(|dir| dir.join(".credentials.json"))
+/// The paths one connection resolves: Syzygy's grant, Claude Code's files for
+/// the login import, and any token supplied through the environment.
+struct Paths {
+    home: Option<PathBuf>,
+    config: Option<PathBuf>,
+    accounts: Vec<PathBuf>,
+    token: Option<String>,
 }
 
-fn account_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(dir) = explicit_config_dir() {
-        paths.push(dir.join(".claude.json"));
+impl Paths {
+    fn from_env() -> Self {
+        let explicit = explicit_config_dir();
+        let config = explicit
+            .clone()
+            .or_else(|| home_dir().map(|home| home.join(".claude")));
+        let mut accounts = Vec::new();
+        if let Some(dir) = &explicit {
+            accounts.push(dir.join(".claude.json"));
+        }
+        if let Some(home) = home_dir() {
+            accounts.push(home.join(".claude.json"));
+        }
+        if explicit.is_none()
+            && let Some(dir) = &config
+        {
+            accounts.push(dir.join(".claude.json"));
+        }
+        accounts.dedup();
+        let token = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"]
+            .iter()
+            .find_map(|name| {
+                env::var(name)
+                    .ok()
+                    .map(|token| token.trim().to_owned())
+                    .filter(|token| !token.is_empty())
+            });
+        Self {
+            home: syzygy_home(),
+            config,
+            accounts,
+            token,
+        }
     }
-    if let Some(home) = home_dir() {
-        paths.push(home.join(".claude.json"));
+
+    fn credentials(&self) -> Option<PathBuf> {
+        self.config
+            .as_ref()
+            .map(|dir| dir.join(".credentials.json"))
     }
-    if explicit_config_dir().is_none()
-        && let Some(dir) = config_dir()
-    {
-        paths.push(dir.join(".claude.json"));
+
+    fn grant(&self) -> Option<PathBuf> {
+        self.home.as_ref().map(|home| home.join(GRANT_FILE))
     }
-    paths.dedup();
-    paths
+}
+
+/// Syzygy's own Claude subscription grant. It holds the tokens and the chat
+/// account scope; Claude Code keeps custody of its separate sign-in.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_at: u64,
+    scope: String,
 }
 
 fn string<'a>(value: &'a Value, names: &[&str]) -> Option<&'a str> {
@@ -128,8 +200,8 @@ fn scope_from_token(token: &str) -> String {
     format!("{:x}", digest.finalize())
 }
 
-fn account_identity() -> Option<(String, String)> {
-    for path in account_paths() {
+fn account_identity(paths: &Paths) -> Option<(String, String)> {
+    for path in &paths.accounts {
         let Ok(bytes) = fs::read(path) else {
             continue;
         };
@@ -149,31 +221,23 @@ fn account_identity() -> Option<(String, String)> {
     None
 }
 
-struct Loaded {
+struct Imported {
     access: String,
     refresh: Option<String>,
     expires_at: u64,
-    stored_scope: Option<String>,
-    path: Option<PathBuf>,
+    legacy_scope: Option<String>,
 }
 
-fn load_credentials() -> Result<Loaded, ProviderError> {
-    for name in ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"] {
-        if let Some(token) = env::var(name)
-            .ok()
-            .map(|token| token.trim().to_owned())
-            .filter(|token| !token.is_empty())
-        {
-            return Ok(Loaded {
-                access: token,
-                refresh: None,
-                expires_at: 0,
-                stored_scope: None,
-                path: None,
-            });
-        }
+fn read_claude_code_login(paths: &Paths) -> Result<Imported, ProviderError> {
+    if let Some(token) = paths.token.clone() {
+        return Ok(Imported {
+            access: token,
+            refresh: None,
+            expires_at: 0,
+            legacy_scope: None,
+        });
     }
-    let path = credentials_path().ok_or_else(not_signed_in)?;
+    let path = paths.credentials().ok_or_else(not_signed_in)?;
     let bytes = fs::read(&path).map_err(|_| not_signed_in())?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| ProviderError::auth("the Claude Code credential file is unreadable"))?;
@@ -191,22 +255,91 @@ fn load_credentials() -> Result<Loaded, ProviderError> {
             }
         })
         .unwrap_or(0);
-    let stored_scope = string(oauth, &["syzygyScope"]).map(str::to_owned);
-    Ok(Loaded {
+    let legacy_scope = string(oauth, &["syzygyScope"]).map(str::to_owned);
+    Ok(Imported {
         access,
         refresh,
         expires_at,
-        stored_scope,
-        path: Some(path),
+        legacy_scope,
     })
 }
 
+fn load_grant(paths: &Paths) -> Result<Option<(Grant, PathBuf)>, ProviderError> {
+    let Some(path) = paths.grant() else {
+        return Ok(None);
+    };
+    let bytes = match read_projection(&path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(unreadable_grant()),
+    };
+    let bytes = unprotect(&bytes).map_err(|_| unreadable_grant())?;
+    let grant: Grant = serde_json::from_slice(&bytes).map_err(|_| unreadable_grant())?;
+    Ok(Some((grant, path)))
+}
+
+fn write_grant(path: &Path, grant: &Grant) -> Result<(), ProviderError> {
+    let bytes = serde_json::to_vec(grant)
+        .map_err(|_| ProviderError::invalid("could not encode the Claude subscription grant"))?;
+    let protected = protect(&bytes)
+        .map_err(|_| ProviderError::invalid("could not protect the Claude subscription grant"))?;
+    replace_projection(path, &protected)
+        .map_err(|_| ProviderError::invalid("could not save the Claude subscription grant"))
+}
+
+fn save_grant(paths: &Paths, grant: &Grant) -> Result<(), ProviderError> {
+    let home = paths
+        .home
+        .as_ref()
+        .ok_or_else(|| ProviderError::auth("set SYZYGY_HOME to a private directory"))?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(home)
+        .map_err(|_| ProviderError::invalid("could not create the Syzygy data directory"))?;
+    write_grant(&home.join(GRANT_FILE), grant)
+}
+
+/// Import the Claude Code sign-in already on this computer into Syzygy's own
+/// grant. Claude Code's files are read only and never changed.
+pub fn connect() -> Result<String, ProviderError> {
+    connect_with(&Paths::from_env())
+}
+
+fn connect_with(paths: &Paths) -> Result<String, ProviderError> {
+    let imported = read_claude_code_login(paths)?;
+    let account_scope =
+        account_identity(paths).map(|(org, email)| scope_from_account(&org, &email));
+    let scope = imported
+        .legacy_scope
+        .clone()
+        .or(account_scope)
+        .unwrap_or_else(|| scope_from_token(&imported.access));
+    save_grant(
+        paths,
+        &Grant {
+            access_token: imported.access,
+            refresh_token: imported.refresh,
+            expires_at: imported.expires_at,
+            scope: scope.clone(),
+        },
+    )?;
+    Ok(scope)
+}
+
 pub fn subscription_scope() -> Result<String, ProviderError> {
-    let loaded = load_credentials()?;
-    Ok(loaded
-        .stored_scope
-        .or_else(|| account_identity().map(|(org, email)| scope_from_account(&org, &email)))
-        .unwrap_or_else(|| scope_from_token(&loaded.access)))
+    subscription_scope_with(&Paths::from_env())
+}
+
+fn subscription_scope_with(paths: &Paths) -> Result<String, ProviderError> {
+    load_grant(paths)?
+        .map(|(grant, _)| grant.scope)
+        .ok_or_else(not_connected)
 }
 
 struct State {
@@ -225,11 +358,11 @@ pub(crate) struct Subscription {
 
 impl Subscription {
     pub(crate) fn load() -> Result<Self, ProviderError> {
-        let loaded = load_credentials()?;
-        let scope = loaded
-            .stored_scope
-            .or_else(|| account_identity().map(|(org, email)| scope_from_account(&org, &email)))
-            .unwrap_or_else(|| scope_from_token(&loaded.access));
+        Self::load_with(&Paths::from_env(), &oauth_token_url())
+    }
+
+    fn load_with(paths: &Paths, token_url: &str) -> Result<Self, ProviderError> {
+        let (grant, path) = load_grant(paths)?.ok_or_else(not_connected)?;
         let http = Client::builder()
             .user_agent(USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
@@ -238,14 +371,14 @@ impl Subscription {
             .build()
             .map_err(|_| ProviderError::invalid("could not build the Claude Code client"))?;
         Ok(Self {
-            scope,
+            scope: grant.scope,
             state: Mutex::new(State {
-                access: loaded.access,
-                refresh: loaded.refresh,
-                expires_at: loaded.expires_at,
-                path: loaded.path,
+                access: grant.access_token,
+                refresh: grant.refresh_token,
+                expires_at: grant.expires_at,
+                path: Some(path),
             }),
-            token_url: oauth_token_url(),
+            token_url: token_url.into(),
             http,
         })
     }
@@ -318,83 +451,100 @@ impl Subscription {
         state.refresh = refresh.clone();
         state.expires_at = expires_at;
         if let Some(path) = &state.path {
-            save_tokens(
+            write_grant(
                 path,
-                &access,
-                refresh.as_deref(),
-                expires_at,
-                Some(&self.scope),
+                &Grant {
+                    access_token: access.clone(),
+                    refresh_token: refresh,
+                    expires_at,
+                    scope: self.scope.clone(),
+                },
             )?;
         }
         Ok(access)
     }
 }
 
-fn save_tokens(
-    path: &Path,
-    access: &str,
-    refresh: Option<&str>,
-    expires_at: u64,
-    scope: Option<&str>,
-) -> Result<(), ProviderError> {
-    let mut value: Value = fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_else(|| json!({}));
-    if !value.is_object() {
-        value = json!({});
-    }
-    if !value.get("claudeAiOauth").is_some_and(Value::is_object) {
-        value
-            .as_object_mut()
-            .expect("object")
-            .insert("claudeAiOauth".into(), json!({}));
-    }
-    let oauth = value
-        .get_mut("claudeAiOauth")
-        .and_then(Value::as_object_mut)
-        .expect("oauth object");
-    oauth.insert("accessToken".into(), access.into());
-    if let Some(refresh) = refresh {
-        oauth.insert("refreshToken".into(), refresh.into());
-    }
-    oauth.insert("expiresAt".into(), json!(expires_at));
-    if let Some(scope) = scope {
-        oauth.insert("syzygyScope".into(), scope.into());
-    }
-    write_private(
-        path,
-        &serde_json::to_vec(&value).map_err(|_| {
-            ProviderError::invalid("could not encode the Claude Code credential file")
-        })?,
-    )
+#[cfg(unix)]
+fn protect(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    Ok(bytes.to_vec())
+}
+#[cfg(unix)]
+use protect as unprotect;
+
+#[cfg(windows)]
+fn protect(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    dpapi(bytes, true)
+}
+#[cfg(windows)]
+fn unprotect(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    dpapi(bytes, false)
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), ProviderError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|_| {
-            ProviderError::invalid("could not create the Claude Code configuration directory")
-        })?;
+#[cfg(windows)]
+fn dpapi(bytes: &[u8], encrypt: bool) -> io::Result<Vec<u8>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        },
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes
+            .len()
+            .try_into()
+            .map_err(|_| io::Error::other("credential is too large"))?,
+        pbData: bytes.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // Both APIs read the input for the duration of the call and allocate
+    // successful output using LocalAlloc. No machine-wide protection flag is set.
+    unsafe {
+        let ok = if encrypt {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData.cast());
+        Ok(result)
     }
-    fs::write(path, bytes)
-        .map_err(|_| ProviderError::invalid("could not save the Claude Code credential file"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
 }
 
+/// Remove only Syzygy's grant. Never delete Claude Code's own credential file.
 pub fn sign_out() -> Result<(), ProviderError> {
-    let Some(path) = credentials_path() else {
+    sign_out_with(&Paths::from_env())
+}
+
+fn sign_out_with(paths: &Paths) -> Result<(), ProviderError> {
+    let Some(path) = paths.grant() else {
         return Ok(());
     };
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(ProviderError::invalid(
-            "could not remove the Claude Code sign-in",
+            "could not remove the Claude subscription grant",
         )),
     }
 }
@@ -466,62 +616,25 @@ fn parse_code(pasted: &str, expected_state: &str) -> Result<String, ProviderErro
     Ok(code)
 }
 
-fn response_account(value: &Value) -> Option<(String, String, Option<String>)> {
+fn response_account(value: &Value) -> Option<(String, String)> {
     let account = value.get("account").unwrap_or(&Value::Null);
     let organization = value.get("organization").unwrap_or(&Value::Null);
     let email = string(account, &["email_address", "emailAddress", "email"])
         .or_else(|| string(value, &["email_address", "emailAddress", "email"]))?;
-    let account_uuid = string(account, &["uuid", "accountUuid", "account_uuid", "id"])
-        .or_else(|| string(value, &["account_uuid", "accountUuid"]));
     let org = string(
         organization,
         &["uuid", "organizationUuid", "organization_uuid", "id"],
     )
     .or_else(|| string(value, &["organization_uuid", "organizationUuid", "orgId"]))?;
-    Some((
-        org.to_owned(),
-        email.to_owned(),
-        account_uuid.map(str::to_owned),
-    ))
+    Some((org.to_owned(), email.to_owned()))
 }
 
-fn remember_account(org: &str, email: &str, account_uuid: Option<&str>) {
-    let path = account_paths()
-        .into_iter()
-        .find(|path| path.exists())
-        .or_else(|| {
-            explicit_config_dir()
-                .map(|dir| dir.join(".claude.json"))
-                .or_else(|| home_dir().map(|home| home.join(".claude.json")))
-        });
-    let Some(path) = path else {
-        return;
-    };
-    let mut value: Value = fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    let account = value
-        .as_object_mut()
-        .expect("object")
-        .entry("oauthAccount")
-        .or_insert_with(|| json!({}));
-    let Some(account) = account.as_object_mut() else {
-        return;
-    };
-    account.insert("organizationUuid".into(), org.into());
-    account.insert("emailAddress".into(), email.into());
-    if let Some(uuid) = account_uuid {
-        account.insert("accountUuid".into(), uuid.into());
-    }
-    let _ = write_private(
-        &path,
-        serde_json::to_vec(&value).unwrap_or_default().as_slice(),
-    );
-}
-
-fn exchange(code: &str, state: &str, verifier: &str) -> Result<Value, ProviderError> {
+fn exchange(
+    code: &str,
+    state: &str,
+    verifier: &str,
+    token_url: &str,
+) -> Result<Value, ProviderError> {
     let client = Client::builder()
         .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
@@ -529,7 +642,6 @@ fn exchange(code: &str, state: &str, verifier: &str) -> Result<Value, ProviderEr
         .read_timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|_| ProviderError::invalid("could not build the Claude Code client"))?;
-    let url = oauth_token_url();
     let body = json!({
         "grant_type": "authorization_code",
         "code": code,
@@ -538,7 +650,7 @@ fn exchange(code: &str, state: &str, verifier: &str) -> Result<Value, ProviderEr
         "redirect_uri": OAUTH_REDIRECT,
         "code_verifier": verifier,
     });
-    let response = deliver(|| client.post(&url).json(&body), None, LABEL)?;
+    let response = deliver(|| client.post(token_url).json(&body), None, LABEL)?;
     if !response.status().is_success() {
         return Err(ProviderError::auth(format!(
             "Claude Code sign-in was refused ({})",
@@ -553,6 +665,15 @@ pub fn sign_in(
     launch: impl FnOnce(&Url) -> io::Result<()>,
     read_code: impl FnOnce() -> io::Result<String>,
 ) -> Result<String, ProviderError> {
+    sign_in_with(&Paths::from_env(), &oauth_token_url(), launch, read_code)
+}
+
+fn sign_in_with(
+    paths: &Paths,
+    token_url: &str,
+    launch: impl FnOnce(&Url) -> io::Result<()>,
+    read_code: impl FnOnce() -> io::Result<String>,
+) -> Result<String, ProviderError> {
     let verifier = random_value()?;
     let state = random_value()?;
     let url = authorize_url(&verifier, &state)?;
@@ -560,90 +681,27 @@ pub fn sign_in(
     let pasted =
         read_code().map_err(|_| ProviderError::auth("could not read the Claude Code code"))?;
     let code = parse_code(&pasted, &state)?;
-    let grant = exchange(&code, &state, &verifier)?;
+    let grant = exchange(&code, &state, &verifier, token_url)?;
     let access = string(&grant, &["access_token", "accessToken"])
         .ok_or_else(|| ProviderError::auth("Claude Code returned no access token"))?
         .to_owned();
     let refresh = string(&grant, &["refresh_token", "refreshToken"]).map(str::to_owned);
     let expires_at = expiry_ms(&grant);
-    let granted_scope = string(&grant, &["scope"]).map(str::to_owned);
-    if let Some((org, email, uuid)) = response_account(&grant) {
-        remember_account(&org, &email, uuid.as_deref());
-    }
-    let scope = account_identity()
+    let scope = response_account(&grant)
         .map(|(org, email)| scope_from_account(&org, &email))
         .unwrap_or_else(|| scope_from_token(&access));
-    let path = credentials_path()
-        .ok_or_else(|| ProviderError::auth("set HOME to store the Claude Code sign-in"))?;
-    let scopes: Vec<String> = granted_scope
-        .or_else(|| {
-            fs::read(&path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .and_then(|value| {
-                    let oauth = value.get("claudeAiOauth").unwrap_or(&value);
-                    oauth.get("scopes").and_then(Value::as_array).cloned()
-                })
-                .map(|scopes| {
-                    scopes
-                        .into_iter()
-                        .filter_map(|value| value.as_str().map(str::to_owned))
-                        .collect()
-                })
-        })
-        .map(|text| text.split_ascii_whitespace().map(str::to_owned).collect())
-        .filter(|scopes: &Vec<String>| !scopes.is_empty())
-        .unwrap_or_else(|| vec!["user:inference".into(), "user:profile".into()]);
-    let mut value: Value = fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    if !value.get("claudeAiOauth").is_some_and(Value::is_object) {
-        value
-            .as_object_mut()
-            .expect("object")
-            .insert("claudeAiOauth".into(), json!({}));
-    }
-    let oauth: &mut Map<String, Value> = value
-        .get_mut("claudeAiOauth")
-        .and_then(Value::as_object_mut)
-        .expect("oauth object");
-    oauth.insert("accessToken".into(), access.into());
-    if let Some(refresh) = refresh {
-        oauth.insert("refreshToken".into(), refresh.into());
-    }
-    oauth.insert("expiresAt".into(), json!(expires_at));
-    oauth.insert("scopes".into(), json!(scopes));
-    oauth.insert("syzygyScope".into(), scope.clone().into());
-    write_private(
-        &path,
-        &serde_json::to_vec(&value).map_err(|_| {
-            ProviderError::invalid("could not encode the Claude Code credential file")
-        })?,
+    save_grant(
+        paths,
+        &Grant {
+            access_token: access,
+            refresh_token: refresh,
+            expires_at,
+            scope: scope.clone(),
+        },
     )?;
     Ok(scope)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn account_scope_is_stable_across_token_rotation_and_email_case() {
-        let first = scope_from_account("org", "Me@Example.com");
-        let second = scope_from_account("org", " me@example.com ");
-        assert_eq!(first, second);
-        assert_ne!(first, scope_from_account("other", "me@example.com"));
-        assert_ne!(first, scope_from_account("org", "other@example.com"));
-        assert_ne!(first, scope_from_token("token"));
-    }
-
-    #[test]
-    fn pasted_codes_must_match_the_pending_state() {
-        assert_eq!(parse_code("abc#state", "state").unwrap(), "abc");
-        let error = parse_code("abc#other", "state").unwrap_err();
-        assert_eq!(error.kind, syzygy_runtime_contracts::model::ErrorKind::Auth);
-        assert!(parse_code("abc", "state").is_err());
-    }
-}
+#[path = "../tests/unit/claude_subscription.rs"]
+mod tests;

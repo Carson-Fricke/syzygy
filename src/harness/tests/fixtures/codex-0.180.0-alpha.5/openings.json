@@ -1,0 +1,346 @@
+{
+  "gpt-6.3-astra": {
+    "script_helpers": [],
+    "instructions_sha256": "6e6fec53f844610a8e2283eb363f6796ac96ae04a6ac9cdbaab04edc1b968655",
+    "namespaces": {
+      "functions": [
+        "exec",
+        "wait",
+        "request_user_input_async",
+        "send_message_to_user_async",
+        "list_agent_models"
+      ],
+      "clock": [
+        "sleep"
+      ],
+      "collaboration": [
+        "followup_task",
+        "interrupt_agent",
+        "list_agents",
+        "send_message",
+        "spawn_agent",
+        "wait_agent"
+      ]
+    },
+    "options": {
+      "stream": true,
+      "tool_choice": "auto",
+      "parallel_tool_calls": false,
+      "reasoning": {
+        "effort": "low",
+        "context": "all_turns"
+      },
+      "store": false,
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "text": {
+        "verbosity": "low"
+      }
+    }
+  },
+  "gpt-6.2-astra": {
+    "script_helpers": [],
+    "instructions_sha256": "6c8bdad0f92784f908323ae3bcf7cb12c2fcd15fd7fbb36bc67d608da826165e",
+    "namespaces": {
+      "functions": [
+        "exec",
+        "wait",
+        "request_user_input_async",
+        "send_message_to_user_async",
+        "list_agent_models"
+      ],
+      "clock": [
+        "sleep"
+      ],
+      "collaboration": [
+        "followup_task",
+        "interrupt_agent",
+        "list_agents",
+        "send_message",
+        "spawn_agent",
+        "wait_agent"
+      ]
+    },
+    "options": {
+      "stream": true,
+      "tool_choice": "auto",
+      "parallel_tool_calls": false,
+      "reasoning": {
+        "effort": "low",
+        "context": "all_turns"
+      },
+      "store": false,
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "text": {
+        "verbosity": "low"
+      }
+    }
+  },
+  "gpt-6.2-sol": {
+    "script_helpers": [],
+    "instructions_sha256": "6c8bdad0f92784f908323ae3bcf7cb12c2fcd15fd7fbb36bc67d608da826165e",
+    "namespaces": {
+      "functions": [
+        "exec",
+        "wait",
+        "request_user_input_async",
+        "send_message_to_user_async",
+        "list_agent_models"
+      ],
+      "clock": [
+        "sleep"
+      ],
+      "collaboration": [
+        "followup_task",
+        "interrupt_agent",
+        "list_agents",
+        "send_message",
+        "spawn_agent",
+        "wait_agent"
+      ]
+    },
+    "options": {
+      "stream": true,
+      "tool_choice": "auto",
+      "parallel_tool_calls": false,
+      "reasoning": {
+        "effort": "low",
+        "context": "all_turns"
+      },
+      "store": false,
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "text": {
+        "verbosity": "low"
+      }
+    }
+  },
+  "gpt-6.1-terra": {
+    "script_helpers": [],
+    "instructions_sha256": "90d6721b2848a8462e1ca2bb5aac10fad29ab7707a669d982b504e98a332e9b1",
+    "namespaces": {
+      "functions": [
+        "exec",
+        "wait",
+        "request_user_input_async",
+        "list_agent_models"
+      ],
+      "clock": [
+        "sleep"
+      ],
+      "collaboration": [
+        "followup_task",
+        "interrupt_agent",
+        "list_agents",
+        "send_message",
+        "spawn_agent",
+        "wait_agent"
+      ]
+    },
+    "options": {
+      "stream": true,
+      "tool_choice": "auto",
+      "parallel_tool_calls": false,
+      "reasoning": {
+        "effort": "low",
+        "context": "all_turns"
+      },
+      "store": false,
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "text": {
+        "verbosity": "low"
+      }
+    }
+  },
+  "gpt-6.1-sol": {
+    "script_helpers": [],
+    "instructions_sha256": "3c43dfaabb60f17def6b94fb672f4600b08b4f35ca4e27912595947329fe9da2",
+    "namespaces": {
+      "functions": [
+        "exec",
+        "wait",
+        "request_user_input_async",
+        "list_agent_models"
+      ],
+      "clock": [
+        "sleep"
+      ],
+      "collaboration": [
+        "followup_task",
+        "interrupt_agent",
+        "list_agents",
+        "send_message",
+        "spawn_agent",
+        "wait_agent"
+      ]
+    },
+    "options": {
+      "stream": true,
+      "tool_choice": "auto",
+      "parallel_tool_calls": false,
+      "reasoning": {
+        "effort": "low",
+        "context": "all_turns"
+      },
+      "store": false,
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "text": {
+        "verbosity": "low"
+      }
+    }
+  },
+  "gpt-6-astra": {
+    "script_helpers": [],
+    "instructions_sha256": "90d6721b2848a8462e1ca2bb5aac10fad29ab7707a669d982b504e98a332e9b1",
+    "namespaces": {
+      "functions": [
+        "exec",
+        "wait",
+        "request_user_input_async",
+        "list_agent_models"
+      ],
+      "clock": [
+        "sleep"
+      ],
+      "collaboration": [
+        "followup_task",
+        "interrupt_agent",
+        "list_agents",
+        "send_message",
+        "spawn_agent",
+        "wait_agent"
+      ]
+    },
+    "options": {
+      "stream": true,
+      "tool_choice": "auto",
+      "parallel_tool_calls": false,
+      "reasoning": {
+        "effort": "low",
+        "context": "all_turns"
+      },
+      "store": false,
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "text": {
+        "verbosity": "low"
+      }
+    }
+  },
+  "gpt-6-sol": {
+    "script_helpers": [],
+    "instructions_sha256": "8fa2135c6f2f3369f6f8e507c63371b097503bd6d02c248d45cb87b0c5185ca9",
+    "namespaces": {
+      "functions": [
+        "exec",
+        "wait",
+        "request_user_input_async",
+        "list_agent_models"
+      ],
+      "clock": [
+        "sleep"
+      ],
+      "collaboration": [
+        "followup_task",
+        "interrupt_agent",
+        "list_agents",
+        "send_message",
+        "spawn_agent",
+        "wait_agent"
+      ]
+    },
+    "options": {
+      "stream": true,
+      "tool_choice": "auto",
+      "parallel_tool_calls": false,
+      "reasoning": {
+        "effort": "medium",
+        "context": "all_turns"
+      },
+      "store": false,
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "text": {
+        "verbosity": "low"
+      }
+    }
+  },
+  "gpt-6-luna": {
+    "script_helpers": [],
+    "instructions_sha256": "4a9dd6b80dd8acba9d82183141c9c1b0f7ac273558de414c6e2734e7b9fc2b29",
+    "namespaces": {
+      "functions": [
+        "exec",
+        "wait",
+        "request_user_input_async",
+        "list_agent_models"
+      ],
+      "clock": [
+        "sleep"
+      ],
+      "collaboration": [
+        "followup_task",
+        "interrupt_agent",
+        "list_agents",
+        "send_message",
+        "spawn_agent",
+        "wait_agent"
+      ]
+    },
+    "options": {
+      "stream": true,
+      "tool_choice": "auto",
+      "parallel_tool_calls": false,
+      "reasoning": {
+        "effort": "medium",
+        "context": "all_turns"
+      },
+      "store": false,
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "text": {
+        "verbosity": "low"
+      }
+    }
+  },
+  "gpt-5.6-luna": {
+    "script_helpers": [
+      "list_agent_models",
+      "spawn_agent"
+    ],
+    "instructions_sha256": "0972574f9d43b6c30321624b9ba5eec3a47db32251b7ba6d94807bf5295170e3",
+    "namespaces": {
+      "functions": [
+        "exec",
+        "wait"
+      ]
+    },
+    "options": {
+      "stream": true,
+      "tool_choice": "auto",
+      "parallel_tool_calls": false,
+      "reasoning": {
+        "effort": "medium",
+        "context": "all_turns"
+      },
+      "store": false,
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "text": {
+        "verbosity": "low"
+      }
+    }
+  }
+}

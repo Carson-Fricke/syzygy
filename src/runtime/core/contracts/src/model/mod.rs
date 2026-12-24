@@ -64,6 +64,14 @@ pub enum ModelItem {
     Developer(String),
     /// Input the model answers: text, and images, documents and files.
     User(Vec<Part>),
+    /// A routed message from a delegated task. Its parts include a portable text rendering.
+    Agent {
+        author: String,
+        recipient: String,
+        parts: Vec<Part>,
+        /// Byte boundary between the header and an opaque, provider-issued task payload.
+        payload_start: Option<usize>,
+    },
     /// The reasoning effort from here on. The request keeps the effort it
     /// began with, so everything before this stays as it was sent.
     Reasoning(String),

@@ -226,6 +226,8 @@ pub struct DelegateTool;
 #[derive(Default)]
 pub struct Delegation<'a> {
     pub inherit_history: bool,
+    /// Optional routing data recorded with the first delivery.
+    pub data: Value,
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub wait: bool,
@@ -292,6 +294,15 @@ impl DelegateTool {
     /// A parent's correction stays agent input. Term and assignment checks
     /// keep it with the task the caller originally delegated.
     pub fn steer(ctx: &ToolContext, id: &str, text: &str) -> Result<ToolOutcome, ToolError> {
+        Self::steer_with(ctx, id, text, Value::Null)
+    }
+
+    pub fn steer_with(
+        ctx: &ToolContext,
+        id: &str,
+        text: &str,
+        data: Value,
+    ) -> Result<ToolOutcome, ToolError> {
         let engine = &ctx.engine;
         let child = engine.conversation(id).map_err(tool_error)?;
         let agent = engine.agent(id).map_err(tool_error)?;
@@ -303,7 +314,9 @@ impl DelegateTool {
         }
         let key = derived("parent", &ctx.conversation, &ctx.idempotency_key);
         let message = super::incoming(&key, text, sources::PARENT).map_err(tool_error)?;
-        let mut delivery = Delivery::new(message, sources::PARENT).actor(&ctx.conversation);
+        let mut delivery = Delivery::new(message, sources::PARENT)
+            .actor(&ctx.conversation)
+            .data(data);
         delivery.term = Some(child.term);
         if agent.status.terminal() {
             let saved = ctx.configuration().map_err(tool_error)?;
@@ -475,7 +488,7 @@ impl DelegateTool {
             id,
             spec,
             settings,
-            &assignment(task)?,
+            &assignment(task)?.data(choices.data),
             offered.delegation_budget,
         )
         .map_err(tool_error)?

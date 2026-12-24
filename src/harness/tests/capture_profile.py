@@ -1,5 +1,6 @@
 """Capture sanitized complete Codex App Server exchanges using only loopback."""
 
+import hashlib
 import json
 import os
 import re
@@ -29,6 +30,34 @@ assert (
 )
 OUT = Path(__file__).parent / "fixtures" / ("codex-" + VERSION)
 OUT.mkdir(exist_ok=True)
+
+
+# --catalog collects a small projection instead of storing nine copies of
+# the host prompts and common schemas. All accounts and endpoints are fake.
+CATALOG = (
+    "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra",
+    "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna",
+)
+openings = {}
+
+
+def opening(body):
+    items = body["input"]
+    prompt = next(i for i in items if i["type"] == "message" and i.get("role") == "developer")
+    prompt = prompt["content"][0]["text"].replace("\r\n", "\n").strip()
+    assert items[0]["type"] == "additional_tools"
+    tools = {g["name"]: [t["name"] for t in g["tools"]] for g in items[0]["tools"]}
+    script = items[0]["tools"][0]["tools"][0]["description"]
+    nested = [name for name in (
+        "request_user_input_async", "send_message_to_user_async", "list_agent_models",
+        "spawn_agent", "send_message", "wait_agent", "clock__sleep",
+    ) if re.search(r"\b" + name + r"\b", script)]
+    return {
+        "script_helpers": nested,
+        "instructions_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+        "namespaces": tools,
+        "options": {k: v for k, v in body.items() if k not in ("input", "model")},
+    }
 
 
 class TeamHandler(Handler):
@@ -82,11 +111,12 @@ class TeamHandler(Handler):
 with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_port}"
-    for model, team in [
+    probes = [(model, False) for model in CATALOG] if '--catalog' in sys.argv else [
         ("gpt-5.5", False),
         ("gpt-6.3-astra", False),
         ("gpt-6.3-astra", True),
-    ]:
+    ]
+    for model, team in probes:
         server.RequestHandlerClass = TeamHandler if team else Handler
         with tempfile.TemporaryDirectory(
             prefix="syzygy-probe-", ignore_cleanup_errors=True
@@ -158,6 +188,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
                 body.pop("prompt_cache_key", None)
                 for item in body["input"]:
                     item.pop("id", None)
+            if "--catalog" in sys.argv:
+                openings[model] = opening(bodies[0])
+                continue
             if team:
                 # The opening catalog is in the model capture. Keep the interleaved
                 # mailbox and calls once, in first-seen order.
@@ -188,3 +221,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             assert "Users" + chr(92) * 2 not in raw
             (OUT / (model + ".json")).write_text(raw + "\n", encoding="utf-8")
     server.shutdown()
+
+if openings:
+    (OUT / "openings.json").write_text(json.dumps(openings, indent=2) + "\n", encoding="utf-8")

@@ -7,6 +7,7 @@ mod account;
 mod auth;
 pub mod catalog;
 mod codex_account;
+mod native;
 mod stream;
 mod wire;
 
@@ -91,8 +92,11 @@ impl Codec for Responses<'_> {
     }
 }
 impl Transport for ResponsesProvider {
+    fn conversation_scoped(&self) -> bool {
+        self.client.backend == Backend::Codex
+    }
     fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError> {
-        body.deliver(account, |payload, cancellation| {
+        let authorize = || -> Result<Access, ProviderError> {
             if account.fingerprint != self.connection {
                 return Err(ProviderError::auth("the signed-in ChatGPT account changed"));
             }
@@ -100,8 +104,25 @@ impl Transport for ResponsesProvider {
             if access.scope != self.connection {
                 return Err(ProviderError::auth("the signed-in ChatGPT account changed"));
             }
-            Ok(self.client.post(&access, payload, cancellation)?)
-        })
+            Ok(access)
+        };
+        if self.client.backend == Backend::Codex {
+            body.deliver_stream(account, |payload, cancellation, binding| {
+                let access = authorize()?;
+                let stream = self.client.native.stream(
+                    &self.client,
+                    &access,
+                    payload,
+                    cancellation,
+                    binding,
+                )?;
+                Ok(Box::new(stream))
+            })
+        } else {
+            body.deliver(account, |payload, cancellation| {
+                Ok(self.client.post(&authorize()?, payload, cancellation)?)
+            })
+        }
     }
     fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
         use syzygy_runtime_contracts::model::WireKind;
@@ -125,7 +146,7 @@ impl Transport for ResponsesProvider {
     }
 }
 
-/// The exact request body `ResponsesProvider` sends for this history. It is
+/// The canonical Responses body before transport framing and continuation. It is
 /// rendered without credentials or network access, so a host can record an
 /// audit of the request before anything is sent.
 pub fn request_body(
@@ -308,7 +329,9 @@ impl Access {
 /// The backend is fixed at construction for both model listing and inference.
 pub struct ChatGpt {
     backend: Backend,
+    native: native::Session,
     http: Client,
+    responses: reqwest::Client,
     api: String,
     oauth: auth::Endpoints,
     /// How long to wait for a reply to start, and then for each part of it.
@@ -321,8 +344,20 @@ impl ChatGpt {
     }
 
     pub fn for_backend(backend: Backend) -> Result<Self, Error> {
+        Self::with_idle(backend, Duration::from_secs(300))
+    }
+
+    fn with_idle(backend: Backend, idle: Duration) -> Result<Self, Error> {
         Ok(Self {
             backend,
+            native: Default::default(),
+            responses: reqwest::Client::builder()
+                .read_timeout(idle)
+                .user_agent(CLIENT_NAME)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(15))
+                .build()
+                .map_err(transport)?,
             http: Client::builder()
                 .user_agent(CLIENT_NAME)
                 .redirect(reqwest::redirect::Policy::none())
@@ -331,7 +366,7 @@ impl ChatGpt {
                 .map_err(transport)?,
             api: backend.api().into(),
             oauth: auth::Endpoints::openai(),
-            idle: Duration::from_secs(300),
+            idle,
         })
     }
 
@@ -403,17 +438,23 @@ impl ChatGpt {
         payload: String,
         cancellation: Option<&syzygy_runtime_contracts::model::Cancellation>,
     ) -> Result<syzygy_provider_http::Response, Error> {
-        let http = reqwest::Client::builder()
-            .user_agent(CLIENT_NAME)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            // Each wait, not the reply: a long one may take any time.
-            .read_timeout(self.idle)
-            .build()
-            .map_err(transport)?;
+        self.post_with_headers(
+            access.headers(self.backend)?,
+            payload.into_bytes(),
+            cancellation,
+        )
+    }
+    fn post_with_headers(
+        &self,
+        headers: header::HeaderMap,
+        payload: Vec<u8>,
+        cancellation: Option<&syzygy_runtime_contracts::model::Cancellation>,
+    ) -> Result<syzygy_provider_http::Response, Error> {
+        // The idle timeout is per read. The whole exchange has no fixed deadline.
         let response = syzygy_provider_http::send(
-            http.post(format!("{}/responses", self.api))
-                .headers(access.headers(self.backend)?)
+            self.responses
+                .post(format!("{}/responses", self.api))
+                .headers(headers)
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::ACCEPT, "text/event-stream")
                 .body(payload),

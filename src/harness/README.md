@@ -83,8 +83,8 @@ Native Syzygy workflows remain responsible for deterministic orchestration.
   session created. Agent worktrees remain available for inspection.
 - Monitor streams command output lines or WebSocket events. TaskStop
   addresses a local child or a background job of the requesting conversation.
-  WebFetch and WebSearch use separate, approved requests to the configured
-  provider with the relevant hosted capability. They do not send chat history.
+  WebFetch uses a provider-hosted request. WebSearch uses the same approved
+  search handler as Codex. Neither request includes conversation history.
 - CronCreate, CronList and CronDelete use the runtime scheduler. A running
   app enqueues prompts for the owning chat on local-time minute boundaries.
   Missed firings coalesce. Durable jobs survive restart in the Syzygy log.
@@ -113,8 +113,8 @@ do not establish HTTP identity or every model and platform combination.
 
 The Codex profile uses App Server `0.180.0-alpha.5` as its conversation
 reference. The base prompts and model routing in `codex/models.rs` retain the
-`rust-v0.179.0` catalog pin. The newer captures check two representative
-models against that catalog. See [fixture provenance](tests/fixtures/PROVENANCE.md)
+`rust-v0.179.0` catalog pin. The newer captures cover nine model openings
+and full exchanges for two representative models. See [fixture provenance](tests/fixtures/PROVENANCE.md)
 and the Apache 2.0 license and notices in `third_party/codex`.
 
 | Models | Variant |
@@ -148,7 +148,7 @@ a body with `read_skill`. Filesystem discovery needs read or command access.
 Select **Plan mode (read only)** in tool grants to allow inspection,
 questions and `update_plan` while removing command, edit, delegation,
 application and hosted tools from the effective catalog. Turning it off
-restores the underlying grants. Hosted web search has a separate grant.
+restores the underlying grants.
 
 ### Local tools and workers
 
@@ -161,14 +161,18 @@ for workspace operations. Both use the same command and patch handlers.
   the command approval gate. Prefix hints never create persistent approvals.
 - `apply_patch` uses Codex's Lark grammar on providers supporting free-form
   tools and a JSON `input` field elsewhere.
-- The default primary coding agent can launch up to three local workers
-  concurrently within its delegation budget. An explicit tool or delegate
-  list overrides the default. Full-history forks inherit the model and
-  effort. Fresh tasks can select another permitted model on the same account.
-  Worker names, messages and follow-ups use the shared conversation journal.
-  An interrupt ends the worker's current turn and a follow-up can reopen it.
-  The built-in worker reports to its parent and cannot launch another worker.
-- Code mode exposes `functions`, `clock` and `collaboration` namespaces. A
+- The built-in Codex worker can delegate recursively within the remaining
+  budget. The harness checks for three active workers across a chat before
+  spawning or reopening a task. Explicit tool lists still allow delegation.
+  Setting `delegation_budget` to zero disables built-in workers. An explicit
+  delegate list replaces them. Full-history forks inherit the model and effort.
+  Fresh tasks can select another permitted model on the same account.
+- Task names, messages, checkpoints and follow-ups use the conversation journal.
+  A task can address its parent or children by canonical path. An interrupt
+  ends the current turn. A follow-up can reopen it with the same history.
+- GPT-5.6 exposes the script entry points under `functions`. GPT-6 adds
+  `clock` and `collaboration`. GPT-6.2 and GPT-6.3 can also send an
+  asynchronous operator message. A
   question or operator message appears in the transcript while work continues.
   Reply by sending ordinary chat input. The direct tool variant retains the
   synchronous question tool. In Plan mode, scripts can also use the deferred
@@ -189,23 +193,45 @@ when available. Goal state lives in chat attributes. Budget and elapsed
 time are computed from logged usage when the goal is checked. A goal
 does not independently schedule turns.
 
-To expose local MCP resources, put an optional `mcp.json` in Syzygy's
-accounts directory. Only add trusted servers. For example, on Windows
+### Web search and MCP
+
+Codex `search_web` and Claude Code `WebSearch` use the same permission
+check and backend selection. Automatic selection prefers `EXA_API_KEY`,
+then `TAVILY_API_KEY`, then hosted search. Set `SYZYGY_WEB_SEARCH` to
+`exa`, `tavily` or `hosted` to pin a backend. Use either `allowed_domains`
+or `blocked_domains` for a query. A domain-restricted provider grant cannot
+be combined with a second search grant.
+
+Both profiles use the same MCP client. To configure tools and resources,
+put an optional `mcp.json` in the Syzygy accounts directory. For example
 
 ```json
-{"docs":{"command":"C:\\Tools\\docs-server.exe","args":["--stdio"]}}
+{
+  "docs": {"command":"C:\\Tools\\docs-server.exe","args":["--stdio"]},
+  "tracker": {
+    "url":"https://mcp.example.org/mcp",
+    "bearer_token_env":"TRACKER_TOKEN",
+    "allowed_tools":["find_issue"]
+  }
+}
 ```
 
-The resource tools require the command grant and follow the command
-approval policy. Each invocation starts a stdio server, initializes it,
-lists resources or templates or reads a URI, and closes the process. Each
-server has a 15-second timeout and a 4 MiB response limit. For pagination,
-pass the server name together with its cursor. See the
-[MCP resource protocol](https://modelcontextprotocol.io/specification/2025-11-25/server/resources).
+Use a trusted absolute executable path or a Streamable HTTP URL. HTTP
+without TLS is restricted to loopback. Set `allowed_tools` per server to
+restrict discovery and invocation. An empty list allows only resources.
+Omitting the list allows all tools on that server. Tokens are read from
+the named environment variable.
+
+The command grant and approval policy apply to resource access,
+`list_mcp_tools` and `call_mcp_tool`. Supply the server name, tool name
+and an `arguments` object to invoke a tool. Each call negotiates a session,
+executes the request and closes the process or HTTP session. The client
+limits responses to 4 MiB and applies a 15-second timeout to a stdio
+exchange or an HTTP request. Paginate with a server name and its cursor.
 
 The captures document which parts of the App Server contract are tested.
-Differences include QuickJS execution, operator reply formatting, native
-agent envelopes, remote integrations and subscription request settings.
+Differences include QuickJS execution, operator reply formatting, remote
+integrations and host-specific metadata.
 
 ## DSH and Plain
 

@@ -12,7 +12,7 @@ use syzygy_runtime_contracts::{
 use crate::{Error, error_code};
 use syzygy_runtime_contracts::model::ProviderBinding;
 
-const STREAM_LIMIT: usize = 32 * 1024 * 1024;
+pub(crate) const STREAM_LIMIT: usize = 32 * 1024 * 1024;
 /// Streamed item fields that the terminal output must repeat unchanged.
 const ITEM_FIELDS: [&str; 7] = [
     "type",
@@ -27,6 +27,7 @@ const ITEM_FIELDS: [&str; 7] = [
 /// Frames read lazily from one HTTP response. Dropping it closes the response.
 pub(crate) struct ResponseStream {
     source: Box<dyn Read + Send>,
+    socket: Option<Box<crate::native::Exchange>>,
     decoder: SseDecoder,
     items: BTreeMap<u64, Value>,
     response_id: Option<String>,
@@ -59,6 +60,7 @@ impl ResponseStream {
     ) -> Self {
         Self {
             source: Box::new(source),
+            socket: None,
             decoder: SseDecoder::default(),
             items: BTreeMap::new(),
             response_id: None,
@@ -68,6 +70,31 @@ impl ResponseStream {
             require_created,
             binding,
             done: false,
+        }
+    }
+
+    pub(crate) fn websocket(exchange: crate::native::Exchange, binding: ProviderBinding) -> Self {
+        let mut stream = Self::new(std::io::empty(), binding, false);
+        stream.socket = Some(Box::new(exchange));
+        stream
+    }
+    /// Decode a non-generating response with the usual item, status and ID
+    /// checks. The connection stays with its caller until generation settles.
+    pub(crate) fn prewarm(
+        ws: &mut crate::native::Exchange,
+        binding: &ProviderBinding,
+    ) -> Result<String, Error> {
+        let mut decoder = Self::new(std::io::empty(), binding.clone(), false);
+        loop {
+            match decoder.interpret(&ws.event()?)? {
+                None => continue,
+                Some(Frame::Completed(reply))
+                    if crate::wire::native_output(binding, &reply)?.is_empty() =>
+                {
+                    return Ok(reply.id);
+                }
+                Some(_) => return Err(Error::Invalid("Generation during WebSocket prewarm")),
+            }
         }
     }
 
@@ -103,6 +130,9 @@ impl ResponseStream {
     }
 
     fn next_event(&mut self) -> Result<Value, Error> {
+        if let Some(ws) = &mut self.socket {
+            return ws.event();
+        }
         let invalid = |_| Error::Invalid("invalid Responses SSE frame");
         loop {
             if let Some(data) = self.decoder.next_event(self.eof).map_err(invalid)? {
@@ -164,6 +194,18 @@ impl ResponseStream {
                     .or_else(|| error_code(&response["error"]["code"]))
                     .or_else(|| error_code(&event["error"]["code"]))
                     .or_else(|| error_code(&event["code"]));
+                if let Some(status) = event["status"].as_u64().filter(|s| (400..600).contains(s)) {
+                    let retry_after = syzygy_provider_projection::retry_after(
+                        event["headers"]["retry-after"].as_str(),
+                    );
+                    return Err(Error::Http {
+                        status: status as u16,
+                        code,
+                        param: None,
+                        retry_after,
+                        usage: self.usage.clone().map(Box::new),
+                    });
+                }
                 return Err(Error::Provider {
                     event: kind.to_owned(),
                     code,
@@ -245,7 +287,11 @@ impl ResponseStream {
                 "completed Responses stream has invalid output or identity",
             ));
         }
-        crate::wire::reply(&self.binding, id.to_owned(), output, self.usage.clone())
+        let reply = crate::wire::reply(&self.binding, id.to_owned(), output, self.usage.clone())?;
+        if let Some(ws) = self.socket.take() {
+            ws.complete(&self.binding, &reply)?;
+        }
+        Ok(reply)
     }
 }
 

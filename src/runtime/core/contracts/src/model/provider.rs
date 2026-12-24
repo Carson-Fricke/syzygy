@@ -339,7 +339,10 @@ pub fn checked_stream(
         .iter()
         .filter_map(|item| match item {
             ModelItem::Assistant { reply, .. } => Some(&reply.calls),
-            ModelItem::Developer(_) | ModelItem::User(_) | ModelItem::Reasoning(_) => None,
+            ModelItem::Developer(_)
+            | ModelItem::User(_)
+            | ModelItem::Agent { .. }
+            | ModelItem::Reasoning(_) => None,
         })
         .flatten()
         .map(|call| call.call_id.clone())

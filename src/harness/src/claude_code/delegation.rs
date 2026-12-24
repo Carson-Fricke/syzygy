@@ -83,6 +83,7 @@ pub(crate) fn launch(
     let wait = args.get("run_in_background").and_then(Value::as_bool) == Some(false);
     let choices = Delegation {
         inherit_history: fork,
+        data: Value::Null,
         isolate,
         model,
         wait,
@@ -230,6 +231,7 @@ pub fn send(
     if name == "main" && ctx.agent.is_some() {
         return crate::delegation::parent(
             ctx,
+            Value::Null,
             |id| {
                 format!(
                     "<teammate-message teammate_id=\"{}\">\n{}\n</teammate-message>",

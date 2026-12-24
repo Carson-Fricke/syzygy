@@ -5,7 +5,7 @@
 //! progress updates between tool calls, the request's effort, a cached
 //! system prompt and conversation, and replies replayed with their native
 //! thinking blocks. API-key requests identify themselves as Syzygy;
-//! subscription requests use the stored Claude Code OAuth token and request
+//! subscription requests use the stored subscription grant and request
 //! identity.
 //!
 //! Images and PDF and text documents go as image and document blocks. A
@@ -38,8 +38,8 @@ use syzygy_runtime_contracts::model::{
 };
 
 pub use claude_subscription::{
-    sign_in as claude_subscription_sign_in, sign_out as claude_subscription_sign_out,
-    subscription_scope,
+    connect as claude_subscription_connect, sign_in as claude_subscription_sign_in,
+    sign_out as claude_subscription_sign_out, subscription_scope,
 };
 use stream::{Assembler, Step};
 pub use syzygy_provider_projection::ToolNames;
@@ -191,7 +191,7 @@ fn millis(duration: Duration) -> u64 {
 fn stored_files(history: &[ModelItem]) -> Vec<&FileRef> {
     let mut seen = HashSet::new();
     let parts = history.iter().flat_map(|item| match item {
-        ModelItem::User(parts) => parts.iter().collect::<Vec<_>>(),
+        ModelItem::User(parts) | ModelItem::Agent { parts, .. } => parts.iter().collect::<Vec<_>>(),
         ModelItem::Assistant { results, .. } => results
             .iter()
             .flat_map(|result| &result.output.parts)

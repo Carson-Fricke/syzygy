@@ -1,0 +1,222 @@
+use super::*;
+use crate::{
+    Settings,
+    fixtures::{drain, loopback_client},
+};
+use std::{net::TcpListener, thread};
+use syzygy_runtime_contracts::model::{ModelItem, RequestOptions};
+
+fn send(client: &ChatGpt, items: &[ModelItem]) -> ResponseStream {
+    try_send(client, items).unwrap()
+}
+fn try_send(client: &ChatGpt, items: &[ModelItem]) -> Result<ResponseStream, Error> {
+    let model = "gpt-6.3-astra";
+    let options = RequestOptions {
+        instructions: Some("Test instructions".into()),
+        ..Default::default()
+    };
+    let (binding, payload) = crate::wire::prepare(
+        model,
+        "fixture",
+        items,
+        &options,
+        &Settings::app_server(model),
+    )
+    .unwrap();
+    let grant = Access {
+        scope: "fixture".into(),
+        token: "test".into(),
+        workspace: Some("test".into()),
+    };
+    client
+        .native
+        .stream(client, &grant, payload, None, &binding)
+}
+
+type Peer = WebSocket<TcpStream>;
+fn read(peer: &mut Peer) -> Value {
+    let request: Value = serde_json::from_str(peer.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(request["type"], "response.create");
+    assert!(request.get("stream").is_none());
+    request
+}
+
+fn complete(peer: &mut Peer, id: &str, output: Value) {
+    let event = json!({"type":"response.completed","response":{"id":id,"output":output}});
+    peer.send(Message::Text(event.to_string().into())).unwrap();
+}
+
+fn accept(listener: &TcpListener) -> Peer {
+    let stream = listener.accept().unwrap().0;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut peer = tungstenite::accept(stream).unwrap();
+    let warm = read(&mut peer);
+    assert_eq!(warm["generate"], false);
+    assert!(!warm["input"].as_array().unwrap().is_empty());
+    complete(&mut peer, "warm", json!([]));
+    let first = read(&mut peer);
+    assert_eq!(first["previous_response_id"], "warm");
+    assert_eq!(first["input"], json!([]));
+    assert!(first.get("generate").is_none());
+    peer
+}
+
+#[test]
+fn prewarm_surfaces_throttling_and_never_repeats_unexpected_output() {
+    for status in [429, 200] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = loopback_client(listener.local_addr().unwrap(), Backend::Codex);
+        let server = thread::spawn(move || {
+            let mut peer = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            assert_eq!(read(&mut peer)["generate"], false);
+            if status == 429 {
+                let event = json!({"type":"error","status":429,"headers":{"retry-after":"7"},"error":{"code":"rate_limit_exceeded"}});
+                peer.send(Message::Text(event.to_string().into())).unwrap();
+            } else {
+                complete(
+                    &mut peer,
+                    "unexpected",
+                    json!([{"type":"message","role":"assistant","content":[]}]),
+                );
+            }
+        });
+        let result = try_send(&client, &[ModelItem::user("test")]);
+        server.join().unwrap();
+        if status == 429 {
+            assert!(
+                matches!(result,Err(Error::Http{status:429,retry_after:Some(t),..}) if t==Duration::from_secs(7))
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Invalid("Generation during WebSocket prewarm"))
+            ));
+        }
+    }
+}
+
+#[test]
+fn continuation_requires_identical_options_and_history() {
+    let payload = json!({"input":[1,2,3],"model":"foo","tools":["read"]});
+    let (_, prefix) = create(payload.clone(), None).unwrap();
+    let cursor = prefix.finish("prior".into());
+    for mut body in [
+        json!({"input":[1],"model":"foo","tools":["read"]}),
+        json!({"input":[1,3,2,4],"model":"foo","tools":["read"]}),
+        json!({"input":[1,2,3,4],"model":"foo","tools":["write"]}),
+    ] {
+        let (sent, _) = create(body.clone(), Some(&cursor)).unwrap();
+        assert!(sent.get("previous_response_id").is_none());
+        assert_eq!(sent["input"], body["input"].take());
+    }
+}
+
+#[test]
+fn warm_connection_sends_only_the_delta_and_rebases_on_checkpoint() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = loopback_client(listener.local_addr().unwrap(), Backend::Codex);
+    let server = thread::spawn(move || {
+        let mut peer = accept(&listener);
+        let output = json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]);
+        complete(&mut peer, "first", output.clone());
+        let next = read(&mut peer);
+        assert_eq!(next["previous_response_id"], "first");
+        assert_eq!(next["input"].as_array().unwrap().len(), 1);
+        assert!(next["input"].to_string().contains("second prompt"));
+        complete(&mut peer, "second", output.clone());
+        let reset = read(&mut peer);
+        assert!(reset.get("previous_response_id").is_none());
+        assert!(reset["input"].to_string().contains("new checkpoint"));
+        complete(&mut peer, "third", output);
+    });
+    let mut history = vec![ModelItem::user("first prompt")];
+    let first = drain(send(&client, &history)).1.unwrap();
+    assert_eq!(first.text, "OK");
+    history.push(ModelItem::Assistant {
+        reply: first,
+        results: vec![],
+    });
+    history.push(ModelItem::user("second prompt"));
+    assert_eq!(drain(send(&client, &history)).1.unwrap().id, "second");
+    assert_eq!(
+        drain(send(&client, &[ModelItem::user("new checkpoint")]))
+            .1
+            .unwrap()
+            .id,
+        "third"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn a_retry_after_a_tool_result_uses_full_history_over_http() {
+    use syzygy_runtime_contracts::model::{ToolOutput, ToolResult};
+    use tiny_http::{Header, Response, Server};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = loopback_client(listener.local_addr().unwrap(), Backend::Codex);
+    let server = thread::spawn(move || {
+        let mut peer = accept(&listener);
+        complete(
+            &mut peer,
+            "first",
+            json!([{"type":"function_call","id":"fc","call_id":"call_one","name":"lookup","arguments":"{}","status":"completed"}]),
+        );
+        let incremental = read(&mut peer);
+        assert_eq!(incremental["previous_response_id"], "first");
+        assert_eq!(incremental["input"].as_array().unwrap().len(), 1);
+        assert_eq!(incremental["input"][0]["type"], "function_call_output");
+        drop(peer);
+        let http = Server::from_listener(listener, None).unwrap();
+        let mut request = http.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(request.url(), "/backend-api/codex/responses");
+        assert!(
+            request
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("content-encoding") && h.value.as_str() == "zstd")
+        );
+        let bytes = zstd::stream::decode_all(request.as_reader()).unwrap();
+        let full: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(full.get("previous_response_id").is_none());
+        assert!(full["input"].to_string().contains("original task"));
+        assert_eq!(
+            full["input"].as_array().unwrap().last(),
+            Some(&incremental["input"][0])
+        );
+        let event = json!({"type":"response.completed","response":{"id":"retry","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]}});
+        let body = Response::from_string(format!("data: {event}\n\n"))
+            .with_header(Header::from_bytes("content-type", "text/event-stream").unwrap());
+        request.respond(body).unwrap();
+    });
+    let mut history = vec![ModelItem::user("original task")];
+    let first = drain(send(&client, &history)).1.unwrap();
+    assert_eq!(first.calls.len(), 1);
+    history.push(ModelItem::Assistant {
+        reply: first,
+        results: vec![ToolResult {
+            call_id: "call_one".into(),
+            output: ToolOutput::text("data".repeat(1000)),
+        }],
+    });
+    assert!(drain(send(&client, &history)).1.is_err());
+    // Only a new engine attempt may resend the committed result.
+    assert_eq!(drain(send(&client, &history)).1.unwrap().id, "retry");
+    server.join().unwrap();
+}
+
+#[test]
+fn disconnect_after_generation_does_not_repeat_the_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = loopback_client(listener.local_addr().unwrap(), Backend::Codex);
+    let server = thread::spawn(move || drop(accept(&listener)));
+    assert!(
+        drain(send(&client, &[ModelItem::user("do it once")]))
+            .1
+            .is_err()
+    );
+    server.join().unwrap();
+    let state = client.native.state.lock().unwrap();
+    assert!(state.http_only && state.idle.is_none());
+}

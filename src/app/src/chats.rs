@@ -823,7 +823,8 @@ impl Chats {
     /// Interrupted tasks come back through the same path as new ones.
     fn delegate(&self, agent: &str, run: &Run) -> Result<Finish, Error> {
         let session = Session::of(&self.settings(agent)?);
-        let same = run.provider.connection() == session.account.fingerprint
+        let same = !run.provider.conversation_scoped()
+            && run.provider.connection() == session.account.fingerprint
             && run.provider.model_id() == Some(session.config.model());
         let provider = if same {
             run.provider.clone()

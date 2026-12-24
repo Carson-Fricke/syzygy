@@ -42,6 +42,23 @@ fn instructions(profile: &dyn Profile, model: &str) -> String {
 }
 
 #[test]
+fn captured_openings_use_the_selected_models_instructions() {
+    let dir = tempdir().unwrap();
+    let registries = support::registries(dir.path());
+    let profile = registries.harnesses.get("codex").unwrap();
+    let openings: Value =
+        serde_json::from_str(include_str!("fixtures/codex-0.180.0-alpha.5/openings.json")).unwrap();
+    for (model, reference) in openings.as_object().unwrap() {
+        let prompt = instructions(profile, model).replace("\r\n", "\n");
+        assert_eq!(
+            sha256(prompt.trim()),
+            reference["instructions_sha256"],
+            "{model}"
+        );
+    }
+}
+
+#[test]
 fn current_app_server_model_and_compaction_prompts() {
     let dir = tempdir().unwrap();
     let registries = support::registries(dir.path());
@@ -247,11 +264,18 @@ fn each_variant_offers_the_tools_its_model_calls() {
             "goals__create_goal",
             "goals__update_goal",
             "request_user_input_async",
-            "send_message_to_user_async",
             "sleep"
         ]
     );
-    assert_eq!(nested, tools("code-mode/gpt-6.3-astra"));
+    let latest = tools("code-mode/gpt-6.3-astra");
+    assert!(names(&latest).contains(&"send_message_to_user_async".into()));
+    assert_eq!(
+        nested,
+        latest
+            .into_iter()
+            .filter(|tool| tool.name() != "send_message_to_user_async")
+            .collect::<Vec<_>>()
+    );
 
     let schema = |tools: &[Declaration], name: &str| {
         tools

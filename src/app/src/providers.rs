@@ -149,11 +149,15 @@ pub(crate) fn open(
     let (spec, wire) = definition(provider)?;
     Ok(match wire {
         WireKind::OpenAiResponses => {
+            let backend = responses_backend(&spec.auth)?;
             let settings = responses::Settings {
                 prompt_cache_key: Some(chat.into()),
-                ..responses::Settings::codex(model)
+                ..match backend {
+                    Backend::Codex => responses::Settings::app_server(model),
+                    Backend::ChatGpt => responses::Settings::codex(model),
+                }
             };
-            let client = ChatGpt::for_backend(responses_backend(&spec.auth)?)?;
+            let client = ChatGpt::for_backend(backend)?;
             Arc::new(ResponsesProvider::new(
                 client,
                 accounts.clone(),

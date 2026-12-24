@@ -8,12 +8,11 @@
 //! for the sources and Apache License 2.0 notices.
 
 pub(crate) mod collaboration;
-pub use collaboration::report;
+pub use collaboration::{MAX_WORKERS, report};
 mod edit;
 mod exec;
 pub mod models;
 pub(crate) mod project;
-pub(crate) mod resources;
 pub(crate) mod tools;
 
 use std::{path::Path, sync::Arc};
@@ -134,7 +133,10 @@ pub(crate) fn nested<'a>(
         "clock__curr_time" => Returns::Object(Some(
             json!({"type":"object","properties":{"current_time":{"type":"string","description":"Current UTC time formatted as YYYY-MM-DD HH:MM:SS UTC."}},"required":["current_time"]}),
         )),
-        n if n.starts_with("goals__") || n.starts_with("list_mcp_") || n == "read_mcp_resource" => {
+        n if n.starts_with("goals__")
+            || n.starts_with("list_mcp_")
+            || matches!(n, "read_mcp_resource" | "call_mcp_tool") =>
+        {
             Returns::Object(None)
         }
         "exec_command" | "write_stdin" => Returns::Object(Some(exec::output_schema())),

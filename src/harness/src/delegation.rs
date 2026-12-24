@@ -36,6 +36,7 @@ pub(crate) fn recipient(ctx: &ToolContext, name: &str, resume: bool) -> Result<S
 
 pub(crate) fn parent(
     ctx: &ToolContext,
+    data: serde_json::Value,
     text: impl FnOnce(&str) -> String,
     receipt: &str,
 ) -> Result<ToolOutcome, ToolError> {
@@ -63,7 +64,9 @@ pub(crate) fn parent(
         .map_err(|e| e.to_string())?;
         let append = Append::delivery(
             parent,
-            &Delivery::new(message, sources::AGENT).actor(&caller.id),
+            &Delivery::new(message, sources::AGENT)
+                .actor(&caller.id)
+                .data(data),
         )
         .map_err(|e| e.to_string())?;
         return Ok(ToolOutcome::ok(receipt).with_append(append));

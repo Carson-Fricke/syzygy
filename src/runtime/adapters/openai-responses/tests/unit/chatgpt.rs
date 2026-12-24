@@ -15,7 +15,7 @@ use tiny_http::{Header, Response, Server};
 use super::*;
 use crate::fixtures::*;
 
-/// One explicitly requested turn through the app's account store and SSE path.
+/// One explicitly requested turn through the app's native transport.
 /// Uses no repository input, conversation data or tools.
 #[test]
 #[ignore = "uses the signed-in account and consumes plan usage"]
@@ -30,7 +30,7 @@ fn live_codex_backend() {
         Err(error) => eprintln!("Catalog request failed: {error}"),
     }
     let provider =
-        ResponsesProvider::new(client, accounts, &model, Settings::codex(&model)).unwrap();
+        ResponsesProvider::new(client, accounts, &model, Settings::app_server(&model)).unwrap();
     let options = RequestOptions {
         instructions: Some("Reply concisely.".into()),
         ..Default::default()
@@ -41,7 +41,14 @@ fn live_codex_backend() {
     let (_, reply) = drain(frames);
     let reply = reply.unwrap_or_else(|e| panic!("Stream {:?}: {}", e.status, e.message));
     assert!(!reply.text.is_empty());
-    eprintln!("Inference stream completed");
+    eprintln!(
+        "Inference stream completed via {}",
+        if provider.client.native.connected() {
+            "WebSocket"
+        } else {
+            "HTTP"
+        }
+    );
     assert!(catalog.is_ok());
 }
 
@@ -789,8 +796,8 @@ fn fast_requests_use_the_priority_tier() {
 fn a_reply_may_take_longer_than_the_wait_for_each_part() {
     use std::io::{Read as _, Write as _};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut client = loopback_client(listener.local_addr().unwrap(), Backend::ChatGpt);
-    client.idle = Duration::from_secs(1);
+    let mut client = ChatGpt::with_idle(Backend::ChatGpt, Duration::from_secs(1)).unwrap();
+    client.api = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let _ = stream.read(&mut [0; 65_536]).unwrap();

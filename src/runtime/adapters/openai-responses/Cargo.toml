@@ -17,6 +17,8 @@ syzygy-provider-projection.workspace = true
 syzygy-runtime-contracts.workspace = true
 syzygy-runtime-storage.workspace = true
 tiny_http = "0.12"
+tungstenite = {version="0.30",features=["rustls-tls-webpki-roots"]}
+zstd = "0.13"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [target.'cfg(windows)'.dependencies]

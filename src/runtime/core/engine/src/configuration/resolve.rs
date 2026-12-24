@@ -28,6 +28,10 @@ impl HarnessRegistry {
         self.profiles.iter().find(|p| p.id() == id).map(Arc::as_ref)
     }
 }
+/// A host may project an existing grant onto its application implementation.
+pub type ToolRouting =
+    fn(&str, &CapabilitySet, &mut Vec<String>, &mut Vec<ProviderTool>) -> Result<(), String>;
+
 #[derive(Default, Clone)]
 pub struct Registries {
     pub models: BTreeMap<ModelRef, ModelFacts>,
@@ -39,6 +43,7 @@ pub struct Registries {
     pub harnesses: HarnessRegistry,
     pub plain: HarnessRef,
     pub tools: BTreeMap<String, RegisteredTool>,
+    pub route_tools: Option<ToolRouting>,
     pub completion: Option<RegisteredTool>,
     pub phase_completion: Option<RegisteredTool>,
     pub system: BTreeMap<Capability, Vec<RegisteredTool>>,
@@ -164,7 +169,7 @@ impl AgentConfig {
             capabilities.0.remove(&Capability::Plan);
         }
         let planning = capabilities.contains(Capability::Plan);
-        let tools: &[_] = if planning { &[] } else { tools };
+        let mut tools = if planning { vec![] } else { tools.to_vec() };
         if planning {
             capabilities.0.retain(|c| {
                 matches!(
@@ -184,6 +189,9 @@ impl AgentConfig {
             .clone();
         if planning {
             application_tools.clear();
+        } else if let Some(route) = registries.route_tools {
+            route(harness, &capabilities, &mut application_tools, &mut tools)
+                .map_err(|e| Layer::Host.rejects(e))?;
         }
         let mut choices = registries
             .candidates(model)

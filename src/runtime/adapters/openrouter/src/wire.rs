@@ -71,7 +71,8 @@ pub(crate) fn prepare(
                     "chat completions keep one reasoning effort per request",
                 ));
             }
-            ModelItem::User(parts) => messages.push(json!({"role":"user",
+            ModelItem::User(parts) | ModelItem::Agent { parts, .. } => messages
+                .push(json!({"role":"user",
                 "content":content(parts, options.files.as_ref())?})),
             ModelItem::Assistant { reply, results } => {
                 catalog.assistant(reply, results, options.files.as_ref(), &mut messages)?

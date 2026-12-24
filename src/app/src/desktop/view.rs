@@ -14,9 +14,11 @@ static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
     ))
 });
 
-fn glyph(path: &str, color: &str) -> Arc<Image> {
+fn glyph(path: &str, rgb: u32) -> Arc<Image> {
+    // GPUI 0.2.2 passes in-memory SVG pixels through as RGBA to a BGRA renderer.
+    let [_, r, g, b] = rgb.to_be_bytes();
     let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="{color}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="{path}"/></svg>"#
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#{b:02x}{g:02x}{r:02x}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="{path}"/></svg>"##
     );
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
 }
@@ -24,12 +26,12 @@ fn glyph(path: &str, color: &str) -> Arc<Image> {
 static FORK: LazyLock<Arc<Image>> = LazyLock::new(|| {
     glyph(
         "M8 5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M21 5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M14.5 19a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M5.5 7.5v1A3.5 3.5 0 0 0 9 12h6.5a3 3 0 0 0 3-3V7.5 M12 12v4.5",
-        "#ffffff",
+        0xffffff,
     )
 });
 
 static BUBBLE: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
-    ["#aaaab5", "#b6a8ff"].map(|color| {
+    [0xaaaab5, ACTIVE_CHAT].map(|color| {
         glyph(
             "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3Z",
             color,
@@ -37,7 +39,7 @@ static BUBBLE: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
     })
 });
 static FLOW: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
-    ["#aaaab5", "#b6a8ff"].map(|color| {
+    [0xaaaab5, ACTIVE_CHAT].map(|color| {
         glyph(
             "M3 3h7v6H3zM14 15h7v6h-7zM6.5 9v6q0 3 3 3H14M10 6h4q3 0 3 3v2",
             color,
@@ -46,7 +48,7 @@ static FLOW: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
 });
 impl super::Chat {
     pub(super) fn symbol(&self, active: bool, phase: bool) -> AnyElement {
-        let tone = if active { 0xb6a8ff } else { MUTED };
+        let tone = if active { ACTIVE_CHAT } else { MUTED };
         let (symbol, color) = if !self.approvals.is_empty() {
             (IconName::Bell, 0xe9bc79)
         } else if self.busy {
@@ -73,6 +75,7 @@ impl super::Chat {
     }
 }
 
+pub(super) const ACTIVE_CHAT: u32 = 0xb6a8ff;
 pub(super) const SURFACE: u32 = 0x181818;
 pub(super) const TEXT: u32 = 0xf1f1f1;
 pub(super) const MUTED: u32 = 0xa5a5a5;

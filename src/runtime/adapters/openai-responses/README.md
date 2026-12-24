@@ -1,6 +1,6 @@
 # OpenAI Responses adapter
 
-The CLI and desktop expose two providers over the same Responses transport.
+The CLI and desktop expose two providers with one Responses codec.
 `ChatGpt::new()` uses the public API. Use
 `ChatGpt::for_backend(Backend::Codex)` for the
 [Codex backend](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5/codex-rs/model-provider-info/src/lib.rs#L455-L468).
@@ -10,9 +10,19 @@ The CLI and desktop expose two providers over the same Responses transport.
 | `chatgpt` | `https://api.openai.com/v1` | `GET /models` |
 | `codex` | `https://chatgpt.com/backend-api/codex` | `GET /models?client_version=0.180.0-alpha.5` |
 
-Both stream replies with `POST /responses`. Only Codex sends the workspace
-header. The transport rejects mismatched credentials before sending anything,
-disables redirects and never retries on the other host.
+The `codex` provider opens a WebSocket at `/responses` and prewarms it
+with `generate: false`. Each worker has its own connection. On a completed
+response the transport keeps a digest of the acknowledged prefix and the
+response ID. A matching prefix and request settings permit an incremental
+`response.create`. Edits, permission changes and compaction force a full
+request. Restarting always rebuilds the conversation from the journal.
+
+If WebSockets are unavailable, Codex uses `POST /responses` with SSE and
+compresses large request bodies with zstd. After an uncertain generation
+write, only the engine can authorize another attempt. The next attempt uses
+the full history over HTTP. The `chatgpt` provider always uses HTTP.
+Only Codex sends the workspace header. Both reject mismatched credentials,
+disable redirects and keep requests on the selected backend.
 Enable the `responses` feature to use `runtime::responses`.
 
 ## Accounts
@@ -64,10 +74,12 @@ The default `syzygy login chatgpt` browser flow uses the
   For older saved conversations, the latest recorded effort takes precedence
   over the opening level. `Settings::prompt_cache_key` names the conversation.
 - `Settings::codex` selects standard Responses declarations. Tools stay in the
-  request's `tools` list. The optional `Settings::app_server` encoder places
+  request's `tools` list. The app uses this for `chatgpt`. For `codex`,
+  the `Settings::app_server` encoder places
   code-mode declarations in a developer `additional_tools` item with
-  `reasoning.context` set to `all_turns` for compatible transports and local
-  comparisons. Both disable parallel tool calls for `functions.exec`.
+  `reasoning.context` set to `all_turns`. It projects trusted agent routes
+  to `agent_message` and preserves opaque task arguments separately from
+  the text header. Both disable parallel tool calls for `functions.exec`.
   Hosted web search is emitted only when explicitly granted.
 - User input and a tool's result carry their parts in order: text as
   `input_text`, an image as `input_image` and a PDF as `input_file`, each
@@ -127,8 +139,9 @@ The reference uses a [custom App Server provider](https://developers.openai.com/
 on loopback. Synthetic tests check the native paths, account isolation and
 authorization failures separately. To verify a linked account, set
 `SYZYGY_LIVE_CODEX_MODEL` to an available model and run the following test.
-It requests the catalog and sends one short synthetic prompt using plan
-usage. It sends no project content or conversation history.
+It requests the catalog, sends a short synthetic prompt using plan usage
+and reports the transport that completed the request. It sends no project
+content or conversation history.
 
 ```text
 cargo test --locked -p syzygy-adapter-openai-responses --lib tests::live_codex_backend -- --exact --ignored --nocapture

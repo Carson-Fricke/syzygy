@@ -41,7 +41,7 @@ pub(crate) enum Grant {
     Hosted(ProviderToolKind),
     Application(&'static str),
 }
-pub(crate) const GRANTS: [(Grant, &str, &str); 13] = [
+pub(crate) const GRANTS: [(Grant, &str, &str); 12] = [
     (
         Grant::Local(Capability::Plan),
         "plan-mode",
@@ -68,11 +68,6 @@ pub(crate) const GRANTS: [(Grant, &str, &str); 13] = [
         Grant::Local(Capability::OperatorInput),
         "ask-operator",
         "Ask questions",
-    ),
-    (
-        Grant::Hosted(ProviderToolKind::WebSearch),
-        "web-search",
-        "Search the web",
     ),
     (
         Grant::Hosted(ProviderToolKind::WebFetch),
@@ -115,7 +110,14 @@ pub(crate) fn application_tools(grants: &[Grant]) -> ToolSelection {
 #[cfg(any(feature = "desktop", test))]
 pub(crate) fn granted(values: &Values, apps: &[String], grant: Grant) -> bool {
     match grant {
-        Grant::Application(name) => apps.iter().any(|app| app == name),
+        Grant::Application(name) => {
+            apps.iter().any(|app| app == name)
+                || (name == syzygy_harness::web::SEARCH
+                    && values
+                        .provider_tools
+                        .iter()
+                        .any(syzygy_harness::web::legacy_search))
+        }
         Grant::Local(capability) => values.capabilities.contains(capability),
         Grant::Hosted(kind) => values.provider_tools.iter().any(|tool| tool.kind() == kind),
     }
@@ -129,10 +131,7 @@ pub(crate) fn split(grants: &[Grant]) -> (CapabilitySet, Vec<ProviderTool>) {
     });
     let hosted = grants.iter().filter_map(|grant| match grant {
         Grant::Local(_) | Grant::Application(_) => None,
-        Grant::Hosted(ProviderToolKind::WebSearch) => Some(ProviderTool::WebSearch {
-            allowed_domains: vec![],
-            blocked_domains: vec![],
-        }),
+        Grant::Hosted(ProviderToolKind::WebSearch) => None,
         Grant::Hosted(ProviderToolKind::WebFetch) => Some(ProviderTool::WebFetch),
         Grant::Hosted(ProviderToolKind::CodeExecution) => Some(ProviderTool::CodeExecution),
     });
@@ -219,8 +218,8 @@ pub(crate) struct Agent {
     pub delegation_budget: Option<u64>,
 }
 
-/// A built-in operates under the current chat's grants, including changes
-/// made since the chat opened. It cannot delegate back into the same set.
+/// Built-ins inherit the current chat's grants. Codex workers may pass on
+/// a decreasing share of the existing delegation budget.
 fn builtin(
     parent: &AgentConfig,
     name: &str,
@@ -238,8 +237,23 @@ fn builtin(
         InputKind::OneShot
     };
     spec.completion = Some(CompletionMode::Text);
-    spec.delegates = Setting::Fixed(vec![]);
-    spec.delegation_budget = Setting::Fixed(0);
+    // Reserve a subtree using the engine's existing delegation accounting.
+    let budget = if name == "worker" {
+        (parent.delegation_budget().saturating_sub(1) / syzygy_harness::codex::MAX_WORKERS as u64)
+            .min(PASSED_ON)
+    } else {
+        0
+    };
+    let children = if budget > 0 {
+        vec!["worker".to_string()]
+    } else {
+        vec![]
+    };
+    if !children.is_empty() {
+        spec.metadata["builtin_delegates"] = serde_json::json!(&children);
+    }
+    spec.delegates = Setting::Fixed(children);
+    spec.delegation_budget = Setting::Fixed(budget);
     let readonly = matches!(name, "Plan" | "Explore");
     spec.application_tools = Setting::Fixed(if readonly || name == "statusline-setup" {
         ToolSelection::default()
@@ -294,11 +308,21 @@ impl Agent {
             };
             return Ok(GRANTS.iter().filter(|g| local(g)).map(|g| g.0).collect());
         };
-        let find = |name: &String| {
+        let find = |name: &String| -> Result<Grant> {
+            if name == "web-search" {
+                return Ok(Grant::Application(syzygy_harness::web::SEARCH));
+            }
             let known = GRANTS.iter().find(|(_, id, _)| id == name);
             Ok(known.ok_or_else(|| format!("unknown tool {name}"))?.0)
         };
-        tools.iter().map(find).collect()
+        let mut grants = Vec::new();
+        for name in tools {
+            let grant = find(name)?;
+            if !grants.contains(&grant) {
+                grants.push(grant)
+            }
+        }
+        Ok(grants)
     }
 
     fn codex(&self) -> bool {
@@ -357,7 +381,7 @@ impl Agent {
         spec.skills = Setting::parameter(self.skills.iter().cloned().collect());
         let mut delegates = self.delegates.clone();
         if (self.claude() || self.codex())
-            && self.tools.is_none()
+            && (self.codex() || self.tools.is_none())
             && delegates.is_empty()
             && self.delegation_budget != Some(0)
             && name.is_none_or(|n| n == DEFAULT_AGENT)

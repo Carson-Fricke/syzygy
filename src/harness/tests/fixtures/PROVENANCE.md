@@ -112,10 +112,15 @@ time zone and command duration are normalized.
   script output, worker receipts and multi-turn behavior. The script
   description reflects the local runtime and granted tools.
 
-The Codex profile uses standard Responses tool declarations by default.
-The App Server envelope is a separate opt-in adapter setting. Tests compare
-selected normalized fields and behavior. They do not establish HTTP
-identity, live service acceptance or full parity across the model catalog.
+Run `python src/harness/tests/capture_profile.py --catalog` with the same
+pinned binary to refresh `openings.json`. The local server records the base
+prompt digest, tool namespaces and names, selected script helpers and
+request options for nine model IDs. The capture uses a standard-tier
+loopback provider. The account catalog may select a different service tier.
+
+The app uses the App Server envelope for `codex` and standard Responses
+declarations for `chatgpt`. Captures check normalized fields and behavior.
+They cannot establish network identity or live service acceptance.
 
 The separate DSH results capture used the same release and a fresh temporary
 workspace containing example.txt with two lines, alpha and bravo. The local

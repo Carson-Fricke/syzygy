@@ -165,18 +165,7 @@ pub fn call(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome, ToolError> {
     }
 }
 
-pub(super) fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
-    json!({
-        "name": name,
-        "description": description,
-        "parameters": {
-            "type":"object",
-            "properties": properties,
-            "required": required,
-            "additionalProperties": false
-        }
-    })
-}
+use crate::profiles::spec;
 
 pub fn specs() -> Vec<Value> {
     vec![

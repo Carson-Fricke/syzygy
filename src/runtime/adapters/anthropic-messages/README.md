@@ -6,8 +6,13 @@ with an Anthropic API key or a Claude Code subscription. Embedders enable the
 runtime's `anthropic` feature and construct `runtime::anthropic::Claude::new`
 with a key or `Claude::subscription` with a stored Claude Code sign-in, a model
 ID such as `claude-opus-5-5`, and `Settings`. The terminal app reads
-`ANTHROPIC_API_KEY` for `provider: "claude"` and the Claude Code credential file
-or `CLAUDE_CODE_OAUTH_TOKEN` for `provider: "claude-subscription"`.
+`ANTHROPIC_API_KEY` for `provider: "claude"` and, for
+`provider: "claude-subscription"`, Syzygy's protected `claude.grant` in
+`SYZYGY_HOME`. `syzygy login --provider claude-subscription` imports an existing
+Claude Code sign-in (or `CLAUDE_CODE_OAUTH_TOKEN`), or signs in directly, and
+writes only Syzygy's grant; Claude Code's files are never written. `syzygy logout
+--provider claude-subscription` removes only the grant and leaves Claude Code
+signed in.
 
 Requests carry what Claude's own harness sends: adaptive thinking whose
 progress updates between tool calls stream as reasoning, the agent's effort

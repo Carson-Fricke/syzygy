@@ -2,7 +2,7 @@
 use super::motion::{self, Button, Hover, HoverExt};
 use super::{
     Desktop,
-    view::{HOVER, MUTED, SIDEBAR, TEXT, icon, label, row, stack},
+    view::{ACTIVE_CHAT, HOVER, MUTED, SIDEBAR, TEXT, icon, label, row, stack},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -419,7 +419,7 @@ impl Desktop {
                         .flex_none()
                         .size(px(6.))
                         .rounded_full()
-                        .bg(rgb(if chat.busy { 0x80d1ae } else { 0xb6a8ff })),
+                        .bg(rgb(if chat.busy { 0x80d1ae } else { ACTIVE_CHAT })),
                 )
             })
             .on_hover(hover.listener())

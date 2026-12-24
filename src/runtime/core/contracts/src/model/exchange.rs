@@ -104,6 +104,34 @@ impl Body {
         account: &Account,
         send: impl FnOnce(String, Option<&Cancellation>) -> Result<Response, ProviderError>,
     ) -> Result<EventStream, ProviderError> {
+        let encoded = self.encoded(account)?;
+        let response = send(encoded.payload, encoded.cancellation.as_ref())?;
+        Ok(EventStream {
+            binding: encoded.binding,
+            decode: Box::new(move || (encoded.decode)(response)),
+        })
+    }
+
+    /// A framed transport such as a WebSocket consumes the same rendered
+    /// request and account checks, but has no HTTP response reader.
+    pub fn deliver_stream(
+        self,
+        account: &Account,
+        send: impl FnOnce(String, Option<&Cancellation>, &ProviderBinding) -> Reply,
+    ) -> Result<EventStream, ProviderError> {
+        let encoded = self.encoded(account)?;
+        let frames = send(
+            encoded.payload,
+            encoded.cancellation.as_ref(),
+            &encoded.binding,
+        )?;
+        Ok(EventStream {
+            binding: encoded.binding,
+            decode: Box::new(move || Ok(frames)),
+        })
+    }
+
+    fn encoded(self, account: &Account) -> Result<Encoded, ProviderError> {
         let Self::Encoded(encoded) = self else {
             return Err(ProviderError::invalid("expected encoded body"));
         };
@@ -112,11 +140,7 @@ impl Body {
         {
             return Err(ProviderError::auth("request account changed"));
         }
-        let response = send(encoded.payload, encoded.cancellation.as_ref())?;
-        Ok(EventStream {
-            binding: encoded.binding,
-            decode: Box::new(move || (encoded.decode)(response)),
-        })
+        Ok(encoded)
     }
 }
 
@@ -131,6 +155,10 @@ impl Codec for SessionCodec {
     }
 }
 pub trait Transport: Send + Sync {
+    /// Providers with connection-local continuation state must be opened per conversation.
+    fn conversation_scoped(&self) -> bool {
+        false
+    }
     fn connection(&self) -> &str;
     fn wire(&self) -> WireKind {
         WireKind::ChatCompletions(Dialect::Plain)
