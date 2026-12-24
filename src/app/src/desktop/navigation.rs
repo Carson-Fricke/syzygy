@@ -94,6 +94,7 @@ impl Desktop {
 
     pub(super) fn header_tools(&self, cx: &mut Context<Self>) -> Div {
         let mut tools = row()
+            .debug_selector(|| "pane-presets".into())
             .gap_1()
             .flex_none()
             .occlude()

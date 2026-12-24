@@ -443,13 +443,20 @@ impl Desktop {
             let reset = self.changed(
                 "reset-tools",
                 chat,
-                &[Field::Capabilities, Field::ProviderTools],
+                &[Field::Capabilities, Field::ProviderTools, Field::Tools],
                 cx,
             );
-            let grants = options::grants(served, &values);
+            let apps = config.application_tools().to_vec();
+            let grants = options::grants(served, &values, &apps);
             let chips_ = chips("tools", grants, cx, move |this, _, grant, window, cx| {
-                let (local, hosted) = agents::split(&options::regranted(&values, grant));
-                this.edit(vec![Edit::Tools(local, hosted)], window, cx);
+                let chosen = options::regranted(&values, &apps, grant);
+                let edit = if matches!(grant, agents::Grant::Application(_)) {
+                    Edit::Application(agents::application_tools(&chosen))
+                } else {
+                    let (local, hosted) = agents::split(&chosen);
+                    Edit::Tools(local, hosted)
+                };
+                this.edit(vec![edit], window, cx);
             });
             page = page.child(section("Tools", reset, chips_.into_any_element()));
         }

@@ -22,16 +22,30 @@ impl From<usize> for Page {
         Self { index, phase: None }
     }
 }
+/// An open live trace folds when the answer arrives. Distinguish the
+/// executor too, since a phase tab can follow a different agent on retry.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct WorkKey {
+    pub chat: usize,
+    pub turn: usize,
+    pub complete: bool,
+}
+
 pub(super) struct Tab {
+    #[cfg(windows)]
+    pub browser: Option<browser::Pane>,
     pub page: Page,
     pub input: Entity<InputState>,
     pub draft_tokens: usize,
     pub draft_target: Option<workflow::Destination>,
+    /// Workflows scroll as one document. Chat views measure only nearby turns.
     pub scroll: ScrollHandle,
+    pub turns: ListState,
     pub strip: ScrollHandle,
     pub jumped_to: Option<usize>,
     pub selector: Entity<TurnSelector>,
-    pub disclosed: BTreeSet<usize>,
+    pub disclosed: BTreeSet<WorkKey>,
+    pub tool_details: BTreeSet<(WorkKey, usize)>,
     pub confirm_close: bool,
     _subscription: Subscription,
 }
@@ -72,26 +86,64 @@ impl Tab {
                 }
             },
         );
+        let turns = ListState::new(0, ListAlignment::Top, px(400.));
+        turns.set_scroll_handler(cx.listener(move |this, _, _, cx| {
+            if let Some(tab) = this.tabs.get_mut(&id) {
+                tab.jumped_to = None;
+                cx.notify();
+            }
+        }));
         let scroll = ScrollHandle::new();
         scroll.scroll_to_bottom();
         let parent = cx.weak_entity();
         let selector = cx.new(|cx| TurnSelector::new(parent, id, window, cx));
         Self {
+            #[cfg(windows)]
+            browser: None,
             page,
             input,
             strip: ScrollHandle::new(),
             draft_tokens: 0,
             scroll,
+            turns,
             selector,
             jumped_to: None,
             disclosed: Default::default(),
+            tool_details: Default::default(),
             draft_target: None,
             confirm_close: false,
             _subscription: subscription,
         }
     }
+    pub fn is_browser(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.browser.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
     pub fn following(&self) -> bool {
-        (self.scroll.offset().y + self.scroll.max_offset().height).abs() < px(40.)
+        let distance = if self.page.phase.is_some() {
+            self.scroll.offset().y + self.scroll.max_offset().height
+        } else {
+            self.turns.scroll_px_offset_for_scrollbar().y
+                + self.turns.max_offset_for_scrollbar().height
+        };
+        distance < px(40.)
+    }
+
+    pub fn scroll_to_bottom(&self) {
+        if self.page.phase.is_some() {
+            self.scroll.scroll_to_bottom()
+        } else {
+            self.turns.scroll_to(ListOffset {
+                item_ix: self.turns.item_count(),
+                offset_in_item: px(0.),
+            });
+        }
     }
 }
 
@@ -117,7 +169,7 @@ impl Desktop {
             .iter()
             .filter_map(|(&id, t)| {
                 let chat = &self.chats[t.page.index];
-                (chat.options.is_none() && !chat.removed)
+                (!t.is_browser() && chat.options.is_none() && !chat.removed)
                     .then(|| (id, (chat.id.clone(), t.page.phase.clone())))
             })
             .collect();
@@ -216,6 +268,9 @@ impl Desktop {
 
     pub(super) fn load_page(&mut self, id: Id) {
         self.reveal_tab(id);
+        if self.tabs[&id].is_browser() {
+            return;
+        }
         let index = self.tabs[&id].page.index;
         self.refresh_page(index);
         if let Some(agent) = self.phase_agent(id) {
@@ -258,7 +313,6 @@ impl Desktop {
         };
         let index = tab.page.index;
         if self.focused != id {
-            self.chats[self.active].confirm_delete = None;
             self.panel = None;
         }
         self.focused = id;
@@ -276,6 +330,11 @@ impl Desktop {
         cx.notify();
     }
     pub(super) fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if let Some(pane) = &self.tabs[&self.focused].browser {
+            pane.focus_address(window, cx);
+            return;
+        }
         self.tabs[&self.focused]
             .input
             .update(cx, |input, cx| input.focus(window, cx))
@@ -321,7 +380,7 @@ impl Desktop {
             && let Some(id) = std::iter::once(self.focused)
                 .chain(self.layout.visible())
                 .chain(self.layout.ids())
-                .find(|id| self.tabs[id].page == page)
+                .find(|id| !self.tabs[id].is_browser() && self.tabs[id].page == page)
         {
             self.open_tab(id, window, cx);
             return;
@@ -342,6 +401,17 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(windows)]
+        if let Some(pane) = &self.tabs[&at].browser {
+            self.open_browser(
+                at,
+                pane.url.clone(),
+                Placement::Edge(axis, false),
+                window,
+                cx,
+            );
+            return;
+        }
         let id = self.make_tab(self.tabs[&at].page.clone(), window, cx);
         self.layout.dock(id, at, Placement::Edge(axis, false));
         self.open_tab(id, window, cx);

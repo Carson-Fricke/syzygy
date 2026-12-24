@@ -15,7 +15,7 @@ use std::{
     hash::{BuildHasher, RandomState},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
@@ -221,7 +221,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A command ready to spawn: no window on Windows, and on Unix its own
 /// process group, so stopping it stops what it started.
-fn command(argv: &[String], cwd: &Path) -> io::Result<Command> {
+pub(crate) fn command(argv: &[String], cwd: &Path) -> io::Result<Command> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an empty command"))?;
@@ -242,8 +242,12 @@ fn command(argv: &[String], cwd: &Path) -> io::Result<Command> {
 }
 
 /// Stop a process and everything it started.
-fn stop(child: &mut Child) {
-    let pid = child.id().to_string();
+pub(crate) fn stop(child: &mut Child) {
+    stop_tree(child.id());
+    let _ = child.kill();
+}
+fn stop_tree(pid: u32) {
+    let pid = pid.to_string();
     let mut tree = if cfg!(windows) {
         let mut taskkill = Command::new("taskkill");
         taskkill.args(["/T", "/F", "/PID", &pid]);
@@ -263,7 +267,6 @@ fn stop(child: &mut Child) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let _ = child.kill();
 }
 
 /// Read `source` into each of `sinks` until it ends.
@@ -382,8 +385,8 @@ pub struct Polled {
 /// A process running past its call.
 struct Live {
     scope: (String, String),
-    child: Mutex<Child>,
-    stdin: Mutex<Option<ChildStdin>>,
+    child: Mutex<SessionChild>,
+    stdin: Mutex<Option<Box<dyn Write + Send>>>,
     /// Output a poll has not read yet, and the whole run's streams for the
     /// log.
     unread: Arc<(Mutex<Kept>, Condvar)>,
@@ -495,7 +498,7 @@ impl LocalShell {
                 let status = lock(&live.child).try_wait();
                 match status {
                     Ok(Some(status)) => {
-                        *lock(&live.ended) = Some(status.code());
+                        *lock(&live.ended) = Some(status);
                         break;
                     }
                     Ok(None) => thread::sleep(Duration::from_millis(50)),
@@ -559,7 +562,7 @@ fn settle(live: &Live, until: Instant) -> Polled {
     loop {
         let status = lock(&live.child).try_wait();
         if let Ok(Some(status)) = status {
-            *lock(&live.ended) = Some(status.code());
+            *lock(&live.ended) = Some(status);
         }
         let ended = *lock(&live.ended);
         if ended.is_some() || Instant::now() >= until {
@@ -742,74 +745,19 @@ impl Shell for LocalShell {
         Ok(())
     }
 
-    /// A session is a job of `owner`'s conversation, held here.
     fn open(
         &self,
         shell: &shell::Command,
         owner: &Owner,
     ) -> Result<(Option<String>, Polled), String> {
-        permitted(shell)?;
-        let started = Instant::now();
-        let mut child = command(&shell.argv, &shell.cwd)
-            .and_then(|mut command| {
-                command
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-            })
-            .map_err(text)?;
-        let kept = || Arc::new((Mutex::new(Kept::new(shell.limit.bytes)), Condvar::new()));
-        let (unread, stdout, stderr) = (kept(), kept(), kept());
-        let mut readers = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            readers.push(pump(out, vec![Arc::clone(&unread), Arc::clone(&stdout)]));
-        }
-        if let Some(err) = child.stderr.take() {
-            readers.push(pump(err, vec![Arc::clone(&unread), Arc::clone(&stderr)]));
-        }
-        let live = Arc::new(Live {
-            scope: (owner.engine.workspace().into(), owner.conversation.clone()),
-            stdin: Mutex::new(child.stdin.take()),
-            child: Mutex::new(child),
-            unread,
-            stdout,
-            stderr,
-            readers: Mutex::new(readers),
-            ended: Mutex::new(None),
-            argv: shell.argv.clone(),
-            started,
-        });
-        let polled = settle(&live, started + shell.limit.duration);
-        if !polled.running {
-            return Ok((None, polled));
-        }
-        let id = loop {
-            // Numbers, as Codex gives its sessions.
-            let id = (1_000 + random_number() % 99_000).to_string();
-            let mut sessions = lock(&self.live);
-            if !sessions.contains_key(&id) {
-                sessions.insert(id.clone(), Arc::clone(&live));
-                break id;
-            }
-        };
-        let job = job_id(&owner.conversation, &id);
-        let pid = lock(&live.child).id();
-        let held = hold(owner, &job).and_then(|hold| {
-            let job = Job::new(job, SESSION).with_detail(json!({"command": shell.argv}));
-            start_job(owner, job, Some(pid)).map(|()| hold)
-        });
-        match held {
-            Ok(hold) => self.watch(owner.clone(), id.clone(), Arc::clone(&live), hold),
-            Err(error) => {
-                lock(&self.live).remove(&id);
-                let mut child = lock(&live.child);
-                stop(&mut child);
-                let _ = child.wait();
-                return Err(text(error));
-            }
-        }
-        Ok((Some(id), polled))
+        self.open_session(shell, owner, false)
+    }
+    fn open_pty(
+        &self,
+        shell: &shell::Command,
+        owner: &Owner,
+    ) -> Result<(Option<String>, Polled), String> {
+        self.open_session(shell, owner, true)
     }
 
     /// A session that has ended is closed after this read.
@@ -841,8 +789,166 @@ impl Shell for LocalShell {
         if let Some(live) = self.session(owner, session) {
             let mut child = lock(&live.child);
             if matches!(child.try_wait(), Ok(None)) {
-                stop(&mut child)
+                child.stop()
             }
         }
+    }
+}
+
+enum SessionChild {
+    Pipes(Child),
+    Terminal {
+        child: Box<dyn portable_pty::Child + Send + Sync>,
+        master: Option<Box<dyn portable_pty::MasterPty + Send>>,
+    },
+}
+impl SessionChild {
+    fn id(&self) -> Option<u32> {
+        match self {
+            Self::Pipes(child) => Some(child.id()),
+            Self::Terminal { child, .. } => child.process_id(),
+        }
+    }
+    fn try_wait(&mut self) -> io::Result<Option<Option<i32>>> {
+        match self {
+            Self::Pipes(child) => Ok(child.try_wait()?.map(|s| s.code())),
+            Self::Terminal { child, master } => {
+                let exit = child.try_wait()?;
+                if exit.is_some() {
+                    master.take();
+                }
+                Ok(exit.map(|s| Some(s.exit_code() as i32)))
+            }
+        }
+    }
+    fn stop(&mut self) {
+        match self {
+            Self::Pipes(child) => {
+                stop(child);
+                let _ = child.wait();
+            }
+            Self::Terminal { child, master } => {
+                if let Some(id) = child.process_id() {
+                    stop_tree(id);
+                }
+                let _ = child.kill();
+                master.take();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+impl LocalShell {
+    /// A session is a job of `owner`'s conversation, held here.
+    fn open_session(
+        &self,
+        shell: &shell::Command,
+        owner: &Owner,
+        tty: bool,
+    ) -> Result<(Option<String>, Polled), String> {
+        permitted(shell)?;
+        let started = Instant::now();
+        let kept = || Arc::new((Mutex::new(Kept::new(shell.limit.bytes)), Condvar::new()));
+        let (unread, stdout, stderr) = (kept(), kept(), kept());
+        let mut readers = Vec::new();
+
+        let (child, stdin) = if tty {
+            let (exe, args) = shell.argv.split_first().ok_or("empty command")?;
+            let pair = portable_pty::native_pty_system()
+                .openpty(portable_pty::PtySize {
+                    rows: 30,
+                    cols: 120,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(text)?;
+            let mut cmd = portable_pty::CommandBuilder::new(exe);
+            cmd.args(args);
+            cmd.cwd(&shell.cwd);
+            let reader = pair.master.try_clone_reader().map_err(text)?;
+            let writer = pair.master.take_writer().map_err(text)?;
+            // portable-pty enables INHERIT_CURSOR. ConPTY waits for a
+            // cursor report before it will start the command.
+            #[cfg(windows)]
+            let writer = {
+                let mut writer = writer;
+                writer.write_all(b"\x1b[1;1R").map_err(text)?;
+                writer.flush().map_err(text)?;
+                writer
+            };
+            let child = pair.slave.spawn_command(cmd).map_err(text)?;
+            readers.push(pump(reader, vec![unread.clone(), stdout.clone()]));
+            (
+                SessionChild::Terminal {
+                    child,
+                    master: Some(pair.master),
+                },
+                writer,
+            )
+        } else {
+            let mut child = command(&shell.argv, &shell.cwd)
+                .and_then(|mut command| {
+                    command
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                })
+                .map_err(text)?;
+            if let Some(out) = child.stdout.take() {
+                readers.push(pump(out, vec![Arc::clone(&unread), Arc::clone(&stdout)]));
+            }
+            if let Some(err) = child.stderr.take() {
+                readers.push(pump(err, vec![Arc::clone(&unread), Arc::clone(&stderr)]));
+            }
+
+            let stdin = child.stdin.take().ok_or("missing stdin")?;
+            (
+                SessionChild::Pipes(child),
+                Box::new(stdin) as Box<dyn Write + Send>,
+            )
+        };
+        let live = Arc::new(Live {
+            scope: (owner.engine.workspace().into(), owner.conversation.clone()),
+            stdin: Mutex::new(Some(stdin)),
+            child: Mutex::new(child),
+            unread,
+            stdout,
+            stderr,
+            readers: Mutex::new(readers),
+            ended: Mutex::new(None),
+            argv: shell.argv.clone(),
+            started,
+        });
+        let polled = settle(&live, started + shell.limit.duration);
+        if !polled.running {
+            return Ok((None, polled));
+        }
+        let id = loop {
+            // Numbers, as Codex gives its sessions.
+            let id = (1_000 + random_number() % 99_000).to_string();
+            let mut sessions = lock(&self.live);
+            if !sessions.contains_key(&id) {
+                sessions.insert(id.clone(), Arc::clone(&live));
+                break id;
+            }
+        };
+        let job = job_id(&owner.conversation, &id);
+        let pid = lock(&live.child).id();
+        let held = hold(owner, &job).and_then(|hold| {
+            let job = Job::new(job, SESSION).with_detail(json!({"command": shell.argv}));
+            start_job(owner, job, pid).map(|()| hold)
+        });
+        match held {
+            Ok(hold) => self.watch(owner.clone(), id.clone(), Arc::clone(&live), hold),
+            Err(error) => {
+                lock(&self.live).remove(&id);
+                let mut child = lock(&live.child);
+                child.stop();
+                return Err(text(error));
+            }
+        }
+        Ok((Some(id), polled))
     }
 }

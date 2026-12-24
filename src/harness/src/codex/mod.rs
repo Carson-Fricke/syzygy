@@ -2,15 +2,19 @@
 //! context it sends before the first prompt, and its native tools, as the
 //! Codex CLI offers them. [`models`] says which model gets which.
 //!
-//! The instructions, permission texts and tool descriptions are vendored
-//! from openai/codex at `rust-v0.179.0` under the Apache License 2.0; see
-//! `third_party/codex` in this crate. The environment context
-//! follows the layout the Codex CLI sent on the wire when captured.
-//! The profile adds the operator input declaration from the pinned capture.
+//! The catalog and core declarations come from openai/codex at rust-v0.179.0.
+//! The collaboration and compaction contracts follow the App Server capture
+//! pinned by VERSION. See tests/fixtures/PROVENANCE.md and third_party/codex
+//! for the sources and Apache License 2.0 notices.
 
+pub(crate) mod collaboration;
+pub use collaboration::report;
 mod edit;
 mod exec;
 pub mod models;
+pub(crate) mod project;
+pub(crate) mod resources;
+pub(crate) mod tools;
 
 use std::{path::Path, sync::Arc};
 
@@ -35,8 +39,8 @@ use crate::{
     workspace::plain,
 };
 
-/// The Codex release the vendored texts come from.
-pub const VERSION: &str = "rust-v0.179.0";
+/// App Server reference. The base model catalog retains its independent source pin.
+pub const VERSION: &str = "0.180.0-alpha.5";
 
 /// How many tokens of a command's output the model reads, at most.
 pub const TRUNCATION_TOKENS: usize = 10_000;
@@ -127,6 +131,12 @@ pub(crate) fn nested<'a>(
 ) -> Nested {
     let returns = match declaration.name() {
         _ if !own.any(|own| own == declaration) => Returns::Text,
+        "clock__curr_time" => Returns::Object(Some(
+            json!({"type":"object","properties":{"current_time":{"type":"string","description":"Current UTC time formatted as YYYY-MM-DD HH:MM:SS UTC."}},"required":["current_time"]}),
+        )),
+        n if n.starts_with("goals__") || n.starts_with("list_mcp_") || n == "read_mcp_resource" => {
+            Returns::Object(None)
+        }
         "exec_command" | "write_stdin" => Returns::Object(Some(exec::output_schema())),
         "view_image" => Returns::Object(Some(json!({
             "type": "object",

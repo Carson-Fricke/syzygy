@@ -28,6 +28,7 @@ pub(super) struct Transcript {
 }
 
 pub(super) struct Turn {
+    pub source: String,
     pub id: String,
     pub prompt: String,
     pub assignment: Option<runtime::engine::Binding>,
@@ -36,29 +37,96 @@ pub(super) struct Turn {
     pub summary: Option<String>,
     /// Why the turn ended without a completed reply.
     pub ending: Option<&'static str>,
-    pub expanded: bool,
     pub partial: String,
     pub thinking: String,
     /// Settings that changed after the turn, before the next.
     pub notes: Vec<String>,
 }
 
-pub(super) struct Work {
-    pub label: String,
-    pub text: String,
-    pub technical: bool,
+pub(super) enum Work {
+    Message(&'static str, String),
+    Reasoning(String),
+    Tool(ToolActivity),
+}
+
+pub(super) struct ToolActivity {
+    pub id: String,
+    pub caption: String,
+    pub arguments: String,
+    pub started: bool,
+    pub result: Option<String>,
+}
+
+fn tool_caption(name: String, arguments: &str) -> String {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(arguments) else {
+        return name;
+    };
+    let description = [
+        "description",
+        "title",
+        "summary",
+        "purpose",
+        "file_path",
+        "path",
+    ]
+    .into_iter()
+    .filter_map(|key| fields.get(key)?.as_str())
+    .find(|text| !text.trim().is_empty());
+    match description {
+        Some(text) => format!("{name} · {}", preview(text)),
+        None => name,
+    }
 }
 
 impl Turn {
-    /// Show how the turn ended. The work folds away when it first ends; a
-    /// later fact about an ended turn, such as the partial reply a stop
-    /// sealed, only updates what it shows.
+    // Calls can run concurrently. A result belongs to its request, even
+    // when another call started or returned in between.
+    fn tool(&mut self, id: &str) -> &mut ToolActivity {
+        let index = self
+            .work
+            .iter()
+            .rposition(|w| matches!(w, Work::Tool(t) if t.id == id))
+            .unwrap_or_else(|| {
+                self.work.push(Work::Tool(ToolActivity {
+                    id: id.into(),
+                    caption: "Tool call".into(),
+                    arguments: String::new(),
+                    started: false,
+                    result: None,
+                }));
+                self.work.len() - 1
+            });
+        let Work::Tool(tool) = &mut self.work[index] else {
+            unreachable!()
+        };
+        tool
+    }
+
+    pub fn work_label(&self) -> Option<String> {
+        let live = self.summary.is_none();
+        let calls = self
+            .work
+            .iter()
+            .filter(|w| matches!(w, Work::Tool(_)))
+            .count();
+        match calls {
+            0 if !self.thinking.is_empty() => Some("Thinking…".into()),
+            0 if live && self.work.iter().any(|w| matches!(w, Work::Reasoning(_))) => {
+                Some("Working…".into())
+            }
+            0 if !live && !self.work.is_empty() => Some("Work details".into()),
+            0 => None,
+            n => {
+                let prefix = if live { "Working · " } else { "" };
+                let suffix = if n == 1 { "" } else { "s" };
+                Some(format!("{prefix}{n} tool call{suffix}"))
+            }
+        }
+    }
+
     fn finish(&mut self, summary: String, ending: Option<&'static str>) {
         self.partial.clear();
         self.thinking.clear();
-        if self.summary.is_none() {
-            self.expanded = false;
-        }
         self.summary = Some(summary);
         self.ending = ending;
     }
@@ -109,8 +177,12 @@ impl Transcript {
             _ => {}
         }
         let touched = self.read.apply(event.clone());
+        if matches!(event.fact, Fact::Output(_)) {
+            return;
+        }
         for opened in &self.read.turns[self.turns.len() - self.inherited..] {
             self.turns.push(Turn {
+                source: event.conversation.clone(),
                 assignment: self.assignment.clone(),
                 id: opened.input.id().to_owned(),
                 through: None,
@@ -118,7 +190,6 @@ impl Transcript {
                 work: Vec::new(),
                 summary: None,
                 ending: None,
-                expanded: true,
                 partial: String::new(),
                 thinking: String::new(),
                 notes: Vec::new(),
@@ -155,11 +226,11 @@ impl Transcript {
     /// What `fact` adds to the work turn `index` shows.
     fn work(&mut self, index: usize, fact: &Fact) {
         let turn = &mut self.turns[index + self.inherited];
-        let technical = |label: String, text: String| Work {
-            label,
-            text,
-            technical: true,
-        };
+        if let Fact::Reply(reply) = fact
+            && !reply.reasoning.is_empty()
+        {
+            turn.work.push(Work::Reasoning(reply.reasoning.clone()));
+        }
         match fact {
             Fact::Reply(reply) if reply.interrupted => {
                 // A failed request is retried, so what it streamed is
@@ -171,11 +242,10 @@ impl Transcript {
                     return;
                 }
                 if failure.kind == failures::TRUNCATED {
-                    turn.work.push(Work {
-                        label: "Partial answer (output limit)".into(),
-                        text: reply.text().to_owned(),
-                        technical: false,
-                    });
+                    turn.work.push(Work::Message(
+                        "Partial answer (output limit)",
+                        reply.text().to_owned(),
+                    ));
                 }
                 turn.partial.clear();
                 turn.thinking.clear();
@@ -184,34 +254,36 @@ impl Transcript {
                 turn.partial.clear();
                 turn.thinking.clear();
                 if !reply.text().is_empty() {
-                    turn.work.push(Work {
-                        label: "Assistant".into(),
-                        text: reply.text().to_owned(),
-                        technical: false,
-                    });
+                    turn.work
+                        .push(Work::Message("Assistant", reply.text().to_owned()));
                 }
                 for call in &reply.calls {
-                    turn.work.push(technical(
-                        format!("Requested {} · {}", call.qualified(), call.id),
-                        call.arguments.clone(),
-                    ));
+                    turn.work.push(Work::Tool(ToolActivity {
+                        id: call.id.clone(),
+                        caption: tool_caption(call.qualified(), &call.arguments),
+                        arguments: call.arguments.clone(),
+                        started: false,
+                        result: None,
+                    }));
                 }
             }
-            Fact::CallStarted(start) => {
-                turn.work.push(technical(
-                    format!("Started {}", start.call_id),
-                    String::new(),
-                ));
+            Fact::CallStarted(start) => turn.tool(&start.call_id).started = true,
+            Fact::CallResult(result) => {
+                let content = result.message.message.content();
+                turn.tool(&result.call_id).result = Some(tool_output(content));
+                if let Some(message) = content
+                    .result()
+                    .and_then(|r| r.get("operator_message"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    turn.work
+                        .push(Work::Message("Assistant", message.to_owned()));
+                }
             }
-            Fact::CallResult(result) => turn.work.push(technical(
-                format!("Result · {}", result.call_id),
-                tool_output(result.message.message.content()),
+            Fact::Returned(returned) => turn.work.push(Work::Message(
+                "Notice",
+                returned.message.message.content().text().to_owned(),
             )),
-            Fact::Returned(returned) => turn.work.push(Work {
-                label: "Notice".into(),
-                text: returned.message.message.content().text().to_owned(),
-                technical: false,
-            }),
             Fact::Notice(notice) => {
                 if let Some(retry) = retrying(notice) {
                     let wait = if retry.later {
@@ -221,11 +293,8 @@ impl Transcript {
                     };
                     self.retry = Some(format!("{}. {wait} in {}s…", retry.reason, retry.seconds));
                 }
-                turn.work.push(Work {
-                    label: "Notice".into(),
-                    text: notice.text().to_owned(),
-                    technical: false,
-                });
+                turn.work
+                    .push(Work::Message("Notice", notice.text().to_owned()));
             }
             _ => {}
         }
@@ -240,6 +309,10 @@ impl Transcript {
             .enumerate()
         {
             let Some(end) = read.end else {
+                // A resumed request can reopen a previously settled turn.
+                turn.summary = None;
+                turn.ending = None;
+                turn.through = None;
                 continue;
             };
             if turn.summary.is_some() && touched != Some(index) {

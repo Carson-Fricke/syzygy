@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 use crate::agents::{GRANTS, Grant};
 use runtime::engine::configuration::{
     Capability, HarnessPick, Instructions, PermissionMode, ProviderPick,
@@ -29,6 +29,94 @@ fn without_a_catalog_a_new_chat_uses_the_first_listed_chatgpt_model() {
 
     let error = chat.agent(&catalog, || Ok(vec![])).unwrap_err();
     assert!(error.to_string().contains("no models"));
+}
+
+#[test]
+fn login_and_logout_select_exactly_one_provider() {
+    for command in ["login", "logout"] {
+        let selected = |args: &[&str]| {
+            let cli = Cli::parse_from(["syzygy", command].into_iter().chain(args.iter().copied()));
+            match cli.command {
+                Action::Login(options) | Action::Logout(options) => options.selected(),
+                _ => unreachable!(),
+            }
+        };
+        assert!(matches!(selected(&[]), LoginProvider::ChatGpt));
+        assert!(matches!(selected(&["codex"]), LoginProvider::Codex));
+        assert!(matches!(
+            selected(&["--provider", "codex"]),
+            LoginProvider::Codex
+        ));
+        assert!(matches!(
+            selected(&["claude-subscription"]),
+            LoginProvider::ClaudeSubscription
+        ));
+        assert!(
+            Cli::try_parse_from(["syzygy", command, "chatgpt", "--provider", "codex"]).is_err()
+        );
+    }
+}
+
+#[test]
+fn one_model_can_be_registered_for_both_responses_providers() {
+    use runtime::engine::configuration::{AuthKind, ModelSource, WireKind};
+
+    let mut registry = Default::default();
+    for (provider, endpoint, auth) in [
+        (
+            "chatgpt",
+            "https://api.openai.com/v1",
+            AuthKind::ChatGptAccount,
+        ),
+        (
+            "codex",
+            "https://chatgpt.com/backend-api/codex",
+            AuthKind::CodexAccount,
+        ),
+    ] {
+        let account = Account {
+            provider: provider.into(),
+            fingerprint: "same-user".into(),
+        };
+        providers::add(&mut registry, &account, "gpt-6-sol", None).unwrap();
+        let spec = &registry.providers[provider];
+        assert_eq!(spec.endpoint.as_str(), endpoint);
+        assert_eq!(spec.auth, auth);
+        let ModelSource::Listed(rows) = &spec.models else {
+            panic!("expected listed model")
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].wire, WireKind::OpenAiResponses);
+        assert!(registry.accounts.contains(&account));
+    }
+    assert_eq!(registry.providers.len(), 2);
+    assert_eq!(registry.accounts.len(), 2);
+}
+
+#[test]
+fn workers_keep_the_selected_responses_provider_and_account() {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    for provider in ["chatgpt", "codex"] {
+        let mut registry = Default::default();
+        let config = Agent::plain(provider, "gpt-6-sol")
+            .definition(None)
+            .unwrap();
+        let account = Account {
+            provider: provider.into(),
+            fingerprint: "same-user".into(),
+        };
+        home.supply(&mut registry, &config, &account, PermissionMode::ReadOnly)
+            .unwrap();
+        let worker = &registry.delegates["worker"];
+        assert_eq!(
+            worker.provider_pick().unwrap(),
+            ProviderPick::Named(provider.into())
+        );
+        assert_eq!(registry.accounts, [account]);
+        assert_eq!(registry.providers.len(), 1);
+        assert!(registry.providers.contains_key(provider));
+    }
 }
 
 #[test]
@@ -75,6 +163,10 @@ fn explicit_selections_and_existing_catalogs_never_trigger_model_discovery() {
     assert!(error.to_string().contains("invalid agent catalog"));
     let ad_hoc = resolve(&["--provider", "claude", "--model", "claude-sonnet-5-5"]).unwrap();
     assert_eq!(ad_hoc, Agent::plain("claude", "claude-sonnet-5-5"));
+    for provider in ["chatgpt", "codex"] {
+        let agent = resolve(&["--provider", provider, "--model", "gpt-6-sol"]).unwrap();
+        assert_eq!(agent, Agent::plain(provider, "gpt-6-sol"));
+    }
 
     fs::write(
         &catalog,
@@ -144,7 +236,9 @@ fn an_agent_starts_chats_from_its_own_settings() {
     assert_eq!(values.compaction, Some(0.8));
     assert_eq!(values.permissions, PermissionMode::AcceptEdits);
     assert_eq!(values.skills, ["release"]);
-    let granted = GRANTS.iter().filter(|(g, ..)| agents::granted(&values, *g));
+    let granted = GRANTS
+        .iter()
+        .filter(|(g, ..)| agents::granted(&values, &[], *g));
     let granted: Vec<_> = granted.map(|(_, id, _)| *id).collect();
     assert_eq!(granted, ["read-files", "search", "web-search"]);
     assert_eq!(config.delegates(), ["research"]);
@@ -161,7 +255,11 @@ fn an_agent_starts_chats_from_its_own_settings() {
     // An agent that names only a model is the plain coding definition.
     let plain = Agent::plain("claude", "claude-opus-5-5");
     let values = plain.definition(None).unwrap().values().unwrap();
-    assert!(agents::granted(&values, Grant::Local(Capability::Shell)));
+    assert!(agents::granted(
+        &values,
+        &[],
+        Grant::Local(Capability::Shell)
+    ));
     assert_eq!(values.compaction, Some(1.0));
     assert_eq!(values.permissions, PermissionMode::Ask);
 }

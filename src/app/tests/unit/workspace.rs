@@ -4,6 +4,24 @@ use clap::Parser;
 use core::prelude::v1::test;
 use tempfile::tempdir;
 
+fn mount_desktop(
+    cx: &mut gpui::TestAppContext,
+    start: Startup,
+) -> (Entity<Desktop>, &mut gpui::VisualTestContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.bind_keys(shortcuts());
+    });
+    let mut view = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let desktop = cx.new(|cx| start.mount(window, cx));
+        view = Some(desktop.clone());
+        Root::new(desktop, window, cx)
+    });
+    cx.simulate_resize(size(px(1480.), px(940.)));
+    (view.unwrap(), cx)
+}
+
 #[gpui::test]
 fn desktop_splits_share_events_but_keep_independent_drafts(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
@@ -31,18 +49,7 @@ fn desktop_splits_share_events_but_keep_independent_drafts(cx: &mut gpui::TestAp
     };
     options.workspace = dir.path().to_path_buf();
     let start = Startup::load(home.clone(), options.clone(), Some("first".into()), store).unwrap();
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.bind_keys(shortcuts());
-    });
-    let mut view = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let desktop = cx.new(|cx| start.mount(window, cx));
-        view = Some(desktop.clone());
-        Root::new(desktop, window, cx)
-    });
-    let view = view.unwrap();
-    cx.simulate_resize(size(px(1480.), px(940.)));
+    let (view, cx) = mount_desktop(cx, start);
     cx.update(|w, cx| {
         view.update(cx, |d, cx| {
             d.set_input("first draft".into(), w, cx);
@@ -58,7 +65,9 @@ fn desktop_splits_share_events_but_keep_independent_drafts(cx: &mut gpui::TestAp
         left.right() < right.left() && right.bottom() < px(940.) && left.size.width > px(300.),
         "{left:?} {right:?}"
     );
-    let grip = cx.debug_bounds("sash-[]").unwrap().center();
+    let divider = cx.debug_bounds("sash-[]").unwrap();
+    assert!(divider.size.height > px(850.));
+    let grip = divider.center();
     let moved = grip + point(px(74.), px(0.));
     cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_move(moved, MouseButton::Left, Modifiers::default());
@@ -69,6 +78,24 @@ fn desktop_splits_share_events_but_keep_independent_drafts(cx: &mut gpui::TestAp
         resized.size.width > left.size.width + px(60.),
         "{resized:?}"
     );
+    // Less than 560px shared by both panes. Even a quick drag with no
+    // intermediate move event must use the final mouse position.
+    cx.simulate_resize(size(px(700.), px(940.)));
+    cx.run_until_parked();
+    let sash = cx.debug_bounds("sash-[]").unwrap();
+    let start = sash.center() + point(px(3.), px(0.));
+    let end = start - point(px(68.), px(0.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let after = cx.debug_bounds("sash-[]").unwrap();
+    assert!(
+        (sash.left() - after.left() - px(68.)).abs() < px(2.),
+        "{sash:?} {after:?}"
+    );
+    assert!(cx.update(|_, cx| view.read(cx).resizing.is_none()));
+    cx.simulate_resize(size(px(1480.), px(940.)));
+    cx.run_until_parked();
     cx.update(|w, cx| {
         view.update(cx, |d, cx| {
             let ids = d.layout.visible();
@@ -213,6 +240,295 @@ fn desktop_splits_share_events_but_keep_independent_drafts(cx: &mut gpui::TestAp
     });
 }
 
+#[gpui::test]
+fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("main.rs"), "fn main() {}").unwrap();
+    let home = support::home(&root);
+    let store = support::chats_with(&home);
+    let binding = support::binding(&root);
+    store.create("chat", &binding).unwrap();
+    let script = Arc::new(support::Script::default());
+    script.reply(
+        "r1",
+        "Checking.",
+        &[("c1", "Read", r#"{"file_path":"main.rs"}"#)],
+    );
+    script.reply("r2", "No code in main.", &[]);
+    script.reply("r3", "Yes.", &[]);
+    for (id, prompt) in [("first", "Read main.rs"), ("second", "Really?")] {
+        let run = support::run(&binding, &script, &Arc::default(), false);
+        store
+            .drive("chat", run, Some((id.into(), prompt.into())))
+            .unwrap();
+    }
+    let events = store.events("chat", 0).unwrap();
+    let before_answer = events
+        .iter()
+        .position(
+            |e| matches!(&e.fact, runtime::engine::read::Fact::Reply(reply) if reply.completes()),
+        )
+        .unwrap();
+    let options = ChatOptions {
+        workspace: root,
+        ..Default::default()
+    };
+    let start = Startup::load(home, options, Some("chat".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.split(1, layout::Axis::Across, w, cx);
+            d.chats[0].transcript = Transcript::default();
+            for e in &events[..before_answer] {
+                d.receive(0, Update::Committed(Box::new(e.clone())), w, cx);
+            }
+            for fragment in ["```text\n", "No code"] {
+                d.receive(
+                    0,
+                    Update::Output(runtime::contracts::OutputDelta {
+                        channel: OutputChannel::Text,
+                        text: fragment.into(),
+                    }),
+                    w,
+                    cx,
+                );
+            }
+            assert_eq!(d.chats[0].transcript.turns[0].partial, "```text\nNo code");
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let toggle = cx.debug_bounds("work-toggle-1-0").unwrap().center();
+    assert!(cx.debug_bounds("prompt-1-0").is_some());
+    assert!(cx.debug_bounds("stream-1-0").is_some());
+    assert!(cx.debug_bounds("work-1-0").is_none());
+    cx.simulate_click(toggle, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("work-1-0").is_some());
+    assert!(cx.debug_bounds("work-2-0").is_none());
+
+    // The saved log finishes the stream and supplies a direct second answer.
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            d.chats[0].refresh(&d.store).unwrap();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let prompt = cx.debug_bounds("prompt-1-0").unwrap();
+    let toggle = cx.debug_bounds("work-toggle-1-0").unwrap();
+    let reply = cx.debug_bounds("reply-1-0").unwrap();
+    assert!(prompt.left() > reply.left() && prompt.bottom() <= toggle.top());
+    // GPUI retains debug bounds for removed elements between frames. The
+    // gap to the answer measures whether the details still occupy space.
+    assert!(toggle.bottom() <= reply.top() && reply.top() - toggle.bottom() < px(20.));
+    assert!(cx.update(|_, cx| {
+        view.read(cx).chats[0].transcript.turns[0]
+            .partial
+            .is_empty()
+    }));
+    assert!(cx.debug_bounds("prompt-1-1").is_some());
+    assert!(cx.debug_bounds("work-toggle-1-1").is_none());
+    assert!(cx.debug_bounds("reply-1-1").is_some());
+    // The pointer is on turn 0, so turn 1 has no action buttons painted.
+    assert!(cx.debug_bounds("fork-1-1").is_none());
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("work-1-0").is_some());
+    assert!(cx.debug_bounds("work-2-0").is_none());
+    assert!(cx.debug_bounds("reply-2-0").is_some());
+    assert!(cx.debug_bounds("reply-1-0").unwrap().top() > reply.top());
+    let tool = cx.debug_bounds("tool-toggle-1-0-1").unwrap();
+    assert!(tool.size.height <= px(26.));
+    assert!(cx.debug_bounds("tool-details-1-0-1").is_none());
+    cx.simulate_click(tool.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tool-details-1-0-1").is_some());
+    assert!(cx.debug_bounds("tool-details-2-0-1").is_none());
+    cx.simulate_click(tool.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("reply-1-0").unwrap().top(), reply.top());
+    assert_eq!(cx.debug_bounds("prompt-1-0").unwrap(), prompt);
+    cx.simulate_mouse_move(reply.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    let fork = cx.debug_bounds("fork-1-0").unwrap();
+    assert!(fork.size.width <= px(26.));
+    assert!(cx.debug_bounds("fork-2-0").is_none());
+    assert_eq!(cx.debug_bounds("reply-1-0").unwrap(), reply);
+    cx.simulate_mouse_move(fork.center(), None, Modifiers::default());
+    cx.simulate_click(fork.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let desktop = view.read(cx);
+        let branch = &desktop.chats[desktop.active];
+        assert_eq!(branch.parent, Some(0));
+        assert_eq!(branch.transcript.inherited, 1);
+    });
+}
+
+#[gpui::test]
+fn long_transcripts_render_the_visible_range_and_preserve_a_readers_position(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = support::home(&root);
+    let store = support::chats_with(&home);
+    let binding = support::binding(&root);
+    store.create("chat", &binding).unwrap();
+    store.create("other", &binding).unwrap();
+    let script = Arc::new(support::Script::default());
+    script.reply("r", "A reply.", &[]);
+    let run = support::run(&binding, &script, &Arc::default(), false);
+    store
+        .drive("chat", run, Some(("first".into(), "A prompt".into())))
+        .unwrap();
+    let events = store.events("chat", 0).unwrap();
+    let options = ChatOptions {
+        workspace: root,
+        ..Default::default()
+    };
+    let start = Startup::load(home, options, Some("chat".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            d.chats[0].transcript = Transcript::default();
+            d.chats[0].transcript.inherit(vec![events; 120]);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let list = cx.update(|_, cx| view.read(cx).tabs[&1].turns.clone());
+    assert_eq!(list.item_count(), 120);
+    assert!(list.logical_scroll_top().item_ix > 100);
+    assert!(cx.debug_bounds("reply-1-119").is_some());
+    assert!(cx.debug_bounds("reply-1-50").is_none());
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.jump_to(1, 50, cx);
+            d.archive_chat(1, w, cx);
+            assert_eq!(d.active, 0);
+            assert!(d.chats[1].archived && !d.chats[0].archived);
+            d.archive_chat(1, w, cx);
+            assert!(!d.chats[1].archived);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-menu-0").is_some());
+    assert!(cx.debug_bounds("reply-1-50").is_some());
+    assert_eq!(list.logical_scroll_top().item_ix, 50);
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            let follow = d.following();
+            assert!(follow.is_empty());
+            d.chats[0].refresh(&d.store).unwrap();
+            d.follow(&follow);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(list.item_count(), 121);
+    assert_eq!(list.logical_scroll_top().item_ix, 50);
+
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            d.chats.extend((0..200).map(|i| Chat {
+                title: format!("Saved chat {i}"),
+                id: format!("saved-{i}"),
+                workspace: 0,
+                ..Chat::default()
+            }));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-menu-201").is_some());
+    assert!(cx.debug_bounds("chat-menu-100").is_none());
+}
+
+#[gpui::test]
+fn title_bar_two_then_three_panes_both_dividers_resize(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = support::home(&root);
+    let store = support::chats_with(&home);
+    let binding = support::binding(&root);
+    store.create("chat", &binding).unwrap();
+    let options = ChatOptions {
+        workspace: root,
+        ..Default::default()
+    };
+    let start = Startup::load(home, options, Some("chat".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    let presets = cx.debug_bounds("pane-presets").unwrap();
+    cx.simulate_click(presets.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).layout.visible().len()), 2);
+    let single = cx.debug_bounds("sash-[]").unwrap();
+    assert!(
+        single.size.height > px(850.),
+        "missing first split divider: {single:?}"
+    );
+    let line = cx.debug_bounds("sash-line-[]").unwrap();
+    assert_eq!(line.size, size(px(1.), single.size.height));
+    assert_eq!(line.center(), single.center());
+    let start = point(single.center().x, single.top() + px(92.));
+    let end = start + point(px(85.), px(0.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    assert!((cx.debug_bounds("sash-[]").unwrap().center().x - end.x).abs() < px(2.));
+    let presets = cx.debug_bounds("pane-presets").unwrap();
+    cx.simulate_click(
+        point(presets.right() - px(12.), presets.center().y),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).layout.visible().len()), 3);
+    let vertical = cx.debug_bounds("sash-line-[]").unwrap();
+    let horizontal = cx.debug_bounds("sash-line-[true]").unwrap();
+    assert_eq!(vertical.size, line.size);
+    assert!(horizontal.size.width > px(550.) && horizontal.size.height == px(1.));
+    for (name, delta) in [
+        ("sash-[]", point(px(86.), px(0.))),
+        ("sash-[true]", point(px(0.), px(-64.))),
+        ("sash-[]", point(px(-94.), px(0.))),
+    ] {
+        let before = cx.debug_bounds(name).unwrap();
+        let start = before.center()
+            + if delta.x != px(0.) {
+                point(px(0.), px(200.))
+            } else {
+                point(px(-120.), px(0.))
+            };
+        let end = start + delta;
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_, cx| view.read(cx).resizing.is_some()),
+            "could not grab {name}: {before:?}"
+        );
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let during = cx.debug_bounds(name).unwrap();
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).resizing.is_none()));
+        let after = cx.debug_bounds(name).unwrap();
+        assert!(
+            (during.left() - before.left() - delta.x).abs() < px(2.)
+                && (during.top() - before.top() - delta.y).abs() < px(2.),
+            "{name} {before:?} → {during:?} wanted {end:?}"
+        );
+        assert_eq!(during, after);
+    }
+}
+
 struct Review;
 impl runtime::engine::Host for Review {
     fn workflow(
@@ -239,4 +555,78 @@ impl runtime::engine::Extension for Review {
     fn execute(&self, _: &runtime::engine::PhaseInput) -> std::result::Result<Value, String> {
         Ok(serde_json::json!({"verified":true}))
     }
+}
+
+#[gpui::test]
+fn narrow_chat_wraps_and_keeps_rename_in_view(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = support::home(&root);
+    let store = support::chats_with(&home);
+    let binding = support::binding(&root);
+    store.create("chat", &binding).unwrap();
+    let script = Arc::new(support::Script::default());
+    let prompt = "Walk me through this workspace and its main entry points.";
+    script.reply("r", "# FCA workspace walkthrough\n\nA paragraph.", &[]);
+    store
+        .drive(
+            "chat",
+            support::run(&binding, &script, &Arc::default(), false),
+            Some(("first".into(), prompt.into())),
+        )
+        .unwrap();
+    let start = Startup::load(
+        home,
+        ChatOptions {
+            workspace: root,
+            ..Default::default()
+        },
+        Some("chat".into()),
+        store,
+    )
+    .unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.sidebar_width = Some(px(144.));
+            d.split(1, layout::Axis::Across, w, cx);
+        })
+    });
+    cx.simulate_resize(size(px(790.), px(900.)));
+    cx.run_until_parked();
+    let bubble = cx.debug_bounds("prompt-1-0").unwrap();
+    let answer = cx.debug_bounds("reply-1-0").unwrap();
+    let menu = cx.debug_bounds("chat-menu-0").unwrap();
+    let title = cx.debug_bounds("chat-title-0").unwrap();
+    assert!(
+        title.right() <= menu.left() && menu.right() <= px(144.) && menu.size.width >= px(16.),
+        "{title:?} {menu:?}"
+    );
+    assert!(
+        bubble.size.height > px(58.) && bubble.bottom() <= answer.top(),
+        "{bubble:?} {answer:?}"
+    );
+    assert!(
+        answer.size.height > px(87.),
+        "Heading should wrap. {answer:?}"
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            assert!(d.rename_chat(0, "   ").is_err());
+            d.rename_chat(0, "  Workspace tour ").unwrap();
+            d.chats[0].transcript = Transcript::default();
+            d.chats[0].refresh(&d.store).unwrap();
+            assert_eq!(d.chats[0].title, "Workspace tour");
+            assert_eq!(d.chats[0].transcript.turns[0].prompt.as_str(), prompt);
+            assert_eq!(
+                d.store.engine().chat("chat").unwrap().attributes["title"],
+                "Workspace tour"
+            );
+            cx.notify();
+        })
+    });
+    cx.simulate_resize(size(px(1710.), px(900.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("prompt-1-0").unwrap().size.height < bubble.size.height);
+    assert!(cx.debug_bounds("reply-1-0").unwrap().size.height < answer.size.height);
 }

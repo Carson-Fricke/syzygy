@@ -179,27 +179,39 @@ pub(super) fn permissions(chosen: PermissionMode) -> Vec<Choice<PermissionMode>>
 }
 
 /// What the agent may use, as far as the model can.
-pub(super) fn grants(served: Option<&ServedModel>, values: &Values) -> Vec<Choice<Grant>> {
+pub(super) fn grants(
+    served: Option<&ServedModel>,
+    values: &Values,
+    apps: &[String],
+) -> Vec<Choice<Grant>> {
     let has = |grant: Grant| match grant {
+        Grant::Local(Capability::Plan) => {
+            matches!(&values.harness,HarnessPick::Named(name) if name=="codex")
+                || matches!(&values.harness, HarnessPick::ModelDefault)
+                    && served.is_some_and(|model| {
+                        model.id.starts_with("gpt-") || model.id.starts_with("codex-")
+                    })
+        }
         Grant::Local(Capability::ViewImages) => {
             served.is_none_or(|served| served.support.media.contains(&MediaKind::Image))
         }
         Grant::Local(_) => true,
+        Grant::Application(name) => name != syzygy_harness::web::BROWSER || cfg!(windows),
         Grant::Hosted(kind) => {
             served.is_some_and(|served| served.support.provider_tools.contains(&kind))
         }
     };
     let offered = GRANTS.iter().filter(|(grant, ..)| has(*grant));
     offered
-        .map(|(grant, _, label)| choice(*label, *grant, granted(values, *grant)))
+        .map(|(grant, _, label)| choice(*label, *grant, granted(values, apps, *grant)))
         .collect()
 }
 
 /// The agent's grants after one is switched. Those the model can't use stay,
 /// for the next model.
-pub(super) fn regranted(values: &Values, switched: Grant) -> Vec<Grant> {
+pub(super) fn regranted(values: &Values, apps: &[String], switched: Grant) -> Vec<Grant> {
     let all = GRANTS.iter().map(|(grant, ..)| *grant);
-    all.filter(|grant| granted(values, *grant) != (*grant == switched))
+    all.filter(|grant| granted(values, apps, *grant) != (*grant == switched))
         .collect()
 }
 

@@ -3,8 +3,8 @@
 //! in codex-rs/code-mode-protocol/src/description.rs (Apache-2.0).
 //!
 //! `vendor/code-mode` holds the texts. They are Codex's, without the helpers
-//! that have no counterpart here (`audio`, `generatedImage`, `notify` and
-//! deferred tools) and with the name of the JavaScript engine that runs.
+//! that have no counterpart here (`audio` and `generatedImage`). The runtime
+//! name and progress behavior describe the local implementation.
 
 use runtime::engine::configuration::Declaration;
 use serde_json::{Map, Value};
@@ -41,6 +41,11 @@ impl Nested {
         self.declaration.name()
     }
 
+    fn deferred(&self) -> bool {
+        self.name().starts_with("mcp__")
+            || self.name().starts_with("goals__")
+            || self.name().starts_with("message_user__")
+    }
     /// Whether it takes a string rather than an object.
     pub fn freeform(&self) -> bool {
         matches!(self.declaration, Declaration::Freeform { .. })
@@ -79,7 +84,10 @@ pub fn exec(tools: &[Nested]) -> String {
         EXEC.to_owned(),
         format!("Shared MCP Types:\n```ts\n{MCP_TYPES}\n```"),
     ];
-    sections.extend(tools.iter().map(|tool| {
+    if tools.iter().any(Nested::deferred) {
+        sections.push("Some deferred nested tools may be omitted from this description. They are still available on the global `tools` object and listed in `ALL_TOOLS`.\nTo find one, filter `ALL_TOOLS` by `name` and `description`.\n\nTool availability can change between calls.".into());
+    }
+    sections.extend(tools.iter().filter(|t| !t.deferred()).map(|tool| {
         let (name, global) = (tool.name(), identifier(tool.name()));
         let heading = if name == global {
             format!("### `{global}`")

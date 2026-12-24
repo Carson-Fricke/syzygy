@@ -48,19 +48,24 @@ pub(in super::super) fn load(
         );
     }
     let (saved, unreadable) = store.list()?;
-    let archived: std::collections::HashSet<_> = store
+    let metadata: HashMap<_, _> = store
         .engine()
         .chats()?
         .into_iter()
-        .filter(|c| c.attributes.get("archived").and_then(|v| v.as_bool()) == Some(true))
-        .map(|c| c.id)
+        .map(|c| (c.id, c.attributes))
         .collect();
     for (id, binding) in saved {
-        let title = store
-            .opening(&id)?
-            .map_or_else(|| "Untitled chat".into(), |text| preview(&text));
+        let attr = |name: &str| metadata.get(&id).and_then(|a| a.get(name));
+        let renamed = attr("title").and_then(|v| v.as_str());
+        let title = match renamed {
+            Some(title) => title.to_owned(),
+            None => store
+                .opening(&id)?
+                .map_or_else(|| "Untitled chat".into(), |text| preview(&text)),
+        };
         chats.push(Chat {
-            archived: archived.contains(&id),
+            archived: attr("archived").and_then(|v| v.as_bool()) == Some(true),
+            renamed: renamed.is_some(),
             workspace: workspace(&mut groups, &binding.facts.workspace),
             id,
             title,
@@ -122,7 +127,7 @@ pub(in super::super) fn sync_children(store: &Chats, chats: &mut Vec<Chat>) -> R
         if let (Some(&index), Some(&parent)) = (known.get(&id), known.get(&source)) {
             chats[index].fork_at = Some(through);
             chats[index].parent = Some(parent);
-            if chats[index].title == "Untitled chat" {
+            if !chats[index].renamed && chats[index].title == "Untitled chat" {
                 chats[index].title = format!("Fork of {}", chats[parent].title);
             }
             if !chats[parent].children.contains(&index) {

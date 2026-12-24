@@ -1,4 +1,4 @@
-﻿//! A terminal coding harness backed by the portable conversation runtime.
+//! A terminal coding harness backed by the portable conversation runtime.
 #![cfg_attr(syzygy_windows_app, windows_subsystem = "windows")]
 
 mod agents;
@@ -56,22 +56,35 @@ struct Cli {
     command: Action,
 }
 
+#[derive(Args)]
+struct AccountOptions {
+    #[arg(long, conflicts_with = "target")]
+    provider: Option<LoginProvider>,
+    #[arg(value_name = "PROVIDER", hide = true)]
+    target: Option<LoginProvider>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum, Default)]
+enum LoginProvider {
+    #[default]
+    #[value(name = "chatgpt")]
+    ChatGpt,
+    Codex,
+    ClaudeSubscription,
+}
+
+impl AccountOptions {
+    fn selected(self) -> LoginProvider {
+        self.provider.or(self.target).unwrap_or_default()
+    }
+}
+
 #[derive(Subcommand)]
 enum Action {
     /// Sign in with a subscription on this computer.
-    Login {
-        #[arg(long, value_parser = ["chatgpt", "claude-subscription"])]
-        provider: Option<String>,
-        #[arg(value_name = "PROVIDER", value_parser = ["chatgpt", "claude-subscription"], hide = true)]
-        target: Option<String>,
-    },
-    /// Forget the local authorization grant. Chat history is retained.
-    Logout {
-        #[arg(long, value_parser = ["chatgpt", "claude-subscription"])]
-        provider: Option<String>,
-        #[arg(value_name = "PROVIDER", value_parser = ["chatgpt", "claude-subscription"], hide = true)]
-        target: Option<String>,
-    },
+    Login(AccountOptions),
+    /// Disconnect the selected provider locally. Chat history is retained.
+    Logout(AccountOptions),
     /// List the models an account or key can use.
     Models {
         #[arg(long, default_value = "chatgpt",
@@ -263,6 +276,13 @@ fn label(config: &AgentConfig) -> String {
 }
 
 fn main() {
+    // GPUI's topmost DirectComposition layer would cover native browser children.
+    // Keep the normal Direct3D renderer and its HWND swapchain.
+    #[cfg(all(windows, feature = "desktop"))]
+    // SAFETY: Windows, before any application threads or GPUI are started.
+    unsafe {
+        std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
+    }
     #[cfg(all(windows, feature = "desktop"))]
     if cfg!(syzygy_windows_app) && std::env::args_os().len() == 1 {
         windows_startup::launch();
@@ -323,10 +343,13 @@ fn sign_in_claude_code() -> Result<()> {
 fn entry(cli: Cli) -> Result<()> {
     let accounts = AccountStore::default_location()?;
     match cli.command {
-        Action::Login { provider, target } => {
-            let provider = provider.or(target).unwrap_or_else(|| "chatgpt".into());
-            match provider.as_str() {
-                "chatgpt" => {
+        Action::Login(options) => {
+            match options.selected() {
+                LoginProvider::Codex => {
+                    accounts.connect_codex(None).map_err(auth_error)?;
+                    println!("Codex account connected. Use --provider codex.");
+                }
+                LoginProvider::ChatGpt => {
                     accounts
                         .sign_in(&ChatGpt::new()?, |url| {
                             eprintln!("Open this link in your browser to sign in:\n{url}");
@@ -335,19 +358,17 @@ fn entry(cli: Cli) -> Result<()> {
                         .map_err(auth_error)?;
                     println!("ChatGPT account connected.");
                 }
-                "claude-subscription" => sign_in_claude_code()?,
-                _ => return Err(format!("unknown provider {provider}").into()),
+                LoginProvider::ClaudeSubscription => sign_in_claude_code()?,
             }
             Ok(())
         }
-        Action::Logout { provider, target } => {
-            let provider = provider.or(target).unwrap_or_else(|| "chatgpt".into());
-            match provider.as_str() {
-                "chatgpt" => accounts.forget()?,
-                "claude-subscription" => anthropic::claude_subscription::sign_out()?,
-                _ => return Err(format!("unknown provider {provider}").into()),
+        Action::Logout(options) => {
+            match options.selected() {
+                LoginProvider::ChatGpt => accounts.forget()?,
+                LoginProvider::Codex => accounts.disconnect_codex()?,
+                LoginProvider::ClaudeSubscription => anthropic::claude_subscription::sign_out()?,
             }
-            println!("Local grant removed.");
+            println!("Provider disconnected locally.");
             Ok(())
         }
         Action::Models { provider } => {

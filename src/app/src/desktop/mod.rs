@@ -1,5 +1,7 @@
 //! GPUI host for the same conversations and provider bindings as the CLI.
 mod branches;
+#[cfg(windows)]
+pub(crate) mod browser;
 mod layout;
 mod navigation;
 mod tabs;
@@ -55,6 +57,8 @@ actions!(
     [
         SendPrompt,
         NewChat,
+        NewBrowser,
+        AddressBar,
         Dismiss,
         SplitRight,
         SplitDown,
@@ -68,7 +72,7 @@ actions!(
     ]
 );
 
-fn shortcuts() -> [KeyBinding; 15] {
+fn shortcuts() -> [KeyBinding; 17] {
     [
         KeyBinding::new("enter", SendPrompt, Some("Composer > Input")),
         KeyBinding::new(
@@ -86,6 +90,8 @@ fn shortcuts() -> [KeyBinding; 15] {
         KeyBinding::new("secondary-3", GroupThree, Some("Syzygy")),
         KeyBinding::new("ctrl-tab", NextTab, Some("Syzygy")),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("Syzygy")),
+        KeyBinding::new("secondary-t", NewBrowser, Some("Syzygy")),
+        KeyBinding::new("secondary-l", AddressBar, Some("Syzygy")),
         KeyBinding::new("secondary-n", NewChat, Some("Syzygy")),
         KeyBinding::new("escape", Dismiss, Some("Syzygy")),
         KeyBinding::new("escape", Dismiss, Some("Syzygy > Input")),
@@ -102,13 +108,13 @@ struct Chat {
     fork_at: Option<u64>,
     archived: bool,
     removed: bool,
-    confirm_delete: Option<Vec<String>>,
     children: Vec<usize>,
     expanded: bool,
     /// How a draft starts, until its first message saves the chat.
     options: Option<ChatOptions>,
     id: String,
     title: String,
+    renamed: bool,
     /// A subagent's state.
     status: String,
     /// The settings in effect. A draft has none while its account's first
@@ -231,9 +237,8 @@ impl Chat {
                 self.transcript.usage.message(&message);
             }
         }
-        let untitled = self.transcript.turns.len() == self.transcript.inherited;
         for event in chats.events(&self.id, self.transcript.position)? {
-            self.transcript.apply(&event);
+            self.apply_event(&event);
             if (self.agent || !self.busy)
                 && let runtime::engine::read::Fact::Output(output) = &event.fact
                 && let Some(turn) = self.transcript.streaming()
@@ -263,10 +268,25 @@ impl Chat {
                 .replace('_', " ");
             return Ok(());
         }
-        if untitled && let Some(first) = self.transcript.turns.get(self.transcript.inherited) {
-            self.title = preview(&first.prompt);
-        }
         Ok(())
+    }
+
+    fn apply_event(&mut self, event: &runtime::engine::read::Event) {
+        let first = self.transcript.turns.len() == self.transcript.inherited;
+        self.transcript.apply(event);
+        if let runtime::engine::read::Fact::Attributes(changes) = &event.fact
+            && let Some(title) = changes.get("title").and_then(Value::as_str)
+        {
+            self.renamed = true;
+            self.title = title.to_owned();
+        }
+        if first
+            && !self.renamed
+            && !self.agent
+            && let Some(turn) = self.transcript.turns.get(self.transcript.inherited)
+        {
+            self.title = preview(&turn.prompt);
+        }
     }
 }
 
@@ -301,7 +321,6 @@ struct Desktop {
     history: History,
     show_archived: bool,
     sidebar_width: Option<Pixels>,
-    sidebar_drag: Option<sidebar::ResizeSidebar>,
     home: Home,
     options: ChatOptions,
     store: Arc<Chats>,
@@ -310,6 +329,8 @@ struct Desktop {
     /// Saved chats this version cannot read.
     unreadable: usize,
     active: usize,
+    #[cfg(windows)]
+    browser: browser::Host,
     tabs: BTreeMap<Id, Tab>,
     layout: Layout,
     focused: Id,
@@ -408,6 +429,8 @@ impl Startup {
         })
         .detach();
         let mut desktop = Desktop {
+            #[cfg(windows)]
+            browser: browser::Host::connect(window, cx),
             tabs: BTreeMap::new(),
             layout: Layout::default(),
             focused: 0,
@@ -420,7 +443,6 @@ impl Startup {
             history: History::default(),
             show_archived: false,
             sidebar_width: None,
-            sidebar_drag: None,
             home,
             options,
             store,
@@ -694,25 +716,30 @@ impl Desktop {
                 if this
                     .update_in(cx, |this, window, cx| {
                         let follow = this.following();
+                        // Bound each UI update, even with a producer that never pauses.
                         for event in std::iter::once(first)
                             .chain(std::iter::from_fn(|| receiver.try_recv().ok()))
+                            .take(512)
                         {
                             this.receive(index, event, window, cx);
                         }
-                        for scroll in follow {
-                            scroll.scroll_to_bottom()
-                        }
+                        this.follow(&follow);
                         cx.notify();
                     })
                     .is_err()
                 {
                     break;
                 }
+                // Deliver the first fragment immediately, then coalesce bursts
+                // into one redraw per frame instead of repainting per token.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
             }
         })
         .detach();
         if self.active == index {
-            self.tabs[&self.focused].scroll.scroll_to_bottom()
+            self.tabs[&self.focused].scroll_to_bottom()
         }
         cx.notify();
     }
@@ -747,9 +774,17 @@ impl Desktop {
                     }
                 }
             }
-            Update::Changed(_) => {
-                if let Err(error) = chat.refresh(&self.store) {
-                    chat.error = Some(error.to_string());
+            Update::Changed(_) | Update::Committed(_) => {
+                match event {
+                    Update::Committed(event) if event.position <= chat.transcript.position + 1 => {
+                        chat.apply_event(&event);
+                    }
+                    _ => {
+                        // Recovery, startup, or an external writer filled a gap.
+                        if let Err(error) = chat.refresh(&self.store) {
+                            chat.error = Some(error.to_string());
+                        }
+                    }
                 }
                 if let Some((message, _, _)) = &chat.submitted
                     && chat.transcript.turns.iter().any(|turn| turn.id == *message)
@@ -760,7 +795,11 @@ impl Desktop {
             }
             Update::Output(delta) => {
                 chat.transcript.retry = None;
-                if let Some(turn) = chat.transcript.streaming() {
+                if let Some(turn) = chat
+                    .transcript
+                    .streaming()
+                    .filter(|turn| turn.summary.is_none())
+                {
                     match delta.channel {
                         OutputChannel::Text => turn.partial.push_str(&delta.text),
                         OutputChannel::Reasoning => turn.thinking.push_str(&delta.text),

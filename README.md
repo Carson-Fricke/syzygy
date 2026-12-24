@@ -32,7 +32,9 @@ cargo run --locked -p syzygy --features desktop -- ui --workspace .
 ```
 
 On Windows, run `./scripts/install-desktop.ps1` after database setup to
-install Syzygy in your user Programs folder. You can pin the Start menu entry
+install an optimized build in your user Programs folder. The installer looks
+for the Windows SDK shader compiler (`fxc.exe`) automatically. You can set
+`GPUI_FXC_PATH` to its full path. You can pin the Start menu entry
 to the taskbar. The installed app opens this checkout without a terminal.
 It uses `SYZYGY_DATABASE_URL` if set, otherwise it reads the checkout's
 `.env` and starts Docker Desktop and the existing local PostgreSQL container
@@ -41,6 +43,8 @@ after a code change or moving the checkout.
 
 For a first chat without an agent catalog, sign in with `syzygy login`.
 Both `ui` and `chat` then use the first model listed by `syzygy models`.
+To use the Codex backend, run `syzygy login codex` and select Codex in the
+model picker or pass `--provider codex --model MODEL_SLUG`.
 Use `--agent NAME` to select a configured agent, or pass an ad hoc model such
 as `--provider claude --model claude-opus-5-5` or
 `--provider claude-subscription --model claude-opus-5-5`. To open a specific conversation,
@@ -52,6 +56,9 @@ and click the compose icon to start a new chat there.
 The **â€¦** menu opens the folder or copies its path. Click the folder name
 or its chevron to collapse or expand its chats. Use the title bar's **Back** and **Forward** arrows to
 revisit chats, drafts, and subagents across workspaces.
+
+For a saved idle chat, use **… → Rename** beside the title to give the chat a
+persistent name. Its original prompt stays in the transcript.
 
 Drag the sidebar's right edge to resize it. Pull it toward the left edge of
 the window to collapse it, then drag the slim grip to the right to reopen it.
@@ -80,6 +87,39 @@ Closing a tab with an unsent draft asks for a second close to discard it.
 On restart, Syzygy restores the layout and tabs for saved chats from
 `desktop-layout.json` in the accounts directory. Unsent text stays in memory.
 
+### Browser and web tools
+
+On Windows x64, click the globe or press **Ctrl+T** to open a browser pane
+beside a chat. Use **Ctrl+L** to focus the address, **Ctrl+R** in the page
+to reload and **Ctrl+W** to close. Drag browser tabs and dividers just like
+chat tabs. Each browser tab has its own in-memory session. Browser pages
+are omitted from the saved layout. For local development, enter an address
+such as `localhost:3000`.
+
+The desktop installer builds a sandboxed CEF host with CMake and Visual
+Studio 2022 C++ tools. It uses the pinned, SHA-256 verified Windows x64
+Minimal package in `scripts/browser.ps1`. The app provisions the engine on
+first use, reusing the installer download when available. A source build
+runs that script with `-Build` when the first pane opens.
+Run `./scripts/test-browser.ps1` for a local two-pane smoke test.
+Set `SYZYGY_CEF_SOFTWARE=1` to use CPU painting if GPU texture sharing fails.
+
+Open chat settings, expand **More** and choose **Tools**, or edit the
+saved agent. Each grant is optional and follows command approval settings.
+
+| Tool | Access |
+| --- | --- |
+| **Search web (auto)** · `search_web` | Uses `EXA_API_KEY`, then `TAVILY_API_KEY`, otherwise the model's hosted search when supported. Set `SYZYGY_WEB_SEARCH` to `exa`, `tavily` or `hosted` to pin one backend. |
+| **Fetch URL as Markdown** · `fetch_url` | Reads public HTTP(S) pages without browser cookies or JavaScript. Checks every redirect. Each response is limited to 2 MiB and pages through 16,000 characters at a time. |
+| **Control browser** · `browser` | Lists and controls tabs in the calling chat on Windows Desktop, including local sites. Can read rendered text, click, fill, scroll, inspect recent console and network events and save viewport PNGs to the temporary folder. |
+
+Use **Ask** permissions to review actions before they run. A tab you sign
+into can expose its visible contents to an agent with browser access.
+Grant access only to chats you trust. Manual browsing works with all
+three tools disabled.
+
+### Workflows
+
 Workflow runs appear inside the launching chat and in the sidebar. Choose
 **Open run** to inspect the run in its own tab. Select a phase to follow
 **Latest** or pin an attempt. Check the destination below the composer.
@@ -89,10 +129,14 @@ destination changes while you type, confirm it before sending.
 ### Navigate a chat tree
 
 A chat's chevron reveals its runs, subagents and forks. Select an interactive
-delegate to steer it while it works. Choose **Fork** at a completed turn
-to continue independently in the same workspace. Running delegates still
-report only to the original. **Archive** hides a branch and **Show archived**
-lets you restore it. Deleting a chat removes all its linked descendants.
+delegate to steer it while it works. Hover over a completed turn and choose
+the fork icon below the reply to continue independently in the same workspace.
+Running delegates still report only to the original.
+
+Hover over a saved chat in the sidebar and open **…** to **Archive** or
+**Delete** it. To bring a branch back, choose **Show archived** and then
+**Restore** from its menu. Confirming deletion removes the chat and all
+its linked descendants.
 
 See [branching and checkpoint lifetimes](docs/branching.md) and
 [paired harness evaluations](docs/evals/README.md).
@@ -116,13 +160,16 @@ Click it to change the agent, model, reasoning, Fast mode or permissions.
 offers only what the model supports. A dot marks a setting that differs from
 the agent's own, and the arrow beside it returns to that.
 
-A change is saved at once, noted in the conversation, and sent with your next
-message. Until then nothing goes to the provider. Syzygy asks first when that
-message would make the provider process the conversation again, and says about
-how many tokens: when the conversation goes to another provider or account,
-or when the change can't be added to the end of what was already sent. It
-also asks before a context window too small for the chat, which is then
-summarized. The settings can't be changed while a turn runs.
+Changing a setting saves it locally without sending a request. Syzygy enforces
+permissions locally and includes a short policy update with the next message.
+Fast mode selects the service tier for the next request. Reasoning changes
+use a request option or an incremental update, depending on the provider.
+All three keep earlier messages intact. A normal request may still
+include the conversation history. The provider controls cache reuse.
+
+Syzygy asks before sending the chat to a different provider or account,
+changing settings that require reprocessing, or shrinking the window enough
+to require a summary. Settings stay locked while a turn runs.
 
 **Edit agent** opens the saved agents, each with three tabs. **General** has the
 name, model, reasoning, Fast mode, context window, harness and summaries.
@@ -133,15 +180,21 @@ open chat the agent's saved settings.
 
 ### Follow a turn
 
-While a turn runs, its prompt, assistant text, and tool activity stay visible.
-On completion the turn folds to its final reply. Use the copy icon beside
-**Show work** to copy the entire reply as Markdown. **Show work** reopens the
-prompt, tool arguments, and results in order. Each tick on a pane's left edge
+Your prompt stays visible above the answer. While Syzygy works, updates and
+questions appear inline. Fenced code blocks render as text arrives. Click the
+chevron under the prompt to see the work and any reasoning the provider shares.
+Each tool call has a one-line summary. Expand a call to inspect its arguments
+and result. When the turn ends, the work folds away and the final answer stays
+visible. Each pane keeps its own expanded details and scroll position. A direct
+answer with no intermediate work has no chevron. Hover over a turn to reveal
+the copy icon below the reply and copy it as Markdown.
+
+Each tick on a pane's left edge
 represents one turn. Hover to preview its prompt and reply, then click to jump.
 You can also tab to the ticks, browse with the arrow keys, and press Enter to jump.
 Enter sends the message and Shift+Enter adds a line. Ctrl+Enter (Cmd+Enter
 on macOS) also sends. Workspace edits and commands show an approval preview
-in the conversation. Reasoning streams beside the answer while the model works.
+in the conversation.
 
 The input starts at one line and grows up to six lines. During a reply the
 send arrow becomes a stop square. Press it to end the turn and keep the text
@@ -156,13 +209,39 @@ paused or a provider failure interrupted.
 
 ```text
 cargo install --locked --path src/app
-syzygy login
+syzygy login chatgpt
 syzygy models
 syzygy chat --model MODEL_SLUG --workspace .
 ```
 
-Open the link from `syzygy login` in your browser, then pick a slug from
-`syzygy models`. Add `--provider claude`, `deepseek` or `openrouter` to list
+ChatGPT and Codex are independent providers. Both use Syzygy's agent loop
+and support the Codex harness. Choose the connection with `--provider` in
+`chat` or `ui`, in the desktop model picker, or with `provider` in an agent
+definition.
+
+| Provider | Responses endpoint | Sign-in |
+| --- | --- | --- |
+| `chatgpt` (default) | `https://api.openai.com/v1/responses` | `syzygy login chatgpt` prints a browser sign-in link |
+| `codex` | `https://chatgpt.com/backend-api/codex/responses` | `syzygy login codex` links a signed-in Codex CLI |
+
+For the Codex connection, sign in with `codex login` first if needed. Then
+choose a model from the Codex list.
+
+```text
+syzygy login codex
+syzygy models --provider codex
+syzygy chat --provider codex --model MODEL_SLUG --workspace .
+```
+
+The link uses the CLI workspace selected by `CODEX_HOME`. Syzygy uses the
+local Codex App Server only for account access. Each provider has its own
+model list and credentials. Neither retries on the other endpoint.
+`syzygy logout codex` removes only the link and leaves the CLI signed in.
+`syzygy logout chatgpt` forgets only the browser grant. Existing chats
+keep their provider and account binding. See the
+[adapter documentation](src/runtime/adapters/openai-responses/README.md).
+
+Pick a slug from `syzygy models`. Add `--provider claude`, `deepseek` or `openrouter` to list
 another provider's models. The terminal prints a chat ID. Use `syzygy list`, `syzygy show ID`,
 and `syzygy resume ID` to return to it. Enter `/quit` to leave an interactive
 chat. Workspace reads are available automatically. Edits show an exact
@@ -193,10 +272,11 @@ chat: resume it with the same key or account. The
 describes the requests and the comparison with Claude Code's.
 
 The default data directory is `~/.syzygy`. Set `SYZYGY_HOME` to use another
-private directory. It contains the optional agent catalog, a `skills` folder and
-a separately locked ChatGPT account grant; chats live in the database. Windows protects the grant with current-user DPAPI. Unix uses
-an owner-only directory and file. `syzygy logout` forgets the ChatGPT grant,
-and `syzygy logout --provider claude-subscription` removes the Claude Code sign-in.
+private directory. It contains the optional agent catalog, a `skills` folder,
+the ChatGPT grant and the Codex link. The grant and link have separate locks.
+Windows protects both with current-user DPAPI. Unix uses an owner-only
+directory. Chats live in the database. `syzygy logout` defaults to ChatGPT.
+Use `syzygy logout --provider claude-subscription` for the Claude Code sign-in.
 
 ## Configure agents
 
@@ -239,7 +319,8 @@ OpenRouter. The coding agent uses Claude.
 | `delegates` | Saved agents it can hand tasks to |
 | `delegation_budget` | How many tasks it can hand out in one chat, 16 when left out |
 
-`tools` takes `shell`, `read-files`, `write-files`, `search`, `view-images`, `ask-operator`, and the provider's own
+`tools` takes `shell`, `read-files`, `write-files`, `search`, `view-images`, `ask-operator`, `plan-mode`,
+`search_web`, `fetch_url`, `browser`, and the provider's own
 `web-search`, `web-fetch` and `code-execution` for a model that has them.
 
 One agent must be named `primary`: it is the default for chats without

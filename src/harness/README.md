@@ -111,9 +111,11 @@ do not establish HTTP identity or every model and platform combination.
 
 ## Codex
 
-`codex` offers `exec_command`, `write_stdin`, `apply_patch`, `view_image` and
-`request_user_input`. `codex/models.rs` says which instructions each model gets
-and how it reaches these tools, from the catalog in Codex `rust-v0.179.0`.
+The Codex profile uses App Server `0.180.0-alpha.5` as its conversation
+reference. The base prompts and model routing in `codex/models.rs` retain the
+`rust-v0.179.0` catalog pin. The newer captures check two representative
+models against that catalog. See [fixture provenance](tests/fixtures/PROVENANCE.md)
+and the Apache 2.0 license and notices in `third_party/codex`.
 
 | Models | Variant |
 | --- | --- |
@@ -130,46 +132,80 @@ A longer name takes the row of the longest listed name it starts with, as in
 Codex. Two hidden models, gpt-daybreak-blue-latest and codex-auto-review, share
 the gpt-5.6 row.
 
-The `tools` variant offers the tools at the top level, with the specs Codex
-0.179 sends to gpt-5.5 and the result formats the Codex CLI used when captured.
-`tests/fixtures/PROVENANCE.md` lists what still differs from its requests.
+### Instructions and grants
 
-- A command still running at its yield becomes a numbered session.
-- Output is cut from the middle with Codex's token markers.
-- `apply_patch` is free-form with Codex's Lark grammar where the provider
-  takes free-form tools. Elsewhere it is a function taking the patch as
-  `input`.
-- The instructions, the permission texts and the tool specs are vendored
-  from [openai/codex](https://github.com/openai/codex) at `rust-v0.179.0`
-  under the Apache License 2.0. See `third_party/codex/LICENSE` and `NOTICE`;
-  the ported files say where they came from.
-- The environment context follows the layout the CLI sent on the wire. Like
-  Codex, it calls `pwsh` `powershell`.
+The profile reads global instruction files in `CODEX_HOME` (default
+`~/.codex`) and combines project rules from the Git root through the working
+directory, up to 32 KiB of project text. In each directory a nonempty
+`AGENTS.override.md` takes precedence over `AGENTS.md`. Outside a repository,
+only the working directory supplies project rules.
+
+The skill index combines `CODEX_HOME/skills`, `~/.agents/skills`,
+`.agents/skills` in the project directories and the chat's saved skills.
+Later entries win by name. The model sees the index first and requests
+a body with `read_skill`. Filesystem discovery needs read or command access.
+
+Select **Plan mode (read only)** in tool grants to allow inspection,
+questions and `update_plan` while removing command, edit, delegation,
+application and hosted tools from the effective catalog. Turning it off
+restores the underlying grants. Hosted web search has a separate grant.
+
+### Local tools and workers
+
+The `tools` variant calls granted tools directly. Code mode uses a script
+for workspace operations. Both use the same command and patch handlers.
+
+- A command still running at yield becomes a numbered session. `tty` uses a
+  pseudo-terminal. `write_stdin` continues either kind of session. Output is
+  cut from the middle with token markers. Escalation requests go through
+  the command approval gate. Prefix hints never create persistent approvals.
+- `apply_patch` uses Codex's Lark grammar on providers supporting free-form
+  tools and a JSON `input` field elsewhere.
+- The default primary coding agent can launch up to three local workers
+  concurrently within its delegation budget. An explicit tool or delegate
+  list overrides the default. Full-history forks inherit the model and
+  effort. Fresh tasks can select another permitted model on the same account.
+  Worker names, messages and follow-ups use the shared conversation journal.
+  An interrupt ends the worker's current turn and a follow-up can reopen it.
+  The built-in worker reports to its parent and cannot launch another worker.
+- Code mode exposes `functions`, `clock` and `collaboration` namespaces. A
+  question or operator message appears in the transcript while work continues.
+  Reply by sending ordinary chat input. The direct tool variant retains the
+  synchronous question tool. In Plan mode, scripts can also use the deferred
+  `message_user__request_user_input` tool to wait for an operator answer.
 
 ### Code mode
 
-The `code-mode` variants offer two tools, `exec` and `wait`. The model writes
-JavaScript for `exec`, and the script calls the granted tools as
-`tools.<name>()`. The descriptions, tool declarations, helpers and result
-layout follow Codex. `tests/fixtures/PROVENANCE.md` lists the changes.
+`functions.exec` runs JavaScript in a fresh QuickJS runtime with no direct
+filesystem, network or module access. A script can run for two minutes,
+use 32 MiB and call up to 128 tools serially via `tools.<name>()`.
+`functions.wait` collects subsequent output or stops a yielded cell.
+Stored values and running cells belong to the conversation and workspace
+until the process exits. Text and image items keep their order. `notify`
+sends progress to the host and includes it in the cell output.
 
-- Codex's own tools return objects to a script, as their declarations say. Any
-  other tool returns its text. A tool that fails rejects with its message.
-- `text`, `image`, `store`, `load`, `setTimeout`, `clearTimeout`,
-  `yield_control`, `exit` and `ALL_TOOLS` work as Codex documents them.
-- A script that yields, or outlasts its call, runs on. `wait` reads what it did
-  since, or stops it.
-- A script runs in a QuickJS runtime of its own, with no file system, network
-  or modules. It can live two minutes, use 32 MiB of memory and call 128 tools,
-  one after another.
-- Yielded scripts and stored values belong to one workspace and conversation,
-  and are lost when the process ends.
-- A tool that asks the user or answers later ends the script.
+`ALL_TOOLS` lists granted nested tools, including deferred goal methods
+when available. Goal state lives in chat attributes. Budget and elapsed
+time are computed from logged usage when the goal is checked. A goal
+does not independently schedule turns.
 
-These parts of Codex's code mode are missing: audio, generated images,
-`notify`, deferred tools, and an image's `detail`. The model is not told of
-them. Codex's collaboration mode text is not sent either, as it describes a
-Plan mode that Syzygy does not have.
+To expose local MCP resources, put an optional `mcp.json` in Syzygy's
+accounts directory. Only add trusted servers. For example, on Windows
+
+```json
+{"docs":{"command":"C:\\Tools\\docs-server.exe","args":["--stdio"]}}
+```
+
+The resource tools require the command grant and follow the command
+approval policy. Each invocation starts a stdio server, initializes it,
+lists resources or templates or reads a URI, and closes the process. Each
+server has a 15-second timeout and a 4 MiB response limit. For pagination,
+pass the server name together with its cursor. See the
+[MCP resource protocol](https://modelcontextprotocol.io/specification/2025-11-25/server/resources).
+
+The captures document which parts of the App Server contract are tested.
+Differences include QuickJS execution, operator reply formatting, native
+agent envelopes, remote integrations and subscription request settings.
 
 ## DSH and Plain
 

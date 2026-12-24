@@ -23,6 +23,8 @@ pub(crate) enum Edit {
     Compaction(Compaction),
     #[cfg(any(feature = "desktop", test))]
     Tools(CapabilitySet, Vec<ProviderTool>),
+    #[cfg(feature = "desktop")]
+    Application(ToolSelection),
     /// Return one setting to the agent's own.
     Reset(Field),
     /// Another agent, or this one as it is saved now, with its own settings.
@@ -53,6 +55,8 @@ impl Edit {
             Self::Tools(local, hosted) => config
                 .with_capabilities(local)?
                 .with_provider_tools(hosted)?,
+            #[cfg(feature = "desktop")]
+            Self::Application(tools) => config.with_tools(tools)?,
             Self::Reset(field) => config.reset(field)?,
             Self::Agent(agent) => *agent,
         })
@@ -73,8 +77,8 @@ pub(crate) struct Plan {
     pub next: Session,
     /// Why the next message is processed with the whole conversation again.
     pub causes: Vec<Reprocess>,
-    /// The tokens a conversation can fill after the change.
-    pub window: u32,
+    /// A window reduction that this edit would introduce.
+    smaller_window: Option<u32>,
 }
 
 /// Work out what `edits` would do to a saved chat, or `None` when they leave
@@ -118,7 +122,7 @@ pub(crate) fn plan(
         position: saved.position,
         next,
         causes,
-        window,
+        smaller_window: (window < saved.effective.facts().context_window).then_some(window),
     }))
 }
 
@@ -156,8 +160,10 @@ impl Plan {
         if !said.is_empty() {
             said.push("This may increase usage and take longer.".into());
         }
-        let window = usize::try_from(self.window).unwrap_or(usize::MAX);
-        if window > 0 && tokens > window {
+        if let Some(window) = self.smaller_window.and_then(|w| usize::try_from(w).ok())
+            && window > 0
+            && tokens > window
+        {
             let summarized = self
                 .next
                 .config
@@ -236,7 +242,10 @@ pub(crate) fn describe(from: &Resolution, to: &Resolution) -> Vec<String> {
         Compaction::Summary { threshold } => format!("at {:.0}%", threshold.initial() * 100.),
     };
     changed("Summaries", summary(&a.compaction), summary(&b.compaction));
-    if a.capabilities != b.capabilities || a.provider_tools != b.provider_tools {
+    if a.capabilities != b.capabilities
+        || a.provider_tools != b.provider_tools
+        || a.application_tools != b.application_tools
+    {
         lines.push("Tools changed".into());
     }
     if from.prompt_version != to.prompt_version || from.appended != to.appended {

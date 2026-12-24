@@ -1,0 +1,461 @@
+//! Browser tabs share the workspace layout. CEF owns input and presentation.
+mod automation;
+mod transport;
+use super::{
+    layout::{Axis, Placement},
+    view::{MUTED, label, row, stack},
+    workspace::button,
+    *,
+};
+use gpui_component::{IconName, Sizable, WindowExt, input::Input};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use runtime::engine::{ToolContext, ToolError};
+use serde_json::{Map, json};
+use std::{sync::OnceLock, time::Duration};
+use syzygy_harness::web::http_url;
+use transport::{Connection, Geometry, Message};
+
+type Args = Map<String, Value>;
+type Reply = mpsc::SyncSender<std::result::Result<String, String>>;
+const TIMEOUT: Duration = Duration::from_secs(25);
+static WINDOW: OnceLock<async_channel::Sender<Incoming>> = OnceLock::new();
+
+enum Incoming {
+    Tool {
+        chat: String,
+        args: Args,
+        reply: Reply,
+    },
+    Event(transport::Event),
+    Stopped(String),
+}
+
+pub(crate) fn call(ctx: &ToolContext, args: &Args) -> std::result::Result<String, ToolError> {
+    let (reply, rx) = mpsc::sync_channel(1);
+    WINDOW
+        .get()
+        .ok_or("Open Syzygy Desktop to use the browser")?
+        .send_blocking(Incoming::Tool {
+            chat: ctx.chat.clone(),
+            args: args.clone(),
+            reply,
+        })
+        .map_err(|_| "Desktop closed")?;
+    let data = rx
+        .recv_timeout(TIMEOUT)
+        .map_err(|_| "Browser unavailable or timed out")??;
+    automation::output(args["action"].as_str().unwrap_or_default(), data)
+}
+
+fn url(args: &Args) -> std::result::Result<String, String> {
+    let raw = args
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or("Expected URL")?;
+    http_url(raw)
+        .map(|url| url.to_string())
+        .map_err(|e| e.message)
+}
+
+fn address(text: &str) -> std::result::Result<String, String> {
+    let trimmed = text.trim();
+    let local = trimmed
+        .split([':', '/'])
+        .next()
+        .is_some_and(|host| host == "localhost" || host.parse::<std::net::Ipv4Addr>().is_ok())
+        || trimmed.starts_with("[::1]");
+    let url = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else if local {
+        format!("http://{trimmed}")
+    } else {
+        format!("https://{trimmed}")
+    };
+    http_url(&url)
+        .map(|url| url.to_string())
+        .map_err(|e| e.message)
+}
+
+pub(super) struct Host {
+    events: async_channel::Sender<Incoming>,
+    connection: Option<Rc<Connection>>,
+}
+impl Host {
+    pub fn connect(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        let (events, rx) = async_channel::unbounded();
+        let _ = WINDOW.set(events.clone());
+        let shutdown = events.clone();
+        cx.on_release(move |_, _| {
+            shutdown.close();
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(msg) = rx.recv().await {
+                if this
+                    .update_in(cx, |desktop, w, cx| desktop.browser_event(msg, w, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            events,
+            connection: None,
+        }
+    }
+}
+
+pub(super) struct Pane {
+    id: Id,
+    pub title: String,
+    pub url: String,
+    address: Entity<InputState>,
+    _subscription: Subscription,
+    connection: Rc<Connection>,
+    geometry: Geometry,
+    loading: bool,
+    started: bool,
+    hidden: bool,
+    error: Option<String>,
+}
+impl Pane {
+    fn send(&self, value: Value) {
+        let _ = self.connection.send.send(Message::Command(value, None));
+    }
+    pub fn focus_address(&self, window: &mut Window, cx: &mut Context<Desktop>) {
+        if let Some(hwnd) = handle(window) {
+            // SAFETY: this is the live GPUI window, on its owner thread.
+            unsafe {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd as _);
+            }
+        }
+        self.address.update(cx, |input, cx| input.focus(window, cx));
+        window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
+    }
+    fn navigate(&mut self, text: &str) {
+        match address(text) {
+            Ok(url) => {
+                self.error = None;
+                self.send(json!({"op":"navigate","id":self.id,"url":url}));
+                self.send(json!({"op":"focus","id":self.id}));
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+}
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.send(json!({"op":"close","id":self.id}))
+    }
+}
+
+fn handle(window: &Window) -> Option<isize> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+impl Desktop {
+    pub(super) fn new_browser(&mut self, at: Id, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_beside_chat(at, "about:blank".into(), w, cx);
+    }
+    fn open_beside_chat(
+        &mut self,
+        at: Id,
+        url: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Id {
+        let placement = if self.tabs[&at].is_browser() {
+            Placement::InGroup
+        } else {
+            Placement::Edge(Axis::Across, false)
+        };
+        self.open_browser(at, url, placement, w, cx)
+    }
+    pub(super) fn open_browser(
+        &mut self,
+        at: Id,
+        url: String,
+        placement: Placement,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Id {
+        let id = self.make_tab(self.tabs[&at].page.index.into(), w, cx);
+        let address = cx.new(|cx| InputState::new(w, cx).placeholder("Enter a URL"));
+        let subscription = cx.subscribe_in(
+            &address,
+            w,
+            move |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && let Some(pane) = this.tabs.get_mut(&id).and_then(|t| t.browser.as_mut())
+                {
+                    pane.navigate(input.read(cx).value().as_ref());
+                    cx.notify();
+                }
+            },
+        );
+        let connection = self
+            .browser
+            .connection
+            .get_or_insert_with(|| Rc::new(Connection::start(self.browser.events.clone())))
+            .clone();
+        let mut pane = Pane {
+            id,
+            title: "Browser".into(),
+            url,
+            address,
+            _subscription: subscription,
+            connection,
+            geometry: Geometry::default(),
+            loading: true,
+            started: false,
+            hidden: false,
+            error: None,
+        };
+        if let Some(host) = handle(w) {
+            pane.send(json!({"id":id,"op":"open","url":pane.url,"host":host.to_string()}));
+        } else {
+            pane.error = Some("A native Windows window is required".into());
+        }
+        self.tabs.get_mut(&id).unwrap().browser = Some(pane);
+        self.layout.dock(id, at, placement);
+        self.open_tab(id, w, cx);
+        id
+    }
+
+    fn browser_event(&mut self, msg: Incoming, w: &mut Window, cx: &mut Context<Self>) {
+        match msg {
+            Incoming::Tool { chat, args, reply } => {
+                match self.browser_tool(&chat, &args, reply.clone(), w, cx) {
+                    Ok(None) => {}
+                    Ok(Some(value)) => {
+                        let _ = reply.send(Ok(value));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            Incoming::Stopped(reason) => {
+                self.browser.connection = None;
+                for tab in self.tabs.values_mut() {
+                    if let Some(pane) = &mut tab.browser {
+                        pane.error = Some(reason.clone());
+                        pane.loading = false;
+                        pane.started = false;
+                    }
+                }
+                cx.notify()
+            }
+            Incoming::Event(event) => {
+                let id = event.id;
+                let Some(pane) = self.tabs.get_mut(&id).and_then(|tab| tab.browser.as_mut()) else {
+                    return;
+                };
+                let data = event.data;
+                match event.event.as_str() {
+                    "created" => pane.started = true,
+                    "url" => {
+                        let previous = std::mem::replace(&mut pane.url, data);
+                        pane.address.update(cx, |input, cx| {
+                            let current = input.value().to_string();
+                            if pane.url != "about:blank"
+                                && (current.is_empty()
+                                    || current == previous
+                                    || !input.focus_handle(cx).is_focused(w))
+                            {
+                                input.set_value(pane.url.clone(), w, cx);
+                            }
+                        });
+                    }
+                    "title" => {
+                        pane.title = if data.is_empty() || data == "about:blank" {
+                            "Browser".into()
+                        } else {
+                            data
+                        }
+                    }
+                    "loading" => {
+                        pane.loading = true;
+                        pane.error = None;
+                    }
+                    "loaded" => pane.loading = false,
+                    "error" => {
+                        pane.error = Some(data);
+                        pane.loading = false;
+                    }
+                    "popup" => {
+                        self.open_browser(id, data, Placement::InGroup, w, cx);
+                    }
+                    "focus" => self.focus_tab(id, cx),
+                    "shortcut" => match data.as_str() {
+                        "L" => pane.focus_address(w, cx),
+                        "R" => pane.send(json!({"id":id,"op":"reload"})),
+                        "W" => self.close_tab(id, w, cx),
+                        "T" => self.new_browser(id, w, cx),
+                        _ => (),
+                    },
+                    "closed" => self.close_tab(id, w, cx),
+                    _ => return,
+                }
+                cx.notify()
+            }
+        }
+    }
+
+    fn browser_tool(
+        &mut self,
+        chat: &str,
+        args: &Args,
+        reply: Reply,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::result::Result<Option<String>, String> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or("Expected action")?;
+        let index = self
+            .chats
+            .iter()
+            .position(|c| c.id == chat && !c.removed)
+            .ok_or("Chat unavailable")?;
+        if action == "open" {
+            let at = self
+                .layout
+                .visible()
+                .into_iter()
+                .filter(|id| self.tabs[id].is_browser())
+                .chain(self.layout.visible())
+                .chain(self.layout.ids())
+                .find(|id| self.tabs[id].page.index == index)
+                .ok_or("Open this chat in a pane first")?;
+            let id = self.open_beside_chat(at, url(args)?, w, cx);
+            return Ok(Some(json!({"tab":id,"status":"opening","next":"Use list to check loading, then snapshot."}).to_string()));
+        }
+        let mut tabs = self
+            .tabs
+            .values()
+            .filter(|t| t.page.index == index)
+            .filter_map(|t| t.browser.as_ref());
+        if action == "list" {
+            let rows=tabs.map(|p|json!({"tab":p.id,"url":p.url,"title":p.title,"loading":p.loading,"error":p.error})).collect::<Vec<_>>();
+            return Ok(Some(json!(rows).to_string()));
+        }
+        let id = args
+            .get("tab")
+            .and_then(Value::as_u64)
+            .ok_or("Expected tab")? as Id;
+        let pane = tabs
+            .find(|p| p.id == id)
+            .ok_or("No such browser tab in this chat")?;
+        if action == "close" {
+            self.close_tab(id, w, cx);
+            return Ok(Some("Closed".into()));
+        }
+        if !pane.started {
+            return Err(pane
+                .error
+                .clone()
+                .unwrap_or_else(|| "Browser is starting. Check list shortly.".into()));
+        }
+        let command = automation::command(action, args, id)?;
+        pane.connection
+            .send
+            .send(Message::Command(command, Some(reply)))
+            .map_err(|_| "Browser closed")?;
+        Ok(None)
+    }
+
+    pub(super) fn sync_browsers(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.browser.connection.is_none() {
+            return;
+        }
+        let covered = self.editing
+            || self.searching
+            || self.panel.is_some()
+            || cx.has_active_drag()
+            || w.has_active_dialog(cx);
+        for (&id, tab) in &mut self.tabs {
+            if let Some(pane) = &mut tab.browser {
+                pane.hidden = covered || !self.mounted.contains(&id);
+                if pane.hidden || !pane.started {
+                    pane.geometry.place(&pane.connection, id, None)
+                }
+            }
+        }
+    }
+
+    pub(super) fn browser_pane(&self, pane: &Pane, cx: &mut Context<Self>) -> Div {
+        let id = pane.id;
+        let connection = pane.connection.clone();
+        let geometry = pane.geometry.clone();
+        let nav = |op: &'static str, icon, hint| {
+            button(op, icon, hint).on_click(cx.listener(move |this, _, _, _| {
+                if let Some(pane) = this.tabs.get(&id).and_then(|t| t.browser.as_ref()) {
+                    pane.send(json!({"op":op,"id":id}))
+                }
+            }))
+        };
+        let bar = row()
+            .w_full()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .flex_none()
+            .child(nav("back", IconName::ArrowLeft, "Back"))
+            .child(nav("forward", IconName::ArrowRight, "Forward"))
+            .child(if pane.loading {
+                nav("stop", IconName::Close, "Stop")
+            } else {
+                nav("reload", IconName::Redo, "Reload")
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&pane.address).small()),
+            );
+        let page = stack().size_full().min_h_0().child(bar);
+        if !pane.started {
+            return page.child(div().p_4().child(label(
+                pane.error.clone().unwrap_or_else(|| {
+                    "Starting browser… First use may download CEF Minimal (173 MiB).".into()
+                }),
+                MUTED,
+            )));
+        }
+        let visible = !pane.hidden;
+        page.children(pane.error.clone().map(|e| label(e, MUTED).px_2()))
+            .child(
+                div().flex_1().min_h_0().mx(px(5.)).mb(px(5.)).child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, w, _| {
+                            if visible {
+                                let scale = w.scale_factor();
+                                let physical = |p: Pixels| (f32::from(p) * scale).round() as i32;
+                                let rect = [
+                                    physical(bounds.origin.x),
+                                    physical(bounds.origin.y),
+                                    physical(bounds.size.width),
+                                    physical(bounds.size.height),
+                                    (scale * 1000.).round() as i32,
+                                ];
+                                geometry.place(
+                                    &connection,
+                                    id,
+                                    (rect[2] > 0 && rect[3] > 0).then_some(rect),
+                                )
+                            }
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
+    }
+}

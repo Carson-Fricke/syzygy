@@ -8,10 +8,14 @@ license = "Apache-2.0"
 [dependencies]
 syzygy-plain.workspace = true
 base64 = "0.22"
+chrono = "0.4"
+portable-pty = "0.9"
 globset = "0.4"
 grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
+htmd = "0.8.1"
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 ignore = "0.4"
 regex = "1"
 rquickjs = "0.11.0"

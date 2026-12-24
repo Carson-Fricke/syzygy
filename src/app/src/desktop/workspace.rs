@@ -13,15 +13,43 @@ use std::{collections::BTreeSet, time::Duration};
 
 const ACCENT: u32 = 0xb6a8ff;
 const BAR: Pixels = px(39.);
-const GRIP: Pixels = px(5.);
+const GRIP: Pixels = px(9.);
 
-#[derive(Clone)]
+impl Axis {
+    fn coordinate(self, position: Point<Pixels>) -> Pixels {
+        match self {
+            Self::Across => position.x,
+            Self::Down => position.y,
+        }
+    }
+
+    // Keep both panes usable without locking small or nested splits at 50%.
+    // Use the same bounds during layout, dragging, and window resizing.
+    fn fraction(self, total: Pixels, ratio: f32) -> f32 {
+        let preferred = match self {
+            Self::Across => px(280.),
+            Self::Down => px(175.),
+        };
+        let limit = (preferred / total).min(0.35);
+        ratio.clamp(limit, 1. - limit)
+    }
+}
+
+pub(super) enum Divider {
+    Sidebar(sidebar::ResizeSidebar),
+    Pane {
+        axis: Axis,
+        path: Vec<bool>,
+        start: Pixels,
+        initial: Pixels,
+        total: Pixels,
+    },
+}
+
 pub(super) struct Resize {
-    axis: Axis,
-    path: Vec<bool>,
-    start: Pixels,
-    initial: Pixels,
-    total: Pixels,
+    divider: Divider,
+    following: Vec<Id>,
+    pending: Option<Point<Pixels>>,
 }
 
 #[derive(Clone)]
@@ -53,7 +81,7 @@ fn edge(b: Bounds<Pixels>, pt: Point<Pixels>) -> Placement {
     }
 }
 
-fn button(id: &'static str, name: IconName, hint: &'static str) -> Button {
+pub(super) fn button(id: &'static str, name: IconName, hint: &'static str) -> Button {
     Button::new(id).ghost().xsmall().icon(name).tooltip(hint)
 }
 
@@ -61,20 +89,29 @@ impl Desktop {
     pub(super) fn showing(&self, index: usize) -> bool {
         self.mounted
             .iter()
-            .any(|id| self.tabs[id].page.index == index)
+            .any(|id| !self.tabs[id].is_browser() && self.tabs[id].page.index == index)
     }
 
-    pub(super) fn following(&self) -> Vec<ScrollHandle> {
+    pub(super) fn following(&self) -> Vec<Id> {
         self.mounted
             .iter()
             .filter_map(|id| {
                 let t = &self.tabs[id];
-                (t.following()
+                (!t.is_browser()
+                    && t.following()
                     && (self.chats[t.page.index].workflow.is_none() || t.page.phase.is_some()))
-                .then(|| t.scroll.clone())
+                .then_some(*id)
             })
             .collect()
     }
+    pub(super) fn follow(&self, ids: &[Id]) {
+        for id in ids {
+            if let Some(tab) = self.tabs.get(id) {
+                tab.scroll_to_bottom();
+            }
+        }
+    }
+
     /// A single feed also covers phase ledgers and changes from other workers.
     /// A local root already has an ordered output stream in worker::Request.
     pub(super) fn watch(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -164,9 +201,7 @@ impl Desktop {
                             }
                         }
                         if redraw {
-                            for scroll in follow {
-                                scroll.scroll_to_bottom()
-                            }
+                            this.follow(&follow);
                             cx.notify();
                         }
                     })
@@ -181,6 +216,10 @@ impl Desktop {
 
     fn tab_title(&self, id: Id) -> String {
         let t = &self.tabs[&id];
+        #[cfg(windows)]
+        if let Some(browser) = &t.browser {
+            return browser.title.clone();
+        }
         if t.confirm_close {
             return "Discard draft?".into();
         }
@@ -234,7 +273,12 @@ impl Desktop {
                 this.dock(drag.id, id, Placement::Before, w, cx);
                 cx.stop_propagation()
             }))
-            .child(chat.symbol(focused, t.page.phase.is_some()))
+            .when(t.is_browser(), |el| {
+                el.child(gpui_component::Icon::new(IconName::Globe).small())
+            })
+            .when(!t.is_browser(), |el| {
+                el.child(chat.symbol(focused, t.page.phase.is_some()))
+            })
             .child(div().truncate().child(title))
             .when(!t.input.read(cx).value().is_empty(), |e| {
                 e.child(div().rounded_full().size(px(5.)).bg(rgb(ACCENT)))
@@ -305,6 +349,16 @@ impl Desktop {
                 .child(self.tab_button(other, other == id, cx))
                 .child(div().h_full().w(px(1.)).flex_none().bg(rgb(LINE)))
         }
+        #[cfg(windows)]
+        let browse = Some(
+            button("browser", IconName::Globe, "Open browser (Ctrl+T)").on_click(cx.listener(
+                move |this, _, w, cx| {
+                    this.new_browser(id, w, cx);
+                },
+            )),
+        );
+        #[cfg(not(windows))]
+        let browse = None::<Button>;
         let bar = row()
             .h(BAR)
             .w_full()
@@ -325,6 +379,7 @@ impl Desktop {
                             },
                         )),
                     )
+                    .children(browse)
                     .child(
                         button("across", IconName::PanelRight, "Split right").on_click(
                             cx.listener(move |this, _, w, cx| this.split(id, Axis::Across, w, cx)),
@@ -336,7 +391,13 @@ impl Desktop {
                         ),
                     ),
             );
-        let pane = if chat.workflow.is_some() {
+        #[cfg(windows)]
+        let browser = t.browser.as_ref().map(|pane| self.browser_pane(pane, cx));
+        #[cfg(not(windows))]
+        let browser = None::<Div>;
+        let pane = if let Some(browser) = browser {
+            browser
+        } else if chat.workflow.is_some() {
             self.workflow_pane(id, column, window, cx)
         } else if chat.transcript.turns.is_empty() && chat.agent {
             stack()
@@ -351,7 +412,7 @@ impl Desktop {
                 .flex_col()
                 .child(self.welcome(id, column, cx))
         } else {
-            self.transcript(id, column, window, cx)
+            self.transcript(id, column, cx)
         };
         let body = stack()
             .id(("view", id))
@@ -388,7 +449,9 @@ impl Desktop {
                 this.dock(d.id, id, placement, w, cx)
             }))
             .child(pane)
-            .child(self.composer(id, column, cx))
+            .when(!t.is_browser(), |el| {
+                el.child(self.composer(id, column, cx))
+            })
             .when(cx.has_active_drag(), |el| {
                 el.when_some(self.drop_target.filter(|(i, _)| *i == id), |el, (_, p)| {
                     let zone = div()
@@ -446,7 +509,7 @@ impl Desktop {
         let horizontal = *axis == Axis::Across;
         let extent = if horizontal { size.width } else { size.height };
         let total = (extent - GRIP).max(px(1.));
-        let first = total * *ratio;
+        let first = total * axis.fraction(total, *ratio);
         let child = |right: bool| {
             let mut p = path.clone();
             p.push(right);
@@ -464,39 +527,51 @@ impl Desktop {
         let axis = *axis;
         let first_view = self.render_layout(a, left, child(false), window, cx);
         let second_view = self.render_layout(b, right, child(true), window, cx);
-        let grip = div()
+        // The split already knows its exact dimensions. Percentage sizing
+        // here can resolve to a zero-length grip during GPUI flex layout.
+        let divider = |thickness| {
+            if horizontal {
+                div().w(thickness).h(size.height)
+            } else {
+                div().h(thickness).w(size.width)
+            }
+        };
+        let line = divider(px(1.))
+            .debug_selector(|| format!("sash-line-{path:?}"))
+            .flex_none()
+            .bg(rgb(0x515157));
+        let grip = divider(GRIP)
             .id(SharedString::from(format!("sash-{path:?}")))
             .debug_selector(|| format!("sash-{path:?}"))
             .flex_none()
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
-            .when(horizontal, |el| el.w(GRIP).h_full().cursor_col_resize())
-            .when(!horizontal, |el| el.h(GRIP).w_full().cursor_row_resize())
+            .when(horizontal, |el| el.cursor_col_resize())
+            .when(!horizontal, |el| el.cursor_row_resize())
+            .when(
+                matches!(self.resizing.as_ref().map(|r| &r.divider),
+                    Some(Divider::Pane {path: active, ..}) if active == &path),
+                |e| e.bg(rgb(0x655991)),
+            )
             .hover(|e| e.bg(rgb(0x655991)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.resizing = Some(Resize {
-                        axis,
-                        path: path.clone(),
-                        start: if horizontal {
-                            e.position.x
-                        } else {
-                            e.position.y
+                    this.begin_resize(
+                        Divider::Pane {
+                            axis,
+                            path: path.clone(),
+                            start: axis.coordinate(e.position),
+                            initial: first,
+                            total,
                         },
-                        initial: first,
-                        total,
-                    });
-                    cx.notify()
+                        cx,
+                    );
                 }),
             )
-            .child(
-                div()
-                    .bg(rgb(0x44454b))
-                    .when(horizontal, |e| e.h_full().w(px(1.)))
-                    .when(!horizontal, |e| e.w_full().h(px(1.))),
-            );
+            .child(line);
         (if horizontal { row() } else { stack() })
             .size_full()
             .overflow_hidden()
@@ -527,57 +602,98 @@ impl Desktop {
             width,
             (window.viewport_size().height - view::HEADER_HEIGHT - view::STATUS_HEIGHT).max(px(1.)),
         );
-        let mut area = div().size_full().relative().child(self.render_layout(
-            &self.layout,
-            bounds,
-            vec![],
-            window,
-            cx,
-        ));
-        if let Some(resize) = &self.resizing {
-            area = area.child(
-                div()
-                    .id("resize-pane")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .when(resize.axis == Axis::Across, |e| e.cursor_col_resize())
-                    .when(resize.axis == Axis::Down, |e| e.cursor_row_resize())
-                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                        if !e.dragging() {
-                            this.resizing = None;
-                            this.save_layout();
-                            cx.notify();
-                            return;
-                        }
-                        if let Some(r) = &this.resizing {
-                            let d = if r.axis == Axis::Across {
-                                e.position.x
-                            } else {
-                                e.position.y
-                            };
-                            let limit = ((if r.axis == Axis::Across {
-                                px(280.)
-                            } else {
-                                px(175.)
-                            }) / r.total)
-                                .min(0.49);
-                            this.layout.resize(
-                                &r.path,
-                                ((r.initial + d - r.start) / r.total).clamp(limit, 1. - limit),
-                            );
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::end_drag))
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_drag)),
-            )
-        }
-        area
+        self.render_layout(&self.layout, bounds, vec![], window, cx)
     }
-    fn end_drag(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+
+    pub(super) fn begin_resize(&mut self, divider: Divider, cx: &mut Context<Self>) {
+        self.resizing = Some(Resize {
+            divider,
+            following: self.following(),
+            pending: None,
+        });
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    // Consume only the newest pointer sample at paint time. On mouse-up,
+    // commit the exact release position even if no frame has run since press.
+    pub(super) fn apply_resize(&mut self, window: &Window) {
+        let Some(drag) = &mut self.resizing else {
+            return;
+        };
+        let Some(position) = drag.pending.take() else {
+            return;
+        };
+        match &mut drag.divider {
+            Divider::Sidebar(sidebar) => {
+                self.sidebar_width = Some(sidebar.width(position.x, window.viewport_size().width));
+            }
+            Divider::Pane {
+                axis,
+                path,
+                start,
+                initial,
+                total,
+            } => {
+                let width = *initial + axis.coordinate(position) - *start;
+                self.layout
+                    .resize(path, axis.fraction(*total, width / *total));
+            }
+        }
+        if let Some(drag) = &self.resizing {
+            self.follow(&drag.following);
+        }
+    }
+
+    pub(super) fn resize_overlay(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let drag = self.resizing.as_ref()?;
+        let vertical = matches!(
+            drag.divider,
+            Divider::Pane {
+                axis: Axis::Down,
+                ..
+            }
+        );
+        Some(
+            div()
+                .id("resize-overlay")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .when(!vertical, |el| el.cursor_col_resize())
+                .when(vertical, |el| el.cursor_row_resize())
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                    let Some(drag) = &mut this.resizing else {
+                        return;
+                    };
+                    if !event.dragging() {
+                        this.finish_resize(window, cx);
+                    } else if drag.pending.replace(event.position).is_none() {
+                        cx.notify();
+                    }
+                })),
+        )
+    }
+
+    pub(super) fn end_resize(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(drag) = &mut self.resizing {
+            drag.pending = Some(event.position);
+            self.finish_resize(window, cx);
+        }
+    }
+
+    fn finish_resize(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.apply_resize(window);
         self.resizing = None;
         self.save_layout();
-        cx.notify()
+        cx.notify();
     }
 }

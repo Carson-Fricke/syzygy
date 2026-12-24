@@ -76,9 +76,9 @@ The first two come from the source of openai/codex at rust-v0.179.0
   codex-rs/code-mode-protocol/src/description.rs that make up the exec and
   wait descriptions in Codex's default settings. The files under
   src/codex/vendor/code-mode are composed from them, with these changes:
-  * The helpers audio, generatedImage and notify are left out. Nothing here
-    carries audio, generates images or adds an output to a call in progress.
-  * The paragraph on deferred tools is left out. No tool is deferred.
+  * The helpers audio and generatedImage are omitted. notify reports progress
+    to the host and retains it in the script output.
+  * ALL_TOOLS includes deferred methods when their grants are present.
   * "a fresh V8 isolate" reads "a fresh QuickJS isolate".
   * exec's default wait is the 30000 ms Codex's configuration sets, not the
     10000 ms of the protocol crate. The capture says and does the same.
@@ -89,17 +89,33 @@ The first two come from the source of openai/codex at rust-v0.179.0
   the four tools offered here, the exec format, the wait declaration and each
   call's output items.
 
-A first request from that release for every model in its catalog was compared
-with ours on 2026-12-21 and not kept. The instructions are the same for each
-model offered here. Known differences:
+### App Server 0.180.0-alpha.5
 
-* Models with use_responses_lite in the catalog, all but gpt-5.5, get their
-  tools as an additional_tools input item, with parallel_tool_calls false and
-  reasoning.context all_turns. Ours go in the request's tools list.
-* A script's result is one string here, where Codex sends each output as an
-  item of its own.
-* Codex also offers tools for the clock, web, goals, MCP resources, other
-  agents and messages to the user, with the instructions that go with them.
+Run `python -B src/harness/tests/capture_profile.py` with the matching
+`codex` executable on PATH. A loopback Responses server uses synthetic
+credentials and a disposable home, repository, project rules and skill.
+The files under `codex-0.180.0-alpha.5` contain request bodies with client
+metadata, cache keys and generated item IDs removed. The home path, date,
+time zone and command duration are normalized.
+
+* `gpt-5.5.json` and `gpt-6.3-astra.json` include the opening request, inline
+  summary and resumed turn. The latter also contains a script call and its
+  result. The direct tool declarations in `src/codex/vendor/direct.json`,
+  role and delegation instructions, summary and handoff text come from
+  these captures of OpenAI Codex (Apache 2.0).
+* `collaboration.json` keeps the first appearance of each function call,
+  result and agent message across a primary and worker thread, including
+  a follow-up. The mock supplies all assistant replies.
+* `codex_models.rs` checks both models' base instructions and summary
+  prompts. The app's `tests/unit/codex.rs` checks the three code-mode
+  groups, declaration order, non-script schemas, hosted search, ordered
+  script output, worker receipts and multi-turn behavior. The script
+  description reflects the local runtime and granted tools.
+
+The Codex profile uses standard Responses tool declarations by default.
+The App Server envelope is a separate opt-in adapter setting. Tests compare
+selected normalized fields and behavior. They do not establish HTTP
+identity, live service acceptance or full parity across the model catalog.
 
 The separate DSH results capture used the same release and a fresh temporary
 workspace containing example.txt with two lines, alpha and bravo. The local

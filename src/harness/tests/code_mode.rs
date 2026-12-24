@@ -174,18 +174,25 @@ impl Session {
 }
 
 /// The text under the header, which must say `status`.
-fn output<'a>(outcome: &'a ToolOutcome, status: &str) -> &'a str {
+fn output(outcome: &ToolOutcome, status: &str) -> String {
     let (head, rest) = outcome.text.split_once("\nWall time ").unwrap();
     assert_eq!(head, status, "{}", outcome.text);
-    rest.split_once(" seconds\nOutput:\n").unwrap().1
+    assert_eq!(rest.split_once(" seconds\nOutput:\n").unwrap().1, "");
+    outcome
+        .parts
+        .iter()
+        .take_while(|p| matches!(p, Part::Text { .. }))
+        .map(Part::to_text)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-fn completed(outcome: &ToolOutcome) -> &str {
+fn completed(outcome: &ToolOutcome) -> String {
     assert!(outcome.ok, "{outcome:?}");
     output(outcome, "Script completed")
 }
 
-fn failed(outcome: &ToolOutcome) -> &str {
+fn failed(outcome: &ToolOutcome) -> String {
     assert!(!outcome.ok, "{outcome:?}");
     // Hosts show a failure's message alone, so it is the whole text.
     assert_eq!(outcome.failure.as_ref().unwrap().message, outcome.text);
@@ -225,7 +232,7 @@ fn exec_reads_as_the_pinned_source_composes_it() {
     let text = |name: &str| pinned[name].as_str().unwrap().to_owned();
     let intro = text("EXEC_DESCRIPTION_INTRO");
     assert_eq!(intro.matches("a fresh V8 isolate").count(), 1);
-    let left_out = ["- `audio(", "- `generatedImage(", "- `notify("];
+    let left_out = ["- `audio(", "- `generatedImage("];
     let helpers = text("EXEC_HELPERS_TEMPLATE");
     let kept: Vec<&str> = helpers
         .lines()
@@ -242,6 +249,9 @@ fn exec_reads_as_the_pinned_source_composes_it() {
         .join("\n"),
         [
             kept.join("\n").replace(
+                "immediately injects an extra `custom_tool_call_output` for the current `exec` call.",
+                "immediately sends progress to the host and includes the value in the cell output."
+            ).replace(
                 "{{ image_helper }}",
                 &text("UNIFIED_IMAGE_HELPER_DESCRIPTION"),
             ),
@@ -517,15 +527,18 @@ fn scripts_answer_as_codex_answered() {
         if outcome.text.starts_with("Script running") {
             running = cell(&outcome);
         }
-        // One text here holds the items Codex sends side by side.
+        // The first content item is the header, followed by one per emission.
         let mut ours = steady(&outcome.text);
-        for part in &outcome.parts {
-            ours.push('\n');
+        for (index, part) in outcome.parts.iter().enumerate() {
+            if index > 0 {
+                ours.push('\n');
+            }
             ours.push_str(&match part {
                 Part::Image { media_type, data } => format!("data:{media_type};base64,{data}"),
                 part => part.to_text(),
             });
         }
+        let ours = steady(&ours);
         let theirs = steady(&format!("{}{}", items[0], items[1..].join("\n")));
         match input.as_str().unwrap_or_default() {
             // Each engine and validator words these its own way.
@@ -572,7 +585,8 @@ fn nested_tools_return_what_their_declarations_say() {
          }
          try { await tools.unknown() } catch (error) { text(error instanceof TypeError) }",
     );
-    let lines: Vec<&str> = completed(&answers).lines().collect();
+    let answer = completed(&answers);
+    let lines: Vec<&str> = answer.lines().collect();
     assert_eq!(lines[0], r#"["42","1"]"#);
     assert_eq!(lines[1], "a dot");
     assert_eq!(lines[2], format!("data:image/png;base64,{PNG}"));
@@ -634,7 +648,13 @@ fn images_keep_their_place_among_the_text() {
     let text = |text: &str| Part::Text { text: text.into() };
     assert_eq!(
         shown.parts,
-        [image.clone(), text("two"), image.clone(), text("three")]
+        [
+            text("one"),
+            image.clone(),
+            text("two"),
+            image.clone(),
+            text("three")
+        ]
     );
 
     // Among images each text pays from the budget in turn.
@@ -646,6 +666,7 @@ fn images_keep_their_place_among_the_text() {
     assert_eq!(
         cut.parts,
         [
+            text("abcd"),
             image,
             text(&format!("{0}…18 tokens truncated…{0}", "e".repeat(4))),
             text("[omitted 1 text items ...]")
@@ -673,7 +694,8 @@ fn images_keep_their_place_among_the_text() {
         ),
     ] {
         let outcome = session.exec(&format!("image({value})"));
-        let error = failed(&outcome).strip_prefix("Script error:\n").unwrap();
+        let failure = failed(&outcome);
+        let error = failure.strip_prefix("Script error:\n").unwrap();
         assert!(error.starts_with(message), "{value}: {error}");
     }
 }
@@ -750,9 +772,9 @@ fn a_script_has_no_way_out_but_its_tools() {
     let session = Session::new();
     let globals = session.exec(
         "text(['console', 'process', 'require', 'fetch', 'Atomics', 'SharedArrayBuffer', 'WebAssembly',
-               'audio', 'notify', 'generatedImage', 'host'].map(name => typeof globalThis[name]))",
+               'audio', 'generatedImage', 'host'].map(name => typeof globalThis[name]))",
     );
-    let undefined = json!(vec!["undefined"; 11]).to_string();
+    let undefined = json!(vec!["undefined"; 10]).to_string();
     assert_eq!(completed(&globals), undefined);
     for source in ["import 'fs'", "await import('fs')"] {
         let outcome = session.exec(source);

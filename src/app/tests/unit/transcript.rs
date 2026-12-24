@@ -51,12 +51,8 @@ impl Fixture {
     }
 }
 
-fn labels(turn: &Turn) -> Vec<&str> {
-    turn.work.iter().map(|work| work.label.as_str()).collect()
-}
-
 #[test]
-fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
+fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
     let f = fixture();
     f.script.reply(
         "r1",
@@ -76,19 +72,17 @@ fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
         transcript.apply(event);
     }
     let turn = &transcript.turns[0];
-    assert!(turn.expanded);
+    assert_eq!(turn.prompt, "Read main.rs");
+    assert_eq!(turn.work_label().as_deref(), Some("Working · 1 tool call"));
     assert!(turn.summary.is_none());
-    assert_eq!(
-        labels(turn),
-        [
-            "Assistant",
-            "Requested Read · c1",
-            "Started c1",
-            "Result · c1"
-        ]
-    );
-    assert_eq!(turn.work[1].text, r#"{"file_path":"main.rs"}"#);
-    assert!(turn.work[3].text.contains("fn main() {}"));
+    let [Work::Message("Assistant", _), Work::Tool(call)] = &turn.work[..] else {
+        panic!("one request, start and result should render as a single call");
+    };
+    assert_eq!(call.id, "c1");
+    assert_eq!(call.caption, "Read · main.rs");
+    assert!(call.started);
+    assert_eq!(call.arguments, r#"{"file_path":"main.rs"}"#);
+    assert!(call.result.as_ref().unwrap().contains("fn main() {}"));
     transcript.streaming().unwrap().partial = "The entry".into();
     for event in &events[last..] {
         transcript.apply(event);
@@ -99,14 +93,13 @@ fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
         transcript.apply(event);
     }
     assert_eq!(transcript.usage.breakdown(0), counts);
-    let turn = &mut transcript.turns[0];
-    assert!(!turn.expanded);
+    let turn = &transcript.turns[0];
+    assert_eq!(turn.prompt, "Read main.rs");
+    assert_eq!(turn.work_label().as_deref(), Some("1 tool call"));
     assert!(turn.partial.is_empty());
     assert_eq!(turn.summary.as_deref(), Some("The entry point is empty."));
     assert_eq!(turn.ending, None);
-    turn.expanded = true;
-
-    // A refresh or a later turn must preserve manual disclosure.
+    // A refresh or a later turn must not double count prior work.
     for event in &events {
         transcript.apply(event);
     }
@@ -115,7 +108,11 @@ fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
     for event in f.chats.events("chat", transcript.position).unwrap() {
         transcript.apply(&event);
     }
-    assert!(transcript.turns[0].expanded);
+    assert_eq!(
+        transcript.turns[0].work_label().as_deref(),
+        Some("1 tool call")
+    );
+    assert_eq!(transcript.turns[1].work_label(), None);
     assert_eq!(
         transcript.turns[1].summary.as_deref(),
         Some("Nothing else.")
@@ -125,9 +122,35 @@ fn only_the_final_reply_folds_the_turn_and_replay_keeps_its_work() {
     for event in f.events() {
         reopened.apply(&event);
     }
-    assert!(!reopened.turns[0].expanded);
-    assert_eq!(reopened.turns[0].work.len(), 4);
+    assert_eq!(reopened.turns[0].prompt, "Read main.rs");
+    assert_eq!(
+        reopened.turns[0].work_label().as_deref(),
+        Some("1 tool call")
+    );
+    assert_eq!(reopened.turns[0].work.len(), 2);
     assert_eq!(reopened.turns.len(), 2);
+}
+
+#[test]
+fn reasoning_moves_from_the_live_disclosure_to_the_saved_work() {
+    let f = fixture();
+    f.script.reply("r1", "Answer.", &[]);
+    f.drive("first", "Question");
+    let mut transcript = Transcript::default();
+    for mut event in f.events() {
+        if let Fact::Reply(reply) = &mut event.fact {
+            let turn = transcript.streaming().unwrap();
+            turn.thinking = "Checking".into();
+            assert_eq!(turn.work_label().as_deref(), Some("Thinking…"));
+            reply.reasoning = "Checking the result.".into();
+        }
+        transcript.apply(&event);
+    }
+    let turn = &transcript.turns[0];
+    assert!(turn.thinking.is_empty());
+    assert_eq!(turn.work_label().as_deref(), Some("Work details"));
+    assert!(matches!(&turn.work[..], [Work::Reasoning(text)] if text == "Checking the result."));
+    assert_eq!(turn.summary.as_deref(), Some("Answer."));
 }
 
 #[test]
@@ -172,7 +195,7 @@ fn a_stopped_turn_folds_to_its_streamed_text() {
     assert_eq!(turn.ending, Some("Stopped"));
     assert_eq!(turn.summary.as_deref(), Some("It starts here"));
     assert!(turn.partial.is_empty() && turn.thinking.is_empty());
-    assert!(!turn.expanded);
+    assert_eq!(turn.prompt, "Explain");
 }
 
 #[test]
@@ -272,8 +295,9 @@ fn a_truncated_turn_keeps_the_fragment_separate_from_the_final_answer() {
     let turn = &transcript.turns[0];
     assert!(transcript.retry.is_none());
     assert_eq!(turn.summary.as_deref(), Some("Done."));
-    assert_eq!(turn.work[0].text, "Fragment");
-    assert!(turn.work[0].label.contains("output limit"));
+    assert!(
+        matches!(&turn.work[0], Work::Message(label, text) if label.contains("output limit") && text == "Fragment")
+    );
 }
 
 #[test]
@@ -292,7 +316,7 @@ fn a_turn_a_stopped_process_cut_off_ends_as_interrupted() {
     let turn = &transcript.turns[0];
     assert_eq!(turn.ending, Some("Interrupted"));
     assert_eq!(turn.summary.as_deref(), Some("Half an ans"));
-    assert_eq!(labels(turn), ["Notice"]);
+    assert!(matches!(&turn.work[..], [Work::Message("Notice", _)]));
 }
 
 #[test]

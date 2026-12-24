@@ -3,8 +3,8 @@
 use runtime::{
     contracts::session::MessageContent,
     engine::{
-        Agent, Certainty, DelegateTool, Delegation, Participant, ToolContext, ToolError,
-        ToolFailure, ToolOutcome, sources,
+        Certainty, DelegateTool, Delegation, ToolContext, ToolError, ToolFailure, ToolOutcome,
+        sources,
     },
 };
 use serde_json::{Map, Value};
@@ -143,6 +143,8 @@ pub(super) fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+use crate::delegation::{children, recipient};
+
 /// Restrict discovery to this conversation's children. A model should
 /// never discover sessions belonging to a different chat.
 pub fn list(ctx: &ToolContext, args: &Map<String, Value>) -> Result<ToolOutcome, ToolError> {
@@ -179,37 +181,6 @@ pub fn list(ctx: &ToolContext, args: &Map<String, Value>) -> Result<ToolOutcome,
         "This session is {}.\n\n{text}",
         ctx.conversation
     )))
-}
-
-fn children(ctx: &ToolContext) -> Result<Vec<Agent>, ToolError> {
-    let tree = ctx
-        .engine
-        .agents(&ctx.conversation)
-        .map_err(|e| e.to_string())?;
-    Ok(tree
-        .into_iter()
-        .filter(|entry| entry.parent.as_deref() == Some(ctx.conversation.as_str()))
-        .filter_map(|entry| match entry.participant {
-            Participant::Agent(a) if a.task && a.status.as_str() != "cancelled" => Some(*a),
-            _ => None,
-        })
-        .collect())
-}
-
-fn recipient(ctx: &ToolContext, name: &str, resume: bool) -> Result<String, ToolError> {
-    let mut agents = children(ctx)?;
-    agents.retain(|a| resume || !a.status.terminal());
-    if let Some(agent) = agents.iter().find(|a| a.id == name) {
-        return Ok(agent.id.clone());
-    }
-    let mut matches = agents.into_iter().filter(|a| a.config.spec().name == name);
-    let Some(agent) = matches.next() else {
-        return Err("No active child with that name or ID.".into());
-    };
-    if matches.next().is_some() {
-        return Err("Several active agents have that name. Use the agent ID.".into());
-    }
-    Ok(agent.id)
 }
 
 pub fn stop(
@@ -257,48 +228,17 @@ pub fn send(
         .filter(|s| !s.trim().is_empty())
         .ok_or("missing message")?;
     if name == "main" && ctx.agent.is_some() {
-        let caller = ctx
-            .engine
-            .conversation(&ctx.conversation)
-            .map_err(|e| e.to_string())?;
-        if let Some(parent) = caller.parent.as_ref()
-            && Agent::assignment(&caller)
-                .is_some_and(|a| a.task && a.returns_to.as_ref() == Some(parent))
-        {
-            use runtime::{
-                contracts::MessageDirection,
-                engine::{Append, Delivery},
-            };
-            let message = runtime::contracts::session::SessionMessage::new(
-                format!("child-message-{}", ctx.idempotency_key),
-                MessageDirection::Incoming,
-                std::sync::Arc::new(
-                    MessageContent::new(
-                        format!(
-                            "<teammate-message teammate_id=\"{}\">\n{}\n</teammate-message>",
-                            escape(&caller.id),
-                            escape(text)
-                        ),
-                        sources::AGENT,
-                        None,
-                        None,
-                        Vec::new(),
-                    )
-                    .map_err(|e| e.to_string())?,
-                ),
-                0,
-            )
-            .map_err(|e| e.to_string())?;
-            let append = Append::delivery(
-                parent,
-                &Delivery::new(message, sources::AGENT).actor(&caller.id),
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(ToolOutcome::ok(
-                r#"{"success":true,"message":"Message delivered to main"}"#,
-            )
-            .with_append(append));
-        }
+        return crate::delegation::parent(
+            ctx,
+            |id| {
+                format!(
+                    "<teammate-message teammate_id=\"{}\">\n{}\n</teammate-message>",
+                    escape(id),
+                    escape(text)
+                )
+            },
+            r#"{"success":true,"message":"Message delivered to main"}"#,
+        );
     }
     let id = match recipient(ctx, name, true) {
         Ok(id) => id,

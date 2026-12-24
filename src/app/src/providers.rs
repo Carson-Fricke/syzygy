@@ -1,4 +1,4 @@
-﻿//! The one place the app names its model providers and how to open them. A
+//! The one place the app names its model providers and how to open them. A
 //! provider serves any agent: each request carries the agent's instructions
 //! and tools. What each model can do comes from the provider's adapter.
 
@@ -13,11 +13,12 @@ use runtime::{
     contracts::model::{ProviderError, ServedModel, Transport},
     engine::configuration::*,
     openrouter::{self, ChatCompletions},
-    responses::{self, AccountStore, ChatGpt, ResponsesProvider},
+    responses::{self, AccountStore, Backend, ChatGpt, ResponsesProvider},
 };
 
-const PROVIDERS: [(&str, &str); 5] = [
+const PROVIDERS: [(&str, &str); 6] = [
     ("chatgpt", "ChatGPT"),
+    ("codex", "Codex"),
     ("claude", "Claude"),
     ("claude-subscription", "Claude Subscription"),
     ("deepseek", "DeepSeek"),
@@ -47,15 +48,26 @@ fn anthropic_settings() -> anthropic::Settings {
     settings
 }
 
+fn responses_backend(auth: &AuthKind) -> Result<Backend, ProviderError> {
+    match auth {
+        AuthKind::ChatGptAccount => Ok(Backend::ChatGpt),
+        AuthKind::CodexAccount => Ok(Backend::Codex),
+        _ => Err(ProviderError::invalid(
+            "missing Responses credential source",
+        )),
+    }
+}
+
 fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
     let api = |env: &str| AuthKind::ApiKey { env: env.into() };
     let base = || anthropic_settings().base_url;
+    let responses = |auth| -> Result<_, ProviderError> {
+        let endpoint = responses_backend(&auth)?.api().to_owned();
+        Ok((endpoint, auth, WireKind::OpenAiResponses))
+    };
     let (endpoint, auth, wire) = match id {
-        "chatgpt" => (
-            responses::API.to_owned(),
-            AuthKind::ChatGptAccount,
-            WireKind::OpenAiResponses,
-        ),
+        "chatgpt" => responses(AuthKind::ChatGptAccount)?,
+        "codex" => responses(AuthKind::CodexAccount)?,
         "claude" => (
             base(),
             api("ANTHROPIC_API_KEY"),
@@ -141,7 +153,7 @@ pub(crate) fn open(
                 prompt_cache_key: Some(chat.into()),
                 ..responses::Settings::codex(model)
             };
-            let client = ChatGpt::new()?;
+            let client = ChatGpt::for_backend(responses_backend(&spec.auth)?)?;
             Arc::new(ResponsesProvider::new(
                 client,
                 accounts.clone(),
@@ -160,6 +172,16 @@ type Lists = HashMap<Account, (Instant, Vec<ServedModel>)>;
 /// The model lists this process has read, by the account that sees them.
 static LISTS: Mutex<Option<Lists>> = Mutex::new(None);
 
+/// A Codex worker can only select models from its parent's Responses provider.
+pub(crate) fn agent_models(account: &Account) -> Vec<ServedModel> {
+    match definition(&account.provider) {
+        Ok((_, WireKind::OpenAiResponses)) => {
+            listed(account, Duration::MAX).unwrap_or_else(responses::catalog::listed)
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn listed(account: &Account, newest: Duration) -> Option<Vec<ServedModel>> {
     let lists = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
     let (read, models) = lists.as_ref()?.get(account)?;
@@ -174,9 +196,9 @@ fn remember(account: Account, models: &[ServedModel]) {
 /// Ask the account about a model its adapter does not describe. When that
 /// fails, the model runs with the adapter's careful defaults.
 pub(crate) fn learn(provider: &str, model: &str, accounts: &AccountStore) {
-    let known = match provider {
-        "chatgpt" => responses::catalog::knows(model),
-        "claude" | "claude-subscription" => anthropic::catalog::knows(model),
+    let known = match definition(provider) {
+        Ok((_, WireKind::OpenAiResponses)) => responses::catalog::knows(model),
+        Ok((_, WireKind::AnthropicMessages)) => anthropic::catalog::knows(model),
         _ => true,
     };
     if !known {
@@ -198,9 +220,8 @@ pub(crate) fn models(
     let any = "models";
     let models = match wire {
         WireKind::OpenAiResponses => {
-            let client = ChatGpt::new()?;
-            let session = accounts.session(&client);
-            client.models(&session.map_err(|error| ProviderError::auth(error.to_string()))?)?
+            let client = ChatGpt::for_backend(responses_backend(&spec.auth)?)?;
+            accounts.models(&client)?
         }
         WireKind::AnthropicMessages => claude(&spec, any)?.models()?,
         WireKind::ChatCompletions(dialect) => completions(&spec, dialect, any)?.models()?,
@@ -290,7 +311,7 @@ pub(crate) fn account(provider: &str, accounts: &AccountStore) -> Result<Account
     let (spec, wire) = definition(provider)?;
     let fingerprint = match wire {
         WireKind::OpenAiResponses => accounts
-            .replay_scope()
+            .scope_for(responses_backend(&spec.auth)?)
             .map_err(|error| ProviderError::auth(error.to_string()))?,
         WireKind::AnthropicMessages => match &spec.auth {
             AuthKind::ClaudeSubscription => anthropic::claude_subscription::subscription_scope()?,

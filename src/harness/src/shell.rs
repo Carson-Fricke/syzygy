@@ -61,6 +61,14 @@ pub trait Shell: Send + Sync {
     /// returns.
     fn open(&self, command: &Command, owner: &Owner) -> Result<(Option<String>, Polled), String>;
 
+    /// PTY sessions require an interactive terminal backend.
+    fn open_pty(
+        &self,
+        _command: &Command,
+        _owner: &Owner,
+    ) -> Result<(Option<String>, Polled), String> {
+        Err("this shell does not support a PTY".into())
+    }
     /// Write `input` to a session and read what it prints within `wait`.
     fn poll(
         &self,

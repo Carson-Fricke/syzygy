@@ -249,17 +249,13 @@ pub fn answer(
             ("Script terminated", *outcome)
         }
     };
-    let mut text = format!(
+    let text = format!(
         "{status}\nWall time {:.1} seconds\nOutput:\n",
         started.elapsed().as_secs_f64()
     );
-    // Text joins the header until the first image; the rest keeps its order.
-    let mut items = budget(items, tokens).into_iter().peekable();
-    let mut lead = Vec::new();
-    while let Some(Part::Text { text }) = items.next_if(|item| matches!(item, Part::Text { .. })) {
-        lead.push(text);
-    }
-    text.push_str(&lead.join("\n"));
+    let items = budget(items, tokens);
+    // An exec emission is a separate content part, even next to other text.
+    outcome.result.insert("preserve_parts".into(), true.into());
     if !outcome.ok {
         // Hosts show a failure's message in place of the text.
         let failure = outcome
@@ -268,7 +264,7 @@ pub fn answer(
         failure.message.clone_from(&text);
     }
     outcome.text = text;
-    outcome.parts = items.collect();
+    outcome.parts = items;
     outcome.effects.splice(0..0, output.effects);
     outcome.appends.splice(0..0, output.appends);
     outcome
@@ -286,7 +282,11 @@ fn budget(items: Vec<Part>, tokens: usize) -> Vec<Part> {
         })
         .collect();
     if let Some(texts) = texts {
-        let text = truncate(&texts.join("\n"), tokens);
+        let joined = texts.join("\n");
+        if approx_token_count(&joined) <= tokens {
+            return items;
+        }
+        let text = truncate(&joined, tokens);
         return vec![Part::Text { text }];
     }
     let mut kept = Vec::with_capacity(items.len());

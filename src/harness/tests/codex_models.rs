@@ -42,6 +42,51 @@ fn instructions(profile: &dyn Profile, model: &str) -> String {
 }
 
 #[test]
+fn current_app_server_model_and_compaction_prompts() {
+    let dir = tempdir().unwrap();
+    let registries = support::registries(dir.path());
+    let profile = registries.harnesses.get("codex").unwrap();
+    assert_eq!(profile.version(), "0.180.0-alpha.5");
+    for fixture in [
+        include_str!("fixtures/codex-0.180.0-alpha.5/gpt-5.5.json"),
+        include_str!("fixtures/codex-0.180.0-alpha.5/gpt-6.3-astra.json"),
+    ] {
+        let trace: Vec<Value> = serde_json::from_str(fixture).unwrap();
+        let model = trace[0]["model"].as_str().unwrap();
+        let first = trace[0]["input"].as_array().unwrap();
+        let developer = first
+            .iter()
+            .find(|i| i["type"] == "message" && i["role"] == "developer")
+            .unwrap();
+        let text = |i: &Value| {
+            i["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .replace("\r\n", "\n")
+        };
+        assert_eq!(
+            sha256(instructions(profile, model).trim()),
+            sha256(text(developer).trim()),
+            "{model}"
+        );
+        let summary = trace[trace.len() - 2]["input"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(
+            text(summary).trim(),
+            include_str!("../src/codex/vendor/summary.md").trim()
+        );
+        let resumed = trace.last().unwrap()["input"].as_array().unwrap();
+        assert_eq!(
+            text(&resumed[resumed.len() - 2]),
+            format!("{}Done.", include_str!("../src/codex/vendor/handoff.md"))
+        );
+    }
+}
+
+#[test]
 fn every_catalog_model_gets_its_own_instructions_and_tool_mode() {
     let dir = tempdir().unwrap();
     let registries = support::registries(dir.path());
@@ -187,7 +232,25 @@ fn each_variant_offers_the_tools_its_model_calls() {
         "request_user_input",
     ];
     assert_eq!(names(&direct), expected);
-    assert_eq!(names(&nested), expected);
+    assert_eq!(
+        names(&nested),
+        [
+            "exec_command",
+            "write_stdin",
+            "apply_patch",
+            "view_image",
+            "list_mcp_resources",
+            "list_mcp_resource_templates",
+            "read_mcp_resource",
+            "clock__curr_time",
+            "goals__get_goal",
+            "goals__create_goal",
+            "goals__update_goal",
+            "request_user_input_async",
+            "send_message_to_user_async",
+            "sleep"
+        ]
+    );
     assert_eq!(nested, tools("code-mode/gpt-6.3-astra"));
 
     let schema = |tools: &[Declaration], name: &str| {
@@ -218,7 +281,10 @@ fn each_variant_offers_the_tools_its_model_calls() {
     for tools in [&direct, &nested] {
         assert!(schema(tools, "view_image")["properties"]["detail"].is_null());
     }
-    let Some(Declaration::Function { description, .. }) = nested.last() else {
+    let Some(Declaration::Function { description, .. }) = nested
+        .iter()
+        .find(|d| d.name() == "request_user_input_async")
+    else {
         panic!("request_user_input is a function");
     };
     assert!(!description.contains("Plan mode"), "{description}");

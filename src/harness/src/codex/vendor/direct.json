@@ -1,0 +1,230 @@
+{
+  "request_user_input_async": {
+    "type": "function",
+    "name": "request_user_input_async",
+    "description": "Ask the user one or more questions during ongoing work. Use this tool only to request missing information, preferences, constraints, clarification, or approval. The tool returns immediately without ending the turn or waiting for a reply; any reply arrives asynchronously as a new user message. Keep questions concise, self-contained, and easy to understand, using a level of detail appropriate to the user and task. The UI always allows a free-text answer, including when suggested options are provided. A preselected option is not submitted automatically.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "questions": {
+          "type": "array",
+          "description": "One or more self-contained questions to present together, in display order.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "options": {
+                "type": "array",
+                "description": "Suggested answers, in display order. Put the recommended answer first; the first option is preselected by default. The user can select one option or enter a free-text answer. Do not include an Other option or a free-text placeholder; the UI provides free-text input automatically. Omit options for a free-text-only question.",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1
+              },
+              "title": {
+                "type": "string",
+                "description": "The complete question shown to the user, including any context needed to answer it."
+              }
+            },
+            "required": [
+              "title"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "questions"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "send_message_to_user_async": {
+    "type": "function",
+    "name": "send_message_to_user_async",
+    "description": "Send a concise message that needs the user's attention during ongoing work. The tool returns immediately without ending the turn or waiting for a reply; any reply arrives asynchronously as a new user message. Use this tool to report a critical blocker or a finding that may change the task's direction, or to answer a user question or status request received while work is still in progress. Use this tool when a message needs the user's immediate attention; use commentary for routine progress and intermediate context. Use clear formatting, such as bolding questions, to make requests easy to notice and answer.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": "string",
+          "description": "The concise question or update to send to the user."
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "list_agent_models": {
+    "type": "function",
+    "name": "list_agent_models",
+    "description": "List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, and any selectable service tiers. No arguments.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  "sleep": {
+    "type": "function",
+    "name": "sleep",
+    "description": "Pause execution for a specified duration. The sleep ends early when new input arrives for the active turn. Returns the elapsed wall-clock time.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "duration_ms": {
+          "type": "number",
+          "description": "How long to sleep in milliseconds. Must be between 1 and 43200000."
+        }
+      },
+      "required": [
+        "duration_ms"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "followup_task": {
+    "type": "function",
+    "name": "followup_task",
+    "description": "Send a follow-up task to an existing non-root target agent and trigger a turn if it is idle. If the target is already running, deliver the task promptly at message boundaries while sampling, or after the pending tool call completes.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": "string",
+          "description": "Message text to send to the target agent.",
+          "encrypted": true
+        },
+        "target": {
+          "type": "string",
+          "description": "Agent id or canonical task name to send a follow-up task to (from spawn_agent)."
+        }
+      },
+      "required": [
+        "target",
+        "message"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "interrupt_agent": {
+    "type": "function",
+    "name": "interrupt_agent",
+    "description": "Interrupt an agent's current turn, if any, and return its previous status. The agent remains available for messages and follow-up tasks.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "description": "Agent id or canonical task name to interrupt (from spawn_agent)."
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "list_agents": {
+    "type": "function",
+    "name": "list_agents",
+    "description": "List live agents in the current root thread tree. Optionally filter by task-path prefix.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path_prefix": {
+          "type": "string",
+          "description": "Task-path prefix filter without a trailing slash. Omit to list all live agents."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "send_message": {
+    "type": "function",
+    "name": "send_message",
+    "description": "Send a message to an existing agent. The message will be delivered promptly. Does not trigger a new turn.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": "string",
+          "description": "Message text to queue on the target agent.",
+          "encrypted": true
+        },
+        "target": {
+          "type": "string",
+          "description": "Relative or canonical task name to message (from spawn_agent)."
+        }
+      },
+      "required": [
+        "target",
+        "message"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "spawn_agent": {
+    "type": "function",
+    "name": "spawn_agent",
+    "description": "\n        Spawns an agent to work on the specified task. If your current task is `/root/task1` and you spawn_agent with task_name \"task_3\" the agent will have canonical task name `/root/task1/task_3`.\nYou are then able to refer to this agent as `task_3` or `/root/task1/task_3` interchangeably. However an agent `/root/task2/task_3` would only be able to communicate with this agent via its canonical name `/root/task1/task_3`.\nThe spawned agent will have the same tools as you and the ability to spawn its own subagents.\nSpawned agents inherit your current model by default. Do not set the `model` field unless the user explicitly asks for a different model.\n\nIt will be able to send you and other running agents messages, and its final answer will be provided to you when it finishes.\nThe new agent's canonical task name will be provided to it along with the message.\n\nNote that passing `fork_turns=\"none\"` will not pass any surrounding context to the spawned subagent, which may cause the agent to lack the context it needs to complete its task, whereas `fork_turns=\"all\"` will provide the subagent with all surrounding context.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "fork_turns": {
+          "type": "string",
+          "description": "Parent history to inherit. Defaults to `all`; use `none` to start without parent history. Only `all` and `none` are supported."
+        },
+        "message": {
+          "type": "string",
+          "description": "Initial plain-text task for the new agent.",
+          "encrypted": true
+        },
+        "model": {
+          "type": "string",
+          "description": "Model override for the new agent. Omit unless an explicit override is needed."
+        },
+        "reasoning_effort": {
+          "type": "string",
+          "description": "Reasoning effort override for the new agent. Omit to inherit the parent effort."
+        },
+        "task_name": {
+          "type": "string",
+          "description": "Task name for the new agent. Use lowercase letters, digits, and underscores."
+        }
+      },
+      "required": [
+        "task_name",
+        "message"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "wait_agent": {
+    "type": "function",
+    "name": "wait_agent",
+    "description": "Wait for a mailbox update from any live agent, including queued messages and final-status notifications. The wait also ends early when new user input is steered into the active turn. Does not return the content; returns either a summary of which agents have updates (if any), an interruption summary for steered input, or a timeout summary if no activity arrives before the deadline.",
+    "strict": false,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "timeout_ms": {
+          "type": "number",
+          "description": "Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000."
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

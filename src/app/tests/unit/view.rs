@@ -8,7 +8,22 @@ fn chat_column_reflows_continuously_below_the_width_cap() {
     assert_eq!(column_width(threshold), MAX_COLUMN);
     assert_eq!(column_width(threshold - px(1.)), MAX_COLUMN - px(1.));
     assert_eq!(column_width(px(420.)), px(420.) - GUTTER * 2.);
+    assert_eq!(column_width(px(200.)), px(156.));
     assert_eq!(column_width(px(0.)), px(0.));
+}
+
+#[test]
+fn partial_fences_render_while_the_stream_is_open() {
+    for mark in ["```", "'''"] {
+        let blocks = markdown_blocks(&format!("Start\n\n{mark}text\nfirst\nsecond"));
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].text.as_ref(), "```text\nfirst\nsecond");
+        let blocks = markdown_blocks(&format!("{mark}text\nhello\n{mark}\n\nDone"));
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].text.as_ref(), "Done");
+    }
+    let source = "```python\n'''text\nunchanged\n'''\n```";
+    assert_eq!(markdown_blocks(source)[0].text.as_ref(), source);
 }
 
 #[test]

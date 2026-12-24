@@ -168,6 +168,20 @@ fn run(exec: &Exec, context: &ToolContext, call: &Value, session: Option<&str>) 
 /// The captured commands are PowerShell's, as Codex runs them on Windows.
 #[cfg(windows)]
 #[test]
+fn interactive_commands_use_a_terminal() {
+    let dir = tempdir().unwrap();
+    let exec = Exec::new(&setup(dir.path(), Interpreter::user()));
+    let result = exec
+        .exec_command(
+            &context(),
+            &arguments(json!({"cmd":"Write-Output ([Console]::IsOutputRedirected)","tty":true})),
+        )
+        .unwrap();
+    assert!(result.ok && result.text.contains("False"), "{result:?}");
+}
+
+#[cfg(windows)]
+#[test]
 fn commands_answer_as_codex_answered() {
     let dir = tempdir().unwrap();
     let exec = Exec::new(&setup(dir.path(), Interpreter::user()));

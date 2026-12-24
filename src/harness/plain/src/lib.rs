@@ -32,6 +32,20 @@ pub fn notice(n: &Notice) -> String {
         ),
     }
 }
+/// Append only the new local policy after a permission change. Earlier
+/// environment, instructions and tool declarations remain in their places.
+pub fn permission_update(facts: &Facts, changed: &[FactKind]) -> Option<Block> {
+    (changed == [FactKind::Permissions]).then(|| {
+        block(
+            Role::Instruction,
+            format!(
+                "Local permissions changed. {}",
+                permissions(facts.permissions)
+            ),
+        )
+    })
+}
+
 pub fn permissions(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::ReadOnly => "Commands and edits are denied.",
@@ -90,6 +104,9 @@ impl Profile for Plain {
     fn context(&self, f: &Facts, changed: &[FactKind], _agent: &AgentConfig) -> Vec<Block> {
         if changed.is_empty() || f.workspace.as_os_str().is_empty() {
             return vec![];
+        }
+        if let Some(update) = permission_update(f, changed) {
+            return vec![update];
         }
         vec![block(
             Role::Instruction,

@@ -27,6 +27,8 @@ pub(super) enum Update {
     /// Entries landed in this chat, or in one it handed work to: read them
     /// from the log.
     Changed(String),
+    /// Already committed by this worker. No database round trip is needed.
+    Committed(Box<Event>),
     /// Provisional output from the running model request.
     Output(OutputDelta),
     Approval {
@@ -67,6 +69,7 @@ impl Request {
         let output = updates.clone();
         let approvals = updates.clone();
         let observer = updates.clone();
+        let root = self.chat.clone();
         let run = Run::new(
             &binding,
             provider,
@@ -83,10 +86,12 @@ impl Request {
                     .map_err(io::Error::other)?;
                 Ok(reply.recv().unwrap_or(false))
             },
-            // Streamed fragments reach the window as output; the rest is read
-            // back from the log in order.
+            // Durable output advances the log cursor. Provisional deltas
+            // remain the only source of live text for the local root.
             move |event: &Event| {
-                if !matches!(event.fact, Fact::Output(_)) {
+                if event.conversation == root {
+                    let _ = observer.send_blocking(Update::Committed(Box::new(event.clone())));
+                } else if !matches!(event.fact, Fact::Output(_)) {
                     let _ = observer.send_blocking(Update::Changed(event.conversation.clone()));
                 }
             },

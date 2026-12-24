@@ -22,6 +22,13 @@ fn glyph(path: &str, color: &str) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
 }
 
+static FORK: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    glyph(
+        "M8 5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M21 5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M14.5 19a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M5.5 7.5v1A3.5 3.5 0 0 0 9 12h6.5a3 3 0 0 0 3-3V7.5 M12 12v4.5",
+        "#aaaab5",
+    )
+});
+
 static BUBBLE: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
     ["#aaaab5", "#b6a8ff"].map(|color| {
         glyph(
@@ -78,13 +85,16 @@ pub(super) const STATUS_HEIGHT: Pixels = px(26.);
 pub(super) const HEADER_HEIGHT: Pixels = px(40.);
 const MAX_COLUMN: Pixels = px(780.);
 pub(super) const GUTTER: Pixels = px(44.);
+pub(super) const GUTTER_SHARE: f32 = 0.11;
 
 pub(super) fn column_width(pane: Pixels) -> Pixels {
-    (pane - GUTTER * 2.).clamp(px(0.), MAX_COLUMN)
+    let gutter = GUTTER.min(pane * GUTTER_SHARE);
+    (pane - gutter * 2.).clamp(px(0.), MAX_COLUMN)
 }
 
 struct MarkdownBlock {
     text: SharedString,
+    heading: Option<(u8, SharedString)>,
     gap: Pixels,
 }
 
@@ -92,11 +102,44 @@ struct MarkdownBlock {
 // paragraph spacing. Use GFM boundaries so lists, tables and fences stay intact.
 fn markdown_blocks(text: &str) -> Vec<MarkdownBlock> {
     use markdown::{ParseOptions, mdast::Node};
+    // Some replies use apostrophes for a text fence. Normalize those markers
+    // only for display. Never rewrite quoted text inside a Markdown code block.
+    let normalized;
+    let text = if text.contains("'''text") {
+        let mut quoted = false;
+        let mut fence = None;
+        let mut output = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let trimmed = line.trim_end();
+            if quoted && trimmed == "'''" || !quoted && fence.is_none() && trimmed == "'''text" {
+                output.push_str("```");
+                output.push_str(&line[3..]);
+                quoted = !quoted;
+            } else {
+                if !quoted {
+                    let start = trimmed.trim_start();
+                    if let Some(mark) = fence {
+                        if start == mark {
+                            fence = None;
+                        }
+                    } else if start.starts_with("```") || start.starts_with("~~~") {
+                        fence = Some(&start[..3]);
+                    }
+                }
+                output.push_str(line);
+            }
+        }
+        normalized = output;
+        normalized.as_str()
+    } else {
+        text
+    };
 
     let whole = || {
         vec![MarkdownBlock {
             text: text.to_owned().into(),
             gap: px(0.),
+            heading: None,
         }]
     };
     let Ok(Node::Root(root)) = markdown::to_mdast(text, &ParseOptions::gfm()) else {
@@ -119,13 +162,71 @@ fn markdown_blocks(text: &str) -> Vec<MarkdownBlock> {
             _ => 11.,
         };
         let start = text[..pos.start.offset].rfind('\n').map_or(0, |i| i + 1);
+        // GPUI Component lays a heading out as a horizontal flex row. Its
+        // inline text can measure at max-content even when the pane is narrow.
+        // Use the same wrapping paragraph renderer, retaining inline Markdown.
+        let heading = if let Node::Heading(h) = node
+            && let Some(first) = h.children.first().and_then(Node::position)
+            && let Some(last) = h.children.last().and_then(Node::position)
+        {
+            Some((
+                h.depth,
+                text[first.start.offset..last.end.offset].to_owned().into(),
+            ))
+        } else {
+            None
+        };
         blocks.push(MarkdownBlock {
+            heading,
             text: text[start..pos.end.offset].to_owned().into(),
             gap: px(gap),
         });
         previous = Some(node);
     }
     blocks
+}
+
+fn markdown_reply(id: &str, text: &str, window: &mut Window, cx: &mut App) -> Div {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let version = |s: &str| {
+        let mut hash = DefaultHasher::new();
+        s.hash(&mut hash);
+        hash.finish()
+    };
+    let key = SharedString::from(format!("{id}-blocks-{}", version(text)));
+    let blocks = window.use_keyed_state(key, cx, |_, _| Arc::new(markdown_blocks(text)));
+    let blocks = blocks.read(cx).clone();
+    let mut reply = stack().w_full().min_w_0().line_height(relative(1.65));
+    for (n, block) in blocks.iter().enumerate() {
+        // TextView debounces edits until the stream pauses. Give only a
+        // changed block a fresh identity so open fences render immediately.
+        let key = SharedString::from(format!("{id}-{n}-{}", version(&block.text)));
+        let content = block.heading.as_ref().map_or(&block.text, |(_, text)| text);
+        let mut view = TextView::markdown(key, content.clone(), window, cx)
+            .w_full()
+            .min_w_0()
+            .mt(block.gap)
+            .selectable(true);
+        if let Some((level, _)) = block.heading {
+            let size = match level {
+                1 => 28.,
+                2 => 21.,
+                3 => 17.5,
+                4 => 16.,
+                _ => 15.,
+            };
+            view = view
+                .text_size(px(size))
+                .line_height(relative(1.35))
+                .font_weight(if level == 1 {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::SEMIBOLD
+                });
+        }
+        reply = reply.child(view);
+    }
+    reply
 }
 
 pub(super) fn icon(name: IconName, size: f32) -> Icon {
@@ -149,12 +250,126 @@ pub(super) fn label(text: impl Into<SharedString>, color: u32) -> Div {
 }
 
 impl Desktop {
+    fn work_details(&self, id: usize, key: super::tabs::WorkKey, cx: &mut Context<Self>) -> Div {
+        use super::transcript::Work;
+        let turn = &self.chats[key.chat].transcript.turns[key.turn];
+        let mut details = stack()
+            .min_w_0()
+            .gap_1()
+            .ml_1()
+            .pl_3()
+            .border_l_1()
+            .border_color(rgb(LINE));
+        let mono = cx.theme().mono_font_family.clone();
+        let code = |value: &str| {
+            div()
+                .font_family(mono.clone())
+                .text_size(px(13.))
+                .text_color(rgb(0xc5c5c5))
+                .child(value.to_owned())
+        };
+        for (n, entry) in turn.work.iter().enumerate() {
+            details = match entry {
+                Work::Message(name, text) => details.child(
+                    stack()
+                        .py_1()
+                        .child(label(*name, MUTED))
+                        .child(text.clone()),
+                ),
+                Work::Reasoning(text) => details.child(
+                    div()
+                        .py_1()
+                        .text_size(px(13.))
+                        .text_color(rgb(MUTED))
+                        .child(text.clone()),
+                ),
+                Work::Tool(tool) => {
+                    let open = self.tabs[&id].tool_details.contains(&(key, n));
+                    let state = if tool.result.is_some() {
+                        "Result"
+                    } else if key.complete {
+                        "No result"
+                    } else if tool.started {
+                        "Running"
+                    } else {
+                        "Requested"
+                    };
+                    let toggle = row()
+                        .id(SharedString::from(format!(
+                            "call-{}-{}-{n}",
+                            key.chat, key.turn
+                        )))
+                        .debug_selector(|| format!("tool-toggle-{id}-{}-{n}", key.turn))
+                        .gap_1()
+                        .min_w_0()
+                        .h(px(25.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|el| el.bg(rgb(HOVER)))
+                        .child(
+                            icon(
+                                if open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                },
+                                13.,
+                            )
+                            .text_color(rgb(MUTED))
+                            .flex_none(),
+                        )
+                        .child(
+                            label(tool.caption.clone(), TEXT)
+                                .text_size(px(13.))
+                                .truncate()
+                                .flex_1(),
+                        )
+                        .when(tool.result.is_none(), |el| el.child(label(state, MUTED)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let set = &mut this.tabs.get_mut(&id).unwrap().tool_details;
+                            if !set.remove(&(key, n)) {
+                                set.insert((key, n));
+                            }
+                            cx.notify();
+                        }));
+                    details.child(toggle).when(open, |el| {
+                        el.child(
+                            stack()
+                                .debug_selector(|| format!("tool-details-{id}-{}-{n}", key.turn))
+                                .ml_3()
+                                .p_2()
+                                .gap_1()
+                                .rounded_md()
+                                .bg(rgb(PANEL))
+                                .child(label(format!("Arguments · {}", tool.id), MUTED))
+                                .child(code(&tool.arguments))
+                                .child(label(state, MUTED))
+                                .when_some(tool.result.as_deref(), |el, text| el.child(code(text))),
+                        )
+                    })
+                }
+            };
+        }
+        if !turn.thinking.is_empty() {
+            details = details.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(MUTED))
+                    .child(turn.thinking.clone()),
+            );
+        }
+        details
+    }
+
     pub(super) fn jump_to(&mut self, id: usize, index: usize, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(&id) else {
             return;
         };
         tab.jumped_to = Some(index);
-        tab.scroll.scroll_to_top_of_item(index);
+        tab.turns.scroll_to(ListOffset {
+            item_ix: index,
+            offset_in_item: px(0.),
+        });
         cx.notify();
     }
 
@@ -297,64 +512,7 @@ impl Desktop {
                                     this.select(parent, window, cx)
                                 })),
                         )
-                    })
-                    .when(
-                        !chat.agent
-                            && chat.options.is_none()
-                            && !chat.busy
-                            && chat.workflow.is_none(),
-                        |el| {
-                            if let Some(ids) = &chat.confirm_delete {
-                                let count = self
-                                    .chats
-                                    .iter()
-                                    .filter(|c| {
-                                        c.fork_at.is_some()
-                                            && c.id != chat.id
-                                            && ids.contains(&c.id)
-                                    })
-                                    .count();
-                                el.child(
-                                    Button::new("confirm-delete")
-                                        .small()
-                                        .danger()
-                                        .label(format!("Delete chat + {count} forks"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.delete_chat(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("keep")
-                                        .small()
-                                        .ghost()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.chats[this.active].confirm_delete = None;
-                                            cx.notify();
-                                        })),
-                                )
-                            } else {
-                                el.child(
-                                    Button::new("archive")
-                                        .xsmall()
-                                        .ghost()
-                                        .label(if chat.archived { "Restore" } else { "Archive" })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.archive_chat(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("delete")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Delete…")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.delete_chat(window, cx)
-                                        })),
-                                )
-                            }
-                        },
-                    ),
+                    }),
             )
     }
 
@@ -436,6 +594,60 @@ impl Desktop {
             )
     }
 
+    fn reply_actions(&self, id: usize, index: usize, i: usize, cx: &mut Context<Self>) -> Div {
+        let turn = &self.chats[index].transcript.turns[i];
+        let origin = if turn.source == self.chats[index].id {
+            Some(index)
+        } else {
+            self.chats
+                .iter()
+                .position(|c| !c.removed && c.id == turn.source)
+        };
+        let target = origin.zip(turn.through);
+        let fork = Button::new(("fork", i))
+            .xsmall()
+            .ghost()
+            .size(px(24.))
+            .p_0()
+            .child(img(Arc::clone(&FORK)).size(px(15.)))
+            .disabled(target.is_none())
+            .tooltip(if target.is_some() {
+                "Fork into a new chat"
+            } else {
+                "Fork requires a completed turn"
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some((source, position)) = target {
+                    this.focus_tab(id, cx);
+                    this.fork_turn(source, position, window, cx);
+                }
+            }));
+        row()
+            .invisible()
+            .group_hover("chat-turn", |row| row.visible())
+            .gap_1()
+            .child(
+                div()
+                    .debug_selector(|| format!("fork-{id}-{i}"))
+                    .child(fork),
+            )
+            .when(turn.summary.as_ref().is_some_and(|s| !s.is_empty()), |el| {
+                el.child(
+                    Button::new(("copy-reply", i))
+                        .xsmall()
+                        .size(px(24.))
+                        .ghost()
+                        .icon(icon(IconName::Copy, 14.).text_color(rgb(MUTED)))
+                        .tooltip("Copy reply as Markdown")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(text) = &this.chats[index].transcript.turns[i].summary {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            }
+                        })),
+                )
+            })
+    }
+
     pub(super) fn turn(
         &self,
         id: usize,
@@ -446,124 +658,112 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Div {
         let tab = &self.tabs[&id];
-        let turn = &self.chats[index].transcript.turns[i];
-        let expanded = turn.expanded || tab.disclosed.contains(&i);
-        let complete = turn.summary.is_some();
-        let heading = row()
-            .gap_2()
-            .child(div().size(px(7.)).rounded_full().bg(rgb(if complete {
-                0x696969
+        let chat = &self.chats[index];
+        let turn = &chat.transcript.turns[i];
+        let inherited = i < chat.transcript.inherited;
+        // A max-width alone lets flex measure a one-line height before it
+        // shrinks the bubble. Give the text its final width during measurement.
+        let cap = column * 0.84;
+        let mut prompt_width = cap;
+        if turn.prompt.len() < 256 && !chat.agent && !inherited {
+            let mut run = window.text_style().to_run(0);
+            run.font = font(".SystemUIFont");
+            let natural = turn
+                .prompt
+                .lines()
+                .map(|line| {
+                    run.len = line.len();
+                    window
+                        .text_system()
+                        .shape_line(
+                            line.to_owned().into(),
+                            px(15.),
+                            std::slice::from_ref(&run),
+                            None,
+                        )
+                        .width
+                })
+                .max()
+                .unwrap_or_default();
+            prompt_width = cap.min(natural.ceil() + px(32.));
+        }
+        let prompt = stack()
+            .debug_selector(|| format!("prompt-{id}-{i}"))
+            .w(prompt_width)
+            .flex_none()
+            .min_w_0()
+            .gap_1()
+            .rounded(px(15.))
+            .px(px(15.))
+            .py(px(10.))
+            .bg(rgb(if tab.jumped_to == Some(i) {
+                0x393642
             } else {
-                TEXT
-            })))
-            .child(label(
-                format!("Turn {:02}", i + 1),
-                if tab.jumped_to == Some(i) {
-                    TEXT
-                } else {
-                    MUTED
-                },
-            ))
-            .child(div().flex_1().h(px(1.)).bg(rgb(LINE)))
-            .when(turn.summary.as_ref().is_some_and(|s| !s.is_empty()), |el| {
-                el.child(
-                    Button::new(("copy-reply", i))
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::Copy)
-                        .tooltip("Copy reply as Markdown")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(text) = &this.chats[index].transcript.turns[i].summary
-                            {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                            }
-                        })),
-                )
-            })
-            .when(i < self.chats[index].transcript.inherited, |el| {
-                el.child(label("Inherited", MUTED))
-            })
-            .when_some(
-                turn.through
-                    .filter(|_| tab.page.index==index && i >= self.chats[index].transcript.inherited),
-                |el, position| {
-                    el.child(
-                        Button::new(("fork", i))
-                            .xsmall()
-                            .ghost()
-                            .label("Fork")
-                            .tooltip("Use the current workspace. Running subagents stay with the original chat.")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.focus_tab(id,cx);this.fork_turn(position, window, cx)
-                            })),
-                    )
-                },
-            )
-            .when(complete, |el| {
-                el.child(
-                    Button::new(("disclose", i))
-                        .xsmall()
-                        .ghost()
-                        .label(if expanded {
-                            "Hide work"
-                        } else {
-                            "Show work"
-                        })
-                        .icon(if expanded {
+                HOVER
+            }))
+            .line_height(relative(1.5))
+            .when(chat.agent, |el| el.child(label("Assignment", MUTED)))
+            .when(inherited, |el| el.child(label("Inherited", MUTED)))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(turn.prompt.clone()),
+            );
+        let mut body = stack()
+            .w(column)
+            .min_w_0()
+            .font_family(".SystemUIFont")
+            .text_size(px(15.))
+            .gap_3()
+            .child(row().w_full().justify_end().child(prompt));
+
+        let key = super::tabs::WorkKey {
+            chat: index,
+            turn: i,
+            complete: turn.summary.is_some(),
+        };
+        let expanded = tab.disclosed.contains(&key);
+        if let Some(caption) = turn.work_label() {
+            let toggle = Button::new(("disclose", i))
+                .xsmall()
+                .ghost()
+                .child(label(caption, MUTED))
+                .child(
+                    icon(
+                        if expanded {
                             IconName::ChevronDown
                         } else {
                             IconName::ChevronRight
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let set=&mut this.tabs.get_mut(&id).unwrap().disclosed;
-                            if !set.remove(&i){set.insert(i);}
-                            cx.notify();
-                        })),
+                        },
+                        14.,
+                    )
+                    .text_color(rgb(MUTED)),
                 )
-            });
-        let mut body = stack().w(column).min_w_0().gap_3().child(heading);
-        if expanded {
-            let mut work = stack()
-                .gap_3()
-                .px_4()
-                .py_3()
-                .bg(rgb(PANEL))
-                .rounded_md()
-                .child(
-                    stack()
-                        .gap_1()
-                        .child(label(
-                            if self.chats[index].agent {
-                                "Assignment"
-                            } else {
-                                "You"
-                            },
-                            MUTED,
-                        ))
-                        .child(turn.prompt.clone()),
-                );
-            for entry in &turn.work {
-                work = work.child(
-                    stack()
-                        .gap_1()
-                        .border_t_1()
-                        .border_color(rgb(LINE))
-                        .pt_2()
-                        .child(label(entry.label.clone(), MUTED))
-                        .when(!entry.text.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .when(entry.technical, |el| {
-                                        el.font_family(cx.theme().mono_font_family.clone())
-                                            .text_size(px(13.))
-                                    })
-                                    .child(entry.text.clone()),
-                            )
-                        }),
+                .tooltip(if expanded { "Hide work" } else { "Show work" })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let set = &mut this.tabs.get_mut(&id).unwrap().disclosed;
+                    if !set.remove(&key) {
+                        set.insert(key);
+                    }
+                    cx.notify();
+                }));
+            body = body.child(
+                row().child(
+                    div()
+                        .debug_selector(|| format!("work-toggle-{id}-{i}"))
+                        .child(toggle),
+                ),
+            );
+            if expanded {
+                body = body.child(
+                    self.work_details(id, key, cx)
+                        .debug_selector(|| format!("work-{id}-{i}")),
                 );
             }
-            body = body.child(work);
         }
+        let reply_id = format!("reply-{id}-{}-{}-{i}", chat.id, turn.id);
         if let Some(text) = &turn.summary {
             if let Some(ending) = turn.ending {
                 body = body.child(label(ending, MUTED));
@@ -573,38 +773,26 @@ impl Desktop {
                     body = body.child(label("Completed without a text response.", MUTED));
                 }
             } else {
-                let id = format!("summary-{id}-{}-{}", self.chats[index].id, turn.id);
-                let blocks = window.use_keyed_state(SharedString::from(id.clone()), cx, |_, _| {
-                    Arc::new(markdown_blocks(text))
-                });
-                let blocks = blocks.read(cx).clone();
-                let mut reply = stack().w_full().min_w_0().line_height(relative(1.65));
-                for (index, block) in blocks.iter().enumerate() {
-                    let key = SharedString::from(format!("{id}-{index}"));
-                    reply = reply.child(
-                        TextView::markdown(key, block.text.clone(), window, cx)
-                            .w_full()
-                            .min_w_0()
-                            .mt(block.gap)
-                            .selectable(true),
-                    );
-                }
-                body = body.child(reply);
-            }
-        } else {
-            if !turn.thinking.is_empty() {
                 body = body.child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(rgb(MUTED))
-                        .child(turn.thinking.clone()),
+                    markdown_reply(&reply_id, text, window, cx)
+                        .debug_selector(|| format!("reply-{id}-{i}")),
                 );
+            }
+            body = body.child(self.reply_actions(id, index, i, cx));
+        } else {
+            // Keep updates and questions visible while the agent is working.
+            // An open trace already contains them in chronological order.
+            if !expanded {
+                for entry in &turn.work {
+                    if let super::transcript::Work::Message(_, text) = entry {
+                        body = body.child(div().line_height(relative(1.5)).child(text.clone()));
+                    }
+                }
             }
             if !turn.partial.is_empty() {
                 body = body.child(
-                    div()
-                        .line_height(relative(1.65))
-                        .child(turn.partial.clone()),
+                    markdown_reply(&reply_id, &turn.partial, window, cx)
+                        .debug_selector(|| format!("stream-{id}-{i}")),
                 );
             }
         }
@@ -619,6 +807,7 @@ impl Desktop {
             body = body.child(stack().gap_1().children(notes));
         }
         stack()
+            .group("chat-turn")
             .w_full()
             .flex_none()
             .items_center()
@@ -626,43 +815,42 @@ impl Desktop {
             .child(body)
     }
 
-    pub(super) fn transcript(
-        &self,
-        id: usize,
-        column: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(super) fn transcript(&self, id: usize, column: Pixels, cx: &mut Context<Self>) -> Div {
         let tab = &self.tabs[&id];
-        let turns = &self.chats[tab.page.index].transcript.turns;
-        let mut list = stack()
-            .id("transcript")
-            .size_full()
-            .overflow_y_scroll()
-            .on_scroll_wheel(cx.listener(move |this, _, _, cx| {
-                this.tabs.get_mut(&id).unwrap().jumped_to = None;
-                cx.notify();
-            }))
-            .track_scroll(&tab.scroll);
-        if turns.is_empty() {
-            list = list.children(self.inline_runs(tab.page.index, 0, cx));
+        let index = tab.page.index;
+        let count = self.chats[index].transcript.turns.len();
+        let state = &tab.turns;
+        let old = state.item_count();
+        if count != old {
+            let follow = tab.jumped_to.is_none() && (old == 0 || tab.following());
+            let from = old.min(count);
+            state.splice(from..old, count - from);
+            if follow {
+                tab.scroll_to_bottom();
+            }
         }
-        for i in 0..turns.len() {
-            list = list.child(self.turn(id, tab.page.index, i, column, window, cx));
+        let mut area = div().relative().overflow_hidden().min_h_0().flex_1();
+        if count == 0 {
+            return area.children(self.inline_runs(index, 0, cx));
         }
-        div()
-            .relative()
-            .overflow_hidden()
-            .min_h_0()
-            .flex_1()
-            .child(list)
-            .child(Scrollbar::vertical(&tab.scroll))
-            .child(tab.selector.clone())
+        let turns = list(
+            state.clone(),
+            cx.processor(move |this, i, window, cx| {
+                this.turn(id, index, i, column, window, cx)
+                    .into_any_element()
+            }),
+        )
+        .size_full();
+        area = area.child(turns).child(Scrollbar::vertical(state));
+        area.child(tab.selector.clone())
     }
 }
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_resize(window);
+        #[cfg(windows)]
+        self.sync_browsers(window, cx);
         let viewport = window.viewport_size().width;
         let sidebar_width = super::sidebar::width(self.sidebar_width, viewport);
         // Give Markdown and the composer the same definite width on every drag frame.
@@ -692,6 +880,19 @@ impl Render for Desktop {
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::previous_tab))
             .on_action(cx.listener(Self::new_chat))
+            .map(|el| {
+                #[cfg(windows)]
+                let el = el
+                    .on_action(cx.listener(|this, _: &super::NewBrowser, w, cx| {
+                        this.new_browser(this.focused, w, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &super::AddressBar, w, cx| {
+                        if this.tabs[&this.focused].is_browser() {
+                            this.focus_input(w, cx)
+                        }
+                    }));
+                el
+            })
             .on_action(cx.listener(Self::dismiss))
             .relative()
             .size_full()
@@ -707,9 +908,13 @@ impl Render for Desktop {
                     .min_h_0()
                     .w_full()
                     .relative()
+                    // Receive even a quick release before the overlay has painted.
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::end_resize))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_resize))
                     .child(self.sidebar(sidebar_width, cx))
                     .child(stack().flex_1().min_w_0().h_full().child(pane))
-                    .child(self.divider(sidebar_width, cx)),
+                    .child(self.divider(sidebar_width, cx))
+                    .children(self.resize_overlay(cx)),
             )
             .child(self.status_bar())
             .children(panel)

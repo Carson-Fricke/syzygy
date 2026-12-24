@@ -52,12 +52,26 @@ fn registry(
     } = session;
     let mut registry = Registries::default();
     providers::add(&mut registry, account, config.model(), recorded)?;
+    #[cfg(all(windows, feature = "desktop"))]
+    let browser: Option<syzygy_harness::web::Browser> = Some(crate::desktop::browser::call);
+    #[cfg(not(all(windows, feature = "desktop")))]
+    let browser = None;
+    syzygy_harness::web::register(
+        &mut registry,
+        facts,
+        syzygy_harness::approve::gate(facts.permissions, approve.clone()),
+        browser,
+    );
     Local {
         tasks: tasks(),
         shell: Arc::new(processes().clone()),
         approve,
     }
-    .register(&mut registry, facts)?;
+    .register_with_mcp(
+        &mut registry,
+        facts,
+        Some(home.accounts.directory().join("mcp.json")),
+    )?;
     home.supply(&mut registry, config, account, facts.permissions)
         .map_err(|error| Error::Invalid(error.to_string()))?;
     Ok(registry)
@@ -270,7 +284,9 @@ impl Host for AppHost {
 /// notices as their text, and a tool result as what the tool reported.
 pub(crate) fn render(message: &SessionMessage) -> String {
     let content = message.content();
-    if let Some(report) = syzygy_harness::claude_code::delegation::report(content) {
+    if let Some(report) = syzygy_harness::codex::report(content)
+        .or_else(|| syzygy_harness::claude_code::delegation::report(content))
+    {
         return report;
     }
     if content.correlation().is_some() {
@@ -733,7 +749,6 @@ impl Chats {
                 if event.conversation == parent
                     && let Fact::Awaiting(wait) = &event.fact
                     && wait.kind == "agent"
-                    && matches!(wait.tool.as_deref(), Some("Agent" | "SendMessage"))
                     && wait.detail.get("request_message").is_none()
                 {
                     let id = wait.handle.split('#').next().unwrap_or_default();

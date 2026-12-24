@@ -147,6 +147,7 @@ impl TurnSelector {
             .child(
                 div()
                     .w(px(width))
+                    .max_w_full()
                     .h(px(if distance == Some(0) { 3. } else { 2. }))
                     .bg(rgb(color)),
             );
@@ -192,7 +193,12 @@ impl Render for TurnSelector {
             .len();
         let current = tab
             .jumped_to
-            .unwrap_or_else(|| tab.scroll.top_item())
+            .unwrap_or_else(|| {
+                tab.turns
+                    .logical_scroll_top()
+                    .item_ix
+                    .min(count.saturating_sub(1))
+            })
             .min(count.saturating_sub(1));
         if (self.count != count || self.current != current)
             && self.pointer.is_none()
@@ -216,10 +222,12 @@ impl Render for TurnSelector {
         .track_scroll(self.scroll.clone());
         div()
             .absolute()
-            .left(px(8.))
+            .left_0()
             .top(px(10.))
             .bottom(px(10.))
-            .w(view::GUTTER - px(8.))
+            .w(view::GUTTER)
+            .max_w(relative(view::GUTTER_SHARE))
+            .pl(px(8.))
             .flex()
             .flex_col()
             .justify_center()

@@ -39,8 +39,14 @@ pub(crate) const PERMISSIONS: [(PermissionMode, &str, &str); 4] = [
 pub(crate) enum Grant {
     Local(Capability),
     Hosted(ProviderToolKind),
+    Application(&'static str),
 }
-pub(crate) const GRANTS: [(Grant, &str, &str); 9] = [
+pub(crate) const GRANTS: [(Grant, &str, &str); 13] = [
+    (
+        Grant::Local(Capability::Plan),
+        "plan-mode",
+        "Plan mode (read only)",
+    ),
     (Grant::Local(Capability::Shell), "shell", "Run commands"),
     (
         Grant::Local(Capability::ReadFiles),
@@ -78,12 +84,38 @@ pub(crate) const GRANTS: [(Grant, &str, &str); 9] = [
         "code-execution",
         "Run code at the provider",
     ),
+    (
+        Grant::Application(syzygy_harness::web::SEARCH),
+        syzygy_harness::web::SEARCH,
+        "Search web (auto)",
+    ),
+    (
+        Grant::Application(syzygy_harness::web::FETCH),
+        syzygy_harness::web::FETCH,
+        "Fetch URL as Markdown",
+    ),
+    (
+        Grant::Application(syzygy_harness::web::BROWSER),
+        syzygy_harness::web::BROWSER,
+        "Control browser",
+    ),
 ];
+
+pub(crate) fn application_tools(grants: &[Grant]) -> ToolSelection {
+    grants
+        .iter()
+        .filter_map(|g| match g {
+            Grant::Application(name) => Some((*name).to_owned()),
+            _ => None,
+        })
+        .collect()
+}
 
 /// Whether `values` include `grant`.
 #[cfg(any(feature = "desktop", test))]
-pub(crate) fn granted(values: &Values, grant: Grant) -> bool {
+pub(crate) fn granted(values: &Values, apps: &[String], grant: Grant) -> bool {
     match grant {
+        Grant::Application(name) => apps.iter().any(|app| app == name),
         Grant::Local(capability) => values.capabilities.contains(capability),
         Grant::Hosted(kind) => values.provider_tools.iter().any(|tool| tool.kind() == kind),
     }
@@ -93,10 +125,10 @@ pub(crate) fn granted(values: &Values, grant: Grant) -> bool {
 pub(crate) fn split(grants: &[Grant]) -> (CapabilitySet, Vec<ProviderTool>) {
     let local = grants.iter().filter_map(|grant| match grant {
         Grant::Local(capability) => Some(*capability),
-        Grant::Hosted(_) => None,
+        Grant::Hosted(_) | Grant::Application(_) => None,
     });
     let hosted = grants.iter().filter_map(|grant| match grant {
-        Grant::Local(_) => None,
+        Grant::Local(_) | Grant::Application(_) => None,
         Grant::Hosted(ProviderToolKind::WebSearch) => Some(ProviderTool::WebSearch {
             allowed_domains: vec![],
             blocked_domains: vec![],
@@ -209,6 +241,11 @@ fn builtin(
     spec.delegates = Setting::Fixed(vec![]);
     spec.delegation_budget = Setting::Fixed(0);
     let readonly = matches!(name, "Plan" | "Explore");
+    spec.application_tools = Setting::Fixed(if readonly || name == "statusline-setup" {
+        ToolSelection::default()
+    } else {
+        parent.application_tools().iter().cloned().collect()
+    });
     let grants = values.capabilities.iter().filter(|c| match c {
         OperatorInput | SubAgents => false,
         _ if readonly => matches!(c, ReadFiles | Search),
@@ -251,6 +288,7 @@ impl Agent {
         let Some(tools) = &self.tools else {
             let local = |(grant, _, _): &(Grant, _, _)| match grant {
                 Grant::Local(Capability::OperatorInput | Capability::ViewImages) => !self.claude(),
+                Grant::Local(Capability::Plan) => false,
                 Grant::Local(_) => true,
                 _ => false,
             };
@@ -263,6 +301,14 @@ impl Agent {
         tools.iter().map(find).collect()
     }
 
+    fn codex(&self) -> bool {
+        match self.harness.as_deref() {
+            None | Some("default") => {
+                self.model.starts_with("gpt-") || self.model.starts_with("codex-")
+            }
+            Some(harness) => harness == "codex",
+        }
+    }
     fn claude(&self) -> bool {
         match self.harness.as_deref() {
             None | Some("default") => self.model.starts_with("claude-"),
@@ -275,7 +321,9 @@ impl Agent {
     pub(crate) fn definition(&self, name: Option<&str>) -> Result<AgentConfig> {
         let base = syzygy_agent::coding(self.model.clone(), name.map(str::to_owned));
         let mut spec = base.spec().clone();
-        let (capabilities, provider_tools) = split(&self.grants()?);
+        let grants = self.grants()?;
+        spec.application_tools = Setting::parameter(application_tools(&grants));
+        let (capabilities, provider_tools) = split(&grants);
         let model = ModelConfig {
             reasoning: Setting::parameter(self.reasoning_effort.clone().unwrap_or_default()),
             provider: Setting::parameter(ProviderPick::Named(self.provider.clone())),
@@ -308,21 +356,25 @@ impl Agent {
         spec.capabilities = Setting::parameter(capabilities);
         spec.skills = Setting::parameter(self.skills.iter().cloned().collect());
         let mut delegates = self.delegates.clone();
-        if self.claude()
+        if (self.claude() || self.codex())
             && self.tools.is_none()
             && delegates.is_empty()
             && self.delegation_budget != Some(0)
             && name.is_none_or(|n| n == DEFAULT_AGENT)
         {
-            let roles = syzygy_harness::claude_code::delegation::builtins();
-            delegates.push("general-purpose".into());
-            delegates.extend(
-                roles
-                    .keys()
-                    .filter(|name| *name != "general-purpose")
-                    .cloned(),
-            );
-            delegates.push("fork".into());
+            if self.codex() {
+                delegates.push("worker".into());
+            } else {
+                let roles = syzygy_harness::claude_code::delegation::builtins();
+                delegates.push("general-purpose".into());
+                delegates.extend(
+                    roles
+                        .keys()
+                        .filter(|name| *name != "general-purpose")
+                        .cloned(),
+                );
+                delegates.push("fork".into());
+            }
             spec.metadata["builtin_delegates"] = serde_json::json!(delegates);
         }
         spec.delegation_budget = Setting::parameter(match self.delegation_budget {
@@ -554,8 +606,14 @@ impl Home {
                 .is_some_and(|names| names.iter().any(|n| n == &name))
             {
                 let delegate = builtin(config, &name, most, self.interactive)?;
-                for (_, model) in syzygy_harness::claude_code::delegation::MODELS {
-                    providers::add(registry, account, model, None)?;
+                if name == "worker" {
+                    for model in providers::agent_models(account) {
+                        providers::add(registry, account, &model.id, None)?;
+                    }
+                } else {
+                    for (_, model) in syzygy_harness::claude_code::delegation::MODELS {
+                        providers::add(registry, account, model, None)?;
+                    }
                 }
                 registry.delegates.insert(name, delegate);
                 continue;

@@ -1,0 +1,108 @@
+[
+  {
+    "type": "function_call",
+    "status": "completed",
+    "name": "spawn_agent",
+    "namespace": "collaboration",
+    "arguments": "{\"task_name\": \"helper\", \"message\": \"please count\", \"fork_turns\": \"none\"}",
+    "call_id": "call_1"
+  },
+  {
+    "type": "function_call_output",
+    "call_id": "call_1",
+    "output": "{\"task_name\":\"/root/helper\"}"
+  },
+  {
+    "type": "agent_message",
+    "author": "/root",
+    "recipient": "/root/helper",
+    "content": [
+      {
+        "type": "input_text",
+        "text": "Message Type: NEW_TASK\nTask name: /root/helper\nSender: /root\nPayload:\n"
+      },
+      {
+        "type": "encrypted_content",
+        "encrypted_content": "please count"
+      }
+    ]
+  },
+  {
+    "type": "function_call",
+    "status": "completed",
+    "name": "list_agents",
+    "namespace": "collaboration",
+    "arguments": "{}",
+    "call_id": "call_2"
+  },
+  {
+    "type": "function_call_output",
+    "call_id": "call_2",
+    "output": "{\"agents\":[{\"agent_name\":\"/root\",\"agent_status\":\"running\"},{\"agent_name\":\"/root/helper\",\"agent_status\":\"running\"}]}"
+  },
+  {
+    "type": "function_call",
+    "status": "completed",
+    "name": "wait_agent",
+    "namespace": "collaboration",
+    "arguments": "{\"timeout_ms\": 10000}",
+    "call_id": "call_4"
+  },
+  {
+    "type": "function_call_output",
+    "call_id": "call_4",
+    "output": "{\"message\":\"Wait completed.\",\"timed_out\":false}"
+  },
+  {
+    "type": "agent_message",
+    "author": "/root/helper",
+    "recipient": "/root",
+    "content": [
+      {
+        "type": "input_text",
+        "text": "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/helper\nPayload:\nChild report"
+      }
+    ]
+  },
+  {
+    "type": "function_call",
+    "status": "completed",
+    "name": "followup_task",
+    "namespace": "collaboration",
+    "arguments": "{\"target\": \"helper\", \"message\": \"verify\"}",
+    "call_id": "call_5"
+  },
+  {
+    "type": "function_call_output",
+    "call_id": "call_5",
+    "output": ""
+  },
+  {
+    "type": "agent_message",
+    "author": "/root",
+    "recipient": "/root/helper",
+    "content": [
+      {
+        "type": "input_text",
+        "text": "Message Type: NEW_TASK\nTask name: /root/helper\nSender: /root\nPayload:\n"
+      },
+      {
+        "type": "encrypted_content",
+        "encrypted_content": "verify"
+      }
+    ]
+  },
+  {
+    "type": "function_call",
+    "status": "completed",
+    "name": "wait_agent",
+    "namespace": "collaboration",
+    "arguments": "{\"timeout_ms\": 10000}",
+    "call_id": "call_6"
+  },
+  {
+    "type": "function_call_output",
+    "call_id": "call_6",
+    "output": "{\"message\":\"Wait completed.\",\"timed_out\":false}"
+  }
+]

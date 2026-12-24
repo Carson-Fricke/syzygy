@@ -19,11 +19,12 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-OUT = Path(sys.argv[1])
-CLAUDE = sys.argv[2]
-CODEX = sys.argv[3]
-WHICH = sys.argv[4] if len(sys.argv) > 4 else "both"
-OUT.mkdir(parents=True, exist_ok=True)
+if __name__ == "__main__":
+    OUT = Path(sys.argv[1])
+    CLAUDE = sys.argv[2]
+    CODEX = sys.argv[3]
+    WHICH = sys.argv[4] if len(sys.argv) > 4 else "both"
+    OUT.mkdir(parents=True, exist_ok=True)
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -170,6 +171,8 @@ def next_codex_reply(body) -> bytes:
 
 
 class Handler(BaseHTTPRequestHandler):
+    codex_reply = staticmethod(next_codex_reply)
+
     def log_message(self, *args):
         pass
 
@@ -189,7 +192,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = anthropic([{"type": "text", "text": "ok"}], "end_turn")
             kind = "text/event-stream"
         elif self.path.startswith("/v1/responses"):
-            data, kind = next_codex_reply(body), "text/event-stream"
+            data, kind = self.codex_reply(body), "text/event-stream"
         else:
             self.send_error(404)
             return
@@ -246,7 +249,8 @@ def results_of(label):
     (OUT / f"{label}-requests.json").write_text(json.dumps(log, indent=1, ensure_ascii=False), encoding="utf-8")
 
 
-with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+def main():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_port}"
     if WHICH in ("claude", "both"):
@@ -292,3 +296,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             run("codex", command + ["Do the scripted steps."], env, str(root))
             results_of("codex")
     server.shutdown()
+    server.server_close()
+
+
+if __name__ == '__main__':
+    main()

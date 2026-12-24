@@ -176,6 +176,10 @@ impl Running {
             running.script.cell.text(text);
             Ok(())
         });
+        host!("notify", |running, _ctx, text: String| {
+            running.script.cell.text(text.clone());
+            running.script.parent.notify(text).map_err(|e| e.message)
+        });
         host!("image", |running, _ctx, url: String| running.image(&url));
         host!("store", |running, _ctx, key: String, value: String| {
             store::set(&running.script.parent, key, value)
@@ -238,6 +242,9 @@ impl Running {
         } = &self.script;
         if let Some(reason) = cell.stopped() {
             return Err(reason);
+        }
+        if !tools.iter().any(|t| t.name() == name) {
+            return Err("unknown nested tool".into());
         }
         if self.calls.get() >= NESTED_CALLS {
             return Err(format!(

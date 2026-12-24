@@ -16,6 +16,8 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "codex.rs"]
+mod codex;
 #[path = "../../../runtime/adapters/anthropic-messages/tests/unit/compare.rs"]
 mod compare;
 
@@ -483,6 +485,9 @@ fn a_chat_that_outgrows_its_model_is_summarized_and_continues() {
     chats.create("chat", &binding).unwrap();
     let script = Arc::new(Script::default());
     script.reply("r1", "Read the first half.", &[]);
+    script.then(vec![Step::Refuse(
+        ProviderError::transient("temporary overload").with_status(503),
+    )]);
     script.reply("r2", "The first half says yes.", &[]);
     script.reply("r3", "Read both halves.", &[]);
     let seen = Arc::new(Seen::default());
@@ -497,8 +502,11 @@ fn a_chat_that_outgrows_its_model_is_summarized_and_continues() {
     }
 
     let requests = script.requests();
-    assert_eq!(requests.len(), 3);
-    let summary = texts(&requests[1].0);
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].1.summarizing && requests[2].1.summarizing);
+    assert_eq!(requests[1].0, requests[2].0);
+    assert_eq!(requests[1].1.tools, requests[2].1.tools);
+    let summary = texts(&requests[2].0);
     assert_eq!(
         summary.last().unwrap(),
         sessions()["summary"].as_str().unwrap()
@@ -510,7 +518,7 @@ fn a_chat_that_outgrows_its_model_is_summarized_and_continues() {
     assert_eq!(requests[1].1.instructions, requests[0].1.instructions);
     // The summary replaces the first half; the harness context stays, and a
     // notice of the context's use may follow.
-    let resumed = texts(&requests[2].0);
+    let resumed = texts(&requests[3].0);
     let [summary, environment, second, ..] = &resumed[..] else {
         panic!("{} items", resumed.len());
     };

@@ -25,6 +25,20 @@ static COMPOSE: LazyLock<Arc<Image>> = LazyLock::new(|| {
     ))
 });
 
+// Cheap row descriptions keep offscreen menus, icons and listeners out of layout.
+enum SidebarRow {
+    Workspace(usize),
+    Chat(usize, usize),
+    Phase {
+        index: usize,
+        depth: usize,
+        name: String,
+    },
+    Archived,
+}
+
+const ROW_HEIGHT: Pixels = px(32.);
+
 // Keep the grip clear of the native window resize border.
 const COLLAPSED: Pixels = px(12.);
 const MIN_WIDTH: Pixels = px(144.);
@@ -57,7 +71,7 @@ impl ResizeSidebar {
         }
     }
 
-    fn width(&mut self, pointer: Pixels, viewport: Pixels) -> Pixels {
+    pub(super) fn width(&mut self, pointer: Pixels, viewport: Pixels) -> Pixels {
         let x = pointer - self.offset;
         // A slight reversal at the snap point shouldn't toggle the whole panel.
         if x < self.threshold - px(4.) {
@@ -88,8 +102,7 @@ fn sidebar_name(text: String) -> Div {
         .min_w_0()
         .text_size(px(13.5))
         .line_height(px(20.))
-        .line_clamp(1)
-        .text_ellipsis()
+        .truncate()
         .child(text)
 }
 
@@ -164,7 +177,7 @@ impl Desktop {
             });
         row()
             .group("workspace")
-            .h(px(33.))
+            .h(ROW_HEIGHT)
             .flex_none()
             .px(px(2.))
             .text_color(rgb(0xcacaca))
@@ -218,7 +231,13 @@ impl Desktop {
             )
     }
 
-    fn chat_row(&self, i: usize, depth: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn chat_row(
+        &self,
+        i: usize,
+        depth: usize,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let chat = &self.chats[i];
         let active = self.active == i && self.tabs[&self.focused].page.phase.is_none();
         let has_children = !chat.children.is_empty()
@@ -228,7 +247,10 @@ impl Desktop {
                 .is_some_and(|wf| !wf.phases().is_empty());
         let mut line = row()
             .id(("chat", i))
-            .h(px(32.))
+            .group("chat-row")
+            .w(width)
+            .min_w_0()
+            .h(ROW_HEIGHT)
             .flex_none()
             .rounded_md()
             .pr_2()
@@ -239,7 +261,10 @@ impl Desktop {
             }))
             .when(active, |el| el.bg(rgb(0x302e3c)))
             .hover(move |el| el.bg(rgb(if active { 0x39364a } else { HOVER })));
-        for _ in 0..depth.min(5) {
+        for _ in 0..depth
+            .min(5)
+            .min((f32::from(width - px(112.)) / 20.) as usize)
+        {
             line = line.child(
                 div()
                     .flex_none()
@@ -274,11 +299,47 @@ impl Desktop {
         line.child(chat.symbol(active, false))
             .child(
                 sidebar_name(chat.title.clone())
-                    .flex_1()
+                    .debug_selector(|| format!("chat-title-{i}"))
                     .ml_1()
                     .text_color(rgb(if active { TEXT } else { 0xcacacf })),
             )
-            .when(chat.archived, |e| e.child(label("Archived", MUTED)))
+            .when(chat.manageable(), |el| {
+                let desktop = cx.weak_entity();
+                let archive = if chat.archived { "Restore" } else { "Archive" };
+                let menu = Button::new(("chat-menu", i))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Ellipsis)
+                    .tooltip("Chat options")
+                    .dropdown_menu_with_anchor(Corner::TopRight, move |menu, _, _| {
+                        let (rename, toggle, delete) =
+                            (desktop.clone(), desktop.clone(), desktop.clone());
+                        menu.item(PopupMenuItem::new("Rename…").on_click(move |_, w, cx| {
+                            let _ = rename.update(cx, |this, cx| this.prompt_rename(i, w, cx));
+                        }))
+                        .item(PopupMenuItem::new(archive).on_click(move |_, w, cx| {
+                            let _ = toggle.update(cx, |this, cx| this.archive_chat(i, w, cx));
+                        }))
+                        .separator()
+                        .item(PopupMenuItem::new("Delete…").on_click(move |_, w, cx| {
+                            let _ = delete.update(cx, |this, cx| this.confirm_delete(i, w, cx));
+                        }))
+                    });
+                el.child(
+                    row()
+                        .id(("chat-actions", i))
+                        .flex_none()
+                        .debug_selector(|| format!("chat-menu-{i}"))
+                        .when(!active, |el| {
+                            el.invisible().group_hover("chat-row", |el| el.visible())
+                        })
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(menu),
+                )
+            })
+            .when(chat.archived && width >= px(230.), |e| {
+                e.child(label("Archived", MUTED).flex_none())
+            })
             .when(chat.busy || self.showing(i), |e| {
                 e.child(
                     div()
@@ -290,87 +351,118 @@ impl Desktop {
             })
     }
 
+    fn sidebar_row(&self, entry: &SidebarRow, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        match entry {
+            SidebarRow::Workspace(i) => self.workspace_header(*i, cx).into_any_element(),
+            SidebarRow::Chat(index, depth) => {
+                self.chat_row(*index, *depth, width, cx).into_any_element()
+            }
+            SidebarRow::Phase { index, depth, name } => {
+                let index = *index;
+                let page = super::tabs::Page {
+                    index,
+                    phase: Some(super::tabs::PhaseView {
+                        name: name.to_owned(),
+                        attempt: None,
+                    }),
+                };
+                let Some(wf) = &self.chats[index].workflow else {
+                    return div().into_any_element();
+                };
+                let (tone, state) = wf.phase_status(name);
+                let active = self.active == index
+                    && self.tabs[&self.focused]
+                        .page
+                        .phase
+                        .as_ref()
+                        .is_some_and(|p| p.name == *name);
+
+                row()
+                    .id(SharedString::from(format!("phase-{index}-{name}")))
+                    .pl(px(25. + 16. * (depth + 1) as f32))
+                    .h(ROW_HEIGHT)
+                    .rounded_md()
+                    .flex_none()
+                    .cursor_pointer()
+                    .hover(|e| e.bg(rgb(HOVER)))
+                    .when(active, |e| e.bg(rgb(0x302e3c)))
+                    .gap_2()
+                    .pr_2()
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .flex_none()
+                            .rounded_full()
+                            .border_2()
+                            .border_color(rgb(tone)),
+                    )
+                    .child(label(name.to_owned(), 0xc7c7ce).flex_1().truncate())
+                    .child(label(state, tone).text_size(px(10.)).truncate())
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.open_page(page.clone(), w.modifiers().shift, w, cx)
+                    }))
+                    .into_any_element()
+            }
+            SidebarRow::Archived => row()
+                .h(ROW_HEIGHT)
+                .child(
+                    Button::new("show-archived")
+                        .ghost()
+                        .small()
+                        .label(if self.show_archived {
+                            "Hide archived"
+                        } else {
+                            "Show archived"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_archived = !this.show_archived;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        }
+    }
+
     pub(super) fn sidebar(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         if width == COLLAPSED {
             return div().w(width).h_full().flex_none().bg(rgb(SIDEBAR));
         }
-        let mut list = stack()
-            .id("chat-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll();
+        let mut rows = Vec::new();
         for (i, group) in self.workspaces.iter().enumerate() {
-            if i != 0 {
-                list = list.child(div().h(px(4.)).flex_none());
-            }
-            list = list.child(self.workspace_header(i, cx));
+            rows.push(SidebarRow::Workspace(i));
             for (index, depth) in rows_for(&self.chats, i, group, self.show_archived) {
-                list = list.child(self.chat_row(index, depth, cx));
+                rows.push(SidebarRow::Chat(index, depth));
                 let chat = &self.chats[index];
                 if chat.expanded
                     && let Some(wf) = &chat.workflow
                 {
-                    for (n, name) in wf.phases().into_iter().enumerate() {
-                        let page = super::tabs::Page {
-                            index,
-                            phase: Some(super::tabs::PhaseView {
-                                name: name.to_owned(),
-                                attempt: None,
-                            }),
-                        };
-                        let (tone, state) = wf.phase_status(name);
-                        let active = self.active == index
-                            && self.tabs[&self.focused]
-                                .page
-                                .phase
-                                .as_ref()
-                                .is_some_and(|p| p.name == name);
-                        list = list.child(
-                            row()
-                                .id(SharedString::from(format!("phase-{index}-{n}")))
-                                .pl(px(25. + 16. * (depth + 1) as f32))
-                                .h(px(30.))
-                                .rounded_md()
-                                .flex_none()
-                                .cursor_pointer()
-                                .hover(|e| e.bg(rgb(HOVER)))
-                                .when(active, |e| e.bg(rgb(0x302e3c)))
-                                .gap_2()
-                                .pr_2()
-                                .child(
-                                    div()
-                                        .size(px(8.))
-                                        .flex_none()
-                                        .rounded_full()
-                                        .border_2()
-                                        .border_color(rgb(tone)),
-                                )
-                                .child(label(name.to_owned(), 0xc7c7ce).flex_1().truncate())
-                                .child(label(state, tone).text_size(px(10.)).truncate())
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.open_page(page.clone(), w.modifiers().shift, w, cx)
-                                })),
-                        );
-                    }
+                    rows.extend(wf.phases().into_iter().map(|name| SidebarRow::Phase {
+                        index,
+                        depth,
+                        name: name.to_owned(),
+                    }));
                 }
             }
         }
         if self.chats.iter().any(|c| c.archived && !c.removed) {
-            list = list.child(
-                Button::new("show-archived")
-                    .ghost()
-                    .small()
-                    .label(if self.show_archived {
-                        "Hide archived"
-                    } else {
-                        "Show archived"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_archived = !this.show_archived;
-                        cx.notify();
-                    })),
-            );
+            rows.push(SidebarRow::Archived);
         }
+        // Uniform list measures the first row to size all items. Give each chat
+        // the actual content width, independent of the workspace name.
+        let row_width = (width - px(17.)).max(px(0.));
+        let list = uniform_list(
+            "chat-list",
+            rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                rows[range]
+                    .iter()
+                    .map(|entry| this.sidebar_row(entry, row_width, cx))
+                    .collect()
+            }),
+        )
+        .w_full()
+        .flex_1()
+        .min_h_0();
         stack()
             .w(width)
             .font_family(".SystemUIFont")
@@ -431,70 +523,35 @@ impl Desktop {
             )
     }
 
-    fn resize_sidebar(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
-        let Some(drag) = &mut self.sidebar_drag else {
-            return;
-        };
-        let width = drag.width(x, window.viewport_size().width);
-        if self.sidebar_width != Some(width) {
-            // Follow the last line as it wraps, unless the reader scrolled up.
-            for scroll in self.following() {
-                scroll.scroll_to_bottom()
-            }
-            self.sidebar_width = Some(width);
-            cx.notify();
-        }
-    }
-
-    fn end_resize(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sidebar_drag.is_some() {
-            self.resize_sidebar(event.position.x, window, cx);
-            self.finish_resize(cx);
-        }
-    }
-
-    fn finish_resize(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_drag = None;
-        self.save_layout();
-        cx.notify();
-    }
-
     pub(super) fn divider(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = width == COLLAPSED;
-        let dragging = self.sidebar_drag.is_some();
         let left = width - px(5.);
         div()
             .id("sidebar-divider")
             .absolute()
             .top_0()
             .bottom_0()
-            // Capture the whole row while resizing so neither the cursor nor
-            // hover controls flicker as the pointer outruns the divider.
-            .when(!dragging, |el| el.left(left).w(px(10.)))
-            .when(dragging, |el| el.left_0().right_0())
+            .left(left)
+            .w(px(10.))
             .occlude()
             .cursor_col_resize()
             .group("divider")
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.sidebar_drag = Some(ResizeSidebar::new(width, event.position.x));
-                    cx.notify();
+                    this.begin_resize(
+                        super::workspace::Divider::Sidebar(ResizeSidebar::new(
+                            width,
+                            event.position.x,
+                        )),
+                        cx,
+                    );
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                if event.dragging() {
-                    this.resize_sidebar(event.position.x, window, cx);
-                } else if this.sidebar_drag.is_some() {
-                    this.finish_resize(cx);
-                }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::end_resize))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_resize))
             .child(
                 div()
                     .absolute()
-                    .left(if dragging { left } else { px(0.) })
+                    .left_0()
                     .w(px(10.))
                     .h_full()
                     .flex()

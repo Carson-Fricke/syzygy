@@ -406,11 +406,28 @@ impl Exec {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let argv = shell.argv(cmd, login);
+        // Local commands already run with OS permissions. An escalation
+        // request must still pass the same host gate, without silently
+        // creating a durable prefix grant.
+        let prompt = if string(arguments, "sandbox_permissions") == Some("require_escalated") {
+            let justification =
+                string(arguments, "justification").unwrap_or("Run with OS permissions");
+            let prefix = arguments
+                .get("prefix_rule")
+                .map(|value| format!("\nRequested prefix (this call only): {value}"))
+                .unwrap_or_default();
+            format!("{justification}{prefix}\nCommand: {cmd}")
+        } else {
+            if arguments.contains_key("prefix_rule") {
+                return Ok(failed("prefix_rule requires require_escalated"));
+            }
+            cmd.to_owned()
+        };
         let approved = self
             .approve
             .approve(Approval::Command {
                 directory: &cwd,
-                command: cmd,
+                command: &prompt,
             })
             .map_err(|error| ToolError::new(error.to_string()))?;
         if !approved {
@@ -428,7 +445,13 @@ impl Exec {
                 bytes: OUTPUT_MAX_BYTES,
             },
         };
-        let (session, polled) = match self.processes.open(&cmd, &owner(context)) {
+        let owner = owner(context);
+        let opened = if arguments.get("tty") == Some(&Value::Bool(true)) {
+            self.processes.open_pty(&cmd, &owner)
+        } else {
+            self.processes.open(&cmd, &owner)
+        };
+        let (session, polled) = match opened {
             Ok(opened) => opened,
             Err(error) => return Ok(failed(format!("exec_command failed: {error}"))),
         };

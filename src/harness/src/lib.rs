@@ -12,15 +12,18 @@ pub mod approve;
 pub mod claude_code;
 mod code_mode;
 pub mod codex;
+mod delegation;
 pub mod diff;
 mod dsh;
 pub mod files;
 pub mod patch;
 pub mod process;
 pub mod profiles;
+mod project;
 pub mod search;
 pub mod shell;
 pub use shell::Shell;
+pub mod web;
 pub mod workspace;
 
 pub use approve::{Approval, Approve};

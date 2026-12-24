@@ -446,6 +446,7 @@ impl Desktop {
                             let t = this.tabs.get_mut(&id).unwrap();
                             t.page.phase.as_mut().unwrap().attempt = pick;
                             t.disclosed.clear();
+                            t.tool_details.clear();
                             t.scroll.set_offset(Point::default());
                             this.load_page(id);
                             this.save_layout();

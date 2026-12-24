@@ -86,13 +86,13 @@ fn provider_tools_are_offered_where_the_model_has_them() {
     let values = agent.definition(None).unwrap().values().unwrap();
     let mut model = claude("claude-opus-5-5");
     model.support.provider_tools = vec![ProviderToolKind::WebSearch];
-    let grants = grants(Some(&model), &values);
+    let grants = grants(Some(&model), &values, &[]);
     let search = grants.iter().position(|c| c.label == "Search the web");
     let search = search.unwrap();
     assert!(!grants[search].selected);
     assert!(!labels(&grants).contains(&"Read web pages"));
     let search = grants[search].value;
-    let chosen = regranted(&values, search);
+    let chosen = regranted(&values, &[], search);
     let defaults = agent.grants().unwrap();
     let mut with_search = defaults.clone();
     with_search.push(Grant::Hosted(ProviderToolKind::WebSearch));
@@ -102,7 +102,7 @@ fn provider_tools_are_offered_where_the_model_has_them() {
     assert_eq!(hosted[0].kind(), ProviderToolKind::WebSearch);
     let shell = Grant::Local(Capability::Shell);
     let without_shell: Vec<_> = defaults.into_iter().filter(|g| *g != shell).collect();
-    assert_eq!(regranted(&values, shell), without_shell);
+    assert_eq!(regranted(&values, &[], shell), without_shell);
 }
 
 #[test]
@@ -111,11 +111,35 @@ fn a_tool_the_model_cannot_use_is_kept_for_the_next_model() {
     let values = agent.definition(None).unwrap().values().unwrap();
     let models = runtime::openrouter::catalog::deepseek();
     let model = models.iter().find(|m| m.id == "deepseek-v4-pro").unwrap();
-    let grants = grants(Some(model), &values);
+    let grants = grants(Some(model), &values, &[]);
     assert!(!labels(&grants).contains(&"View images"));
-    let without_shell = regranted(&values, Grant::Local(Capability::Shell));
+    let without_shell = regranted(&values, &[], Grant::Local(Capability::Shell));
     assert!(without_shell.contains(&Grant::Local(Capability::ViewImages)));
     // DeepSeek doesn't say which effort it uses by itself.
     assert_eq!(selected(&efforts(Some(model), "")), ["Model default"]);
     assert_eq!(labels(&efforts(Some(model), "max")), ["High", "Max"]);
+}
+
+#[test]
+fn web_tools_round_trip_separately_from_hosted_tools() {
+    let mut agent = Agent::plain("chatgpt", "gpt-5.5");
+    agent.tools = Some(vec![
+        "search_web".into(),
+        "fetch_url".into(),
+        "browser".into(),
+        "shell".into(),
+    ]);
+    let config = agent.definition(None).unwrap();
+    let values = config.values().unwrap();
+    let apps = config.application_tools();
+    assert_eq!(apps, ["search_web", "fetch_url", "browser"]);
+    assert!(values.provider_tools.is_empty());
+    let switched = regranted(&values, apps, Grant::Application("browser"));
+    assert_eq!(
+        crate::agents::application_tools(&switched),
+        ["search_web".to_owned(), "fetch_url".to_owned()]
+            .into_iter()
+            .collect()
+    );
+    assert!(switched.contains(&Grant::Local(Capability::Shell)));
 }

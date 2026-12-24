@@ -54,6 +54,9 @@
     text(value) {
       host.text(shown(value));
     },
+    notify(value) {
+      host.notify(shown(value));
+    },
     image(value) {
       const url = imageUrl(value);
       if (!url) throw IMAGE;

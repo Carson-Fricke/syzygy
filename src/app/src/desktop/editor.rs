@@ -555,10 +555,13 @@ impl Desktop {
             this.change_agent(|agent| agent.permissions = id, cx);
         });
         let mut page = stack().gap_4().child(field("Permissions", modes));
-        if let Ok(values) = agent.definition(None).and_then(|c| Ok(c.values()?)) {
-            let grants = options::grants(served.as_ref(), &values);
+        if let Ok(config) = agent.definition(None)
+            && let Ok(values) = config.values()
+        {
+            let apps = config.application_tools().to_vec();
+            let grants = options::grants(served.as_ref(), &values, &apps);
             let chips = chips("agent-tools", grants, cx, move |this, _, grant, _, cx| {
-                let chosen = options::regranted(&values, grant);
+                let chosen = options::regranted(&values, &apps, grant);
                 let chosen = GRANTS.iter().filter(|(grant, ..)| chosen.contains(grant));
                 let chosen = chosen.map(|(_, id, _)| (*id).to_owned()).collect();
                 this.change_agent(|agent| agent.tools = Some(chosen), cx);

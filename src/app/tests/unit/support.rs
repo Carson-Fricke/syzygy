@@ -124,7 +124,11 @@ impl Script {
 
 impl Transport for Script {
     fn wire(&self) -> runtime::contracts::model::WireKind {
-        runtime::contracts::model::WireKind::AnthropicMessages
+        if self.model.as_deref().is_some_and(|m| m.starts_with("gpt-")) {
+            runtime::contracts::model::WireKind::OpenAiResponses
+        } else {
+            runtime::contracts::model::WireKind::AnthropicMessages
+        }
     }
     fn model_id(&self) -> Option<&str> {
         Some(self.model.as_deref().unwrap_or("claude-scripted"))
@@ -147,7 +151,7 @@ impl Transport for Script {
             let child = options
                 .instructions
                 .as_deref()
-                .is_some_and(|s| s.contains("Report in one line."));
+                .is_some_and(|s| s.contains("Report in one line.")) || history.iter().any(|item|matches!(item,ModelItem::Developer(s) if s.contains("You are a delegated agent.")));
             let steps = child
                 .then(|| lock(&self.child).pop_front())
                 .flatten()

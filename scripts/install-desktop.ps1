@@ -12,16 +12,27 @@ if (-not (Test-Path -LiteralPath (Join-Path $root '.env')) -and -not $env:SYZYGY
     throw 'Run scripts/postgres.ps1 to set up the local database first.'
 }
 
+$previousFxc = $env:GPUI_FXC_PATH
 Push-Location -LiteralPath $root
 try {
+    # GPUI compiles shaders in release builds. Use the newest installed SDK
+    # when the compiler isn't already configured in this shell.
+    if (-not $env:GPUI_FXC_PATH -and -not (Get-Command fxc.exe -ErrorAction SilentlyContinue)) {
+        $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+        $compiler = Get-ChildItem -Path "$sdk\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+        if ($compiler) { $env:GPUI_FXC_PATH = $compiler.FullName }
+    }
     # Keep the standard cargo build and install commands in console mode.
-    cargo rustc --locked -p syzygy --features desktop --bin syzygy -- --cfg syzygy_windows_app
+    cargo rustc --locked --release -p syzygy --features desktop --bin syzygy -- --cfg syzygy_windows_app
     if ($LASTEXITCODE) { throw 'Syzygy build failed.' }
     $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE) { throw 'Cannot locate the build directory.' }
     New-Item -ItemType Directory -Force -Path $install | Out-Null
-    Copy-Item -LiteralPath (Join-Path $metadata.target_directory 'debug\syzygy.exe') -Destination $exe -Force
+    & "$PSScriptRoot\browser.ps1" -Build -Destination $install
+    Copy-Item -LiteralPath (Join-Path $metadata.target_directory 'release\syzygy.exe') -Destination $exe -Force
 } finally {
+    $env:GPUI_FXC_PATH = $previousFxc
     Pop-Location
 }
 
