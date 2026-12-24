@@ -1,8 +1,37 @@
 # OpenAI Responses adapter
 
-`syzygy-adapter-openai-responses` connects a local host to the OpenAI Responses
-API using Sign in with ChatGPT. Hosts that import the `runtime` crate can
-enable the `responses` feature and use `runtime::responses`.
+The CLI and desktop expose two providers over the same Responses transport.
+`ChatGpt::new()` uses the public API. Use
+`ChatGpt::for_backend(Backend::Codex)` for the
+[Codex backend](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5/codex-rs/model-provider-info/src/lib.rs#L455-L468).
+
+| Provider | Base URL | Catalog |
+| --- | --- | --- |
+| `chatgpt` | `https://api.openai.com/v1` | `GET /models` |
+| `codex` | `https://chatgpt.com/backend-api/codex` | `GET /models?client_version=0.180.0-alpha.5` |
+
+Both stream replies with `POST /responses`. Only Codex sends the workspace
+header. The transport rejects mismatched credentials before sending anything,
+disables redirects and never retries on the other host.
+Enable the `responses` feature to use `runtime::responses`.
+
+## Accounts
+
+To link the local Codex CLI account, run `syzygy login codex`. This requires
+a Codex CLI on PATH with a ChatGPT login. The command validates the model
+list before saving the connection. The protected `codex.link` stores the
+executable path, Codex home and a hash identifying the user and workspace.
+The CLI manages its own login. Syzygy uses the local App Server account
+protocol over stdio to authorize requests, then sends model traffic itself.
+It never submits agent turns to the CLI. The adapter rejects changes in
+account, workspace or required backend origin. Remove the link with
+`syzygy logout codex`. This leaves any separate Syzygy grant intact.
+
+The default `syzygy login chatgpt` browser flow uses the
+[Sign in with ChatGPT resource audience](https://developers.openai.com/siwc/token-sharing-open-source/token-reference)
+`https://api.openai.com/v1`. This grant is used only for `chatgpt`.
+`syzygy logout chatgpt` forgets the grant and preserves the Codex link.
+`AccountStore::scope_for` reads just the selected identity for offline replay.
 
 - `ChatGpt::sign_in` starts a loopback listener and gives the host an authorization URL
   to open in the system browser. It validates the PKCE exchange, the signed OpenAI
@@ -31,20 +60,22 @@ enable the `responses` feature and use `runtime::responses`.
   list is out of reach. The levels `ultra` and `persistent` are left out: they
   also change how Codex itself works.
 - `RequestOptions::fast` asks for the `priority` service tier.
-  The public ChatGPT plan endpoint takes the selected reasoning level in
-  `reasoning.effort` and rejects `configuration_update` input items.
+  The adapter encodes the selected level in `reasoning.effort`.
   For older saved conversations, the latest recorded effort takes precedence
   over the opening level. `Settings::prompt_cache_key` names the conversation.
-- Tools always go in the request's `tools` list. Codex sends them to every
-  model but gpt-5.5 as an `additional_tools` input item instead, with a header
-  it names internal. This adapter does not.
+- `Settings::codex` selects standard Responses declarations. Tools stay in the
+  request's `tools` list. The optional `Settings::app_server` encoder places
+  code-mode declarations in a developer `additional_tools` item with
+  `reasoning.context` set to `all_turns` for compatible transports and local
+  comparisons. Both disable parallel tool calls for `functions.exec`.
+  Hosted web search is emitted only when explicitly granted.
 - User input and a tool's result carry their parts in order: text as
   `input_text`, an image as `input_image` and a PDF as `input_file`, each
   inline as a data URL, a text document as its text, and any other file as
   a note naming it. ChatGPT plans have no file store, so nothing is
-  uploaded. A tool's result is one string when it holds only text and data.
-  Codex does the same, but for a script's result, whose texts it sends as
-  separate items. Structured data is its JSON text. Call output has no
+  uploaded. Text-only results normally use one string. Results from
+  `functions.exec` and `functions.wait` preserve separate ordered items.
+  Structured data is its JSON text. Call output has no
   failure flag, so a failed call says so in its text.
 - The adapter accepts a missing HTTP `Content-Type` only when the first decoded
   SSE event is `response.created` with a response ID. It rejects explicitly
@@ -56,22 +87,25 @@ enable the `responses` feature and use `runtime::responses`.
 
 ## Local example
 
-Choose a private, writable directory outside the repository. The example keeps
-its host ID and protected grant there and signs in on first use.
+Use the directory where you signed in with `syzygy login chatgpt`, typically `~/.syzygy`. The example
+offers the separate browser flow if that directory has no account.
 
 ```text
 cargo run -p syzygy-adapter-openai-responses --example chatgpt -- <account-directory> --models
 cargo run -p syzygy-adapter-openai-responses --example chatgpt -- <account-directory> <model-slug> "Use the research tool to check trial-7."
 ```
 
-Open the sign-in URL printed by the example and authorize ChatGPT plan usage.
-The model list depends on the account. [OpenAI sign-in and plan usage](https://developers.openai.com/siwc/token-sharing-open-source)
+The model list depends on the selected account and workspace.
 
 Tools go in their namespace as a `namespace` tool, except top-level tools, the
 unnamed namespace's, which go by their own names as Codex sends its native
 tools; a free-form tool keeps its format, such as a Lark grammar.
 
 ## Wire verification
+
+The current [profile captures](../../../harness/tests/fixtures/PROVENANCE.md)
+cover opening requests, script results, worker messages and compaction.
+The older adapter fixture independently checks transport replay across a restart.
 
 `tests/capture_codex.py` starts the pinned Codex App Server with a loopback
 Responses endpoint and synthetic credentials. It records the model, core HTTP
@@ -89,4 +123,13 @@ python src/runtime/adapters/openai-responses/tests/capture_codex.py src/runtime/
 cargo test --locked -p syzygy-adapter-openai-responses
 ```
 
-The reference uses Codex's documented [ChatGPT-plan App Server configuration](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server).
+The reference uses a [custom App Server provider](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)
+on loopback. Synthetic tests check the native paths, account isolation and
+authorization failures separately. To verify a linked account, set
+`SYZYGY_LIVE_CODEX_MODEL` to an available model and run the following test.
+It requests the catalog and sends one short synthetic prompt using plan
+usage. It sends no project content or conversation history.
+
+```text
+cargo test --locked -p syzygy-adapter-openai-responses --lib tests::live_codex_backend -- --exact --ignored --nocapture
+```

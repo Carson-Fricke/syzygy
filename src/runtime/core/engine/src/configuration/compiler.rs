@@ -77,8 +77,6 @@ pub enum Reprocess {
     Harness,
     Instructions,
     Tools,
-    Reasoning,
-    Speed,
 }
 
 impl Compilation {
@@ -384,7 +382,11 @@ impl AgentConfig {
             let mut exposed = ToolSet::top_level();
             tools.clear();
             for tool in package {
-                tools.push(tool.install(support, &mut exposed)?)
+                let declaration = tool.install(support, &mut exposed)?;
+                if let Some(group) = profile.tool_namespace(variant, declaration.name()) {
+                    exposed.group(declaration.name(), group);
+                }
+                tools.push(declaration)
             }
             handlers = Arc::new(exposed)
         }
@@ -514,7 +516,8 @@ impl Resolution {
     }
 
     /// Why a request under `next` would process the conversation again after
-    /// one under `self`. Empty when the provider keeps what it has.
+    /// one under `self`. Speed is a request option. Reasoning is a request
+    /// option or an appended effort item. Neither rewrites earlier messages.
     pub fn reprocessing(
         &self,
         was: &AgentConfig,
@@ -534,11 +537,6 @@ impl Resolution {
                 was.guidance() != now.guidance() && !self.appends_guidance(was, next, now),
             ),
             (Reprocess::Tools, self.changes_tools(next)),
-            (
-                Reprocess::Reasoning,
-                self.effort() != next.effort() && self.appended_effort(next).is_none(),
-            ),
-            (Reprocess::Speed, a.fast != b.fast),
         ];
         causes
             .into_iter()

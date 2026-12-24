@@ -195,7 +195,7 @@ def run_codex(codex, url):
                         process.kill()
 
 
-def exchange(process, cwd):
+def exchange(process, cwd, model=MODEL, tools=None, compact=False):
     messages = queue.Queue()
 
     def read():
@@ -230,13 +230,14 @@ def exchange(process, cwd):
     })
     send({"method": "initialized"})
     thread = rpc(1001, "thread/start", {
-        "cwd": cwd, "model": MODEL, "ephemeral": True, "sandbox": "read-only",
-        "approvalPolicy": "never", "dynamicTools": [TOOL],
+        "cwd": cwd, "model": model, "ephemeral": True, "sandbox": "danger-full-access" if compact else "read-only",
+        "approvalPolicy": "never", "dynamicTools": [TOOL] if tools is None else tools,
     })["thread"]["id"]
     send({"id": 1002, "method": "turn/start", "params": {
         "threadId": thread, "input": [{"type": "text", "text": PROMPT, "textElements": []}],
     }})
     deltas = []
+    resume = False
     while True:
         message = receive()
         kind = message.get("method")
@@ -251,10 +252,21 @@ def exchange(process, cwd):
             }})
         elif kind == "item/agentMessage/delta":
             deltas.append(message["params"]["delta"])
-        elif kind == "turn/completed":
+        elif kind == "turn/completed" and message["params"].get("threadId", thread) == thread:
             status = message["params"]["turn"]["status"]
             if status != "completed":
                 raise RuntimeError(f"unexpected terminal turn status {status}")
+            if compact:
+                compact = False
+                resume = True
+                rpc(1003, "thread/compact/start", {"threadId": thread})
+                continue
+            if resume:
+                resume = False
+                rpc(1004, "turn/start", {
+                    "threadId": thread, "input": [{"type": "text", "text": "Continue.", "textElements": []}],
+                })
+                continue
             return deltas
 
 

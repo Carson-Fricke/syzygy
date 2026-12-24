@@ -1,4 +1,4 @@
-//! ChatGPT plan authorization and the public Responses API over HTTP and SSE.
+//! ChatGPT and Codex connections sharing one Responses transport over HTTP and SSE.
 //!
 //! The conversation runtime owns durable tool admission. This adapter renders
 //! settled history and preserves native items for the selected account and model.
@@ -6,6 +6,7 @@
 mod account;
 mod auth;
 pub mod catalog;
+mod codex_account;
 mod stream;
 mod wire;
 
@@ -59,7 +60,7 @@ impl ResponsesProvider {
         if model.trim().is_empty() {
             return Err(ProviderError::invalid("a Responses model is required"));
         }
-        let connection = accounts.replay_scope().map_err(account_error)?;
+        let connection = accounts.scope_for(client.backend).map_err(account_error)?;
         Ok(Self {
             client,
             accounts,
@@ -92,11 +93,14 @@ impl Codec for Responses<'_> {
 impl Transport for ResponsesProvider {
     fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError> {
         body.deliver(account, |payload, cancellation| {
-            let session = self.accounts.session(&self.client).map_err(account_error)?;
-            if session.replay_scope() != self.connection || account.fingerprint != self.connection {
+            if account.fingerprint != self.connection {
                 return Err(ProviderError::auth("the signed-in ChatGPT account changed"));
             }
-            Ok(self.client.post(&session, payload, cancellation)?)
+            let access = self.accounts.access(&self.client).map_err(account_error)?;
+            if access.scope != self.connection {
+                return Err(ProviderError::auth("the signed-in ChatGPT account changed"));
+            }
+            Ok(self.client.post(&access, payload, cancellation)?)
         })
     }
     fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
@@ -113,7 +117,7 @@ impl Transport for ResponsesProvider {
     }
 
     fn support(&self) -> Support {
-        SUPPORT
+        catalog::model(&self.model).support
     }
 
     fn codec(&self, _: &Prepared<'_>) -> Result<Box<dyn Codec + '_>, ProviderError> {
@@ -144,8 +148,27 @@ fn account_error(error: Box<dyn StdError + Send + Sync>) -> ProviderError {
     }
 }
 
-/// The API root every request goes to.
+/// Public Responses API and resource for Syzygy's ChatGPT sign-in.
 pub const API: &str = "https://api.openai.com/v1";
+
+/// Both providers use Responses, with distinct credentials and catalog requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    ChatGpt,
+    Codex,
+}
+
+impl Backend {
+    pub const fn api(self) -> &'static str {
+        match self {
+            Self::ChatGpt => API,
+            Self::Codex => "https://chatgpt.com/backend-api/codex",
+        }
+    }
+}
+
+/// Catalog compatibility version of the captured Codex client.
+const CATALOG_CLIENT_VERSION: &str = "0.180.0-alpha.5";
 const CLIENT_NAME: &str = concat!("Syzygy/", env!("CARGO_PKG_VERSION"));
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
 
@@ -204,6 +227,9 @@ impl From<Error> for ProviderError {
             } => {
                 let code_name = code.as_deref().unwrap_or("unknown");
                 let message = match param {
+                    _ if status == 401 && code_name == "no_matching_rule" => {
+                        "The selected provider did not accept this sign-in (HTTP 401, no_matching_rule).".into()
+                    }
                     Some(path) => {
                         format!("OpenAI refused the request field `{path}` ({code_name})")
                     }
@@ -239,8 +265,49 @@ pub(crate) fn transport(error: impl fmt::Display) -> Error {
     Error::Transport(error.to_string())
 }
 
-/// Public ChatGPT plan endpoints. Requests use only the selected OAuth grant.
+/// Request-only authorization. Never serialized or included in errors.
+pub(crate) struct Access {
+    scope: String,
+    token: String,
+    workspace: Option<String>,
+}
+
+impl Access {
+    fn registered(session: &Session) -> Result<Self, Error> {
+        Ok(Self {
+            scope: session.replay_scope(),
+            token: session.bearer()?.to_owned(),
+            workspace: None,
+        })
+    }
+
+    fn headers(&self, backend: Backend) -> Result<header::HeaderMap, Error> {
+        if self.workspace.is_some() != (backend == Backend::Codex) {
+            return Err(Error::SignIn(
+                "The sign-in does not match the selected Responses provider",
+            ));
+        }
+        let mut headers = header::HeaderMap::new();
+        let sensitive = |text: &str| {
+            let mut value = header::HeaderValue::from_str(text)
+                .map_err(|_| Error::SignIn("Invalid ChatGPT account header"))?;
+            value.set_sensitive(true);
+            Ok::<_, Error>(value)
+        };
+        headers.insert(
+            header::AUTHORIZATION,
+            sensitive(&format!("Bearer {}", self.token))?,
+        );
+        if let Some(id) = &self.workspace {
+            headers.insert("chatgpt-account-id", sensitive(id)?);
+        }
+        Ok(headers)
+    }
+}
+
+/// The backend is fixed at construction for both model listing and inference.
 pub struct ChatGpt {
+    backend: Backend,
     http: Client,
     api: String,
     oauth: auth::Endpoints,
@@ -250,17 +317,31 @@ pub struct ChatGpt {
 
 impl ChatGpt {
     pub fn new() -> Result<Self, Error> {
+        Self::for_backend(Backend::ChatGpt)
+    }
+
+    pub fn for_backend(backend: Backend) -> Result<Self, Error> {
         Ok(Self {
+            backend,
             http: Client::builder()
                 .user_agent(CLIENT_NAME)
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(15))
                 .build()
                 .map_err(transport)?,
-            api: API.into(),
+            api: backend.api().into(),
             oauth: auth::Endpoints::openai(),
             idle: Duration::from_secs(300),
         })
+    }
+
+    fn require_registered(&self) -> Result<(), Error> {
+        match self.backend {
+            Backend::ChatGpt => Ok(()),
+            Backend::Codex => Err(Error::SignIn(
+                "Use `syzygy login codex` to connect the Codex provider",
+            )),
+        }
     }
 
     /// Starts the loopback listener before calling the host's browser launcher.
@@ -272,12 +353,14 @@ impl ChatGpt {
         returning: Option<&Session>,
         launch: impl FnOnce(&Url) -> std::io::Result<()>,
     ) -> Result<Session, Error> {
+        self.require_registered()?;
         auth::sign_in(self, host, returning, launch)
     }
 
     /// Rotate the selected grant. Hosts must serialize refresh for a stored
     /// account and save the replacement before releasing their storage lock.
     pub fn refresh(&self, session: &mut Session) -> Result<(), Error> {
+        self.require_registered()?;
         auth::refresh(self, session)
     }
 
@@ -285,15 +368,24 @@ impl ChatGpt {
     /// The account decides which there are; the pinned catalog fills in what
     /// its list leaves out.
     pub fn models(&self, session: &Session) -> Result<Vec<ServedModel>, Error> {
+        self.models_for(&Access::registered(session)?)
+    }
+
+    fn models_for(&self, access: &Access) -> Result<Vec<ServedModel>, Error> {
         #[derive(serde::Deserialize)]
         struct Models {
             models: Vec<catalog::Entry>,
         }
+        let mut request = self
+            .http
+            .get(format!("{}/models", self.api))
+            .headers(access.headers(self.backend)?);
+        if self.backend == Backend::Codex {
+            request = request.query(&[("client_version", CATALOG_CLIENT_VERSION)]);
+        }
         let list: Models = read_json(checked(
-            self.http
-                .get(format!("{}/models", self.api))
+            request
                 .timeout(Duration::from_secs(30))
-                .bearer_auth(session.bearer()?)
                 .send()
                 .map_err(transport)?,
         )?)?;
@@ -307,7 +399,7 @@ impl ChatGpt {
 
     fn post(
         &self,
-        session: &Session,
+        access: &Access,
         payload: String,
         cancellation: Option<&syzygy_runtime_contracts::model::Cancellation>,
     ) -> Result<syzygy_provider_http::Response, Error> {
@@ -321,7 +413,7 @@ impl ChatGpt {
             .map_err(transport)?;
         let response = syzygy_provider_http::send(
             http.post(format!("{}/responses", self.api))
-                .bearer_auth(session.bearer()?)
+                .headers(access.headers(self.backend)?)
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::ACCEPT, "text/event-stream")
                 .body(payload),
@@ -351,7 +443,10 @@ impl ChatGpt {
         (binding, body): (ProviderBinding, String),
         cancellation: Option<&syzygy_runtime_contracts::model::Cancellation>,
     ) -> Result<ResponseStream, Error> {
-        Self::decode(self.post(session, body, cancellation)?, binding)
+        Self::decode(
+            self.post(&Access::registered(session)?, body, cancellation)?,
+            binding,
+        )
     }
 }
 

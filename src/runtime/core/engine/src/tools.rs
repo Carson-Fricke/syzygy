@@ -139,11 +139,12 @@ fn freeform_schema() -> Value {
     })
 }
 
-/// The tools one conversation may call, in one namespace the host names,
+/// The tools one conversation may call, grouped by host or profile,
 /// or at the top level, where each tool goes by its own name.
 pub struct ToolSet {
     namespace: String,
     description: String,
+    groups: std::collections::BTreeMap<String, (&'static str, &'static str)>,
     catalog: Catalog<Registered<Handler>>,
     /// The name the engine's compact tool goes by, when offered.
     compact: Option<String>,
@@ -168,6 +169,7 @@ impl ToolSet {
         Self {
             namespace: namespace.into(),
             description: description.into(),
+            groups: Default::default(),
             catalog: Catalog::new(allowed),
             compact: None,
         }
@@ -343,21 +345,35 @@ impl ToolSet {
         })
     }
 
+    pub(crate) fn group(&mut self, name: &str, group: (&'static str, &'static str)) {
+        self.groups.insert(name.to_owned(), group);
+    }
+
     /// The tools the model is offered: those the policy permits.
     pub fn advertised(&self) -> Vec<ToolNamespace> {
-        let tools: Vec<Advertised> = self
-            .catalog
-            .advertised()
-            .map(|tool| tool.handler.definition.clone())
-            .collect();
-        if tools.is_empty() {
-            return Vec::new();
+        let mut groups = Vec::<ToolNamespace>::new();
+        for entry in self.catalog.advertised() {
+            let def = &entry.handler.definition;
+            let name = match def {
+                Advertised::Function(f) => &f.name,
+                Advertised::Custom { name, .. } => name,
+            };
+            let (group, description) = self
+                .groups
+                .get(name)
+                .copied()
+                .unwrap_or((self.namespace.as_str(), self.description.as_str()));
+            if let Some(existing) = groups.iter_mut().find(|g| g.name == group) {
+                existing.tools.push(def.clone());
+            } else {
+                groups.push(ToolNamespace {
+                    name: group.into(),
+                    description: description.into(),
+                    tools: vec![def.clone()],
+                });
+            }
         }
-        vec![ToolNamespace {
-            name: self.namespace.clone(),
-            description: self.description.clone(),
-            tools,
-        }]
+        groups
     }
 }
 
@@ -386,6 +402,25 @@ pub struct ToolContext {
     /// Unique to this call across the workspace. A tool that submits work
     /// elsewhere passes it on, so a repeated submission joins the first.
     pub idempotency_key: String,
+}
+
+impl ToolContext {
+    /// Publish nonblocking progress through the current host's output stream.
+    pub fn notify(&self, text: String) -> Result<(), ToolError> {
+        let conversation = self
+            .engine
+            .conversation(&self.conversation)
+            .map_err(|e| e.to_string())?;
+        self.engine.host().output(
+            &conversation,
+            &self.invocation,
+            &syzygy_runtime_contracts::OutputDelta {
+                channel: syzygy_runtime_contracts::OutputChannel::Text,
+                text,
+            },
+        );
+        Ok(())
+    }
 }
 
 impl fmt::Debug for ToolContext {

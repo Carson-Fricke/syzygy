@@ -235,6 +235,60 @@ pub struct Delegation<'a> {
 }
 
 impl DelegateTool {
+    /// Enumerate only models that resolve for the offered delegate with
+    /// unchanged account, provider and authority.
+    pub fn models(ctx: &ToolContext) -> Result<Vec<crate::configuration::ModelFacts>, ToolError> {
+        let saved = ctx.configuration().map_err(tool_error)?;
+        let caller = ctx
+            .engine
+            .conversation(&ctx.conversation)
+            .map_err(tool_error)?;
+        let resources = ctx
+            .engine
+            .host()
+            .resources(&caller, Some(&saved))
+            .map_err(|e| e.to_string())?;
+        resources.policy.check_actor(&resources.actor)?;
+        let offer = saved
+            .last_request
+            .as_ref()
+            .ok_or("missing delegation offer")?;
+        let role = offer.delegates.first().ok_or("missing delegate")?;
+        let config = resources
+            .registry
+            .delegates
+            .get(role)
+            .filter(|d| offer.delegate_versions.get(role) == Some(&d.version()))
+            .ok_or("delegate changed")?;
+        Ok(resources
+            .registry
+            .models
+            .values()
+            .filter(|facts| Self::select(config, &resources, facts.model.clone()).is_ok())
+            .cloned()
+            .collect())
+    }
+    fn select(
+        delegate: &crate::configuration::AgentConfig,
+        resources: &crate::configuration::Resources,
+        model: String,
+    ) -> Result<crate::configuration::AgentConfig, ToolError> {
+        let resolve = |config: &crate::configuration::AgentConfig| {
+            config
+                .resolve(&resources.registry, resources.policy.as_ref())
+                .map_err(|e| e.to_string())
+        };
+        let initial = resolve(delegate)?;
+        let delegate = delegate.with_model(model).map_err(|e| e.to_string())?;
+        let target = resolve(&delegate)?;
+        if target.binding.provider != initial.binding.provider
+            || target.binding.account != initial.binding.account
+            || target.permissions > initial.permissions
+        {
+            return Err("model override changed the delegate's authority".into());
+        }
+        Ok(delegate)
+    }
     /// A parent's correction stays agent input. Term and assignment checks
     /// keep it with the task the caller originally delegated.
     pub fn steer(ctx: &ToolContext, id: &str, text: &str) -> Result<ToolOutcome, ToolError> {
@@ -393,21 +447,7 @@ impl DelegateTool {
             .ok_or_else(|| format!("missing delegate version for {role}"))?;
         let mut delegate = delegate.clone();
         if let Some(model) = choices.model {
-            let registry = &resources.registry;
-            let resolve = |config: &crate::configuration::AgentConfig| {
-                config
-                    .resolve(registry, resources.policy.as_ref())
-                    .map_err(|e| e.to_string())
-            };
-            let initial = resolve(&delegate)?;
-            delegate = delegate.with_model(model).map_err(|e| e.to_string())?;
-            let target = resolve(&delegate)?;
-            if target.binding.provider != initial.binding.provider
-                || target.binding.account != initial.binding.account
-                || target.permissions > initial.permissions
-            {
-                return Err("model override changed the delegate's authority".into());
-            }
+            delegate = Self::select(&delegate, &resources, model)?;
         }
         if let Some(effort) = choices.reasoning {
             delegate = delegate.with_reasoning(effort).map_err(|e| e.to_string())?;

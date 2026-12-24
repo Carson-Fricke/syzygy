@@ -15,6 +15,36 @@ use tiny_http::{Header, Response, Server};
 use super::*;
 use crate::fixtures::*;
 
+/// One explicitly requested turn through the app's account store and SSE path.
+/// Uses no repository input, conversation data or tools.
+#[test]
+#[ignore = "uses the signed-in account and consumes plan usage"]
+fn live_codex_backend() {
+    let model = std::env::var("SYZYGY_LIVE_CODEX_MODEL")
+        .expect("set SYZYGY_LIVE_CODEX_MODEL to run this live check");
+    let client = ChatGpt::for_backend(Backend::Codex).unwrap();
+    let accounts = AccountStore::default_location().unwrap();
+    let catalog = accounts.models(&client);
+    match &catalog {
+        Ok(models) => eprintln!("Catalog returned {} models", models.len()),
+        Err(error) => eprintln!("Catalog request failed: {error}"),
+    }
+    let provider =
+        ResponsesProvider::new(client, accounts, &model, Settings::codex(&model)).unwrap();
+    let options = RequestOptions {
+        instructions: Some("Reply concisely.".into()),
+        ..Default::default()
+    };
+    let frames = provider
+        .request(&[ModelItem::user("Reply with OK.")], &options)
+        .unwrap_or_else(|e| panic!("Inference {:?}: {}", e.status, e.message));
+    let (_, reply) = drain(frames);
+    let reply = reply.unwrap_or_else(|e| panic!("Stream {:?}: {}", e.status, e.message));
+    assert!(!reply.text.is_empty());
+    eprintln!("Inference stream completed");
+    assert!(catalog.is_ok());
+}
+
 /// The wire settings the captured exchange used.
 fn research_settings() -> Settings {
     Settings {
@@ -61,6 +91,12 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
 
         let mut models = next(&server, "GET", "/v1/models");
         expect_bearer(&mut models, "fixture-access-renewed");
+        assert!(
+            !models
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("chatgpt-account-id"))
+        );
         reply_json(
             models,
             &json!({"models": [
@@ -72,6 +108,12 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
         for index in 0..2 {
             let mut request = next(&server, "POST", "/v1/responses");
             expect_bearer(&mut request, "fixture-access-renewed");
+            assert!(
+                !request
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("chatgpt-account-id"))
+            );
             assert_eq!(
                 request
                     .headers()
@@ -258,6 +300,38 @@ fn sign_in_rejects_wrong_nonce_and_missing_plan_grant() {
         assert!(matches!(result, Err(Error::SignIn(_))));
         worker.join().unwrap();
     }
+}
+
+#[test]
+fn codex_denial_is_an_auth_error_without_a_public_retry() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let client = loopback_client(server.server_addr(), Backend::Codex);
+    let worker = thread::spawn(move || {
+        let mut request = next(&server, "POST", "/backend-api/codex/responses");
+        expect_bearer(&mut request, "fixture-access");
+        let refusal = json!({"error":{"code":"no_matching_rule","message":"sensitive data"}});
+        request
+            .respond(Response::from_string(refusal.to_string()).with_status_code(401))
+            .unwrap();
+        assert!(
+            server
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap()
+                .is_none()
+        );
+    });
+    let grant = Access {
+        scope: "fixture".into(),
+        token: "fixture-access".into(),
+        workspace: Some("workspace".into()),
+    };
+    let error = client.post(&grant, "{}".into(), None).err().unwrap();
+    let error = ProviderError::from(error);
+    assert_eq!(error.status, Some(401));
+    assert_eq!(error.kind, ErrorKind::Auth);
+    assert!(error.message.contains("no_matching_rule"));
+    assert!(!error.message.contains("sensitive data"));
+    worker.join().unwrap();
 }
 
 #[test]
@@ -715,8 +789,7 @@ fn fast_requests_use_the_priority_tier() {
 fn a_reply_may_take_longer_than_the_wait_for_each_part() {
     use std::io::{Read as _, Write as _};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut client = ChatGpt::new().unwrap();
-    client.api = format!("http://{}/v1", listener.local_addr().unwrap());
+    let mut client = loopback_client(listener.local_addr().unwrap(), Backend::ChatGpt);
     client.idle = Duration::from_secs(1);
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();

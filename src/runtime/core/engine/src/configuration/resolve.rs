@@ -158,11 +158,33 @@ impl AgentConfig {
         if !self.delegates().is_empty() {
             capabilities.0.insert(Capability::SubAgents);
         }
-        let application_tools = spec
+        // Planning is an operator choice. Keep the original grants so
+        // leaving the mode restores exactly the previously allowed tools.
+        if !profile.supports_plan_mode() {
+            capabilities.0.remove(&Capability::Plan);
+        }
+        let planning = capabilities.contains(Capability::Plan);
+        let tools: &[_] = if planning { &[] } else { tools };
+        if planning {
+            capabilities.0.retain(|c| {
+                matches!(
+                    c,
+                    Capability::Plan
+                        | Capability::Search
+                        | Capability::ReadFiles
+                        | Capability::ViewImages
+                        | Capability::OperatorInput
+                )
+            });
+        }
+        let mut application_tools = spec
             .application_tools
             .value(s.application_tools.as_ref())
             .0
             .clone();
+        if planning {
+            application_tools.clear();
+        }
         let mut choices = registries
             .candidates(model)
             .filter(|(b, _)| match pick {
@@ -245,7 +267,7 @@ impl AgentConfig {
                 compaction,
                 capabilities: capabilities.clone(),
                 application_tools: application_tools.clone(),
-                provider_tools: tools.clone(),
+                provider_tools: tools.to_vec(),
                 skills: spec.skills.value(s.skills.as_ref()).0.clone(),
             };
             for (kind, names) in [

@@ -784,13 +784,21 @@ fn every_request_repeats_the_one_before_it() {
 }
 
 #[test]
-fn an_effort_the_provider_cannot_append_changes_the_request() {
+fn request_scoped_effort_preserves_the_input_without_an_extra_request() {
     let chat = Changing::new(&[], &config());
+    let before = chat.script.requests().pop().unwrap();
     let high = chat.now().config.with_reasoning("high".into()).unwrap();
-    assert_eq!(chat.change(&high), [Reprocess::Reasoning]);
+    assert_eq!(chat.change(&high), []);
+    assert_eq!(chat.script.requests().len(), 1);
     let request = chat.say("two");
+    assert!(request.starts_with(&before));
     assert!(!request.iter().any(|i| matches!(i, ModelItem::Reasoning(_))));
     assert_eq!(chat.effort().as_deref(), Some("high"));
+    let reset = chat.now().config.reset(Field::Reasoning).unwrap();
+    assert_eq!(chat.change(&reset), []);
+    assert!(chat.say("three").starts_with(&request));
+    assert_eq!(chat.effort().as_deref(), Some("low"));
+    assert_eq!(chat.script.requests().len(), 3);
 }
 
 #[test]
@@ -871,10 +879,18 @@ fn a_definition_is_replaced_only_where_the_host_and_conversation_allow_it() {
 fn speed_and_context_size_follow_what_the_model_offers() {
     let chat = Changing::new(&[], &config());
     assert!(!chat.script.options()[0].fast);
+    let first = chat.script.requests().pop().unwrap();
     let fast = chat.now().config.with_speed(Speed::Fast).unwrap();
-    assert_eq!(chat.change(&fast), [Reprocess::Speed]);
-    chat.say("two");
+    assert_eq!(chat.change(&fast), []);
+    assert_eq!(chat.script.requests().len(), 1);
+    let second = chat.say("two");
+    assert!(second.starts_with(&first));
     assert!(chat.script.options()[1].fast);
+    let normal = chat.now().config.reset(Field::Speed).unwrap();
+    assert_eq!(chat.change(&normal), []);
+    assert!(chat.say("three").starts_with(&second));
+    assert!(!chat.script.options()[2].fast);
+    assert_eq!(chat.script.requests().len(), 3);
 
     let resolve = |c: &AgentConfig| c.resolve(&chat.registry, &Policy);
     let elsewhere = config()

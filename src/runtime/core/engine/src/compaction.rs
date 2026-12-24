@@ -826,6 +826,13 @@ impl Turn<'_> {
                 let mut end =
                     RequestEnd::failed(&start.invocation, &error, provider_failure(&error));
                 end.detail = invocation.partial_detail();
+                if summary.context.profile.inline_summary()
+                    && let Some((delay, _, _)) = self.provider_retry(&error, &mut end)
+                {
+                    // A failed summary consumes no input and inserts no partial reply.
+                    self.write(&[entries::model_end(&end)], &[])?;
+                    return Ok(Next::Sleep(delay));
+                }
                 let failure = failure(
                     "compaction_failed",
                     format!("The checkpoint summary request failed: {error}."),

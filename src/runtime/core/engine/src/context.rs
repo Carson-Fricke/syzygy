@@ -397,10 +397,11 @@ fn output(
 /// empty text is left out.
 fn shown(output: &mut ToolOutput, message: &StoredMessage, rendered: String) {
     let parts = &mut output.parts;
+    let keep = message.result("preserve_parts") == Some(&Value::Bool(true));
     for part in std::iter::once(Part::Text { text: rendered }).chain(message.parts()) {
         match (parts.last_mut(), part) {
             (_, Part::Text { text }) if text.is_empty() => {}
-            (Some(Part::Text { text: last }), Part::Text { text }) => {
+            (Some(Part::Text { text: last }), Part::Text { text }) if !keep => {
                 last.push('\n');
                 last.push_str(&text);
             }

@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Request, Response, Server};
 use uuid::Uuid;
 
-use crate::{API, ChatGpt, Error, checked, read_json, transport};
+use crate::{API as RESOURCE, ChatGpt, Error, checked, read_json, transport};
 
 const REGISTRATION_CLIENT: &str = "dynamic_agent_client";
 const CALLBACK: &str = "/auth/callback";
@@ -69,6 +69,14 @@ pub struct Session {
     expires_at: u64,
 }
 
+pub(crate) fn identity_key(issuer: &str, subject: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update((issuer.len() as u64).to_be_bytes());
+    hash.update(issuer.as_bytes());
+    hash.update(subject.as_bytes());
+    format!("{:x}", hash.finalize())
+}
+
 impl Session {
     pub fn connection_id(&self) -> &str {
         &self.client_id
@@ -76,11 +84,7 @@ impl Session {
 
     /// Stable, credential-free key for provider-native history scoped to this account registration.
     pub fn replay_scope(&self) -> String {
-        let mut hash = Sha256::new();
-        hash.update((self.client_id.len() as u64).to_be_bytes());
-        hash.update(self.client_id.as_bytes());
-        hash.update(self.subject.as_bytes());
-        format!("{:x}", hash.finalize())
+        identity_key(&self.client_id, &self.subject)
     }
 
     pub fn email(&self) -> Option<&str> {
@@ -214,7 +218,7 @@ pub(crate) fn sign_in(
             ("response_type", "code"),
             ("redirect_uri", &redirect),
             ("scope", SCOPES),
-            ("resource", API),
+            ("resource", RESOURCE),
             ("state", &state),
             ("nonce", &nonce),
             ("code_challenge_method", "S256"),
@@ -256,7 +260,7 @@ pub(crate) fn sign_in(
                 ("code", code),
                 ("code_verifier", &verifier),
                 ("redirect_uri", &redirect),
-                ("resource", API),
+                ("resource", RESOURCE),
             ],
         )?;
         let scope = tokens.scope.as_deref().unwrap_or("");
@@ -305,7 +309,7 @@ pub(crate) fn refresh(client: &ChatGpt, session: &mut Session) -> Result<(), Err
             ("grant_type", "refresh_token"),
             ("client_id", &session.client_id),
             ("refresh_token", &session.refresh_token),
-            ("resource", API),
+            ("resource", RESOURCE),
         ],
     )?;
     let scope = tokens.scope.as_deref().unwrap_or(&session.scope);

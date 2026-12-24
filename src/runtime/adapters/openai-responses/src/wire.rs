@@ -3,8 +3,8 @@
 use serde_json::{Map, Value, json};
 use syzygy_provider_projection::{Media, media, text_document, token_usage};
 use syzygy_runtime_contracts::model::{
-    ErrorKind, Files, ModelItem, ModelReply, OutputFormat, Part, ReplayScope, RequestOptions,
-    ToolCall, ToolInput, ToolOutput, settled_calls, valid_tool_name,
+    ErrorKind, Files, ModelItem, ModelReply, OutputFormat, Part, ProviderTool, ReplayScope,
+    RequestOptions, Tool, ToolCall, ToolInput, ToolOutput, settled_calls, valid_tool_name,
 };
 
 use crate::{Error, PROVIDER};
@@ -14,6 +14,8 @@ use crate::{Error, PROVIDER};
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
     pub parallel_tool_calls: bool,
+    /// Encode declarations in an App Server additional_tools input item.
+    pub additional_tools: bool,
     pub reasoning_summary: Option<String>,
     pub prompt_cache_key: Option<String>,
     /// Return reasoning in the encrypted form a later request can replay,
@@ -24,7 +26,13 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Codex generation defaults supported by the public subscription endpoint.
+    pub fn app_server(model: &str) -> Self {
+        Self {
+            additional_tools: true,
+            ..Self::codex(model)
+        }
+    }
+    /// Codex generation defaults using standard Responses tool declarations.
     pub fn codex(model: &str) -> Self {
         Self {
             parallel_tool_calls: true,
@@ -43,6 +51,26 @@ fn scope(binding: &ProviderBinding) -> ReplayScope<'_> {
         model: &binding.model_id,
         connection: &binding.account,
     }
+}
+
+fn code_mode(options: &RequestOptions) -> bool {
+    options.tools.iter().any(|group| {
+        group.name == "functions"
+            && group
+                .tools
+                .iter()
+                .any(|tool| matches!(tool, Tool::Custom { name, .. } if name == "exec"))
+    })
+}
+
+// Native responses may omit the namespace, even with the functions group
+// advertised. Keep the distinction for unrelated top-level tools named wait.
+fn cell_call(call: &ToolCall, options: &RequestOptions) -> bool {
+    matches!(call.name.as_str(), "exec" | "wait")
+        && match call.namespace.as_deref() {
+            Some(group) => group == "functions",
+            None => code_mode(options),
+        }
 }
 
 /// Build the exact wire body from settled history without credentials or requests.
@@ -67,9 +95,8 @@ pub(crate) fn prepare(
     if let Some(instructions) = &options.instructions {
         input.push(text_message("developer", instructions));
     }
-    // The public ChatGPT plan endpoint rejects configuration_update input
-    // items. Older histories can still contain effort changes. The latest
-    // one overrides the opening effort for this request.
+    // Preserve request-scoped reasoning for older histories that recorded
+    // changes in the conversation. Use the most recent selection.
     let mut effort = options.reasoning_effort.as_deref();
     for item in history {
         match item {
@@ -85,11 +112,28 @@ pub(crate) fn prepare(
                         input.push(json!({"role":"assistant","content":reply.text}));
                     }
                     for call in &reply.calls {
+                        if let ToolInput::Custom { input: source } = &call.input
+                            && cell_call(call, options)
+                        {
+                            let mut item = json!({
+                                "type":"custom_tool_call", "call_id":call.call_id,
+                                "name":call.name, "input":source, "status":"completed"
+                            });
+                            if let Some(group) = &call.namespace {
+                                item["namespace"] = json!(group);
+                            }
+                            input.push(item);
+                            continue;
+                        }
                         let arguments = match &call.input {
                             ToolInput::Function { arguments } => arguments.clone(),
                             ToolInput::Custom { input } => json!({"input":input}).to_string(),
                         };
-                        input.push(json!({"type":"function_call","call_id":call.call_id,"name":call.name,"arguments":arguments}));
+                        let mut item = json!({"type":"function_call","call_id":call.call_id,"name":call.name,"arguments":arguments});
+                        if let Some(group) = &call.namespace {
+                            item["namespace"] = json!(group);
+                        }
+                        input.push(item);
                     }
                 } else {
                     input.extend(native_output(&binding, reply)?.iter().cloned());
@@ -99,12 +143,18 @@ pub(crate) fn prepare(
                 for (call, result) in pairs {
                     let kind = match call.input {
                         ToolInput::Function { .. } => "function_call_output",
-                        ToolInput::Custom { .. } if reply.replay.is_null() => {
+                        ToolInput::Custom { .. }
+                            if reply.replay.is_null() && !cell_call(call, options) =>
+                        {
                             "function_call_output"
                         }
                         ToolInput::Custom { .. } => "custom_tool_call_output",
                     };
-                    let output = tool_output(&result.output, options.files.as_ref())?;
+                    let output = tool_output(
+                        &result.output,
+                        options.files.as_ref(),
+                        cell_call(call, options),
+                    )?;
                     input.push(json!({"type":kind, "call_id":call.call_id, "output":output}));
                 }
             }
@@ -163,13 +213,11 @@ pub(crate) fn reply(
     })
 }
 
-/// A tool's result as call output. Text alone is one string, as Codex sends
-/// it; a result with an image, document or file is its parts in order as
-/// input content. Call output has no failure flag, so a failed call says so
-/// in its own text.
-fn tool_output(output: &ToolOutput, files: Option<&Files>) -> Result<Value, Error> {
+/// A script result keeps one part per emitted item. Other text-only results
+/// are one string. Mixed content retains its input order.
+fn tool_output(output: &ToolOutput, files: Option<&Files>, ordered: bool) -> Result<Value, Error> {
     let text = |part: &Part| matches!(part, Part::Text { .. } | Part::Json { .. });
-    if output.parts.iter().all(text) {
+    if !ordered && output.parts.iter().all(text) {
         return Ok(output.to_text().into());
     }
     content(&output.parts, files).map(Value::Array)
@@ -228,15 +276,44 @@ fn encode(
             }));
         }
     }
+    for tool in &options.provider_tools {
+        if let ProviderTool::WebSearch {
+            allowed_domains,
+            blocked_domains,
+        } = tool
+        {
+            let mut search = if settings.additional_tools {
+                json!({"type":"web_search","external_web_access":true,"search_content_types":["text","image"]})
+            } else {
+                json!({"type":"web_search"})
+            };
+            if !allowed_domains.is_empty() {
+                search["filters"]["allowed_domains"] = json!(allowed_domains);
+            }
+            if !blocked_domains.is_empty() {
+                search["filters"]["blocked_domains"] = json!(blocked_domains);
+            }
+            tools.push(search);
+        }
+    }
+    let code_mode = code_mode(options);
     let mut request = json!({
         "model": model,
         "input": input,
         "tools": tools,
         "tool_choice": options.tool_choice,
-        "parallel_tool_calls": settings.parallel_tool_calls,
+        "parallel_tool_calls": settings.parallel_tool_calls && !code_mode,
         "stream": true,
         "store": false,
     });
+    if code_mode && settings.additional_tools {
+        let tools = request.as_object_mut().unwrap().remove("tools").unwrap();
+        request["input"].as_array_mut().unwrap().insert(
+            0,
+            json!({"type":"additional_tools","role":"developer","tools":tools}),
+        );
+        request["reasoning"]["context"] = json!("all_turns");
+    }
     if let Some(effort) = effort {
         request["reasoning"]["effort"] = json!(effort);
     }

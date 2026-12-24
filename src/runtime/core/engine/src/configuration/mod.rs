@@ -401,6 +401,10 @@ pub struct AgentPhase {
 pub trait Profile: Send + Sync {
     fn id(&self) -> HarnessRef;
     fn version(&self) -> &str;
+    /// Whether the operator can select the read-only Plan catalog.
+    fn supports_plan_mode(&self) -> bool {
+        false
+    }
     /// The tool set for this model: Codex's tools for gpt-5.5,
     /// its code mode for gpt-5.6 and gpt-6.x.
     fn variant(&self, model: &ModelFacts) -> Variant;
@@ -459,6 +463,14 @@ pub trait Profile: Send + Sync {
         _tools: &[Declaration],
         _handlers: Arc<crate::ToolSet>,
     ) -> Option<Vec<RegisteredTool>> {
+        None
+    }
+    /// Optional wire group for a tool. Handler names stay unique across groups.
+    fn tool_namespace(
+        &self,
+        _variant: &Variant,
+        _name: &str,
+    ) -> Option<(&'static str, &'static str)> {
         None
     }
     /// A background task ended, the tools changed, ...
@@ -595,6 +607,7 @@ pub enum AuthKind {
     Session,
     ApiKey { env: String }, // ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, ...
     ChatGptAccount,         // OpenAI's sign-in for third-party apps
+    CodexAccount,           // linked Codex CLI account and workspace
     ClaudeSubscription,     // Claude Code's subscription sign-in
     GitHubDevice,           // Copilot, once its terms are checked
 }

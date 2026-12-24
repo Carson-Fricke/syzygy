@@ -1,11 +1,12 @@
-//! A shared per-user grant for the CLI and other local runtime hosts.
+//! Independent ChatGPT and Codex sign-ins shared by local runtime hosts.
 
-use crate::{ChatGpt, HostId, Session};
+use crate::{Access, Backend, ChatGpt, HostId, Session, account_error, codex_account::Link};
 use reqwest::Url;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
 };
+use syzygy_runtime_contracts::model::{ProviderError, ServedModel};
 use syzygy_runtime_storage::replace_projection;
 
 type AccountResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -52,13 +53,17 @@ impl AccountStore {
         &self.directory
     }
 
-    fn lock(&self) -> io::Result<fs::File> {
+    fn lock(&self, backend: Backend) -> io::Result<fs::File> {
+        let name = match backend {
+            Backend::ChatGpt => "account.lock",
+            Backend::Codex => "codex.lock",
+        };
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(self.directory.join("account.lock"))?;
+            .open(self.directory.join(name))?;
         file.lock()?;
         Ok(file)
     }
@@ -79,12 +84,63 @@ impl AccountStore {
         )?)
     }
 
+    fn codex_link(&self) -> AccountResult<Link> {
+        match fs::read(self.directory.join("codex.link")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&unprotect(&bytes)?)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err("Connect Codex with `syzygy login codex` first".into())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Remove only Syzygy's link. Never revoke a Codex CLI sign-in.
+    pub fn disconnect_codex(&self) -> io::Result<()> {
+        let _guard = self.lock(Backend::Codex)?;
+        match fs::remove_file(self.directory.join("codex.link")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+
+    /// Explicitly link a Codex CLI login. Only the identity fingerprint and
+    /// installation paths are retained. Validate the connection before saving.
+    pub fn connect_codex(&self, home: Option<&Path>) -> AccountResult<()> {
+        let client = ChatGpt::for_backend(Backend::Codex)?;
+        let _guard = self.lock(Backend::Codex)?;
+        let (link, access) = Link::connect(&self.directory, home)?;
+        client.models_for(&access)?;
+        self.save_link(&link)
+    }
+
+    pub(crate) fn save_link(&self, link: &Link) -> AccountResult<()> {
+        let data = protect(&serde_json::to_vec(link)?)?;
+        replace_projection(&self.directory.join("codex.link"), &data)?;
+        Ok(())
+    }
+
+    pub fn models(&self, client: &ChatGpt) -> Result<Vec<ServedModel>, ProviderError> {
+        let access = self.access(client).map_err(account_error)?;
+        Ok(client.models_for(&access)?)
+    }
+
+    pub(crate) fn access(&self, client: &ChatGpt) -> AccountResult<Access> {
+        match client.backend {
+            Backend::ChatGpt => Ok(Access::registered(&self.session(client)?)?),
+            Backend::Codex => {
+                let _guard = self.lock(Backend::Codex)?;
+                Ok(self.codex_link()?.access(&self.directory)?)
+            }
+        }
+    }
+
     pub fn sign_in(
         &self,
         client: &ChatGpt,
         launch: impl FnOnce(&Url) -> io::Result<()>,
     ) -> AccountResult<()> {
-        let _guard = self.lock()?;
+        client.require_registered()?;
+        let _guard = self.lock(Backend::ChatGpt)?;
         let path = self.directory.join("host.json");
         let host: HostId = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -103,7 +159,8 @@ impl AccountStore {
     /// A process refreshes the latest stored grant while holding the account
     /// lock, then releases it before the inference request starts.
     pub fn session(&self, client: &ChatGpt) -> AccountResult<Session> {
-        let _guard = self.lock()?;
+        client.require_registered()?;
+        let _guard = self.lock(Backend::ChatGpt)?;
         let mut session = self.stored()?.ok_or("Sign in with `syzygy login` first")?;
         if session.needs_refresh() {
             client.refresh(&mut session)?;
@@ -112,17 +169,26 @@ impl AccountStore {
         Ok(session)
     }
 
-    /// Identify the verified account for offline projection without refreshing it.
+    /// Public ChatGPT account for hosts using `ChatGpt::new()`.
     pub fn replay_scope(&self) -> AccountResult<String> {
-        let _guard = self.lock()?;
-        Ok(self
-            .stored()?
-            .ok_or("Sign in with `syzygy login` first")?
-            .replay_scope())
+        self.scope_for(Backend::ChatGpt)
     }
 
+    /// Identify only the selected account for offline projection, without refreshing.
+    pub fn scope_for(&self, backend: Backend) -> AccountResult<String> {
+        let _guard = self.lock(backend)?;
+        match backend {
+            Backend::ChatGpt => Ok(self
+                .stored()?
+                .ok_or("Sign in with `syzygy login` first")?
+                .replay_scope()),
+            Backend::Codex => Ok(self.codex_link()?.scope),
+        }
+    }
+
+    /// Forget only the public ChatGPT grant.
     pub fn forget(&self) -> io::Result<()> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(Backend::ChatGpt)?;
         match fs::remove_file(self.directory.join("account.grant")) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,

@@ -28,7 +28,7 @@ use syzygy_runtime_engine::{
 };
 use tiny_http::{Header, Request, Response, Server};
 
-use crate::{API, ChatGpt, Session, auth};
+use crate::{Backend, ChatGpt, Session, auth};
 
 pub(crate) const CLIENT: &str = "oaiapp_syzygy_fixture";
 pub(crate) const SCOPE: &str =
@@ -189,10 +189,12 @@ pub(crate) fn drain(
     (deltas, Err(ended))
 }
 
-pub(crate) fn local_client(server: &Server) -> ChatGpt {
-    let mut client = ChatGpt::new().unwrap();
-    let issuer = format!("http://{}", server.server_addr());
-    client.api = format!("{issuer}/v1");
+pub(crate) fn loopback_client(address: impl std::fmt::Display, backend: Backend) -> ChatGpt {
+    let mut client = ChatGpt::for_backend(backend).unwrap();
+    let issuer = format!("http://{address}");
+    // Replace only the origin so an incorrect production path fails these tests.
+    let api = Url::parse(&client.api).unwrap();
+    client.api = format!("{issuer}{}", api.path());
     client.oauth = auth::Endpoints {
         authorize: format!("{issuer}/authorize"),
         token: format!("{issuer}/oauth/token"),
@@ -202,12 +204,16 @@ pub(crate) fn local_client(server: &Server) -> ChatGpt {
     client
 }
 
+pub(crate) fn local_client(server: &Server) -> ChatGpt {
+    loopback_client(server.server_addr(), Backend::ChatGpt)
+}
+
 fn browser_query(url: &Url) -> HashMap<String, String> {
     let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
     assert_eq!(query["client_id"], "dynamic_agent_client");
     assert_eq!(query["agent_name_hint"], "Syzygy");
     assert_eq!(query["scope"], SCOPE);
-    assert_eq!(query["resource"], API);
+    assert_eq!(query["resource"], "https://api.openai.com/v1");
     assert_eq!(query["code_challenge_method"], "S256");
     assert!(query["ext_agent_host_id"].starts_with("urn:uuid:"));
     assert!(query["redirect_uri"].starts_with("http://127.0.0.1:"));
@@ -256,7 +262,7 @@ pub(crate) fn grant(
     url.set_query(Some(&raw));
     let form: HashMap<_, _> = url.query_pairs().into_owned().collect();
     assert_eq!(form["client_id"], CLIENT);
-    assert_eq!(form["resource"], API);
+    assert_eq!(form["resource"], "https://api.openai.com/v1");
     let state = state.lock().unwrap();
     let query = state.as_ref().unwrap();
     let key: Value = serde_json::from_str(include_str!("../oauth_test_key.json")).unwrap();

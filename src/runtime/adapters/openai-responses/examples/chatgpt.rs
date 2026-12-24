@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         })?;
     }
     let Some(prompt) = prompt else {
-        for model in client.models(&accounts.session(&client)?)? {
+        for model in accounts.models(&client)? {
             println!("{}\t{}", model.id, model.name);
         }
         return Ok(());

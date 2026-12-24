@@ -20,12 +20,12 @@ handler. Live text goes to `Host::output`.
 
 `Engine::change_config` saves other selections, or another definition where
 `HostPolicy::replace` allows one, and sends nothing. The next request carries
-them. A change of reasoning level or instructions is added after the context
-already sent when the provider says it can take that (`Support::incremental`),
-so what it cached stays valid. Any other change, or a provider that can't,
-makes the request start over with the settings in force, and so does a new
-checkpoint. `Engine::reprocessing` tells beforehand which of these a change
-would cause, as `Reprocess` values. `Speed` and `ContextSize` select a model's
+them. A provider with `Support::incremental` can accept reasoning or instruction
+updates after the context already sent. Otherwise reasoning is a request
+option, as is Fast mode. Changes to permissions update the local policy and
+append a notice. `Engine::reprocessing` identifies changes of destination,
+model, harness, tools or non-incremental instructions that need another pass
+over the conversation. `Speed` and `ContextSize` select a model's
 faster service and how much of its context window a conversation may fill. A
 stored definition leaves both out while they are unset, so older definitions
 keep their hashes. `AgentConfig::values` reads the settings in effect.

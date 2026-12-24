@@ -17,8 +17,7 @@ use tiny_http::{Header, Response, Server};
 fn a_restarted_host_continues_the_codex_exchange_from_the_log() {
     let fixture: Value = serde_json::from_str(include_str!("../codex_wire.json")).unwrap();
     let server = Server::http("127.0.0.1:0").unwrap();
-    let mut client = ChatGpt::new().unwrap();
-    client.api = format!("http://{}/v1", server.server_addr());
+    let client = crate::fixtures::local_client(&server);
     let expected = fixture.clone();
     let worker =
         thread::spawn(move || {

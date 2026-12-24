@@ -498,6 +498,21 @@ impl Engine {
     ) -> Result<Vec<Reprocess>, Error> {
         let current = self.configuration_at(id, u64::MAX)?;
         let next = authority.validate(candidate, &current.events)?;
+        // The last request can predate an already accepted change of model
+        // or tools. Don't attribute it to a later policy or request option.
+        let context_settings = |config: &AgentConfig| {
+            config
+                .reset(Field::Permissions)?
+                .reset(Field::Reasoning)?
+                .reset(Field::Speed)
+        };
+        if current.config != *candidate
+            && current.effective.resolved.binding == next.resolved.binding
+            && context_settings(&current.config)? == context_settings(candidate)?
+        {
+            let before = authority.validate(&current.config, &current.events)?;
+            return Ok(before.reprocessing(&current.config, &next, candidate));
+        }
         if current.last_request.is_none()
             && matches!(
                 self.conversation(id)?.relationship()?,

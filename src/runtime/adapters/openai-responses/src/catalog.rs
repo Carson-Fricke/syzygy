@@ -155,10 +155,11 @@ impl Entry {
             default_fast: fast && self.default_service_tier.as_deref() == Some(FAST),
             support: Support {
                 reasoning,
+                provider_tools: vec![syzygy_runtime_contracts::model::ProviderToolKind::WebSearch],
                 media: image.then_some(MediaKind::Image).into_iter().collect(),
                 prompt: Placement::FirstMessage,
                 fast,
-                // The subscription endpoint accepts reasoning only at request scope.
+                // The encoder folds reasoning changes into the request's effort.
                 incremental: vec![Increment::Instructions],
                 ..SUPPORT
             },

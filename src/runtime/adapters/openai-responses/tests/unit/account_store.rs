@@ -24,6 +24,9 @@ fn saved_grant_rotates_once_and_resumed_history_contains_only_replay_evidence() 
     let directory = tempdir().unwrap();
     let home = directory.path().join("profile");
     let account = AccountStore::at(&home).unwrap();
+    // A stale Codex link must neither block the public grant nor be replaced by it.
+    let link = home.join("codex.link");
+    fs::write(&link, b"unreadable link").unwrap();
     let server = Server::http("127.0.0.1:0").unwrap();
     let client = local_client(&server);
     let provider_client = local_client(&server);
@@ -129,6 +132,7 @@ fn saved_grant_rotates_once_and_resumed_history_contains_only_replay_evidence() 
 
     account.forget().unwrap();
     assert!(!grant_path.exists());
+    assert_eq!(fs::read(&link).unwrap(), b"unreadable link");
     assert!(AccountStore::at(&home).unwrap().session(&client).is_err());
     let entries = engine.entries("chat", Window::default()).unwrap();
     let stored =

@@ -456,6 +456,26 @@ impl Turn<'_> {
         })
     }
 
+    /// Use a single bounded retry budget for the provider, including inline
+    /// summaries. Each attempt gets its own audited request and deadline.
+    pub(crate) fn provider_retry(
+        &mut self,
+        error: &ProviderError,
+        end: &mut RequestEnd,
+    ) -> Option<(Duration, usize, usize)> {
+        let more = self.outcome.requests < self.engine.settings().max_iterations;
+        let (delay, attempt, limit) = self.policy.provider_recovery(
+            error.retry_after().map(|delay| delay.as_secs_f64()),
+            error.is_transient(),
+            more,
+        )?;
+        self.policy.record_provider_recovery();
+        let delay = Duration::from_secs_f64(delay);
+        end.recovery = Some(attempt);
+        end.retry_at = Some(self.engine.later(delay));
+        Some((delay, attempt, limit))
+    }
+
     fn fail(
         &mut self,
         state: &State,
@@ -496,17 +516,7 @@ impl Turn<'_> {
             return Err(Error::Host(error.message));
         }
         let retry_after = error.retry_after();
-        let more = self.outcome.requests < self.engine.settings().max_iterations;
-        let recovery = self.policy.provider_recovery(
-            retry_after.map(|delay| delay.as_secs_f64()),
-            error.is_transient(),
-            more,
-        );
-        if let Some((delay, attempt, limit)) = recovery {
-            self.policy.record_provider_recovery();
-            let delay = Duration::from_secs_f64(delay);
-            end.recovery = Some(attempt);
-            end.retry_at = Some(self.engine.later(delay));
+        if let Some((delay, attempt, limit)) = self.provider_retry(&error, &mut end) {
             own.push(entries::model_end(&end));
             own.push(recovery_notice(
                 &invocation.id,
