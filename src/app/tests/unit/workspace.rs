@@ -480,9 +480,9 @@ fn long_transcripts_render_the_visible_range_and_preserve_a_readers_position(
         });
     });
     cx.run_until_parked();
-    let idle = cx.debug_bounds("chat-title-rest-201").unwrap();
+    let idle = cx.debug_bounds("chat-title-201").unwrap();
     assert!(cx.debug_bounds("chat-menu-201").is_none());
-    assert!(cx.debug_bounds("chat-title-rest-100").is_none());
+    assert!(cx.debug_bounds("chat-title-100").is_none());
     cx.simulate_mouse_move(idle.center(), None, Modifiers::default());
     cx.run_until_parked();
     assert!(cx.debug_bounds("chat-menu-201").is_some());
@@ -599,7 +599,10 @@ impl runtime::engine::Extension for Review {
 
 #[gpui::test]
 fn narrow_chat_wraps_and_keeps_rename_in_view(cx: &mut gpui::TestAppContext) {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("workspace-with-a-long-name-")
+        .tempdir()
+        .unwrap();
     let root = dir.path().canonicalize().unwrap();
     let home = support::home(&root);
     let store = support::chats_with(&home);
@@ -654,7 +657,7 @@ fn narrow_chat_wraps_and_keeps_rename_in_view(cx: &mut gpui::TestAppContext) {
     // Its title can use the entire menu slot until the pointer enters the row.
     cx.update(|w, cx| view.update(cx, |d, cx| d.new_in(0, w, cx)));
     cx.run_until_parked();
-    let idle = cx.debug_bounds("chat-title-rest-0").unwrap();
+    let idle = cx.debug_bounds("chat-title-0").unwrap();
     assert_eq!(idle.left(), title.left());
     assert!(
         idle.right() >= menu.right() - px(1.) && idle.right() <= px(144.),
@@ -663,8 +666,23 @@ fn narrow_chat_wraps_and_keeps_rename_in_view(cx: &mut gpui::TestAppContext) {
     assert_eq!(idle.size.height, title.size.height);
     cx.simulate_mouse_move(idle.center(), None, Modifiers::default());
     cx.run_until_parked();
-    let hovered = cx.debug_bounds("chat-title-0").unwrap();
+    let advance = |cx: &mut gpui::VisualTestContext, ms| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(ms));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
     let actions = cx.debug_bounds("chat-menu-0").unwrap();
+    advance(cx, 40);
+    let moving = cx.debug_bounds("chat-title-0").unwrap();
+    assert_eq!(moving.left(), idle.left());
+    assert!(
+        title.right() < moving.right() && moving.right() < idle.right(),
+        "{title:?} {moving:?} {idle:?}"
+    );
+    advance(cx, 100);
+    let hovered = cx.debug_bounds("chat-title-0").unwrap();
+    assert_eq!(cx.debug_bounds("chat-menu-0").unwrap(), actions);
     assert_eq!(hovered.left(), idle.left());
     assert_eq!(hovered.size, title.size);
     assert!(hovered.right() <= actions.left());
@@ -672,7 +690,24 @@ fn narrow_chat_wraps_and_keeps_rename_in_view(cx: &mut gpui::TestAppContext) {
     assert!(idle.contains(&actions.center()));
     cx.simulate_mouse_move(answer.center(), None, Modifiers::default());
     cx.run_until_parked();
-    assert_eq!(cx.debug_bounds("chat-title-rest-0").unwrap(), idle);
+    advance(cx, 150);
+    assert_eq!(cx.debug_bounds("chat-title-0").unwrap(), idle);
+
+    let workspace = cx.debug_bounds("workspace-title-0").unwrap();
+    assert!(workspace.right() <= px(144.), "{workspace:?}");
+    cx.simulate_mouse_move(workspace.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    advance(cx, 150);
+    let compact = cx.debug_bounds("workspace-title-0").unwrap();
+    assert_eq!(compact.left(), workspace.left());
+    assert!(
+        compact.right() < workspace.right(),
+        "{workspace:?} {compact:?}"
+    );
+    cx.simulate_mouse_move(answer.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    advance(cx, 150);
+    assert_eq!(cx.debug_bounds("workspace-title-0").unwrap(), workspace);
     cx.update(|_, cx| {
         view.update(cx, |d, cx| {
             assert!(d.rename_chat(0, "   ").is_err());

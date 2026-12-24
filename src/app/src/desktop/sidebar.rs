@@ -96,18 +96,47 @@ fn chevron(open: bool) -> IconName {
     }
 }
 
-fn sidebar_name(text: impl Into<SharedString>) -> Div {
-    // Keep the chevron next to short names and let long names shrink before it.
-    div()
-        .flex_initial()
-        .min_w_0()
+// The unwrapped line keeps its natural width. Its parent clips it at the
+// moving edge. Fitting titles stay opaque, even while the controls appear.
+fn sidebar_name(text: String, background: Hsla, trailing: Pixels) -> Div {
+    let line = row()
+        .mr(trailing)
+        .relative()
+        .flex_none()
+        .whitespace_nowrap()
         .text_size(px(13.5))
         .line_height(px(20.))
-        // Keep wrapping enabled during flex measurement. GPUI otherwise reuses
-        // the unbounded, untruncated line when the title is shrunk to fit.
-        .line_clamp(1)
-        .text_ellipsis()
-        .child(text.into())
+        .child(text)
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |line, _, window, _| {
+                    let clip = window.content_mask().bounds;
+                    let overflow = line.right() - clip.right();
+                    if overflow <= px(0.) || clip.size.width <= px(0.) {
+                        return;
+                    }
+                    let width = px(24.).min(clip.size.width * 0.6).min(overflow * 3.);
+                    let fade = Bounds::new(
+                        point(clip.right() - width, line.top()),
+                        size(width, line.size.height),
+                    );
+                    window.paint_quad(fill(
+                        fade,
+                        linear_gradient(
+                            90.,
+                            linear_color_stop(background.opacity(0.), 0.),
+                            linear_color_stop(background, 1.),
+                        ),
+                    ));
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
+    row().flex_initial().min_w_0().overflow_hidden().child(line)
 }
 
 fn chat_background(active: bool, t: f32) -> Hsla {
@@ -162,11 +191,12 @@ impl Desktop {
     ) -> Stateful<Div> {
         let hover = Hover::read(("workspace-hover", i), window, cx);
         let group = &self.workspaces[i];
+        let action_size = px(22.);
         let path = group.path.clone();
         let menu = Button::new(("workspace-menu", i))
             .ghost()
             .small()
-            .size(px(22.))
+            .size(action_size)
             .p_0()
             .tooltip("Workspace options")
             .icon(IconName::Ellipsis)
@@ -221,7 +251,11 @@ impl Desktop {
                         },
                         17.,
                     ))
-                    .child(sidebar_name(group.name()).font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        sidebar_name(group.name(), rgb(SIDEBAR).into(), px(0.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .debug_selector(|| format!("workspace-title-{i}")),
+                    )
                     .child(
                         icon(chevron(!group.collapsed), 14.)
                             .flex_none()
@@ -229,18 +263,26 @@ impl Desktop {
                     ),
             )
             .child(
-                hover.reveal(row()).child(menu).child(
-                    Button::new(("new-chat", i))
-                        .ghost()
-                        .small()
-                        .size(px(22.))
-                        .p_0()
-                        .tooltip("New chat")
-                        .child(img(Arc::clone(&COMPOSE)).size(px(16.)))
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| this.new_in(i, window, cx)),
+                row()
+                    .relative()
+                    .h_full()
+                    .flex_none()
+                    .w(action_size * 2. * hover.amount)
+                    .child(
+                        hover.reveal(row()).absolute().right_0().child(menu).child(
+                            Button::new(("new-chat", i))
+                                .ghost()
+                                .small()
+                                .size(action_size)
+                                .w(action_size)
+                                .p_0()
+                                .tooltip("New chat")
+                                .child(img(Arc::clone(&COMPOSE)).size(px(16.)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.new_in(i, window, cx)
+                                })),
                         ),
-                ),
+                    ),
             )
             .on_hover(hover.listener())
     }
@@ -261,6 +303,7 @@ impl Desktop {
                 .workflow
                 .as_ref()
                 .is_some_and(|wf| !wf.phases().is_empty());
+        let background = chat_background(active, hover.amount);
         let mut line = row()
             .id(("chat", i))
             .w(width)
@@ -274,7 +317,7 @@ impl Desktop {
             .on_click(cx.listener(move |this, _, w, cx| {
                 this.open_page(i.into(), w.modifiers().shift, w, cx)
             }))
-            .bg(chat_background(active, hover.amount));
+            .bg(background);
         for _ in 0..depth
             .min(5)
             .min((f32::from(width - px(112.)) / 20.) as usize)
@@ -310,11 +353,25 @@ impl Desktop {
         } else {
             line = line.child(div().w(px(22.)).flex_none())
         }
-        let name = SharedString::from(chat.title.clone());
-        let title =
-            || sidebar_name(name.clone()).text_color(rgb(if active { TEXT } else { 0xcacacf }));
-        let compact = title().debug_selector(|| format!("chat-title-{i}"));
-        let content = if chat.manageable() {
+        // Split the menu slot between the visible title and the space outside
+        // its clip. The total width, menu anchor and status dot stay fixed.
+        let slot = if chat.manageable() { px(24.) } else { px(0.) };
+        let reserved = if active { slot } else { slot * hover.amount };
+        let mut content = row()
+            .relative()
+            .flex_initial()
+            .min_w(slot)
+            .pr(reserved)
+            .child(
+                sidebar_name(
+                    chat.title.clone(),
+                    Hsla::from(rgb(SIDEBAR)).blend(background),
+                    slot - reserved,
+                )
+                .text_color(rgb(if active { TEXT } else { 0xcacacf }))
+                .debug_selector(|| format!("chat-title-{i}")),
+            );
+        if chat.manageable() {
             let desktop = cx.weak_entity();
             let archive = if chat.archived { "Restore" } else { "Archive" };
             let menu = Button::new(("chat-menu", i))
@@ -336,41 +393,21 @@ impl Desktop {
                         let _ = delete.update(cx, |this, cx| this.confirm_delete(i, w, cx));
                     }))
                 });
-            // Both states use the same bounds. A hover only changes what paints,
-            // so the status dot and the menu anchor never shift under the pointer.
-            let controls = row()
-                .w_full()
-                .min_w_0()
-                .gap_1()
-                .when(!active, |el| hover.reveal(el))
-                .child(compact)
-                .child(
-                    row()
-                        .id(("chat-actions", i))
-                        .flex_none()
-                        .debug_selector(|| format!("chat-menu-{i}"))
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(menu),
-                );
-            row()
-                .relative()
-                .flex_initial()
-                .min_w_0()
-                .child(controls)
-                .when(!active, |el| {
-                    el.child(
-                        title()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .debug_selector(|| format!("chat-title-rest-{i}"))
-                            .opacity(1. - hover.amount)
-                            .when(hover.amount >= 1., |el| el.invisible()),
-                    )
-                })
-        } else {
-            compact
-        };
+            content = content.child(
+                row()
+                    .absolute()
+                    .right_0()
+                    .when(!active, |el| hover.reveal(el))
+                    .child(
+                        row()
+                            .id(("chat-actions", i))
+                            .flex_none()
+                            .debug_selector(|| format!("chat-menu-{i}"))
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(menu),
+                    ),
+            );
+        }
         line.child(chat.symbol(active, false))
             .child(content.ml_1())
             .when(chat.archived && width >= px(230.), |e| {
@@ -396,7 +433,10 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match entry {
-            SidebarRow::Workspace(i) => self.workspace_header(*i, window, cx).into_any_element(),
+            SidebarRow::Workspace(i) => self
+                .workspace_header(*i, window, cx)
+                .w(width)
+                .into_any_element(),
             SidebarRow::Chat(index, depth) => self
                 .chat_row(*index, *depth, width, window, cx)
                 .into_any_element(),
@@ -489,8 +529,8 @@ impl Desktop {
         if self.chats.iter().any(|c| c.archived && !c.removed) {
             rows.push(SidebarRow::Archived);
         }
-        // Uniform list measures the first row to size all items. Give each chat
-        // the actual content width, independent of the workspace name.
+        // Uniform list measures the first row to size all items. Constrain both
+        // headers and chats so a long workspace name cannot widen the list.
         let row_width = (width - px(17.)).max(px(0.));
         let list = uniform_list(
             "chat-list",
