@@ -255,6 +255,11 @@ fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestApp
         "Checking.",
         &[("c1", "Read", r#"{"file_path":"main.rs"}"#)],
     );
+    script.reply(
+        "again",
+        "Checking again.",
+        &[("c2", "Read", r#"{"file_path":"main.rs"}"#)],
+    );
     script.reply("r2", "No code in main.", &[]);
     script.reply("r3", "Yes.", &[]);
     for (id, prompt) in [("first", "Read main.rs"), ("second", "Really?")] {
@@ -299,14 +304,31 @@ fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestApp
         });
     });
     cx.run_until_parked();
-    let toggle = cx.debug_bounds("work-toggle-1-0").unwrap().center();
-    assert!(cx.debug_bounds("prompt-1-0").is_some());
-    assert!(cx.debug_bounds("stream-1-0").is_some());
-    assert!(cx.debug_bounds("work-1-0").is_none());
-    cx.simulate_click(toggle, Modifiers::default());
+    let first = cx.debug_bounds("update-1-0-1").unwrap();
+    let toggle = cx.debug_bounds("live-toggle-1-0-1").unwrap();
+    let second = cx.debug_bounds("update-1-0-3").unwrap();
+    let next = cx.debug_bounds("live-toggle-1-0-3").unwrap();
+    assert!(cx.debug_bounds("prompt-1-0").unwrap().bottom() <= first.top());
+    assert!(first.bottom() <= toggle.top() && toggle.bottom() <= second.top());
+    assert!(second.bottom() <= next.top());
+    assert!(next.bottom() <= cx.debug_bounds("stream-1-0").unwrap().top());
+    assert_eq!(first.left(), second.left());
+    assert!(cx.debug_bounds("work-1-0-1").is_none());
+    cx.simulate_click(toggle.center(), Modifiers::default());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("work-1-0").is_some());
-    assert!(cx.debug_bounds("work-2-0").is_none());
+    assert_eq!(cx.debug_bounds("update-1-0-1").unwrap(), first);
+    let calls = cx.debug_bounds("work-1-0-1").unwrap();
+    assert!(calls.top() >= toggle.bottom());
+    assert!(calls.bottom() <= cx.debug_bounds("update-1-0-3").unwrap().top());
+    assert!(cx.debug_bounds("tool-toggle-1-0-1").is_some());
+    assert!(cx.debug_bounds("tool-toggle-1-0-3").is_none());
+    assert!(cx.debug_bounds("work-2-0-1").is_none());
+    let next = cx.debug_bounds("live-toggle-1-0-3").unwrap();
+    cx.simulate_click(next.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tool-toggle-1-0-3").unwrap().top() >= next.bottom());
+    assert_eq!(cx.debug_bounds("update-1-0-1").unwrap(), first);
+    assert_eq!(cx.debug_bounds("work-1-0-1").unwrap(), calls);
 
     // The saved log finishes the stream and supplies a direct second answer.
     cx.update(|_, cx| {
@@ -336,8 +358,10 @@ fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestApp
     assert!(cx.debug_bounds("copy-1-1").is_none());
     cx.simulate_click(toggle.center(), Modifiers::default());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("work-1-0").is_some());
-    assert!(cx.debug_bounds("work-2-0").is_none());
+    let update = cx.debug_bounds("update-1-0-1").unwrap();
+    assert!(update.top() >= toggle.bottom());
+    assert!(update.bottom() <= cx.debug_bounds("work-1-0-1").unwrap().top());
+    assert!(cx.debug_bounds("work-2-0-1").is_none());
     assert!(cx.debug_bounds("reply-2-0").is_some());
     assert!(cx.debug_bounds("reply-1-0").unwrap().top() > reply.top());
     let tool = cx.debug_bounds("tool-toggle-1-0-1").unwrap();

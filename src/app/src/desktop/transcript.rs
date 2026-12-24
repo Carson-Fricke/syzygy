@@ -49,6 +49,22 @@ pub(super) enum Work {
     Tool(ToolActivity),
 }
 
+/// One top-level update followed by its own contiguous run of activity.
+/// The first run may have no update, and an update can have no calls.
+pub(super) struct WorkGroup<'a> {
+    pub start: usize,
+    pub message: Option<(&'static str, &'a str)>,
+    pub details: &'a [Work],
+    pub thinking: &'a str,
+    pub current: bool,
+}
+
+impl WorkGroup<'_> {
+    pub fn label(&self) -> Option<String> {
+        work_label(self.details, self.thinking, self.current)
+    }
+}
+
 pub(super) struct ToolActivity {
     pub id: String,
     pub caption: String,
@@ -103,25 +119,44 @@ impl Turn {
     }
 
     pub fn work_label(&self) -> Option<String> {
-        let live = self.summary.is_none();
-        let calls = self
-            .work
-            .iter()
-            .filter(|w| matches!(w, Work::Tool(_)))
-            .count();
-        match calls {
-            0 if !self.thinking.is_empty() => Some("Thinking…".into()),
-            0 if live && self.work.iter().any(|w| matches!(w, Work::Reasoning(_))) => {
-                Some("Working…".into())
-            }
-            0 if !live && !self.work.is_empty() => Some("Work details".into()),
-            0 => None,
-            n => {
-                let prefix = if live { "Working · " } else { "" };
-                let suffix = if n == 1 { "" } else { "s" };
-                Some(format!("{prefix}{n} tool call{suffix}"))
-            }
-        }
+        work_label(&self.work, &self.thinking, self.summary.is_none())
+    }
+
+    pub fn work_groups(&self) -> impl Iterator<Item = WorkGroup<'_>> {
+        let mut start: usize = 0;
+        // Provisional text occupies the same slot as the next committed update.
+        // Its reasoning belongs below that text, never above it or with earlier calls.
+        let streaming = !self.partial.is_empty();
+        let tail = streaming.then_some(WorkGroup {
+            start: self.work.len() + 1,
+            message: Some(("Assistant", self.partial.as_str())),
+            details: &[],
+            thinking: &self.thinking,
+            current: true,
+        });
+        self.work
+            .split(|w| matches!(w, Work::Message(..)))
+            .map(move |details| {
+                let end = start + details.len();
+                let message = match start.checked_sub(1).map(|i| &self.work[i]) {
+                    Some(Work::Message(label, text)) => Some((*label, text.as_str())),
+                    _ => None,
+                };
+                let current = end == self.work.len() && !streaming && self.summary.is_none();
+                let group = WorkGroup {
+                    start,
+                    message,
+                    details,
+                    current,
+                    thinking: if current { &self.thinking } else { "" },
+                };
+                start = end + 1;
+                group
+            })
+            .filter(|group| {
+                group.message.is_some() || !group.details.is_empty() || !group.thinking.is_empty()
+            })
+            .chain(tail)
     }
 
     fn finish(&mut self, summary: String, ending: Option<&'static str>) {
@@ -129,6 +164,23 @@ impl Turn {
         self.thinking.clear();
         self.summary = Some(summary);
         self.ending = ending;
+    }
+}
+
+fn work_label(work: &[Work], thinking: &str, live: bool) -> Option<String> {
+    let calls = work.iter().filter(|w| matches!(w, Work::Tool(_))).count();
+    match calls {
+        0 if !thinking.is_empty() => Some("Thinking…".into()),
+        0 if live && work.iter().any(|w| matches!(w, Work::Reasoning(_))) => {
+            Some("Working…".into())
+        }
+        0 if !live && !work.is_empty() => Some("Work details".into()),
+        0 => None,
+        n => {
+            let prefix = if live { "Working · " } else { "" };
+            let suffix = if n == 1 { "" } else { "s" };
+            Some(format!("{prefix}{n} tool call{suffix}"))
+        }
     }
 }
 
@@ -226,10 +278,15 @@ impl Transcript {
     /// What `fact` adds to the work turn `index` shows.
     fn work(&mut self, index: usize, fact: &Fact) {
         let turn = &mut self.turns[index + self.inherited];
-        if let Fact::Reply(reply) = fact
-            && !reply.reasoning.is_empty()
-        {
-            turn.work.push(Work::Reasoning(reply.reasoning.clone()));
+        if let Fact::Reply(reply) = fact {
+            // Keep the reasoning and calls from a single reply together under its update.
+            if !reply.interrupted && !reply.calls.is_empty() && !reply.text().is_empty() {
+                turn.work
+                    .push(Work::Message("Assistant", reply.text().to_owned()));
+            }
+            if !reply.reasoning.is_empty() {
+                turn.work.push(Work::Reasoning(reply.reasoning.clone()));
+            }
         }
         match fact {
             Fact::Reply(reply) if reply.interrupted => {
@@ -253,10 +310,6 @@ impl Transcript {
             Fact::Reply(reply) if !reply.calls.is_empty() => {
                 turn.partial.clear();
                 turn.thinking.clear();
-                if !reply.text().is_empty() {
-                    turn.work
-                        .push(Work::Message("Assistant", reply.text().to_owned()));
-                }
                 for call in &reply.calls {
                     turn.work.push(Work::Tool(ToolActivity {
                         id: call.id.clone(),

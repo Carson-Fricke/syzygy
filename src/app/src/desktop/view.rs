@@ -249,9 +249,58 @@ pub(super) fn label(text: impl Into<SharedString>, color: u32) -> Div {
 }
 
 impl Desktop {
-    fn work_details(&self, id: usize, key: super::tabs::WorkKey, cx: &mut Context<Self>) -> Div {
+    fn work_toggle(
+        &self,
+        id: usize,
+        key: super::tabs::WorkKey,
+        caption: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let expanded = self.tabs[&id].disclosed.contains(&key);
+        let toggle = Button::new(SharedString::from(format!(
+            "disclosure-{}-{}-{:?}",
+            key.chat, key.turn, key.live_group
+        )))
+        .xsmall()
+        .ghost()
+        .child(label(caption, MUTED))
+        .child(
+            icon(
+                if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                14.,
+            )
+            .text_color(rgb(MUTED)),
+        )
+        .tooltip(if expanded { "Hide work" } else { "Show work" })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let set = &mut this.tabs.get_mut(&id).unwrap().disclosed;
+            if !set.remove(&key) {
+                set.insert(key);
+            }
+            cx.notify();
+        }));
+        row().child(
+            div()
+                .debug_selector(|| match key.live_group {
+                    Some(start) => format!("live-toggle-{id}-{}-{start}", key.turn),
+                    None => format!("work-toggle-{id}-{}", key.turn),
+                })
+                .child(toggle),
+        )
+    }
+
+    fn work_details(
+        &self,
+        id: usize,
+        key: super::tabs::WorkKey,
+        group: &super::transcript::WorkGroup<'_>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         use super::transcript::Work;
-        let turn = &self.chats[key.chat].transcript.turns[key.turn];
         let mut details = stack()
             .min_w_0()
             .gap_1()
@@ -267,14 +316,10 @@ impl Desktop {
                 .text_color(rgb(0xc5c5c5))
                 .child(value.to_owned())
         };
-        for (n, entry) in turn.work.iter().enumerate() {
+        for (offset, entry) in group.details.iter().enumerate() {
+            let n = group.start + offset;
             details = match entry {
-                Work::Message(name, text) => details.child(
-                    stack()
-                        .py_1()
-                        .child(label(*name, MUTED))
-                        .child(text.clone()),
-                ),
+                Work::Message(..) => unreachable!("updates separate activity groups"),
                 Work::Reasoning(text) => details.child(
                     div()
                         .py_1()
@@ -286,7 +331,7 @@ impl Desktop {
                     let open = self.tabs[&id].tool_details.contains(&(key, n));
                     let state = if tool.result.is_some() {
                         "Result"
-                    } else if key.complete {
+                    } else if key.live_group.is_none() {
                         "No result"
                     } else if tool.started {
                         "Running"
@@ -349,12 +394,12 @@ impl Desktop {
                 }
             };
         }
-        if !turn.thinking.is_empty() {
+        if !group.thinking.is_empty() {
             details = details.child(
                 div()
                     .text_size(px(13.))
                     .text_color(rgb(MUTED))
-                    .child(turn.thinking.clone()),
+                    .child(group.thinking.to_owned()),
             );
         }
         details
@@ -722,51 +767,60 @@ impl Desktop {
             .gap_3()
             .child(row().w_full().justify_end().child(prompt));
 
+        let reply_id = SharedString::from(format!("reply-{id}-{}-{}-{i}", chat.id, turn.id));
         let key = super::tabs::WorkKey {
             chat: index,
             turn: i,
-            complete: turn.summary.is_some(),
+            live_group: None,
         };
-        let expanded = tab.disclosed.contains(&key);
-        if let Some(caption) = turn.work_label() {
-            let toggle = Button::new(("disclose", i))
-                .xsmall()
-                .ghost()
-                .child(label(caption, MUTED))
-                .child(
-                    icon(
-                        if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                        14.,
-                    )
-                    .text_color(rgb(MUTED)),
-                )
-                .tooltip(if expanded { "Hide work" } else { "Show work" })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let set = &mut this.tabs.get_mut(&id).unwrap().disclosed;
-                    if !set.remove(&key) {
-                        set.insert(key);
+        let complete = turn.summary.is_some();
+        if complete && let Some(caption) = turn.work_label() {
+            body = body.child(self.work_toggle(id, key, caption, cx));
+        }
+        // Live messages stay at the top level. Once the answer arrives the
+        // whole history shares a single disclosure, initially closed.
+        if !complete || tab.disclosed.contains(&key) {
+            for group in turn.work_groups() {
+                let start = group.start;
+                if let Some((name, text)) = group.message {
+                    let message =
+                        markdown_reply(&format!("{reply_id}-update-{start}"), text, window, cx)
+                            .debug_selector(|| {
+                                if group.current && !turn.partial.is_empty() {
+                                    format!("stream-{id}-{i}")
+                                } else {
+                                    format!("update-{id}-{i}-{start}")
+                                }
+                            });
+                    if name != "Assistant" {
+                        body = body.child(label(name, MUTED));
                     }
-                    cx.notify();
-                }));
-            body = body.child(
-                row().child(
-                    div()
-                        .debug_selector(|| format!("work-toggle-{id}-{i}"))
-                        .child(toggle),
-                ),
-            );
-            if expanded {
+                    body = body.child(message);
+                }
+                if group.details.is_empty() && group.thinking.is_empty() {
+                    continue;
+                }
+                let activity_key = if complete {
+                    key
+                } else {
+                    let group_key = super::tabs::WorkKey {
+                        live_group: Some(start),
+                        ..key
+                    };
+                    if let Some(caption) = group.label() {
+                        body = body.child(self.work_toggle(id, group_key, caption, cx));
+                    }
+                    if !tab.disclosed.contains(&group_key) {
+                        continue;
+                    }
+                    group_key
+                };
                 body = body.child(
-                    self.work_details(id, key, cx)
-                        .debug_selector(|| format!("work-{id}-{i}")),
+                    self.work_details(id, activity_key, &group, cx)
+                        .debug_selector(|| format!("work-{id}-{i}-{start}")),
                 );
             }
         }
-        let reply_id = SharedString::from(format!("reply-{id}-{}-{}-{i}", chat.id, turn.id));
         let hover = Hover::read(reply_id.clone(), window, cx);
         if let Some(text) = &turn.summary {
             if let Some(ending) = turn.ending {
@@ -783,22 +837,6 @@ impl Desktop {
                 );
             }
             body = body.child(hover.reveal(self.reply_actions(id, index, i, cx)));
-        } else {
-            // Keep updates and questions visible while the agent is working.
-            // An open trace already contains them in chronological order.
-            if !expanded {
-                for entry in &turn.work {
-                    if let super::transcript::Work::Message(_, text) = entry {
-                        body = body.child(div().line_height(relative(1.5)).child(text.clone()));
-                    }
-                }
-            }
-            if !turn.partial.is_empty() {
-                body = body.child(
-                    markdown_reply(&reply_id, &turn.partial, window, cx)
-                        .debug_selector(|| format!("stream-{id}-{i}")),
-                );
-            }
         }
         body = body.children(self.inline_runs(index, i, cx));
         if !turn.notes.is_empty() {

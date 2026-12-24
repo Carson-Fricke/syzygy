@@ -28,7 +28,8 @@ impl From<usize> for Page {
 pub(super) struct WorkKey {
     pub chat: usize,
     pub turn: usize,
-    pub complete: bool,
+    /// First activity after the preceding update. None identifies the whole completed turn.
+    pub live_group: Option<usize>,
 }
 
 pub(super) struct Tab {

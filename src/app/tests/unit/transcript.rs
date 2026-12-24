@@ -83,7 +83,29 @@ fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
     assert!(call.started);
     assert_eq!(call.arguments, r#"{"file_path":"main.rs"}"#);
     assert!(call.result.as_ref().unwrap().contains("fn main() {}"));
-    transcript.streaming().unwrap().partial = "The entry".into();
+    {
+        let mut groups = turn.work_groups();
+        let group = groups.next().unwrap();
+        assert_eq!(
+            group.message,
+            Some(("Assistant", "Reading the entry point."))
+        );
+        assert!(matches!(group.details, [Work::Tool(_)]));
+        assert_eq!(group.label().as_deref(), Some("Working · 1 tool call"));
+        assert!(groups.next().is_none());
+    }
+    let live = transcript.streaming().unwrap();
+    live.partial = "The entry".into();
+    live.thinking = "Checking the answer.".into();
+    {
+        let groups = live.work_groups().collect::<Vec<_>>();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].label().as_deref(), Some("1 tool call"));
+        assert!(groups[0].thinking.is_empty());
+        assert_eq!(groups[1].message, Some(("Assistant", "The entry")));
+        assert!(groups[1].details.is_empty());
+        assert_eq!(groups[1].label().as_deref(), Some("Thinking…"));
+    }
     for event in &events[last..] {
         transcript.apply(event);
     }
