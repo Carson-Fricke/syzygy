@@ -445,6 +445,11 @@ fn long_transcripts_render_the_visible_range_and_preserve_a_readers_position(
         });
     });
     cx.run_until_parked();
+    let idle = cx.debug_bounds("chat-title-rest-201").unwrap();
+    assert!(cx.debug_bounds("chat-menu-201").is_none());
+    assert!(cx.debug_bounds("chat-title-rest-100").is_none());
+    cx.simulate_mouse_move(idle.center(), None, Modifiers::default());
+    cx.run_until_parked();
     assert!(cx.debug_bounds("chat-menu-201").is_some());
     assert!(cx.debug_bounds("chat-menu-100").is_none());
 }
@@ -610,6 +615,29 @@ fn narrow_chat_wraps_and_keeps_rename_in_view(cx: &mut gpui::TestAppContext) {
         answer.size.height > px(87.),
         "Heading should wrap. {answer:?}"
     );
+    // Keep this chat visible in the first pane while another chat has focus.
+    // Its title can use the entire menu slot until the pointer enters the row.
+    cx.update(|w, cx| view.update(cx, |d, cx| d.new_in(0, w, cx)));
+    cx.run_until_parked();
+    let idle = cx.debug_bounds("chat-title-rest-0").unwrap();
+    assert_eq!(idle.left(), title.left());
+    assert!(
+        idle.right() >= menu.right() - px(1.) && idle.right() <= px(144.),
+        "{idle:?} {menu:?}"
+    );
+    assert_eq!(idle.size.height, title.size.height);
+    cx.simulate_mouse_move(idle.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    let hovered = cx.debug_bounds("chat-title-0").unwrap();
+    let actions = cx.debug_bounds("chat-menu-0").unwrap();
+    assert_eq!(hovered.left(), idle.left());
+    assert_eq!(hovered.size, title.size);
+    assert!(hovered.right() <= actions.left());
+    assert!(idle.right() >= actions.right(), "{idle:?} {actions:?}");
+    assert!(idle.contains(&actions.center()));
+    cx.simulate_mouse_move(answer.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("chat-title-rest-0").unwrap(), idle);
     cx.update(|_, cx| {
         view.update(cx, |d, cx| {
             assert!(d.rename_chat(0, "   ").is_err());

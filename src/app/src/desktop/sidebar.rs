@@ -95,15 +95,18 @@ fn chevron(open: bool) -> IconName {
     }
 }
 
-fn sidebar_name(text: String) -> Div {
+fn sidebar_name(text: impl Into<SharedString>) -> Div {
     // Keep the chevron next to short names and let long names shrink before it.
     div()
         .flex_initial()
         .min_w_0()
         .text_size(px(13.5))
         .line_height(px(20.))
-        .truncate()
-        .child(text)
+        // Keep wrapping enabled during flex measurement. GPUI otherwise reuses
+        // the unbounded, untruncated line when the title is shrunk to fit.
+        .line_clamp(1)
+        .text_ellipsis()
+        .child(text.into())
 }
 
 impl Desktop {
@@ -296,47 +299,70 @@ impl Desktop {
         } else {
             line = line.child(div().w(px(22.)).flex_none())
         }
-        line.child(chat.symbol(active, false))
-            .child(
-                sidebar_name(chat.title.clone())
-                    .debug_selector(|| format!("chat-title-{i}"))
-                    .ml_1()
-                    .text_color(rgb(if active { TEXT } else { 0xcacacf })),
-            )
-            .when(chat.manageable(), |el| {
-                let desktop = cx.weak_entity();
-                let archive = if chat.archived { "Restore" } else { "Archive" };
-                let menu = Button::new(("chat-menu", i))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Ellipsis)
-                    .tooltip("Chat options")
-                    .dropdown_menu_with_anchor(Corner::TopRight, move |menu, _, _| {
-                        let (rename, toggle, delete) =
-                            (desktop.clone(), desktop.clone(), desktop.clone());
-                        menu.item(PopupMenuItem::new("Rename…").on_click(move |_, w, cx| {
-                            let _ = rename.update(cx, |this, cx| this.prompt_rename(i, w, cx));
-                        }))
-                        .item(PopupMenuItem::new(archive).on_click(move |_, w, cx| {
-                            let _ = toggle.update(cx, |this, cx| this.archive_chat(i, w, cx));
-                        }))
-                        .separator()
-                        .item(PopupMenuItem::new("Delete…").on_click(move |_, w, cx| {
-                            let _ = delete.update(cx, |this, cx| this.confirm_delete(i, w, cx));
-                        }))
-                    });
-                el.child(
+        let name = SharedString::from(chat.title.clone());
+        let title =
+            || sidebar_name(name.clone()).text_color(rgb(if active { TEXT } else { 0xcacacf }));
+        let compact = title().debug_selector(|| format!("chat-title-{i}"));
+        let content = if chat.manageable() {
+            let desktop = cx.weak_entity();
+            let archive = if chat.archived { "Restore" } else { "Archive" };
+            let menu = Button::new(("chat-menu", i))
+                .ghost()
+                .xsmall()
+                .icon(IconName::Ellipsis)
+                .tooltip("Chat options")
+                .dropdown_menu_with_anchor(Corner::TopRight, move |menu, _, _| {
+                    let (rename, toggle, delete) =
+                        (desktop.clone(), desktop.clone(), desktop.clone());
+                    menu.item(PopupMenuItem::new("Rename…").on_click(move |_, w, cx| {
+                        let _ = rename.update(cx, |this, cx| this.prompt_rename(i, w, cx));
+                    }))
+                    .item(PopupMenuItem::new(archive).on_click(move |_, w, cx| {
+                        let _ = toggle.update(cx, |this, cx| this.archive_chat(i, w, cx));
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new("Delete…").on_click(move |_, w, cx| {
+                        let _ = delete.update(cx, |this, cx| this.confirm_delete(i, w, cx));
+                    }))
+                });
+            // Both states use the same bounds. A hover only changes what paints,
+            // so the status dot and the menu anchor never shift under the pointer.
+            let controls = row()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .when(!active, |el| {
+                    el.invisible().group_hover("chat-row", |el| el.visible())
+                })
+                .child(compact)
+                .child(
                     row()
                         .id(("chat-actions", i))
                         .flex_none()
                         .debug_selector(|| format!("chat-menu-{i}"))
-                        .when(!active, |el| {
-                            el.invisible().group_hover("chat-row", |el| el.visible())
-                        })
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(menu),
-                )
-            })
+                );
+            row()
+                .relative()
+                .flex_initial()
+                .min_w_0()
+                .child(controls)
+                .when(!active, |el| {
+                    el.child(
+                        title()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .debug_selector(|| format!("chat-title-rest-{i}"))
+                            .group_hover("chat-row", |el| el.invisible()),
+                    )
+                })
+        } else {
+            compact
+        };
+        line.child(chat.symbol(active, false))
+            .child(content.ml_1())
             .when(chat.archived && width >= px(230.), |e| {
                 e.child(label("Archived", MUTED).flex_none())
             })
