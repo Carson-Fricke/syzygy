@@ -333,6 +333,7 @@ fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestApp
     assert!(cx.debug_bounds("reply-1-1").is_some());
     // The pointer is on turn 0, so turn 1 has no action buttons painted.
     assert!(cx.debug_bounds("fork-1-1").is_none());
+    assert!(cx.debug_bounds("copy-1-1").is_none());
     cx.simulate_click(toggle.center(), Modifiers::default());
     cx.run_until_parked();
     assert!(cx.debug_bounds("work-1-0").is_some());
@@ -357,6 +358,16 @@ fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestApp
     let fork = cx.debug_bounds("fork-1-0").unwrap();
     assert!(fork.size.width <= px(26.));
     assert!(cx.debug_bounds("fork-2-0").is_none());
+    let copy = cx.debug_bounds("copy-1-0").unwrap();
+    assert!(copy.left() >= fork.right());
+    assert!(cx.debug_bounds("copy-2-0").is_none());
+    cx.simulate_mouse_move(copy.center(), None, Modifiers::default());
+    cx.simulate_click(copy.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let expected = &view.read(cx).chats[0].transcript.turns[0].summary;
+        assert_eq!(&cx.read_from_clipboard().unwrap().text(), expected);
+    });
     assert_eq!(cx.debug_bounds("reply-1-0").unwrap(), reply);
     cx.simulate_mouse_move(fork.center(), None, Modifiers::default());
     cx.simulate_click(fork.center(), Modifiers::default());
@@ -432,6 +443,30 @@ fn long_transcripts_render_the_visible_range_and_preserve_a_readers_position(
     cx.run_until_parked();
     assert_eq!(list.item_count(), 121);
     assert_eq!(list.logical_scroll_top().item_ix, 50);
+
+    // Move before the preview finishes fading in. Only the decoration moves.
+    let first = cx.debug_bounds("turn-tick-1-50").unwrap();
+    let next = cx.debug_bounds("turn-tick-1-51").unwrap();
+    let resting = cx.debug_bounds("turn-mark-1-50").unwrap().size.width;
+    cx.simulate_mouse_move(first.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("turn-preview-1-50").is_some());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(40));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let growing = cx.debug_bounds("turn-mark-1-50").unwrap().size.width;
+    assert!(
+        resting < growing && growing < px(33.),
+        "{resting:?} -> {growing:?}"
+    );
+    cx.simulate_mouse_move(next.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("turn-preview-1-51").is_some());
+    assert_eq!(cx.debug_bounds("turn-tick-1-51").unwrap(), next);
+    cx.simulate_click(next.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(list.logical_scroll_top().item_ix, 51);
 
     cx.update(|_, cx| {
         view.update(cx, |d, cx| {

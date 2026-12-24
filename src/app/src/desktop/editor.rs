@@ -1,6 +1,7 @@
 //! Editing saved agents. What is edited here changes the agent for new chats;
 //! an open chat gets it only when the operator says so.
 
+use super::motion::Button;
 use super::{
     Desktop,
     options::{self, Choice},
@@ -15,7 +16,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, IconName, Selectable, Sizable,
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     input::{Input, InputState},
     tab::{Tab, TabBar},
 };

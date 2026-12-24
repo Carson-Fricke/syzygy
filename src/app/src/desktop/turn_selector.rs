@@ -1,8 +1,15 @@
-use super::{Desktop, transcript::Turn, view};
+use super::{Desktop, motion, transcript::Turn, view};
 use gpui::{prelude::*, *};
 
 const STEP: f32 = 12.5;
 const TICK_WIDTHS: [f32; 5] = [33., 26., 18., 13., 8.];
+
+#[derive(Clone, Copy)]
+struct Preview {
+    index: usize,
+    opacity: f32,
+    offset: f32,
+}
 
 pub(super) struct TurnSelector {
     desktop: WeakEntity<Desktop>,
@@ -13,6 +20,7 @@ pub(super) struct TurnSelector {
     count: usize,
     pointer: Option<Point<Pixels>>,
     keyboard: Option<usize>,
+    preview: Option<usize>,
 }
 
 impl TurnSelector {
@@ -44,6 +52,7 @@ impl TurnSelector {
             count: 0,
             pointer: None,
             keyboard: None,
+            preview: None,
         }
     }
 
@@ -120,20 +129,24 @@ impl TurnSelector {
         &self,
         index: usize,
         selected: Option<usize>,
-        window: &Window,
+        preview: Option<Preview>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let distance = selected.map(|i| index.abs_diff(i));
         let width = distance.map_or(if self.current == index { 14. } else { 8. }, |d| {
             TICK_WIDTHS[d.min(4)]
         });
-        let color = match distance {
-            Some(0) => 0xffffff,
-            None if self.current == index => 0x979797,
-            _ => 0x464646,
+        let width = motion::approach(("turn-width", index), width, window, cx);
+        let brightness = match distance {
+            Some(0) => 1.,
+            None if self.current == index => 0.44,
+            _ => 0.,
         };
+        let brightness = motion::approach(("turn-brightness", index), brightness, window, cx);
         let mut row = div()
             .id(("turn-tick", index))
+            .debug_selector(|| format!("turn-tick-{}-{index}", self.tab))
             .relative()
             .flex()
             .items_center()
@@ -146,12 +159,13 @@ impl TurnSelector {
             }))
             .child(
                 div()
+                    .debug_selector(|| format!("turn-mark-{}-{index}", self.tab))
                     .w(px(width))
                     .max_w_full()
-                    .h(px(if distance == Some(0) { 3. } else { 2. }))
-                    .bg(rgb(color)),
+                    .h(px(2. + (brightness * 2. - 1.).max(0.)))
+                    .bg(motion::mix(rgb(0x464646), rgb(0xffffff), brightness)),
             );
-        if distance == Some(0)
+        if let Some(preview) = preview.filter(|p| p.index == index)
             && let Some(parent) = self.desktop.upgrade()
         {
             let desktop = parent.read(cx);
@@ -160,12 +174,14 @@ impl TurnSelector {
                 - self.scroll.0.borrow().base_handle.bounds().left()
                 - px(56.);
             let card = preview_card(&chat.transcript.turns[index], chat.busy)
-                .w(available.clamp(px(120.), px(380.)));
+                .debug_selector(|| format!("turn-preview-{}-{index}", self.tab))
+                .w(available.clamp(px(120.), px(380.)))
+                .opacity(preview.opacity);
             // Defer the card so the scrollable tick list clips only the ticks.
             row = row.child(
                 div()
                     .absolute()
-                    .top_0()
+                    .top(px(preview.offset * STEP))
                     .left(px(44.))
                     .h(px(STEP))
                     .flex()
@@ -215,7 +231,27 @@ impl Render for TurnSelector {
                 let selected = this
                     .keyboard
                     .or_else(|| this.pointer.and_then(|p| this.turn_at(p)));
-                range.map(|i| this.tick(i, selected, window, cx)).collect()
+                let opacity = motion::approach(
+                    "preview-opacity",
+                    if selected.is_some() { 1. } else { 0. },
+                    window,
+                    cx,
+                );
+                // Only the outgoing card lingers. Clicks and keyboard navigation
+                // always use the live selection, even during a quick reversal.
+                this.preview =
+                    selected.or(this.preview.filter(|&i| opacity > 0. && i < this.count));
+                let preview = this.preview.map(|index| {
+                    let y = motion::approach("preview-position", index as f32, window, cx);
+                    Preview {
+                        index,
+                        opacity,
+                        offset: (y - index as f32).clamp(-2., 2.),
+                    }
+                });
+                range
+                    .map(|i| this.tick(i, selected, preview, window, cx))
+                    .collect()
             }),
         )
         .size_full()

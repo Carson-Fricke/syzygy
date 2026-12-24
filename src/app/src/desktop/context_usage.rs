@@ -1,4 +1,5 @@
 //! Estimate the next input, using the most recent measured input as a baseline.
+use super::motion::HoverExt;
 use super::{
     Desktop, options,
     view::{HOVER, LINE, MUTED, TEXT, label, row, stack},
@@ -198,7 +199,7 @@ impl Desktop {
             .size(px(28.))
             .justify_center()
             .rounded_md()
-            .hover(|el| el.bg(rgb(HOVER)))
+            .hover_fill(HOVER)
             .child(usage_ring(used, limit, color))
             .hoverable_tooltip(move |window, cx| {
                 let model = model.clone();

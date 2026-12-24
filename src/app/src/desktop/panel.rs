@@ -1,5 +1,6 @@
 //! The settings panel: what the open chat runs with, changed in place.
 
+use super::motion::{Button, HoverDiv, HoverExt};
 use super::{
     Chat, Desktop,
     options::{self, Choice},
@@ -12,10 +13,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    IconName, Sizable, WindowExt,
-    button::{Button, ButtonVariants},
-    dialog::DialogButtonProps,
-    input::Input,
+    IconName, Sizable, WindowExt, button::ButtonVariants, dialog::DialogButtonProps, input::Input,
     switch::Switch,
 };
 use runtime::{contracts::model::ServedModel, engine::configuration::*};
@@ -74,10 +72,9 @@ pub(super) fn chips<T: Clone + 'static>(
                 .px_2()
                 .rounded_md()
                 .border_1()
-                .border_color(rgb(edge))
                 .bg(rgb(fill))
                 .cursor_pointer()
-                .hover(|el| el.border_color(rgb(MUTED)))
+                .hover_edge(edge, MUTED)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     pick(this, i, value.clone(), window, cx);
                 }))
@@ -88,7 +85,7 @@ pub(super) fn chips<T: Clone + 'static>(
 }
 
 /// A row that opens something: what it is, what it is now, and an arrow.
-fn opens(id: &'static str, name: &'static str, now: String) -> Stateful<Div> {
+fn opens(id: &'static str, name: &'static str, now: String) -> HoverDiv {
     row()
         .id(id)
         .h(px(30.))
@@ -96,7 +93,7 @@ fn opens(id: &'static str, name: &'static str, now: String) -> Stateful<Div> {
         .gap_2()
         .rounded_md()
         .cursor_pointer()
-        .hover(|el| el.bg(rgb(HOVER)))
+        .hover_fill(HOVER)
         .child(label(name, MUTED).w(px(52.)).flex_none())
         .child(label(now, TEXT).flex_1().min_w_0().truncate())
         .child(icon(IconName::ChevronRight, 13.).text_color(rgb(MUTED)))
@@ -509,7 +506,7 @@ impl Desktop {
                 .gap_2()
                 .rounded_md()
                 .cursor_pointer()
-                .hover(|el| el.bg(rgb(HOVER)))
+                .hover_fill(HOVER)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.show_page(Page::Settings, cx);
                     this.use_agent(&chosen, &agent, window, cx);
@@ -609,7 +606,7 @@ impl Desktop {
                                 .gap_2()
                                 .rounded_md()
                                 .cursor_pointer()
-                                .hover(|el| el.bg(rgb(HOVER)))
+                                .hover_fill(HOVER)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     pick(this, provider.clone(), model.clone(), window, cx);
                                 }))

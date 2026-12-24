@@ -1,10 +1,9 @@
 use super::Desktop;
+use super::motion::{self, Button, Hover, HoverExt};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Root, Sizable, TitleBar,
-    button::{Button, ButtonVariants},
-    scroll::Scrollbar,
-    text::TextView,
+    ActiveTheme, Disableable, Icon, IconName, Root, Sizable, TitleBar, button::ButtonVariants,
+    scroll::Scrollbar, text::TextView,
 };
 use std::sync::{Arc, LazyLock};
 
@@ -25,7 +24,7 @@ fn glyph(path: &str, color: &str) -> Arc<Image> {
 static FORK: LazyLock<Arc<Image>> = LazyLock::new(|| {
     glyph(
         "M8 5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M21 5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M14.5 19a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M5.5 7.5v1A3.5 3.5 0 0 0 9 12h6.5a3 3 0 0 0 3-3V7.5 M12 12v4.5",
-        "#aaaab5",
+        "#ffffff",
     )
 });
 
@@ -305,7 +304,7 @@ impl Desktop {
                         .h(px(25.))
                         .rounded_md()
                         .cursor_pointer()
-                        .hover(|el| el.bg(rgb(HOVER)))
+                        .hover_fill(HOVER)
                         .child(
                             icon(
                                 if open {
@@ -470,11 +469,10 @@ impl Desktop {
                                 .rounded_md()
                                 .bg(rgb(0x232427))
                                 .border_1()
-                                .border_color(rgb(LINE))
                                 .cursor_pointer()
                                 .occlude()
                                 .overflow_hidden()
-                                .hover(|e| e.border_color(rgb(0x56565d)))
+                                .hover_edge(LINE, 0x56565d)
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, w, cx| {
                                     this.quick_open(&super::QuickOpen, w, cx)
@@ -546,11 +544,10 @@ impl Desktop {
                     .py_2()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(LINE))
                     .bg(rgb(PANEL))
                     .text_size(px(13.))
                     .cursor_pointer()
-                    .hover(|el| el.border_color(rgb(MUTED)))
+                    .hover_edge(LINE, MUTED)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus_tab(id, cx);
                         this.set_input(prompt.into(), window, cx);
@@ -604,12 +601,22 @@ impl Desktop {
                 .position(|c| !c.removed && c.id == turn.source)
         };
         let target = origin.zip(turn.through);
-        let fork = Button::new(("fork", i))
-            .xsmall()
-            .ghost()
-            .size(px(24.))
-            .p_0()
-            .child(img(Arc::clone(&FORK)).size(px(15.)))
+        let action = |name: &'static str| {
+            Button::new((name, i))
+                .xsmall()
+                .ghost()
+                .w(px(24.))
+                .h(px(24.))
+                .p_0()
+        };
+        let fork = action("fork")
+            .debug_selector(|| format!("fork-{id}-{i}"))
+            .glyph(|t| {
+                img(Arc::clone(&FORK))
+                    .size(px(15.))
+                    .opacity(0.66 + 0.34 * t)
+                    .into_any_element()
+            })
             .disabled(target.is_none())
             .tooltip(if target.is_some() {
                 "Fork into a new chat"
@@ -623,21 +630,17 @@ impl Desktop {
                 }
             }));
         row()
-            .invisible()
-            .group_hover("chat-turn", |row| row.visible())
             .gap_1()
-            .child(
-                div()
-                    .debug_selector(|| format!("fork-{id}-{i}"))
-                    .child(fork),
-            )
+            .child(fork)
             .when(turn.summary.as_ref().is_some_and(|s| !s.is_empty()), |el| {
                 el.child(
-                    Button::new(("copy-reply", i))
-                        .xsmall()
-                        .size(px(24.))
-                        .ghost()
-                        .icon(icon(IconName::Copy, 14.).text_color(rgb(MUTED)))
+                    action("copy-reply")
+                        .debug_selector(|| format!("copy-{id}-{i}"))
+                        .glyph(|t| {
+                            icon(IconName::Copy, 14.)
+                                .text_color(motion::mix(rgb(MUTED), rgb(0xffffff), t))
+                                .into_any_element()
+                        })
                         .tooltip("Copy reply as Markdown")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(text) = &this.chats[index].transcript.turns[i].summary {
@@ -656,7 +659,7 @@ impl Desktop {
         column: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let tab = &self.tabs[&id];
         let chat = &self.chats[index];
         let turn = &chat.transcript.turns[i];
@@ -763,7 +766,8 @@ impl Desktop {
                 );
             }
         }
-        let reply_id = format!("reply-{id}-{}-{}-{i}", chat.id, turn.id);
+        let reply_id = SharedString::from(format!("reply-{id}-{}-{}-{i}", chat.id, turn.id));
+        let hover = Hover::read(reply_id.clone(), window, cx);
         if let Some(text) = &turn.summary {
             if let Some(ending) = turn.ending {
                 body = body.child(label(ending, MUTED));
@@ -778,7 +782,7 @@ impl Desktop {
                         .debug_selector(|| format!("reply-{id}-{i}")),
                 );
             }
-            body = body.child(self.reply_actions(id, index, i, cx));
+            body = body.child(hover.reveal(self.reply_actions(id, index, i, cx)));
         } else {
             // Keep updates and questions visible while the agent is working.
             // An open trace already contains them in chronological order.
@@ -807,7 +811,8 @@ impl Desktop {
             body = body.child(stack().gap_1().children(notes));
         }
         stack()
-            .group("chat-turn")
+            .id(reply_id)
+            .on_hover(hover.listener())
             .w_full()
             .flex_none()
             .items_center()

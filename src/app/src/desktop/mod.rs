@@ -3,6 +3,7 @@ mod branches;
 #[cfg(windows)]
 pub(crate) mod browser;
 mod layout;
+mod motion;
 mod navigation;
 mod tabs;
 mod workflow;

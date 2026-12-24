@@ -1,4 +1,5 @@
 //! Workspace groups and the conversation trees displayed inside them.
+use super::motion::{self, Button, Hover, HoverExt};
 use super::{
     Desktop,
     view::{HOVER, MUTED, SIDEBAR, TEXT, icon, label, row, stack},
@@ -6,7 +7,7 @@ use super::{
 use gpui::{prelude::*, *};
 use gpui_component::{
     IconName, Sizable,
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     menu::{DropdownMenu, PopupMenuItem},
 };
 use std::sync::{Arc, LazyLock};
@@ -109,6 +110,14 @@ fn sidebar_name(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+fn chat_background(active: bool, t: f32) -> Hsla {
+    if active {
+        motion::mix(rgb(0x302e3c), rgb(0x39364a), t)
+    } else {
+        Hsla::from(rgb(HOVER)).opacity(t)
+    }
+}
+
 impl Desktop {
     fn add_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
@@ -145,7 +154,13 @@ impl Desktop {
         .detach();
     }
 
-    fn workspace_header(&self, i: usize, cx: &mut Context<Self>) -> Div {
+    fn workspace_header(
+        &self,
+        i: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let hover = Hover::read(("workspace-hover", i), window, cx);
         let group = &self.workspaces[i];
         let path = group.path.clone();
         let menu = Button::new(("workspace-menu", i))
@@ -179,11 +194,11 @@ impl Desktop {
                 )
             });
         row()
-            .group("workspace")
+            .id(("workspace-row", i))
             .h(ROW_HEIGHT)
             .flex_none()
             .px(px(2.))
-            .text_color(rgb(0xcacaca))
+            .text_color(motion::mix(rgb(0xcacaca), rgb(TEXT), hover.amount))
             .child(
                 row()
                     .id(("workspace", i))
@@ -193,7 +208,6 @@ impl Desktop {
                     .pl(px(3.))
                     .gap(px(4.))
                     .cursor_pointer()
-                    .hover(|el| el.text_color(rgb(TEXT)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let group = &mut this.workspaces[i];
                         group.collapsed = !group.collapsed;
@@ -215,23 +229,20 @@ impl Desktop {
                     ),
             )
             .child(
-                row()
-                    .invisible()
-                    .group_hover("workspace", |el| el.visible())
-                    .child(menu)
-                    .child(
-                        Button::new(("new-chat", i))
-                            .ghost()
-                            .small()
-                            .size(px(22.))
-                            .p_0()
-                            .tooltip("New chat")
-                            .child(img(Arc::clone(&COMPOSE)).size(px(16.)))
-                            .on_click(
-                                cx.listener(move |this, _, window, cx| this.new_in(i, window, cx)),
-                            ),
-                    ),
+                hover.reveal(row()).child(menu).child(
+                    Button::new(("new-chat", i))
+                        .ghost()
+                        .small()
+                        .size(px(22.))
+                        .p_0()
+                        .tooltip("New chat")
+                        .child(img(Arc::clone(&COMPOSE)).size(px(16.)))
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.new_in(i, window, cx)),
+                        ),
+                ),
             )
+            .on_hover(hover.listener())
     }
 
     fn chat_row(
@@ -239,8 +250,10 @@ impl Desktop {
         i: usize,
         depth: usize,
         width: Pixels,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let hover = Hover::read(("chat-hover", i), window, cx);
         let chat = &self.chats[i];
         let active = self.active == i && self.tabs[&self.focused].page.phase.is_none();
         let has_children = !chat.children.is_empty()
@@ -250,7 +263,6 @@ impl Desktop {
                 .is_some_and(|wf| !wf.phases().is_empty());
         let mut line = row()
             .id(("chat", i))
-            .group("chat-row")
             .w(width)
             .min_w_0()
             .h(ROW_HEIGHT)
@@ -262,8 +274,7 @@ impl Desktop {
             .on_click(cx.listener(move |this, _, w, cx| {
                 this.open_page(i.into(), w.modifiers().shift, w, cx)
             }))
-            .when(active, |el| el.bg(rgb(0x302e3c)))
-            .hover(move |el| el.bg(rgb(if active { 0x39364a } else { HOVER })));
+            .bg(chat_background(active, hover.amount));
         for _ in 0..depth
             .min(5)
             .min((f32::from(width - px(112.)) / 20.) as usize)
@@ -331,9 +342,7 @@ impl Desktop {
                 .w_full()
                 .min_w_0()
                 .gap_1()
-                .when(!active, |el| {
-                    el.invisible().group_hover("chat-row", |el| el.visible())
-                })
+                .when(!active, |el| hover.reveal(el))
                 .child(compact)
                 .child(
                     row()
@@ -355,7 +364,8 @@ impl Desktop {
                             .left_0()
                             .right_0()
                             .debug_selector(|| format!("chat-title-rest-{i}"))
-                            .group_hover("chat-row", |el| el.invisible()),
+                            .opacity(1. - hover.amount)
+                            .when(hover.amount >= 1., |el| el.invisible()),
                     )
                 })
         } else {
@@ -375,14 +385,21 @@ impl Desktop {
                         .bg(rgb(if chat.busy { 0x80d1ae } else { 0xb6a8ff })),
                 )
             })
+            .on_hover(hover.listener())
     }
 
-    fn sidebar_row(&self, entry: &SidebarRow, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar_row(
+        &self,
+        entry: &SidebarRow,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match entry {
-            SidebarRow::Workspace(i) => self.workspace_header(*i, cx).into_any_element(),
-            SidebarRow::Chat(index, depth) => {
-                self.chat_row(*index, *depth, width, cx).into_any_element()
-            }
+            SidebarRow::Workspace(i) => self.workspace_header(*i, window, cx).into_any_element(),
+            SidebarRow::Chat(index, depth) => self
+                .chat_row(*index, *depth, width, window, cx)
+                .into_any_element(),
             SidebarRow::Phase { index, depth, name } => {
                 let index = *index;
                 let page = super::tabs::Page {
@@ -410,8 +427,7 @@ impl Desktop {
                     .rounded_md()
                     .flex_none()
                     .cursor_pointer()
-                    .hover(|e| e.bg(rgb(HOVER)))
-                    .when(active, |e| e.bg(rgb(0x302e3c)))
+                    .transition(move |el, t| el.bg(chat_background(active, t)))
                     .gap_2()
                     .pr_2()
                     .child(
@@ -479,10 +495,10 @@ impl Desktop {
         let list = uniform_list(
             "chat-list",
             rows.len(),
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 rows[range]
                     .iter()
-                    .map(|entry| this.sidebar_row(entry, row_width, cx))
+                    .map(|entry| this.sidebar_row(entry, row_width, window, cx))
                     .collect()
             }),
         )
@@ -541,8 +557,7 @@ impl Desktop {
                     .border_t_1()
                     .border_color(rgb(HOVER))
                     .cursor_pointer()
-                    .text_color(rgb(MUTED))
-                    .hover(|el| el.text_color(rgb(TEXT)))
+                    .transition(|el, t| el.text_color(motion::mix(rgb(MUTED), rgb(TEXT), t)))
                     .on_click(cx.listener(|this, _, window, cx| this.add_workspace(window, cx)))
                     .child(icon(IconName::Plus, 16.))
                     .child(div().text_size(px(14.)).child("Open workspace")),
@@ -561,7 +576,6 @@ impl Desktop {
             .w(px(10.))
             .occlude()
             .cursor_col_resize()
-            .group("divider")
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -574,34 +588,33 @@ impl Desktop {
                     );
                 }),
             )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .w(px(10.))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(px(1.))
-                            .bg(rgb(0x303030))
-                            .group_hover("divider", |el| el.w(px(2.)).bg(rgb(0x887bff))),
-                    )
-                    .when(collapsed, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .w(px(3.))
-                                .h(px(40.))
-                                .rounded_full()
-                                .bg(rgb(MUTED))
-                                .group_hover("divider", |grip| grip.bg(rgb(0x887bff))),
-                        )
-                    }),
-            )
+            .transition(move |el, t| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .w(px(10.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().h_full().w(px(1. + t)).bg(motion::mix(
+                            rgb(0x303030),
+                            rgb(0x887bff),
+                            t,
+                        )))
+                        .when(collapsed, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .w(px(3.))
+                                    .h(px(40.))
+                                    .rounded_full()
+                                    .bg(motion::mix(rgb(MUTED), rgb(0x887bff), t)),
+                            )
+                        }),
+                )
+            })
     }
 }
 

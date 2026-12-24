@@ -2,13 +2,11 @@
 //! per view, even when two views refer to the same conversation.
 use super::{
     layout::{Axis, Placement},
+    motion::{Button, HoverExt},
     view::{HOVER, LINE, MUTED, TEXT, label, row, stack},
     *,
 };
-use gpui_component::{
-    IconName, Sizable,
-    button::{Button, ButtonVariants},
-};
+use gpui_component::{IconName, Sizable, button::ButtonVariants};
 use std::{collections::BTreeSet, time::Duration};
 
 const ACCENT: u32 = 0xb6a8ff;
@@ -245,7 +243,6 @@ impl Desktop {
             .max_w(px(224.))
             .min_w(px(85.))
             .cursor_pointer()
-            .bg(rgb(if selected { view::SURFACE } else { 0x202124 }))
             .border_t_2()
             .border_color(rgb(if focused {
                 ACCENT
@@ -256,7 +253,13 @@ impl Desktop {
             }))
             .text_size(px(13.))
             .text_color(rgb(if selected { TEXT } else { MUTED }))
-            .hover(|el| el.bg(rgb(HOVER)))
+            .transition(move |el, t| {
+                el.bg(super::motion::mix(
+                    rgb(if selected { view::SURFACE } else { 0x202124 }),
+                    rgb(HOVER),
+                    t,
+                ))
+            })
             .on_click(cx.listener(move |this, _, w, cx| this.open_tab(id, w, cx)))
             .on_drag(
                 Drag {
@@ -555,7 +558,7 @@ impl Desktop {
                     Some(Divider::Pane {path: active, ..}) if active == &path),
                 |e| e.bg(rgb(0x655991)),
             )
-            .hover(|e| e.bg(rgb(0x655991)))
+            .hover_fill(0x655991)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {

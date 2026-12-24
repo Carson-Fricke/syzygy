@@ -2,14 +2,12 @@
 //! same ledger, including when the executing host is a different process.
 use super::{
     layout::Id,
+    motion::{Button, HoverExt},
     tabs::{Page, PhaseView},
     view::{LINE, MUTED, TEXT, icon, label, row, stack},
     *,
 };
-use gpui_component::{
-    IconName, Sizable,
-    button::{Button, ButtonVariants},
-};
+use gpui_component::{IconName, Sizable, button::ButtonVariants};
 use runtime::engine::{
     RunState, RunView,
     read::{Event, Fact, PhaseEvent, PhaseStep},
@@ -329,11 +327,10 @@ impl Desktop {
                     .py_2()
                     .px_3()
                     .border_1()
-                    .border_color(rgb(if tone == 0x80d1ae { LINE } else { tone }))
                     .rounded_md()
                     .bg(rgb(if tone == 0xb6a8ff { 0x302d3e } else { 0x26262a }))
                     .cursor_pointer()
-                    .hover(|e| e.border_color(rgb(tone)))
+                    .hover_edge(if tone == 0x80d1ae { LINE } else { tone }, tone)
                     .child(label(name.to_owned(), TEXT).text_size(px(13.)))
                     .child(label(status, tone))
                     .on_click(cx.listener(move |this, _, w, cx| {

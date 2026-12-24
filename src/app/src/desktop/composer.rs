@@ -1,12 +1,11 @@
+use super::motion::Button;
 use super::{
     Desktop, SendPrompt, options,
     view::{LINE, MUTED, PANEL, TEXT, icon, label, row, stack},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, IconName, Sizable,
-    button::{Button, ButtonVariants},
-    input::Input,
+    ActiveTheme, Disableable, IconName, Sizable, button::ButtonVariants, input::Input,
 };
 
 impl Desktop {

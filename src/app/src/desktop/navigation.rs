@@ -1,14 +1,11 @@
 //! Workspace-level commands. All entry points select the same tab objects.
 use super::{
     layout::Axis,
+    motion::{Button, HoverExt},
     view::{HOVER, MUTED, PANEL, TEXT, label, row, stack},
     *,
 };
-use gpui_component::{
-    IconName, Sizable,
-    button::{Button, ButtonVariants},
-    input::Input,
-};
+use gpui_component::{IconName, Sizable, button::ButtonVariants, input::Input};
 
 impl Desktop {
     pub(super) fn split_right(&mut self, _: &SplitRight, w: &mut Window, cx: &mut Context<Self>) {
@@ -166,7 +163,7 @@ impl Desktop {
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .hover(|e| e.bg(rgb(HOVER)))
+                    .hover_fill(HOVER)
                     .child(chat.symbol(false, false))
                     .child(label(chat.title.clone(), TEXT).flex_1().truncate())
                     .child(label(self.workspaces[chat.workspace].name(), MUTED))
