@@ -1,7 +1,13 @@
 //! Direct launches of the Windows app installed by scripts/install-desktop.ps1.
 use super::{AccountStore, ChatOptions, Chats, Home, Result, connect_chats, desktop};
 use std::{
-    fs, os::windows::process::CommandExt, path::Path, process::Command, thread, time::Duration,
+    fs,
+    io::ErrorKind,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::Duration,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
 
@@ -23,12 +29,36 @@ pub(super) fn launch() {
     }
 }
 
+// A release may be built in a temporary worktree. The installer records the
+// checkout that owns the settings beside the executable. Never use Explorer's cwd.
+fn workspace(exe: &Path) -> Result<PathBuf> {
+    let config = exe.with_extension("workspace");
+    let root = match fs::read_to_string(&config) {
+        Ok(value) => {
+            let path = PathBuf::from(value.trim());
+            if !path.is_absolute() {
+                return Err(format!(
+                    "Expected an absolute workspace path in {}.",
+                    config.display()
+                )
+                .into());
+            }
+            path
+        }
+        // Support development builds and installations created before the path was recorded.
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+        }
+        Err(e) => return Err(format!("Cannot read {}. {e}", config.display()).into()),
+    };
+    if !root.is_dir() {
+        return Err(format!("Cannot open the Syzygy workspace at {}. Run scripts/install-desktop.ps1 from your Syzygy checkout.", root.display()).into());
+    }
+    Ok(root.canonicalize()?)
+}
+
 fn open() -> Result<()> {
-    // Explorer may launch us with any working directory. Only read settings
-    // from the checkout the user installed, never from the current directory.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()?;
+    let root = workspace(&std::env::current_exe()?)?;
     let home = Home::new(AccountStore::default_location()?, None);
     let store = match std::env::var("SYZYGY_DATABASE_URL") {
         Ok(url) => connect_chats(&url, &home)?,
@@ -106,6 +136,21 @@ fn local_chats(url: &str, home: &Home) -> Result<Chats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_workspace_is_independent_of_build_and_launch_directories() {
+        let install = tempfile::tempdir().unwrap();
+        let checkout = install.path().join("Syzygy source");
+        fs::create_dir(&checkout).unwrap();
+        let exe = install.path().join("Syzygy.exe");
+        let config = install.path().join("Syzygy.workspace");
+        fs::write(&config, format!("{}\r\n", checkout.display())).unwrap();
+        assert_eq!(workspace(&exe).unwrap(), checkout.canonicalize().unwrap());
+        fs::remove_dir(&checkout).unwrap();
+        assert!(workspace(&exe).is_err());
+        fs::write(&config, ".").unwrap();
+        assert!(workspace(&exe).is_err());
+    }
 
     #[test]
     fn reads_only_the_app_database_from_local_settings() {

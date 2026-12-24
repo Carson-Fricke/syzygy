@@ -36,6 +36,9 @@ install an optimized build in your user Programs folder. The installer looks
 for the Windows SDK shader compiler (`fxc.exe`) automatically. You can set
 `GPUI_FXC_PATH` to its full path. You can pin the Start menu entry
 to the taskbar. The installed app opens this checkout without a terminal.
+When building in a temporary worktree, pass `-Workspace C:\path\to\syzygy`
+to the installer to choose the permanent checkout. The installer records
+that path in `Syzygy.workspace` beside the executable.
 It uses `SYZYGY_DATABASE_URL` if set, otherwise it reads the checkout's
 `.env` and starts Docker Desktop and the existing local PostgreSQL container
 if needed. Close the installed app and rerun the installer to update it
