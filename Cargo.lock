@@ -7098,6 +7098,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui-component-assets",
+ "image",
  "markdown",
  "postgres",
  "raw-window-handle",

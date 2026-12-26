@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [features]
 desktop-tests = ["desktop", "gpui/test-support"]
-desktop = ["dep:async-channel", "dep:embed-resource", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:markdown", "dep:tiktoken-rs", "dep:windows-sys"]
+desktop = ["dep:async-channel", "dep:embed-resource", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:image", "dep:markdown", "dep:tiktoken-rs", "dep:windows-sys"]
 
 [build-dependencies]
 embed-resource = { version = "3", optional = true }
@@ -17,6 +17,7 @@ clap = { version = "4", features = ["derive"] }
 gpui = { version = "0.2.2", optional = true }
 gpui-component = { version = "=0.5.1", optional = true }
 gpui-component-assets = { version = "=0.5.1", optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 markdown = { version = "1", optional = true }
 runtime = { workspace = true, features = ["anthropic", "responses", "postgres", "openrouter", "workspace"] }
 serde.workspace = true

@@ -7,12 +7,38 @@ use gpui_component::{
 };
 use std::sync::{Arc, LazyLock};
 
-static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
-    Arc::new(Image::from_bytes(
-        ImageFormat::Png,
-        include_bytes!("../../assets/syzygy.png").to_vec(),
-    ))
-});
+// GPUI samples the full texture directly. Filter once per physical size so
+// the thin arcs stay smooth, including when moving between displays.
+struct TitleLogo;
+
+impl Asset for TitleLogo {
+    type Source = u32;
+    type Output = Arc<RenderImage>;
+
+    fn load(side: u32, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        async move {
+            let mut pixels = image::load_from_memory(include_bytes!("../../assets/syzygy.png"))
+                .expect("valid embedded Syzygy logo")
+                .resize_exact(side, side, image::imageops::FilterType::Lanczos3)
+                .into_rgba8();
+            // RenderImage stores BGRA.
+            for pixel in pixels.pixels_mut() {
+                pixel.0.swap(0, 2);
+            }
+            Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+        }
+    }
+}
+
+fn title_logo() -> impl IntoElement {
+    const SIDE: f32 = 23.;
+    img(|window: &mut Window, cx: &mut App| {
+        let side = (SIDE * window.scale_factor()).ceil() as u32;
+        window.use_asset::<TitleLogo>(&side, cx).map(Ok)
+    })
+    .size(px(SIDE))
+    .flex_none()
+}
 
 pub(super) fn glyph(path: &str, rgb: u32) -> Arc<Image> {
     // GPUI 0.2.2 passes in-memory SVG pixels through as RGBA to a BGRA renderer.
@@ -166,7 +192,7 @@ impl Desktop {
                     .min_w_0()
                     .gap_3()
                     .font_family(".SystemUIFont")
-                    .child(img(Arc::clone(&LOGO)).size(px(23.)).flex_none())
+                    .child(title_logo())
                     .child(
                         div()
                             .text_size(px(14.))
