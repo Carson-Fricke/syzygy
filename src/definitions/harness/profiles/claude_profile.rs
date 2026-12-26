@@ -7,7 +7,7 @@ impl Profile for Claude {
     fn child_prompt(&self, instructions: &Instructions) -> Option<String> {
         let (Instructions::OnHarness(text) | Instructions::Own(text)) = instructions;
         let base = if text.is_empty() {
-            claude_code::instructions(self.1.root())
+            claude_code::instructions(self.workspace.root())
         } else {
             text.clone()
         };
@@ -39,7 +39,7 @@ impl Profile for Claude {
     fn prompt(&self, _: &Variant) -> Option<Block> {
         Some(block(
             Role::BasePrompt,
-            claude_code::instructions(self.1.root()),
+            claude_code::instructions(self.workspace.root()),
         ))
     }
     fn skill_tool(
@@ -48,7 +48,7 @@ impl Profile for Claude {
         selected: &std::collections::BTreeMap<String, String>,
     ) -> Option<(String, RegisteredTool)> {
         claude_code::project::skills(
-            &self.1,
+            &self.workspace,
             selected,
             agent.spec().metadata.get("builtin_delegates").is_some(),
         )
@@ -127,9 +127,19 @@ impl Profile for Claude {
         agent: Option<&AgentConfig>,
         _: &Variant,
         c: &CapabilitySet,
-        _: &Support,
+        support: &Support,
     ) -> Vec<NativeTool> {
-        let mut tools = granted(&self.0, c);
+        let mut tools = granted(&self.tools, c);
+        // Keep the native declaration. Without hosted fetch, the caller reads
+        // the page through the same approved public URL handler as Codex.
+        if !support.provider_tools.contains(&ProviderToolKind::WebFetch)
+            && let Some(fetch) = &self.local_fetch
+            && let Some(tool) = tools
+                .iter_mut()
+                .find(|t| t.declaration.name() == "WebFetch")
+        {
+            tool.handler = fetch.clone();
+        }
         if c.contains(Capability::Search) && c.contains(Capability::ReadFiles) {
             for tool in &mut tools {
                 if let Declaration::Function {
@@ -174,7 +184,7 @@ impl Profile for Claude {
             && values.capabilities.contains(Capability::Search)
         {
             let candidates = self
-                .0
+                .tools
                 .iter()
                 .filter(|t| {
                     values.capabilities.contains(t.capability)
@@ -216,7 +226,7 @@ impl Profile for Claude {
         }
         let mut blocks = vec![];
         if changed.contains(&FactKind::Workspace)
-            && let Some(rules) = claude_code::project::instructions(&self.1)
+            && let Some(rules) = claude_code::project::instructions(&self.workspace)
         {
             blocks.push(block(Role::UserNote, rules));
         }

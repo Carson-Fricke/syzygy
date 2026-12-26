@@ -3,6 +3,7 @@ use crate::tools::{GRANTS, Grant, application_tools, split};
 use runtime::engine::configuration::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use syzygy_local_tools::web;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -189,21 +190,26 @@ impl Agent {
     pub fn grants(&self) -> Result<Vec<Grant>> {
         let Some(tools) = &self.tools else {
             let defaults = syzygy_coding_agent::capabilities();
-            let claude = self.profile() == "claude-code";
+            let profile = self.profile();
             return Ok(GRANTS
                 .iter()
                 .filter_map(|&(grant, _, _)| match grant {
-                    Grant::Local(Capability::OperatorInput | Capability::ViewImages) if claude => {
+                    Grant::Local(Capability::OperatorInput | Capability::ViewImages)
+                        if profile == "claude-code" =>
+                    {
                         None
                     }
                     Grant::Local(cap) if defaults.contains(cap) => Some(grant),
+                    Grant::Application(web::SEARCH | web::FETCH) if profile == "codex" => {
+                        Some(grant)
+                    }
                     _ => None,
                 })
                 .collect());
         };
         let find = |name: &String| -> Result<Grant> {
             if name == "web-search" {
-                return Ok(Grant::Application(syzygy_local_tools::web::SEARCH));
+                return Ok(Grant::Application(web::SEARCH));
             }
             let known = GRANTS.iter().find(|(_, id, _)| id == name);
             Ok(known.ok_or_else(|| format!("unknown tool {name}"))?.0)

@@ -111,6 +111,53 @@ fn both_coding_profiles_use_the_same_search_and_mcp_handlers() {
 }
 
 #[test]
+fn claude_on_responses_uses_the_local_fetch_policy() {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let chats = support::chats_with(&home);
+    let mut binding = support::binding(dir.path());
+    let mut agent = syzygy_app_definitions::agents::Agent::plain("codex", MODEL);
+    agent.harness = Some("claude-code".into());
+    binding.config = agent.definition(None).unwrap();
+    binding.account.provider = "codex".into();
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::serving(MODEL));
+    script.reply(
+        "load",
+        "",
+        &[("load", "ToolSearch", r#"{"query":"select:WebFetch"}"#)],
+    );
+    script.reply(
+        "fetch",
+        "",
+        &[(
+            "fetch",
+            "WebFetch",
+            r#"{"url":"http://127.0.0.1/","prompt":"Read this"}"#,
+        )],
+    );
+    script.reply("done", "Done.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), true);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("check", "Check fetch"))
+            .unwrap(),
+        Finish::Done
+    );
+    let requests = script.requests();
+    assert!(
+        outputs(&requests.last().unwrap().0)
+            .join("\n")
+            .contains("public destination")
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|(_, options)| options.provider_tools.is_empty())
+    );
+}
+
+#[test]
 fn explicit_tools_do_not_control_codex_delegation() {
     let mut agent = syzygy_app_definitions::agents::Agent::plain("codex", MODEL);
     agent.tools = Some(vec![
@@ -268,6 +315,10 @@ fn app_server_catalog_and_replay() {
     assert_eq!(app["reasoning"]["context"], "all_turns");
     assert!(app.get("tools").is_none());
     let groups = &app["input"][0]["tools"];
+    let exec = groups[0]["tools"][0]["description"].as_str().unwrap();
+    for name in ["search_web", "fetch_url"] {
+        assert!(exec.contains(&format!("### `{name}`")));
+    }
     let expected = &fixture[0]["input"][0]["tools"];
     assert_eq!(groups.as_array().unwrap().len(), 3);
     for (ours, theirs) in groups
@@ -920,4 +971,72 @@ fn plan_mode_removes_mutating_handlers() {
             .iter()
             .all(|g| g.name != "collaboration")
     );
+}
+
+/// Exercise discovery, hosted search, local fetch and follow-up together.
+/// The app uses an empty workspace, an in-memory chat and two fixed approvals.
+#[test]
+#[ignore = "uses a signed-in Responses account and the public web"]
+fn live_web_tools() {
+    const QUERY: &str = "Rust Vec official documentation site:doc.rust-lang.org";
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let service = std::env::var("SYZYGY_LIVE_WEB_PROVIDER").unwrap_or_else(|_| "codex".into());
+    let accounts = match service.as_str() {
+        "codex" => {
+            home.accounts.connect_codex(None).unwrap();
+            home.accounts.clone()
+        }
+        "chatgpt" => runtime::responses::AccountStore::default_location().unwrap(),
+        _ => panic!("expected codex or chatgpt"),
+    };
+    // Keep saved personal agents, skills and MCP connections out of the test.
+    let auth = Home::new(accounts, None);
+    let workspace = tempdir().unwrap();
+    let chats = support::chats_with(&home);
+    let task = format!(
+        "Use your web tools to search for exactly '{QUERY}' and separately fetch \
+        https://example.com/ . Don't use shell commands. Return one documentation URL and the page \
+        title. If either tool fails, report the failure without retrying."
+    );
+    for profile in ["codex", "claude-code"] {
+        let mut agent = syzygy_app_definitions::agents::Agent::plain(&service, MODEL);
+        agent.harness = Some(profile.into());
+        let binding = Session::new(
+            agent.definition(None).unwrap(),
+            workspace.path().to_owned(),
+            &auth,
+        )
+        .unwrap();
+        chats.create(profile, &binding).unwrap();
+        let provider = crate::providers::open(&service, MODEL, profile, &auth.accounts).unwrap();
+        let approve = |action: Approval<'_>| {
+            let Approval::Command { command, .. } = action else {
+                return Ok(false);
+            };
+            Ok(command == "fetch_url: https://example.com/"
+                || matches!(
+                    command.split_once(": Model provider: "),
+                    Some(("search_web" | "WebSearch", QUERY))
+                ))
+        };
+        let run = Run::new(&binding, provider, |_| {}, approve, |_| {}).unwrap();
+        let status = chats.drive(profile, run, input("check", &task)).unwrap();
+        assert_eq!(status, Finish::Done);
+        let output = chats
+            .events(profile, 0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.fact {
+                Fact::CallResult(result) => Some(display_result(&result.message)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            output.contains("https://doc.rust-lang.org/"),
+            "{profile}: {output}"
+        );
+        assert!(output.contains("Example Domain"), "{profile}: {output}");
+    }
 }

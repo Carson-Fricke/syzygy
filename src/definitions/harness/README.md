@@ -82,8 +82,10 @@ Native Syzygy workflows remain responsible for deterministic orchestration.
   session created. Agent worktrees remain available for inspection.
 - Monitor streams command output lines or WebSocket events. TaskStop
   addresses a local child or a background job of the requesting conversation.
-  WebFetch uses a provider-hosted request. WebSearch uses the same approved
-  search handler as Codex. Neither request includes conversation history.
+  WebFetch uses a provider-hosted request when supported. Otherwise the
+  app's approved public URL reader returns Markdown for the calling model
+  to interpret. WebSearch uses the same approved search handler as Codex.
+  Neither request includes conversation history.
 - CronCreate, CronList and CronDelete use the runtime scheduler. A running
   app enqueues prompts for the owning chat on local-time minute boundaries.
   Missed firings coalesce. Durable jobs survive restart in the Syzygy log.

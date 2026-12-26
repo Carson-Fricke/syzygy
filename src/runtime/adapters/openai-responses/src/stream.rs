@@ -201,7 +201,7 @@ impl ResponseStream {
                     return Err(Error::Http {
                         status: status as u16,
                         code,
-                        param: None,
+                        param: crate::error_param(&event["error"]["param"]),
                         retry_after,
                         usage: self.usage.clone().map(Box::new),
                     });
@@ -250,12 +250,12 @@ impl ResponseStream {
         Ok(())
     }
 
-    /// The terminal output, or the streamed items when the terminal event omits
-    /// it. Streamed items must agree with the terminal output.
+    /// Codex can send all items via output_item.done and finish with output: [].
+    /// When the terminal event repeats output, it must agree with the stream.
     fn completed(&mut self, response: &Value) -> Result<ModelReply, Error> {
         let id = string(&response["id"])?;
         let output = match response.get("output") {
-            Some(Value::Array(output)) => {
+            Some(Value::Array(output)) if !output.is_empty() => {
                 let agrees = |(index, item): (&u64, &Value)| {
                     let terminal = usize::try_from(*index)
                         .ok()
@@ -274,13 +274,13 @@ impl ResponseStream {
                 }
                 output.clone()
             }
-            Some(_) => return Err(Error::Invalid("invalid terminal Responses output")),
-            None => {
+            Some(Value::Array(_)) | None => {
                 if self.items.keys().copied().ne(0..self.items.len() as u64) {
                     return Err(Error::Invalid("Responses stream skipped a completed item"));
                 }
                 std::mem::take(&mut self.items).into_values().collect()
             }
+            Some(_) => return Err(Error::Invalid("invalid terminal Responses output")),
         };
         if id.is_empty() || output.iter().any(|item| !item["type"].is_string()) {
             return Err(Error::Invalid(

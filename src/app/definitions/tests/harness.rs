@@ -355,12 +355,18 @@ fn app_defaults_extend_the_shared_agent_without_leaking_to_other_hosts() {
         primary.values().unwrap().capabilities,
         base.values().unwrap().capabilities
     );
+    assert_eq!(primary.application_tools(), ["search_web", "fetch_url"]);
+    assert!(base.application_tools().is_empty());
+    app.tools = Some(vec![]);
+    assert!(app.definition(None).unwrap().application_tools().is_empty());
+    app.tools = None;
     assert_eq!(primary.delegates(), ["worker"]);
     assert!(base.delegates().is_empty());
     assert_eq!(base.delegation_budget(), 0);
 
     app.harness = Some("claude-code".into());
     let selected = app.definition(None).unwrap();
+    assert!(selected.application_tools().is_empty());
     let caps = selected.values().unwrap().capabilities;
     assert!(!caps.contains(Capability::ViewImages));
     assert!(!caps.contains(Capability::OperatorInput));

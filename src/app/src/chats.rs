@@ -335,10 +335,19 @@ pub(crate) fn render(message: &SessionMessage) -> String {
     }
 }
 
+/// Code mode stores the script header and emitted parts separately. Display
+/// both without adding a second copy of the parts to model replay.
+pub(crate) fn display_result(message: &runtime::engine::StoredMessage) -> String {
+    let mut output =
+        runtime::contracts::model::ToolOutput::text(tool_output(message.message.content()));
+    output.parts.extend(message.parts());
+    output.to_text()
+}
+
 /// What a tool reported, as the harness's own tools send it: its whole
 /// output, or its failure's message, with a warning when the failure may
 /// have left effects behind.
-pub(crate) fn tool_output(content: &MessageContent) -> String {
+fn tool_output(content: &MessageContent) -> String {
     let field = |key: &str| content.result().and_then(|result| result.get(key));
     if field("ok") == Some(&Value::Bool(true)) {
         let text = field("text").and_then(Value::as_str);

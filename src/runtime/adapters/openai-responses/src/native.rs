@@ -279,6 +279,12 @@ impl Session {
             headers.insert("thread_id", id);
         }
         body["client_metadata"] = json!({"originator":"syzygy"});
+        // Standalone searches are independent of the chat's tool catalog.
+        // Keep its WebSocket, continuation cursor and turn state intact.
+        if matches!(body["tools"].as_array().map(Vec::as_slice), Some([tool]) if tool["type"] == "web_search")
+        {
+            return Session::default().http(client, headers, &body, cancel, binding);
+        }
         let idle = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(value) = state.turn_state.clone() {

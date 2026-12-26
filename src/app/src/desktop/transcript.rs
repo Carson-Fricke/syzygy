@@ -7,7 +7,7 @@ use runtime::engine::{
 };
 
 use super::super::{
-    chats::{retrying, tool_output},
+    chats::{display_result, retrying},
     settings::describe,
 };
 
@@ -323,7 +323,7 @@ impl Transcript {
             Fact::CallStarted(start) => turn.tool(&start.call_id).started = true,
             Fact::CallResult(result) => {
                 let content = result.message.message.content();
-                turn.tool(&result.call_id).result = Some(tool_output(content));
+                turn.tool(&result.call_id).result = Some(display_result(&result.message));
                 if let Some(message) = content
                     .result()
                     .and_then(|r| r.get("operator_message"))

@@ -107,8 +107,14 @@ runs that script with `-Build` when the first pane opens.
 Run `./scripts/test-browser.ps1` for a local two-pane smoke test.
 Set `SYZYGY_CEF_SOFTWARE=1` to use CPU painting if GPU texture sharing fails.
 
-Open chat settings, expand **More** and choose **Tools**, or edit the
-saved agent. Each grant is optional and follows command approval settings.
+New Codex chats include web search and URL fetching by default. Claude
+Code exposes WebSearch and WebFetch with its shell tools. Both harnesses
+share the search backend. Claude Code uses hosted fetch when supported
+and the app's public URL reader otherwise.
+
+Existing chats keep their saved grants. To change them, open chat settings,
+expand **More** and choose **Tools**, or edit the saved agent. An explicit
+agent tool list replaces the defaults. Web actions follow command approvals.
 
 | Tool | Access |
 | --- | --- |
@@ -435,8 +441,15 @@ Windows CI runs these checks against a disposable PostgreSQL cluster. It
 builds the tests first, then runs Cargo offline with
 `SYZYGY_TEST_LOOPBACK_ONLY=1`. Provider HTTP and WebSocket requests are
 restricted to loopback. Adapter tests use captured fixtures and local mock
-servers. Live Codex and web fetch tests are explicitly excluded. The CEF
-integration test and long-running performance probes are opt-in.
+servers. Live provider and web tests, the CEF integration test and long-running
+performance probes are opt-in.
+
+To check both coding harnesses with a signed-in account, set
+`SYZYGY_WEB_SEARCH=hosted` and run
+`cargo test -p syzygy --bin syzygy live_web_tools -- --ignored`.
+This uses Codex by default. Set `SYZYGY_LIVE_WEB_PROVIDER=chatgpt` to use
+the ChatGPT connection. The test uses plan quota, searches for Rust
+documentation and fetches example.com from an empty workspace.
 
 ```text
 cargo fmt --all --check

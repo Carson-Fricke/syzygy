@@ -10,16 +10,23 @@ fn send(client: &ChatGpt, items: &[ModelItem]) -> ResponseStream {
     try_send(client, items).unwrap()
 }
 fn try_send(client: &ChatGpt, items: &[ModelItem]) -> Result<ResponseStream, Error> {
-    let model = "gpt-6.3-astra";
     let options = RequestOptions {
         instructions: Some("Test instructions".into()),
         ..Default::default()
     };
+    send_with_options(client, items, &options)
+}
+fn send_with_options(
+    client: &ChatGpt,
+    items: &[ModelItem],
+    options: &RequestOptions,
+) -> Result<ResponseStream, Error> {
+    let model = "gpt-6.3-astra";
     let (binding, payload) = crate::wire::prepare(
         model,
         "fixture",
         items,
-        &options,
+        options,
         &Settings::app_server(model),
     )
     .unwrap();
@@ -114,13 +121,35 @@ fn continuation_requires_identical_options_and_history() {
 }
 
 #[test]
-fn warm_connection_sends_only_the_delta_and_rebases_on_checkpoint() {
+fn warm_connection_survives_a_hosted_search_and_rebases_on_checkpoint() {
+    use crate::fixtures::{next, reply_sse};
+    use syzygy_runtime_contracts::model::ProviderTool;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = loopback_client(listener.local_addr().unwrap(), Backend::Codex);
     let server = thread::spawn(move || {
         let mut peer = accept(&listener);
         let output = json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]);
         complete(&mut peer, "first", output.clone());
+
+        // A hosted search must neither inherit nor replace the main exchange.
+        let http = tiny_http::Server::from_listener(listener, None).unwrap();
+        let mut search = next(&http, "POST", "/backend-api/codex/responses");
+        let body: Value = serde_json::from_reader(search.as_reader()).unwrap();
+        assert!(body.get("previous_response_id").is_none());
+        assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        assert!(body["input"].to_string().contains("public query"));
+        assert_eq!(body["tools"][0]["type"], "web_search");
+        assert_eq!(
+            body["tools"][0]["filters"]["allowed_domains"],
+            json!(["example.org"])
+        );
+        reply_sse(
+            search,
+            &[
+                json!({"type":"response.output_item.done","output_index":0,"item":output[0]}),
+                json!({"type":"response.completed","response":{"id":"search","output":[]}}),
+            ],
+        );
         let next = read(&mut peer);
         assert_eq!(next["previous_response_id"], "first");
         assert_eq!(next["input"].as_array().unwrap().len(), 1);
@@ -134,6 +163,17 @@ fn warm_connection_sends_only_the_delta_and_rebases_on_checkpoint() {
     let mut history = vec![ModelItem::user("first prompt")];
     let first = drain(send(&client, &history)).1.unwrap();
     assert_eq!(first.text, "OK");
+    let search = RequestOptions {
+        provider_tools: vec![ProviderTool::WebSearch {
+            allowed_domains: vec!["example.org".into()],
+            blocked_domains: vec![],
+        }],
+        ..Default::default()
+    };
+    let query = send_with_options(&client, &[ModelItem::user("public query")], &search).unwrap();
+    let answer = drain(query).1.unwrap();
+    assert_eq!(answer.id, "search");
+    assert_eq!(answer.text, "OK");
     history.push(ModelItem::Assistant {
         reply: first,
         results: vec![],

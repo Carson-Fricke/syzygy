@@ -21,7 +21,11 @@ fn granted(tools: &[NativeTool], caps: &CapabilitySet) -> Vec<NativeTool> {
         .cloned()
         .collect()
 }
-struct Claude(Vec<NativeTool>, Workspace);
+struct Claude {
+    tools: Vec<NativeTool>,
+    workspace: Workspace,
+    local_fetch: Option<Arc<dyn Tool>>,
+}
 impl Claude {
     fn catalog(&self, agent: &AgentConfig, mut tools: Vec<NativeTool>) -> Vec<NativeTool> {
         let child = agent.spec().completion.is_some();
@@ -42,7 +46,7 @@ impl Claude {
         ] {
             if include
                 && !tools.iter().any(|t| t.declaration.name() == name)
-                && let Some(t) = self.0.iter().find(|t| t.declaration.name() == name)
+                && let Some(t) = self.tools.iter().find(|t| t.declaration.name() == name)
             {
                 tools.push(NativeTool {
                     capability: cap,
@@ -194,8 +198,14 @@ impl Local {
         operator_tools(r);
         r.plain = Plain::default().id();
         r.harnesses.register(Arc::new(Plain::default()))?;
-        r.harnesses
-            .register(Arc::new(Claude(claude, workspace.clone())))?;
+        r.harnesses.register(Arc::new(Claude {
+            tools: claude,
+            workspace: workspace.clone(),
+            local_fetch: r
+                .tools
+                .get(syzygy_local_tools::web::FETCH)
+                .map(|t| t.handler.clone()),
+        }))?;
         r.harnesses.register(Arc::new(Codex {
             workspace,
             tools: codex,

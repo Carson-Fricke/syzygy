@@ -534,6 +534,19 @@ fn checked(response: reqwest::blocking::Response) -> Result<reqwest::blocking::R
     check_status(response.status(), response.headers().clone(), response)
 }
 
+fn error_param(value: &serde_json::Value) -> Option<String> {
+    // Report the parameter path without retaining free-form error messages or input.
+    value
+        .as_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.[]-".contains(&c))
+        })
+        .map(str::to_owned)
+}
+
 fn check_status<T: Read>(
     status: reqwest::StatusCode,
     headers: header::HeaderMap,
@@ -549,16 +562,7 @@ fn check_status<T: Read>(
     );
     let value = read_json::<serde_json::Value>(response).unwrap_or_default();
     let code = error_code(&value["error"]["code"]).or_else(|| error_code(&value["error"]));
-    // Report the parameter path without retaining free-form error messages or input.
-    let param = value["error"]["param"]
-        .as_str()
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 128
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_.[]-".contains(&c))
-        })
-        .map(str::to_owned);
+    let param = error_param(&value["error"]["param"]);
     let usage = value
         .get("usage")
         .filter(|v| v.is_object())

@@ -80,7 +80,10 @@ The default `syzygy login chatgpt` browser flow uses the
   `reasoning.context` set to `all_turns`. It projects trusted agent routes
   to `agent_message` and preserves opaque task arguments separately from
   the text header. Both disable parallel tool calls for `functions.exec`.
-  Hosted web search is emitted only when explicitly granted.
+  Hosted web search is emitted only when granted. A standalone search
+  uses streaming HTTP on the same Codex Responses endpoint. This keeps
+  the chat's open WebSocket and its continuation state separate from the
+  search request's tool list.
 - User input and a tool's result carry their parts in order: text as
   `input_text`, an image as `input_image` and a PDF as `input_file`, each
   inline as a data URL, a text document as its text, and any other file as
@@ -92,6 +95,9 @@ The default `syzygy login chatgpt` browser flow uses the
 - The adapter accepts a missing HTTP `Content-Type` only when the first decoded
   SSE event is `response.created` with a response ID. It rejects explicitly
   incompatible media types and requires `response.completed` for a reply.
+  When that event omits output or returns an empty array, the adapter
+  uses the completed items in index order. Missing or duplicate indices
+  and conflicting tool calls fail the request.
 - Incomplete responses caused by an output limit or content filter return
   `ErrorKind::Truncated` or `ErrorKind::Filtered`. A refusal in a completed
   assistant message remains ordinary text. Both replies and failures expose

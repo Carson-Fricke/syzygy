@@ -18,7 +18,7 @@ mod terminal;
 mod windows_startup;
 
 use catalog::{Agents, Home};
-use chats::{Chats, tool_output};
+use chats::{Chats, display_result};
 use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser};
 use runtime::engine::configuration::{
     Account, AgentConfig, Configuration, ContextSize, Facts, Field, Speed,
@@ -485,14 +485,10 @@ fn show_event(event: &Event) -> Result<()> {
             }
         }
         Fact::CallResult(result) => {
-            let mut output = runtime::contracts::model::ToolOutput::text(tool_output(
-                result.message.message.content(),
-            ));
-            output.parts.extend(result.message.parts());
             println!(
                 "Result {}: {}",
                 printable(&result.call_id),
-                serde_json::to_string(&output.to_text())?
+                serde_json::to_string(&display_result(&result.message))?
             );
         }
         fact => {

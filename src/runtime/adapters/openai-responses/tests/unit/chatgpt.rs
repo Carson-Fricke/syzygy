@@ -417,6 +417,46 @@ fn failed_or_interrupted_stream_never_returns_a_completion() {
 }
 
 #[test]
+fn empty_terminal_output_uses_completed_search_items_in_order() {
+    let scope = fixture_session().replay_scope();
+    let (binding, _) = crate::wire::prepare(
+        "gpt-5.4",
+        &scope,
+        &[ModelItem::user("Search")],
+        &RequestOptions::default(),
+        &Settings::default(),
+    )
+    .unwrap();
+    let decode = |events: &[Value]| {
+        let bytes = sse(events);
+        drain(crate::stream::decode(bytes.as_bytes(), &binding)).1
+    };
+    let search = json!({"type":"web_search_call","id":"search","status":"completed"});
+    let answer = json!({"type":"message","id":"answer","role":"assistant",
+        "content":[{"type":"output_text","text":"Source: https://example.org/"}]});
+    let first = json!({"type":"response.output_item.done","output_index":0,"item":search});
+    let second = json!({"type":"response.output_item.done","output_index":1,"item":answer});
+    let completed = json!({"type":"response.completed","response":{"id":"r1","output":[],"usage":{"output_tokens":7}}});
+    let reply = decode(&[first.clone(), second.clone(), completed.clone()]).unwrap();
+    assert_eq!(reply.text, "Source: https://example.org/");
+    assert!(reply.calls.is_empty());
+    assert_eq!(
+        crate::wire::native_output(&binding, &reply).unwrap(),
+        &[search, answer]
+    );
+    assert_eq!(reply.usage.unwrap().output_tokens, Some(7));
+    assert!(decode(&[second, completed.clone()]).is_err());
+    assert!(decode(&[first.clone(), first, completed]).is_err());
+
+    let call = json!({"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"});
+    let done = json!({"type":"response.output_item.done","output_index":0,"item":call});
+    let mut changed = call;
+    changed["arguments"] = json!(r#"{"changed":true}"#);
+    let conflict = json!({"type":"response.completed","response":{"id":"r2","output":[changed]}});
+    assert!(decode(&[done, conflict]).is_err());
+}
+
+#[test]
 fn a_completed_assistant_refusal_is_an_answer() {
     let scope = fixture_session().replay_scope();
     let request = crate::wire::prepare(

@@ -39,7 +39,7 @@ impl Usage {
     pub fn message(&mut self, message: &StoredMessage) {
         let content = message.message.content();
         if content.correlation().is_some() {
-            self.results += tokens(&crate::chats::tool_output(content));
+            self.results += tokens(&crate::chats::display_result(message));
         } else {
             self.messages += tokens(content.text());
             for request in content.requests() {
