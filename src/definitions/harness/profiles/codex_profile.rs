@@ -1,0 +1,277 @@
+use super::*;
+
+impl Profile for Codex {
+    fn supports_plan_mode(&self) -> bool {
+        true
+    }
+    fn prepare_history(
+        &self,
+        history: &mut Vec<runtime::contracts::model::ModelItem>,
+        checkpoint: Option<&runtime::engine::CompactionCheckpoint>,
+    ) {
+        use runtime::contracts::model::{ModelItem, Part};
+
+        // Checkpoints are assembled before the host context. Codex reads the
+        // opening instructions and environment before the user handoff.
+        let mut at = 0;
+        let mut handoff = None;
+        while let Some(item) = history.get(at) {
+            match item {
+                ModelItem::Developer(_) | ModelItem::Reasoning(_) => at += 1,
+                ModelItem::Assistant { reply, results }
+                    if results.is_empty()
+                        && reply.replay.is_null()
+                        && checkpoint
+                            .is_some_and(|c| reply.id == format!("checkpoint:{}", c.n)) =>
+                {
+                    handoff = Some(ModelItem::user(format!(
+                        "{}{}",
+                        include_str!("../codex/vendor/handoff.md"),
+                        reply.text
+                    )));
+                    history.remove(at);
+                }
+                _ => break,
+            }
+        }
+        let starts = |index: usize, prefix: &str| {
+            matches!(history.get(index), Some(ModelItem::User(parts))
+                if matches!(parts.as_slice(), [Part::Text{text}] if text.starts_with(prefix)))
+        };
+        let project = starts(at, "# AGENTS.md instructions for ");
+        if starts(at + usize::from(project), "<environment_context>") {
+            // These are two input_text blocks in a single user message.
+            if project
+                && let ModelItem::User(environment) = history.remove(at + 1)
+                && let ModelItem::User(parts) = &mut history[at]
+            {
+                parts.extend(environment);
+            }
+            at += 1;
+        }
+        if let Some(handoff) = handoff {
+            history.insert(at, handoff);
+        }
+    }
+    fn summary(&self, model: &ModelFacts) -> Option<runtime::engine::Compaction> {
+        let mut policy = syzygy_plain::summary(model);
+        policy.instructions = include_str!("../codex/vendor/summary.md").into();
+        Some(policy)
+    }
+    fn inline_summary(&self) -> bool {
+        true
+    }
+    fn skill_tool(
+        &self,
+        agent: &AgentConfig,
+        saved: &std::collections::BTreeMap<String, String>,
+    ) -> Option<(String, RegisteredTool)> {
+        let grants = agent.values().ok()?.capabilities;
+        if !grants.contains(Capability::ReadFiles) && !grants.contains(Capability::Shell) {
+            return None;
+        }
+        codex::project::skills(&self.workspace, saved)
+    }
+    fn id(&self) -> String {
+        "codex".into()
+    }
+    fn version(&self) -> &str {
+        codex::VERSION
+    }
+    fn variant(&self, m: &ModelFacts) -> String {
+        codex::models::variant(&m.model).into()
+    }
+    fn needs(&self, _: &Variant) -> WireNeeds {
+        WireNeeds {
+            freeform_tools: true,
+            ..Default::default()
+        }
+    }
+    fn prompt(&self, v: &Variant) -> Option<Block> {
+        Some(block(Role::BasePrompt, codex::models::instructions(v)))
+    }
+    fn tools(
+        &self,
+        agent: Option<&AgentConfig>,
+        v: &Variant,
+        c: &CapabilitySet,
+        _: &Support,
+    ) -> Vec<NativeTool> {
+        let mode = codex::models::code_mode(v);
+        let mut tools = granted(if mode { &self.nested } else { &self.tools }, c);
+        if !c.contains(Capability::Plan) {
+            tools.retain(|t| t.declaration.name() != "message_user__request_user_input");
+        }
+        for (name, spec) in codex::collaboration::DIRECT.iter() {
+            if name == "send_message_to_user_async" && !codex::models::operator_messages(v) {
+                continue;
+            }
+            let capability = match name.as_str() {
+                "sleep" => Capability::Shell,
+                "request_user_input_async" | "send_message_to_user_async" => {
+                    Capability::OperatorInput
+                }
+                _ => Capability::SubAgents,
+            };
+            if (mode || capability == Capability::SubAgents) && c.contains(capability) {
+                tools.push(function(capability, spec, codex::collaboration::invoke))
+            }
+        }
+        let Some(agent) = agent else { return tools };
+        if agent.spec().completion.is_some() {
+            tools.retain(|t| !t.declaration.name().starts_with("goals__"));
+        }
+        if !c.contains(Capability::Plan)
+            && agent.spec().completion.is_some()
+            && c.contains(Capability::Search)
+            && !c.contains(Capability::SubAgents)
+        {
+            tools.push(function(
+                Capability::Search,
+                &codex::collaboration::DIRECT["send_message"],
+                codex::collaboration::invoke,
+            ));
+        }
+        tools
+    }
+    fn tool_namespace(&self, v: &Variant, name: &str) -> Option<(&'static str, &'static str)> {
+        codex::models::code_mode(v).then_some(match name {
+            "exec"
+            | "wait"
+            | "request_user_input_async"
+            | "send_message_to_user_async"
+            | "list_agent_models" => ("functions", ""),
+            "sleep" => ("clock", "Tools for reading and waiting on time."),
+            _ => (
+                "collaboration",
+                "Tools for spawning and managing sub-agents.",
+            ),
+        })
+    }
+    fn package(
+        &self,
+        v: &Variant,
+        tools: &[Declaration],
+        handlers: Arc<runtime::engine::ToolSet>,
+    ) -> Option<Vec<RegisteredTool>> {
+        (codex::models::code_mode(v) && !tools.is_empty()).then(|| {
+            let own = || self.nested.iter().map(|tool| &tool.declaration);
+            let direct = |name: &str| {
+                !codex::models::script_only(v) && codex::collaboration::DIRECT.contains_key(name)
+            };
+            let nested = tools
+                .iter()
+                .filter(|t| !direct(t.name()))
+                .map(|t| codex::nested(t, own()))
+                .collect();
+            let mut exposed = crate::code_mode::package(nested, handlers.clone());
+            let mut outside = handlers
+                .registered()
+                .filter(|t| direct(t.declaration.name()))
+                .collect::<Vec<_>>();
+            outside.sort_by_key(|t| match t.declaration.name() {
+                "request_user_input_async" => 0,
+                "send_message_to_user_async" => 1,
+                "list_agent_models" => 2,
+                "sleep" => 3,
+                _ => 4,
+            });
+            exposed.extend(outside);
+            exposed
+        })
+    }
+    fn context(&self, f: &Facts, changed: &[FactKind], agent: &AgentConfig) -> Vec<Block> {
+        if let Some(update) = permission_update(f, changed) {
+            return vec![update];
+        }
+        let mut blocks = vec![];
+        if changed.contains(&FactKind::Permissions) {
+            blocks.push(block(Role::Instruction, codex::permissions(f.permissions)))
+        }
+        if changed.contains(&FactKind::Workspace) {
+            let allowed = agent
+                .values()
+                .ok()
+                .map(|v| v.capabilities)
+                .unwrap_or_default();
+            let code = codex::models::code_mode(codex::models::variant(agent.model()));
+            if allowed.contains(Capability::Plan) {
+                blocks.push(block(Role::Instruction, concat!(
+                    "<collaboration_mode>Plan mode. Explore the workspace using read-only tools. ",
+                    "Resolve ambiguities and return a decision-complete plan for the user. ",
+                    "Do not implement changes until the user switches back to Default mode.</collaboration_mode>"
+                ).to_owned()));
+                if code && allowed.contains(Capability::OperatorInput) {
+                    blocks.push(block(Role::Instruction,
+                        "<tools>\nDeferred tool namespaces:\n- message_user: Ask the user questions.\n</tools>".to_owned()));
+                }
+            } else if code {
+                if agent.spec().completion.is_none() && allowed.contains(Capability::Shell) {
+                    blocks.push(block(Role::Instruction,
+                        "<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n</tools>".to_owned()));
+                }
+                if agent.spec().completion.is_none() && !agent.delegates().is_empty() {
+                    blocks.push(block(
+                        Role::Instruction,
+                        include_str!("../codex/vendor/role.md").to_owned(),
+                    ));
+                    blocks.push(block(
+                        Role::Instruction,
+                        include_str!("../codex/vendor/mode.md").to_owned(),
+                    ));
+                } else if agent.spec().completion.is_some() {
+                    blocks.push(block(Role::Instruction, concat!(
+                        "<multi_agent_role>You are a delegated agent. Use the recipient of your task as your path and report to its sender. ",
+                        "You can send progress with send_message. Your final answer is returned to the parent.",
+                        "</multi_agent_role>"
+                    ).to_owned()));
+                }
+            }
+            if let Some(doc) = codex::project::instructions(&self.workspace) {
+                blocks.push(block(Role::UserNote, doc))
+            }
+        }
+        if changed.iter().any(|c| {
+            matches!(
+                c,
+                FactKind::Workspace | FactKind::Shell | FactKind::Date | FactKind::Timezone
+            )
+        }) {
+            blocks.push(block(
+                Role::UserNote,
+                codex::environment_context(&codex::Environment {
+                    cwd: &f.workspace,
+                    shell: &f.shell,
+                    date: &f.date.to_string(),
+                    timezone: &f.timezone,
+                }),
+            ))
+        }
+        blocks
+    }
+    fn notice(&self, n: &Notice) -> Block {
+        block(Role::UserNote, notice(n))
+    }
+}
+
+impl Codex {
+    pub(super) fn operator_input(codex: &mut Vec<NativeTool>, nested: &mut Vec<NativeTool>) {
+        use Capability::OperatorInput;
+        let mut ask: Value =
+            serde_json::from_str(include_str!("../codex/vendor/request_user_input.json"))
+                .expect("pinned request_user_input");
+        let question = |ctx: &ToolContext, args: &Map<String, Value>| {
+            let message = args["questions"].to_string();
+            AskTool.call(ctx, json!({"message":message}).as_object().unwrap())
+        };
+        let mut planning = ask.clone();
+        planning["name"] = "message_user__request_user_input".into();
+        nested.push(function(OperatorInput, &planning, question));
+        ask["description"] = ask["description"]
+            .as_str()
+            .unwrap_or_default()
+            .replace(" This tool is only available in Plan mode.", "")
+            .into();
+        codex.push(function(OperatorInput, &ask, question));
+    }
+}

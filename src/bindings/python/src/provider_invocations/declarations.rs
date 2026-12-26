@@ -177,7 +177,6 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add("Role", role)?;
 
-    crate::port_protocol::register(module, "InvocationLedger", &["record", "list"], &[])?;
     crate::port_protocol::register(module, "ProviderProfileView", &[], &["profile_id"])?;
     crate::port_protocol::register(module, "NativeProvider", &["stream"], &["streaming"])
 }

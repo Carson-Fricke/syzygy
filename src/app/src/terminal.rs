@@ -13,7 +13,7 @@ use runtime::{
     contracts::{OutputChannel, OutputDelta},
     engine::read::{Event, Fact},
 };
-use syzygy_agent::Approval;
+use syzygy_local_tools::Approval;
 use uuid::Uuid;
 
 use super::{

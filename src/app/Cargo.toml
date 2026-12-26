@@ -18,10 +18,12 @@ gpui = { version = "0.2.2", optional = true }
 gpui-component = { version = "=0.5.1", optional = true }
 gpui-component-assets = { version = "=0.5.1", optional = true }
 markdown = { version = "1", optional = true }
-runtime = { workspace = true, features = ["anthropic", "responses", "postgres", "openrouter"] }
+runtime = { workspace = true, features = ["anthropic", "responses", "postgres", "openrouter", "workspace"] }
 serde.workspace = true
 serde_json.workspace = true
-syzygy-agent.workspace = true
+syzygy-app-definitions.workspace = true
+syzygy-coding-agent.workspace = true
+syzygy-local-tools.workspace = true
 syzygy-harness.workspace = true
 tiktoken-rs = { version = "0.12.1", optional = true }
 uuid = { version = "1", features = ["v4"] }
@@ -32,5 +34,6 @@ base64 = "0.22"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"], optional = true }
 
 [dev-dependencies]
+syzygy-plain.workspace = true
 postgres = "0.19"
 tempfile = "3"

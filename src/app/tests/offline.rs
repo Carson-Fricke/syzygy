@@ -151,7 +151,7 @@ impl Host for Seeder {
                 },
             )]
             .into(),
-            policy: Arc::new(syzygy_agent::Operator),
+            policy: Arc::new(syzygy_app_definitions::Operator),
             registry: Arc::new(registry(&b, &self.tools)),
         })
     }
@@ -162,11 +162,11 @@ fn registry(binding: &ProviderBinding, tools: &ToolSet) -> Registries {
         ..Default::default()
     };
     r.harnesses
-        .register(Arc::new(syzygy_agent::Plain::default()))
+        .register(Arc::new(syzygy_plain::Plain::default()))
         .unwrap();
     r.models.insert(
         binding.model_id.clone(),
-        syzygy_agent::catalog(&ServedModel {
+        syzygy_harness::catalog::model_facts(&ServedModel {
             id: binding.model_id.clone(),
             name: binding.model_id.clone(),
             context_window: 10_000,
@@ -206,7 +206,7 @@ fn registry(binding: &ProviderBinding, tools: &ToolSet) -> Registries {
         ProviderSpec {
             id: binding.provider.clone(),
             endpoint: "https://example.invalid".parse().unwrap(),
-            auth: AuthKind::ChatGptAccount,
+            auth: AuthKind::SignIn("chatgpt".into()),
             models: ModelSource::Listed(vec![row]),
         },
     );
@@ -250,6 +250,60 @@ fn reply(text: &str, replay: Value, call: &str, arguments: &str) -> ModelReply {
     }
 }
 
+#[test]
+fn plain_host_grants_preserve_the_profile_and_model_summary() {
+    use runtime::engine::{Compaction, ContextPolicy, Model};
+    let key = "review".to_owned();
+    let binding = ProviderBinding {
+        provider: "test".into(),
+        model_id: "scripted".into(),
+        account: "test-connection".into(),
+    };
+    let summary = Compaction {
+        policy: ContextPolicy::default(),
+        instructions: "Retain review findings.".into(),
+    };
+    let model = Model {
+        profile: key.clone(),
+        provider: Arc::new(Scripted(
+            reply("ok", Value::Null, "read", "{}"),
+            binding.clone(),
+        )),
+        options: Default::default(),
+    };
+    let workspace = tempdir().unwrap();
+    let resources = syzygy_plain::resources(
+        "reader".into(),
+        syzygy_coding_agent::coding(key.clone(), None),
+        syzygy_local_tools::environment::facts(workspace.path().into(), PermissionMode::Ask),
+        Arc::new(stopping("read")),
+        vec![syzygy_plain::Grant {
+            binding: binding.clone(),
+            key: key.clone(),
+            model,
+            summary: Some(summary.clone()),
+            reasoning: vec![],
+        }],
+    )
+    .unwrap();
+    let registry = resources.registry;
+    let facts = &registry.models[&key];
+    assert_eq!(facts.default_harness, "plain");
+    assert_eq!(registry.plain, facts.default_harness);
+    assert_eq!(
+        registry
+            .harnesses
+            .get(&registry.plain)
+            .unwrap()
+            .summary(facts),
+        Some(summary)
+    );
+    assert!(resources.providers.contains_key(&binding));
+    assert!(registry.tools.contains_key("read"));
+    assert!(resources.policy.check_actor("reader").is_ok());
+    assert!(resources.policy.check_actor("other").is_err());
+}
+
 /// A chat bound as the app binds one.
 fn create(engine: &Engine, chat: &str, binding: Value, tool: &str) {
     let bound = ProviderBinding {
@@ -258,14 +312,14 @@ fn create(engine: &Engine, chat: &str, binding: Value, tool: &str) {
         account: binding["connection"].as_str().unwrap().into(),
     };
     let r = registry(&bound, &stopping(tool));
-    let config = syzygy_agent::coding(bound.model_id, None)
+    let config = syzygy_coding_agent::coding(bound.model_id, None)
         .with_harness(HarnessPick::Plain)
         .unwrap()
         .with_capabilities(CapabilitySet::default())
         .unwrap()
         .with_tools(ToolSelection::new([tool.into()]))
         .unwrap();
-    let facts = syzygy_agent::facts(
+    let facts = syzygy_local_tools::environment::facts(
         binding["workspace"].as_str().unwrap().into(),
         PermissionMode::Ask,
     );
@@ -277,7 +331,7 @@ fn create(engine: &Engine, chat: &str, binding: Value, tool: &str) {
             &Authority {
                 registries: &r,
                 actor: "operator",
-                policy: &syzygy_agent::Operator,
+                policy: &syzygy_app_definitions::Operator,
             },
         )
         .unwrap();

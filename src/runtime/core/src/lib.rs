@@ -1,9 +1,11 @@
 //! Portable workflow execution and conversation runtime policies.
 
-pub mod callbacks;
 #[cfg(feature = "evals")]
 pub use syzygy_runtime_evals as evals;
-pub mod workflows;
+pub use syzygy_workflow_graph as workflows;
+
+#[cfg(feature = "workspace")]
+pub mod workspace;
 
 #[cfg(feature = "anthropic")]
 pub use syzygy_adapter_anthropic_messages as anthropic;

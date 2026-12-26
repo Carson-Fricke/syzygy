@@ -59,7 +59,7 @@ fn workspace(exe: &Path) -> Result<PathBuf> {
 
 fn open() -> Result<()> {
     let root = workspace(&std::env::current_exe()?)?;
-    let home = Home::new(AccountStore::default_location()?, None);
+    let home = desktop::interactive(Home::new(AccountStore::default_location()?, None));
     let store = match std::env::var("SYZYGY_DATABASE_URL") {
         Ok(url) => connect_chats(&url, &home)?,
         Err(_) => {

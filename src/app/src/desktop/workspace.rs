@@ -401,7 +401,8 @@ impl Desktop {
         let pane = if let Some(browser) = browser {
             browser
         } else if chat.workflow.is_some() {
-            self.workflow_pane(id, column, window, cx)
+            let pane = self.workflow_pane(id, column, window, cx);
+            self.selectable_pane(pane, id, cx)
         } else if chat.transcript.turns.is_empty() && chat.agent {
             stack()
                 .flex_1()
@@ -415,7 +416,8 @@ impl Desktop {
                 .flex_col()
                 .child(self.welcome(id, column, cx))
         } else {
-            self.transcript(id, column, cx)
+            let pane = self.transcript(id, column, cx);
+            self.selectable_pane(pane, id, cx)
         };
         let body = stack()
             .id(("view", id))
@@ -430,7 +432,9 @@ impl Desktop {
                 cx.listener(move |this, _, w, cx| {
                     if this.focused != id {
                         this.focus_tab(id, cx);
-                        this.focus_input(w, cx);
+                        if !this.tabs[&id].selection.dragging {
+                            this.focus_input(w, cx);
+                        }
                         this.save_layout()
                     }
                 }),
@@ -603,7 +607,7 @@ impl Desktop {
     ) -> Div {
         let bounds = size(
             width,
-            (window.viewport_size().height - view::HEADER_HEIGHT - view::STATUS_HEIGHT).max(px(1.)),
+            (window.viewport_size().height - view::HEADER_HEIGHT).max(px(1.)),
         );
         self.render_layout(&self.layout, bounds, vec![], window, cx)
     }

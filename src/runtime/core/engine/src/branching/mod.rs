@@ -242,8 +242,12 @@ impl Engine {
     pub fn capabilities(&self, id: &str, position: u64) -> Result<Capabilities, Error> {
         self.live_source(id)?;
         let kind = self.conversation(id)?.kind;
-        let activity = self.activity(id)?;
         let chat = kind == Kind::Chat;
+        let activity = if chat {
+            self.0.availability.get(self, id)?
+        } else {
+            self.activity(id)?
+        };
         let can_message = match kind {
             Kind::Chat => activity != Activity::Cancelled,
             Kind::Agent => self.tree_entry(id)?.accepts_input,

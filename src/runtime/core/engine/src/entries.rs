@@ -146,6 +146,10 @@ pub mod ids {
     /// turn's work. Results recorded before it never wake the conversation.
     pub const INTERRUPTED: &str = "notice:interrupted:";
 
+    /// Additional model context appended with a tool result, distinct from
+    /// a scheduled prompt or other delivery that starts its own turn.
+    pub const TOOL_CONTEXT: &str = "context-";
+
     /// The one terminal status of an agent or a workflow run.
     pub const END: &str = "status:end";
 
@@ -369,6 +373,22 @@ pub(crate) fn message(
     for part in parts.into_iter().flatten() {
         if let Part::File(file) = part {
             entry = entry.with(format!("{FILE_KEY}{}", file.sha256), "1");
+        }
+    }
+    // Large tool output lives beside the log as well, but must not be
+    // projected as an inline attachment on every subsequent model request.
+    if let Some(artifacts) = message
+        .content()
+        .result()
+        .and_then(|result| result.get(crate::files::ARTIFACTS))
+        .and_then(Value::as_array)
+    {
+        for item in artifacts {
+            if let Ok(file) =
+                serde_json::from_value::<syzygy_runtime_contracts::model::FileRef>(item.clone())
+            {
+                entry = entry.with(format!("{FILE_KEY}{}", file.sha256), "1");
+            }
         }
     }
     entry.answers = meta.answers;

@@ -1,0 +1,26 @@
+[package]
+name = "syzygy-harness"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = "0.4"
+globset = "0.4"
+ignore = "0.4"
+regex = "1"
+rquickjs = "0.11.0"
+runtime = { workspace = true, features = ["workspace"] }
+serde_json.workspace = true
+syzygy-local-tools.workspace = true
+syzygy-plain.workspace = true
+tempfile = "3"
+
+[dev-dependencies]
+runtime = { workspace = true, features = ["anthropic", "workspace"] }
+sha2.workspace = true

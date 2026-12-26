@@ -2,9 +2,8 @@
 //! while they run.
 
 use super::super::{
-    ChatOptions, Result, Session,
-    agents::Home,
-    approval_preview,
+    ChatOptions, Result, Session, approval_preview,
+    catalog::Home,
     chats::{Chats, Finish, Run},
 };
 use async_channel::Sender;
@@ -19,7 +18,7 @@ use std::{
     io,
     sync::{Arc, mpsc},
 };
-use syzygy_agent::Approval;
+use syzygy_local_tools::Approval;
 
 pub(super) enum Update {
     /// The new chat was saved.

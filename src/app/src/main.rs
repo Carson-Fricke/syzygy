@@ -1,7 +1,7 @@
 //! A terminal coding harness backed by the portable conversation runtime.
 #![cfg_attr(syzygy_windows_app, windows_subsystem = "windows")]
 
-mod agents;
+mod catalog;
 mod chats;
 #[cfg(feature = "desktop")]
 mod desktop;
@@ -17,7 +17,7 @@ mod terminal;
 #[cfg(all(windows, feature = "desktop"))]
 mod windows_startup;
 
-use agents::{Agent, Agents, DEFAULT_AGENT, Home};
+use catalog::{Agents, Home};
 use chats::{Chats, tool_output};
 use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser};
 use runtime::engine::configuration::{
@@ -41,7 +41,8 @@ use std::{
     process::Command,
     sync::Arc,
 };
-use syzygy_agent::Approval;
+use syzygy_app_definitions::agents::{self, Agent, DEFAULT_AGENT};
+use syzygy_local_tools::Approval;
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -70,6 +71,7 @@ enum LoginProvider {
     #[value(name = "chatgpt")]
     ChatGpt,
     Codex,
+    // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
     ClaudeSubscription,
 }
 
@@ -286,9 +288,12 @@ fn main() {
     #[cfg(all(windows, feature = "desktop"))]
     if cfg!(syzygy_windows_app) && std::env::args_os().len() == 1 {
         windows_startup::launch();
+        chats::processes().shutdown();
         return;
     }
-    if let Err(error) = entry(Cli::parse()) {
+    let outcome = entry(Cli::parse());
+    chats::processes().shutdown();
+    if let Err(error) = outcome {
         eprintln!("Syzygy: {}", printable(&error.to_string()));
         std::process::exit(1);
     }
@@ -298,6 +303,7 @@ fn auth_error(error: Box<dyn Error + Send + Sync>) -> Box<dyn Error> {
     error
 }
 
+// IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
 fn sign_in_claude_code() -> Result<()> {
     if std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
         .ok()
@@ -362,6 +368,7 @@ fn entry(cli: Cli) -> Result<()> {
                         .map_err(auth_error)?;
                     println!("ChatGPT account connected.");
                 }
+                // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
                 LoginProvider::ClaudeSubscription => sign_in_claude_code()?,
             }
             Ok(())
@@ -370,6 +377,7 @@ fn entry(cli: Cli) -> Result<()> {
             match options.selected() {
                 LoginProvider::ChatGpt => accounts.forget()?,
                 LoginProvider::Codex => accounts.disconnect_codex()?,
+                // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
                 LoginProvider::ClaudeSubscription => anthropic::claude_subscription::sign_out()?,
             }
             println!("Provider disconnected locally.");
@@ -383,8 +391,7 @@ fn entry(cli: Cli) -> Result<()> {
         }
         #[cfg(feature = "desktop")]
         Action::Ui { options, chat } => {
-            let mut home = Home::new(accounts, options.config.clone());
-            home.interactive = true;
+            let home = desktop::interactive(Home::new(accounts, options.config.clone()));
             let chats = open_chats(&home)?;
             desktop::open(home, options, chat, chats)
         }
@@ -525,11 +532,11 @@ impl ChatOptions {
         }
         if let Some(saved) = Agents::load(catalog)? {
             let chosen = self.agent.as_deref().unwrap_or(DEFAULT_AGENT);
-            return Ok((Some(chosen.into()), saved.get(chosen).clone()));
+            return Ok((Some(chosen.into()), saved.get(chosen)?.clone()));
         }
         if self.config.is_some() || self.agent.is_some() {
             let missing = io::Error::from(io::ErrorKind::NotFound);
-            return Err(agents::unreadable(catalog, &missing));
+            return Err(catalog::unreadable(catalog, &missing));
         }
         let model = models()?
             .into_iter()
@@ -567,7 +574,7 @@ impl Session {
         providers::learn(&provider, config.model(), &home.accounts);
         Ok(Self {
             account: providers::account(&provider, &home.accounts)?,
-            facts: syzygy_agent::facts(workspace, config.values()?.permissions),
+            facts: syzygy_local_tools::environment::facts(workspace, config.values()?.permissions),
             config,
         })
     }
@@ -622,7 +629,11 @@ fn approval_preview(action: Approval<'_>) -> String {
         } => format!(
             "Edit {}\n{}",
             path.display(),
-            syzygy_harness::diff::unified(&path.display().to_string(), Some(before), Some(after)),
+            syzygy_local_tools::diff::unified(
+                &path.display().to_string(),
+                Some(before),
+                Some(after)
+            ),
         ),
         Approval::Command { directory, command } => format!(
             "Run in {} with your OS permissions\n{}",

@@ -1,0 +1,64 @@
+name: Syzygy CI
+on: [push, pull_request]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p syzygy --no-default-features -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Build workspace tests and fetch dependencies
+        run: cargo test --locked --workspace --all-features --no-run
+      - name: Run offline tests with a disposable PostgreSQL cluster
+        shell: pwsh
+        env:
+          SYZYGY_TEST_LOOPBACK_ONLY: "1"
+          HTTP_PROXY: http://127.0.0.1:1
+          HTTPS_PROXY: http://127.0.0.1:1
+          ALL_PROXY: http://127.0.0.1:1
+          NO_PROXY: localhost,127.0.0.1,::1
+        run: |
+          $pg = Get-ChildItem "$env:ProgramFiles\PostgreSQL\*\bin\initdb.exe" |
+            Sort-Object { [int]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1 -ExpandProperty DirectoryName
+          if (!$pg) { throw 'PostgreSQL tools unavailable' }
+
+          $data = Join-Path $env:RUNNER_TEMP syzygy-db
+          $pw = [Guid]::NewGuid().ToString('N')
+          $pwFile = Join-Path $env:RUNNER_TEMP pgpw
+          Set-Content -LiteralPath $pwFile -Value $pw -Encoding ascii
+          & "$pg\initdb.exe" -D $data -U postgres -A scram-sha-256 --pwfile=$pwFile -E UTF8 --locale=C
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$pg\pg_ctl.exe" -D $data -l "$env:RUNNER_TEMP\postgres.log" -o '-h 127.0.0.1 -p 55432' -w start
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          try {
+            $env:SYZYGY_TEST_DATABASE_URL = "postgresql://postgres:$pw@127.0.0.1:55432/postgres"
+            cargo test --locked --offline --workspace --all-features --no-fail-fast -- --skip live_codex_backend --skip live_fetch
+            $code = $LASTEXITCODE
+          } finally {
+            & "$pg\pg_ctl.exe" -D $data -m fast -w stop
+          }
+          exit $code

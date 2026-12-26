@@ -337,6 +337,9 @@ impl Transcript {
                 "Notice",
                 returned.message.message.content().text().to_owned(),
             )),
+            // The tool call already appears in the work group. Its extra
+            // model context belongs in replay, not in the conversation UI.
+            Fact::Notice(notice) if notice.message.source == runtime::engine::sources::TOOL => {}
             Fact::Notice(notice) => {
                 if let Some(retry) = retrying(notice) {
                     let wait = if retry.later {

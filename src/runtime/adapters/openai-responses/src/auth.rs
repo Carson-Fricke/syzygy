@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Request, Response, Server};
 use uuid::Uuid;
 
-use crate::{API as RESOURCE, ChatGpt, Error, checked, read_json, transport};
+use crate::{API as RESOURCE, ChatGpt, Error, checked, dispatch, read_json};
 
 const REGISTRATION_CLIENT: &str = "dynamic_agent_client";
 const CALLBACK: &str = "/auth/callback";
@@ -67,6 +67,10 @@ pub struct Session {
     refresh_token: String,
     scope: String,
     expires_at: u64,
+    // Pending tokens are protected with the grant, never used as credentials
+    // until identity verification succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<(Tokens, u64)>,
 }
 
 pub(crate) fn identity_key(issuer: &str, subject: &str) -> String {
@@ -92,7 +96,7 @@ impl Session {
     }
 
     pub fn needs_refresh(&self) -> bool {
-        self.expires_at <= now().saturating_add(60)
+        self.pending.is_some() || self.expires_at <= now().saturating_add(60)
     }
 
     pub(crate) fn bearer(&self) -> Result<&str, Error> {
@@ -108,7 +112,7 @@ impl Session {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Tokens {
     access_token: String,
     refresh_token: String,
@@ -158,14 +162,9 @@ fn verify_identity(
     if header.alg != Algorithm::RS256 {
         return Err(invalid());
     }
-    let jwks: JwkSet = read_json(checked(
-        client
-            .http
-            .get(&client.oauth.jwks)
-            .timeout(HTTP_TIMEOUT)
-            .send()
-            .map_err(transport)?,
-    )?)?;
+    let jwks: JwkSet = read_json(checked(dispatch(
+        client.http.get(&client.oauth.jwks).timeout(HTTP_TIMEOUT),
+    )?)?)?;
     let key = DecodingKey::from_jwk(jwks.find(kid).ok_or_else(invalid)?).map_err(|_| invalid())?;
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
@@ -275,6 +274,7 @@ pub(crate) fn sign_in(
             ));
         }
         Ok(Session {
+            pending: None,
             host: host.clone(),
             client_id: client_id.to_owned(),
             subject: identity.sub,
@@ -303,6 +303,14 @@ pub(crate) fn sign_in(
 }
 
 pub(crate) fn refresh(client: &ChatGpt, session: &mut Session) -> Result<(), Error> {
+    stage(client, session)?;
+    verify_pending(client, session)
+}
+
+pub(crate) fn stage(client: &ChatGpt, session: &mut Session) -> Result<(), Error> {
+    if session.pending.is_some() {
+        return Ok(());
+    }
     let tokens = exchange(
         client,
         &[
@@ -314,31 +322,42 @@ pub(crate) fn refresh(client: &ChatGpt, session: &mut Session) -> Result<(), Err
     )?;
     let scope = tokens.scope.as_deref().unwrap_or(&session.scope);
     tokens.validate(scope)?;
-    if let Some(id_token) = tokens.id_token {
-        let identity = verify_identity(client, &id_token, &session.client_id, None)?;
+    let expires = now().saturating_add(tokens.expires_in);
+    session.pending = Some((tokens, expires));
+    Ok(())
+}
+
+pub(crate) fn verify_pending(client: &ChatGpt, session: &mut Session) -> Result<(), Error> {
+    let (tokens, _) = session.pending.as_ref().ok_or(Error::Reconnect)?;
+    if let Some(id_token) = tokens.id_token.as_ref() {
+        let identity = verify_identity(client, id_token, &session.client_id, None)?;
         if identity.sub != session.subject {
             return Err(Error::SignIn(
                 "the renewed ChatGPT identity did not match this account",
             ));
         }
-        session.id_token = id_token;
+        session.id_token.clone_from(id_token);
         session.email = identity.email;
     }
-    session.scope = scope.to_owned();
+
+    let (tokens, expires) = session.pending.take().ok_or(Error::Reconnect)?;
+    if let Some(scope) = tokens.scope {
+        session.scope = scope;
+    }
     session.access_token = tokens.access_token;
     session.refresh_token = tokens.refresh_token;
-    session.expires_at = now().saturating_add(tokens.expires_in);
+    session.expires_at = expires;
     Ok(())
 }
 
 fn exchange(client: &ChatGpt, form: &[(&str, &str)]) -> Result<Tokens, Error> {
-    let response = client
-        .http
-        .post(&client.oauth.token)
-        .timeout(HTTP_TIMEOUT)
-        .form(form)
-        .send()
-        .map_err(transport)?;
+    let response = dispatch(
+        client
+            .http
+            .post(&client.oauth.token)
+            .timeout(HTTP_TIMEOUT)
+            .form(form),
+    )?;
     match checked(response) {
         Ok(response) => read_json(response),
         Err(Error::Http {

@@ -14,6 +14,7 @@
 //! upload lasts; a file that could not be uploaded goes inline.
 
 pub mod catalog;
+// IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
 pub mod claude_subscription;
 mod stream;
 mod wire;
@@ -37,6 +38,7 @@ use syzygy_runtime_contracts::model::{
     Support, Transport, Uploaded,
 };
 
+// IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
 pub use claude_subscription::{
     connect as claude_subscription_connect, sign_in as claude_subscription_sign_in,
     sign_out as claude_subscription_sign_out, subscription_scope,
@@ -104,13 +106,16 @@ impl Default for Settings {
     }
 }
 
+#[derive(Clone)]
 enum Authentication {
     ApiKey { http: Client, uploads: Client },
+    // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
     Subscription(Arc<claude_subscription::Subscription>),
 }
 
 /// The Messages API for one API key or subscription and model. Each request
 /// brings its own instructions, tools and effort.
+#[derive(Clone)]
 pub struct Claude {
     endpoint: Url,
     files: Url,
@@ -156,6 +161,17 @@ pub fn request_body(
     history: &[ModelItem],
     options: &RequestOptions,
 ) -> Result<Value, ProviderError> {
+    body_with_billing(model, connection, settings, history, options, false)
+}
+
+fn body_with_billing(
+    model: &str,
+    connection: &str,
+    settings: &Settings,
+    history: &[ModelItem],
+    options: &RequestOptions,
+    billing: bool,
+) -> Result<Value, ProviderError> {
     catalog::model(model).support.check(options)?;
     let sources = Sources {
         files: options.files.as_ref(),
@@ -163,7 +179,10 @@ pub fn request_body(
         until: until(settings),
         audit: true,
     };
-    wire::prepare(model, connection, settings, history, options, &sources).map(|(_, body)| body)
+    wire::prepare(
+        model, connection, settings, history, options, &sources, billing,
+    )
+    .map(|(_, body)| body)
 }
 
 /// The shortest an upload may still last for a request to refer to it:
@@ -265,6 +284,7 @@ impl Claude {
         })
     }
 
+    // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
     pub fn subscription(model: &str, settings: Settings) -> Result<Self, ProviderError> {
         if model.trim().is_empty() {
             return Err(ProviderError::invalid("Claude needs a model"));
@@ -284,6 +304,7 @@ impl Claude {
         })
     }
 
+    // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
     fn subscription_client(&self, token: &str, uploads: bool) -> Result<Client, ProviderError> {
         let bearer = header::HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| ProviderError::auth("invalid Claude Code subscription token"))?;
@@ -327,6 +348,7 @@ impl Claude {
                 let get = || uploads.get(url.clone()).query(&[("limit", "1000")]);
                 deliver(get, None, LABEL)?
             }
+            // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
             Authentication::Subscription(subscription) => {
                 let token = subscription.bearer()?;
                 let client = self.subscription_client(&token, true)?;
@@ -344,98 +366,17 @@ impl Claude {
         let rows = list["data"].as_array().ok_or_else(invalid)?;
         Ok(rows.iter().filter_map(catalog::listed).collect())
     }
-
-    /// Upload each stored file the history refers to that has no upload
-    /// lasting past `until`, and remember the upload. A file that fails to
-    /// upload is sent inline.
-    fn upload_files(&self, history: &[ModelItem], options: &RequestOptions, until: u64) {
-        let (Some(files), Some(lifetime)) = (&options.files, self.settings.file_lifetime) else {
-            return;
-        };
-        let lifetime = lifetime.clamp(Duration::from_secs(3600), Duration::from_secs(7_776_000));
-        for file in stored_files(history) {
-            let Some(kind) = kind(&file.media_type) else {
-                continue;
-            };
-            if files.uploaded(&self.connection, file, until).is_some() {
-                continue;
-            }
-            let expires = now().saturating_add(millis(lifetime));
-            if let Some(id) = self.upload(files, file, kind, lifetime, options) {
-                let upload = Uploaded {
-                    id,
-                    expires: Some(expires),
-                };
-                files.record_upload(&self.connection, file, &upload);
-            }
-        }
-    }
-
-    /// Upload one file; `None` if it could not be.
-    fn upload(
-        &self,
-        files: &Files,
-        file: &FileRef,
-        kind: Kind,
-        lifetime: Duration,
-        options: &RequestOptions,
-    ) -> Option<String> {
-        let bytes = files.read(file).ok()?;
-        // A text document is read as plain text whatever its text type.
-        let media_type = match kind {
-            Kind::Text => "text/plain",
-            Kind::Image | Kind::Pdf => file.media_type.as_str(),
-        };
-        let name = file.name.clone().unwrap_or_else(|| {
-            match kind {
-                Kind::Image => "image",
-                Kind::Pdf => "document.pdf",
-                Kind::Text => "document.txt",
-            }
-            .to_owned()
-        });
-        multipart::Part::bytes(Vec::new())
-            .mime_str(media_type)
-            .ok()?;
-        let form = || {
-            let part = multipart::Part::bytes(bytes.clone())
-                .file_name(name.clone())
-                .mime_str(media_type)
-                .expect("the media type was checked");
-            multipart::Form::new()
-                .part("file", part)
-                .text("expires_in_seconds", lifetime.as_secs().to_string())
-        };
-        let response = match &self.auth {
-            Authentication::ApiKey { uploads, .. } => {
-                let build = || uploads.post(self.files.clone()).multipart(form());
-                deliver(build, options.cancellation.as_ref(), LABEL).ok()?
-            }
-            Authentication::Subscription(subscription) => {
-                let token = subscription.bearer().ok()?;
-                let client = self.subscription_client(&token, true).ok()?;
-                let build = || client.post(self.files.clone()).multipart(form());
-                deliver(build, options.cancellation.as_ref(), LABEL).ok()?
-            }
-        };
-        if !response.status().is_success() {
-            return None;
-        }
-        let body: Value = serde_json::from_reader(response.take(1024 * 1024)).ok()?;
-        body["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-    }
 }
 
-use syzygy_provider_http::exchange::KeyTransport;
+use syzygy_runtime_contracts::model::Cancellation;
 use syzygy_runtime_contracts::model::ProviderModel;
 use syzygy_runtime_contracts::model::{Account, Body, Codec, EventStream, Prepared};
 
 pub struct Messages<'a> {
+    transport: &'a Claude,
     pub settings: &'a Settings,
     pub until: u64,
+    billing: bool,
 }
 impl Codec for Messages<'_> {
     fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
@@ -452,22 +393,19 @@ impl Codec for Messages<'_> {
             request.history,
             request.options,
             &sources,
+            self.billing,
         )?;
-        Ok(Body::new(request, body.to_string(), move |response| {
-            let status = response.status();
-            if !status.is_success() {
-                return Err(refused(status.as_u16(), response));
-            }
-            let media = response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok());
-            if !media.is_some_and(is_event_stream) {
-                return Err(ProviderError::invalid(
-                    "the Anthropic response is not an SSE stream",
-                ));
-            }
+        let payload = body.to_string();
+        let continuation = (!request.options.provider_tools.is_empty()).then(|| Continuation {
+            transport: self.transport.clone(),
+            body,
+            cancellation: request.options.cancellation.clone(),
+            prior: Vec::new(),
+        });
+        Ok(Body::new(request, payload, move |response| {
+            let response = validate_stream(response)?;
             let frames = Frames {
+                continuation,
                 response,
                 catalog,
                 decoder: SseDecoder::default(),
@@ -504,45 +442,29 @@ impl Transport for Claude {
         let until = until(&self.settings);
         self.upload_files(request.history, request.options, until);
         Ok(Box::new(Messages {
+            transport: self,
             settings: &self.settings,
             until,
+            // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
+            billing: matches!(self.auth, Authentication::Subscription(_)),
         }))
     }
     fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError> {
-        match &self.auth {
-            Authentication::ApiKey { http, .. } => {
-                let transport = KeyTransport {
-                    client: http,
-                    endpoint: &self.endpoint,
-                    label: LABEL,
-                    fingerprint: &self.connection,
-                };
-                transport.send(body, account)
-            }
-            Authentication::Subscription(subscription) => {
-                if account.fingerprint != self.connection {
-                    return Err(ProviderError::auth("the Claude Code account changed"));
-                }
-                body.deliver(account, |payload, cancellation| {
-                    let token = subscription.bearer()?;
-                    let client = self.subscription_client(&token, false)?;
-                    deliver(
-                        || client.post(self.endpoint.clone()).body(payload.clone()),
-                        cancellation,
-                        LABEL,
-                    )
-                })
-            }
+        if account.fingerprint != self.connection {
+            return Err(ProviderError::auth("the Claude account changed"));
         }
+        body.deliver(account, |payload, cancel| self.post(payload, cancel))
     }
 
     fn audit(&self, history: &[ModelItem], options: &RequestOptions) -> Option<Value> {
-        request_body(
+        body_with_billing(
             &self.model,
             &self.connection,
             &self.settings,
             history,
             options,
+            // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
+            matches!(self.auth, Authentication::Subscription(_)),
         )
         .ok()
     }
@@ -582,8 +504,12 @@ fn refused(status: u16, response: Response) -> ProviderError {
     error
 }
 
+mod continuation;
+use continuation::{Continuation, validate_stream};
+
 /// Frames pulled from one streamed message. Dropping it closes the response.
 struct Frames {
+    continuation: Option<Continuation>,
     response: Response,
     catalog: Catalog,
     decoder: SseDecoder,
@@ -624,7 +550,16 @@ impl Frames {
         match self.assembler.push(&event)? {
             Step::Nothing => {}
             Step::Delta(delta) => self.pending.push_back(Frame::Delta(delta)),
-            Step::Message(message) => {
+            Step::Message(mut message) => {
+                if let Some(resume) = &mut self.continuation
+                    && let Some(next) = resume.next(&mut message)?
+                {
+                    self.response = next;
+                    self.assembler = Assembler::default();
+                    self.decoder = SseDecoder::default();
+                    self.eof = false;
+                    return Ok(());
+                }
                 let reply = self.catalog.reply(message)?;
                 self.pending.push_back(Frame::Completed(reply));
                 self.done = true;
@@ -639,19 +574,12 @@ impl Frames {
                 "the Anthropic stream ended before the message did",
             ));
         }
-        let mut buffer = [0u8; 8192];
-        let count = self
-            .response
-            .read(&mut buffer)
-            .map_err(|_| ProviderError::disconnected("the Anthropic stream broke off"))?;
-        self.received += count;
-        if self.received > STREAM_LIMIT {
-            return Err(ProviderError::invalid(
-                "the Anthropic stream exceeds its byte limit",
-            ));
-        }
-        self.eof = count == 0;
-        self.decoder.push(&buffer[..count])?;
+        self.eof = self.decoder.read_chunk(
+            &mut self.response,
+            &mut self.received,
+            STREAM_LIMIT,
+            "Anthropic",
+        )?;
         Ok(())
     }
 }
@@ -659,3 +587,5 @@ impl Frames {
 #[cfg(test)]
 #[path = "../tests/unit/provider.rs"]
 mod tests;
+
+mod uploads;

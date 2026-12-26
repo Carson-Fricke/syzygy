@@ -31,21 +31,6 @@ pub fn wait_for_recovery<E>(
     assert_owned()
 }
 
-/// Run the same bounded slice for root, helper, and phase conversations.
-/// A settled attempt returns its one result. An open attempt re-enters the
-/// same host boundary with the next iteration index.
-pub fn run_slice<T, E>(
-    limit: usize,
-    mut run_iteration: impl FnMut(usize, bool) -> Result<Option<T>, E>,
-) -> Result<Option<T>, E> {
-    for iteration in 0..limit {
-        if let Some(result) = run_iteration(iteration, iteration + 1 < limit)? {
-            return Ok(Some(result));
-        }
-    }
-    Ok(None)
-}
-
 const RECOVERY_DELAYS: [f64; 3] = [1.0, 2.0, 4.0];
 const MAX_RECOVERY_DELAY: f64 = 60.0;
 const MAX_IDENTICAL_FAILURES: usize = 3;

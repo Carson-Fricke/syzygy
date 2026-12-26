@@ -42,6 +42,8 @@ pub(super) struct Tab {
     /// Workflows scroll as one document. Chat views measure only nearby turns.
     pub scroll: ScrollHandle,
     pub turns: ListState,
+    pub selection: view::Selection,
+    pub composer_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub strip: ScrollHandle,
     pub jumped_to: Option<usize>,
     pub selector: Entity<TurnSelector>,
@@ -107,6 +109,8 @@ impl Tab {
             draft_tokens: 0,
             scroll,
             turns,
+            selection: view::Selection::new(cx),
+            composer_bounds: Default::default(),
             selector,
             jumped_to: None,
             disclosed: Default::default(),
@@ -187,9 +191,7 @@ impl Desktop {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?
             }
-            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-            std::fs::write(&tmp, serde_json::to_vec(&data)?)?;
-            std::fs::rename(tmp, &path)
+            runtime::storage::replace_projection(&path, &serde_json::to_vec(&data)?)
         };
         if let Err(e) = save() {
             eprintln!("Could not save desktop layout: {e}")

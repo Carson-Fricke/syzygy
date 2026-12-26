@@ -772,21 +772,58 @@ impl crate::ToolContext {
             .ok_or("missing admitted provider")?;
         let options = RequestOptions {
             provider_model: Some(Arc::new(offer.provider_model.clone())),
+            cancellation: model.options.cancellation.clone(),
             provider_tools: vec![ability],
             ..Default::default()
         };
         host.reserve_request(&conversation)
             .map_err(|e| e.to_string())?;
-        let stream = model
-            .provider
-            .request(&[ModelItem::user(task)], &options)
-            .map_err(|e| e.to_string())?;
-        for frame in stream {
-            if let Frame::Completed(reply) = frame.map_err(|e| e.to_string())? {
-                return Ok(reply.text);
+        let key = format!("hosted:{}", self.idempotency_key);
+        let record = |id: String, kind: &str, body: Value| -> Result<(), crate::ToolError> {
+            let entry = NewEntry::new(id, kind, body);
+            self.engine
+                .log()
+                .append(
+                    self.engine.workspace(),
+                    &[Write {
+                        conversation: &self.conversation,
+                        after: None,
+                        entries: &[entry],
+                    }],
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        record(
+            key.clone(),
+            "hosted.request",
+            json!({"call_id":self.call_id,"invocation":self.invocation,
+            "model":offer.provider_model.id,"tool":self.tool}),
+        )?;
+        let result = (|| {
+            let stream = model.provider.request(&[ModelItem::user(task)], &options)?;
+            for frame in stream {
+                if let Frame::Completed(reply) = frame? {
+                    return Ok(reply);
+                }
             }
-        }
-        Err("Hosted tool returned no completed answer.".into())
+            Err(syzygy_runtime_contracts::model::ProviderError::invalid(
+                "Hosted tool returned no completed answer.",
+            ))
+        })();
+        let (ok, usage, status) = match &result {
+            Ok(reply) => (true, &reply.usage, None),
+            Err(error) => (false, &error.usage, error.status),
+        };
+        record(
+            format!("{key}:end"),
+            "hosted.result",
+            json!({"request":key,"call_id":self.call_id,"ok":ok,"usage":usage,"status":status,
+           "cancelled":options.cancellation.as_ref().is_some_and(|signal|signal.cancelled())}),
+        )?;
+        result
+            .map(|reply| reply.text)
+            .map_err(|error| error.to_string().into())
     }
 
     /// The request's configuration at admission, independent of later changes.

@@ -40,6 +40,21 @@ fn cost(agent: &Agent) -> u64 {
 pub(super) fn spent(engine: &Engine, id: &str) -> Result<u64, Error> {
     let mut total = 0_u64;
     for child in children(engine, id)? {
+        // A rebind replaces the current spec, but all earlier task assignments
+        // are durable budget debits. Live steering writes no new spec.
+        if child.term > 1 && child.kind == Kind::Agent {
+            let specs = engine.log().read(
+                &syzygy_runtime_storage::Query::conversation(engine.workspace(), &child.id)
+                    .kinds(&[SPEC]),
+            )?;
+            for prior in specs.into_iter().rev().skip(1) {
+                let agent: Agent = serde_json::from_value(prior.body)
+                    .map_err(|e| Error::Invalid(e.to_string()))?;
+                if agent.task {
+                    total = total.saturating_add(cost(&agent));
+                }
+            }
+        }
         let agent = Agent::assignment(&child);
         let taken = agent
             .as_ref()

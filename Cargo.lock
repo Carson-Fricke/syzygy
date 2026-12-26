@@ -5907,8 +5907,8 @@ dependencies = [
 name = "runtime"
 version = "0.1.0"
 dependencies = [
- "serde",
  "serde_json",
+ "serde_yaml",
  "syzygy-adapter-anthropic-messages",
  "syzygy-adapter-openai-responses",
  "syzygy-adapter-openrouter",
@@ -5923,6 +5923,7 @@ dependencies = [
  "syzygy-tool-dispatch",
  "syzygy-worker-execution",
  "syzygy-workflow-graph",
+ "tempfile",
 ]
 
 [[package]]
@@ -7103,8 +7104,11 @@ dependencies = [
  "runtime",
  "serde",
  "serde_json",
- "syzygy-agent",
+ "syzygy-app-definitions",
+ "syzygy-coding-agent",
  "syzygy-harness",
+ "syzygy-local-tools",
+ "syzygy-plain",
  "tempfile",
  "tiktoken-rs",
  "uuid",
@@ -7141,7 +7145,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "syzygy-plain",
  "syzygy-provider-http",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
@@ -7176,7 +7179,6 @@ dependencies = [
  "postgres",
  "serde_json",
  "sha2 0.10.9",
- "syzygy-plain",
  "syzygy-runtime-contracts",
  "syzygy-runtime-engine",
  "syzygy-runtime-storage",
@@ -7185,15 +7187,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "syzygy-agent"
+name = "syzygy-app-definitions"
 version = "0.1.0"
 dependencies = [
- "chrono",
- "iana-time-zone",
+ "runtime",
+ "serde",
+ "serde_json",
+ "syzygy-coding-agent",
+ "syzygy-harness",
+ "syzygy-local-tools",
+ "tempfile",
+]
+
+[[package]]
+name = "syzygy-coding-agent"
+version = "0.1.0"
+dependencies = [
  "runtime",
  "serde_json",
- "syzygy-harness",
- "tempfile",
 ]
 
 [[package]]
@@ -7203,21 +7214,35 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "globset",
+ "ignore",
+ "regex",
+ "rquickjs",
+ "runtime",
+ "serde_json",
+ "sha2 0.10.9",
+ "syzygy-local-tools",
+ "syzygy-plain",
+ "tempfile",
+]
+
+[[package]]
+name = "syzygy-local-tools"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
  "grep-matcher",
  "grep-regex",
  "grep-searcher",
  "htmd",
+ "iana-time-zone",
  "ignore",
  "portable-pty",
- "regex",
  "reqwest",
- "rquickjs",
  "runtime",
  "serde",
  "serde_json",
- "serde_yaml",
- "sha2 0.10.9",
- "syzygy-plain",
+ "syzygy-provider-http",
  "tempfile",
  "tiny_http",
  "tungstenite",
@@ -7228,7 +7253,10 @@ name = "syzygy-plain"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "syzygy-adapter-openai-responses",
+ "syzygy-runtime-contracts",
  "syzygy-runtime-engine",
+ "syzygy-runtime-storage",
 ]
 
 [[package]]
@@ -7286,7 +7314,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "syzygy-adapter-postgres",
- "syzygy-plain",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
  "syzygy-runtime-storage",

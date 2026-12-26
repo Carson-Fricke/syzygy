@@ -125,6 +125,15 @@ pub(crate) enum Holdoff {
 }
 
 pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> {
+    fold(engine, conversation, true)
+}
+
+// Inherited messages are context only. They never make a fork runnable.
+pub(crate) fn local(engine: &Engine, conversation: &str) -> Result<State, Error> {
+    fold(engine, conversation, false)
+}
+
+fn fold(engine: &Engine, conversation: &str, history: bool) -> Result<State, Error> {
     let log = engine.log();
     let here = Query::conversation(engine.workspace(), conversation);
     let newest = log
@@ -138,7 +147,7 @@ pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> 
     };
     for entry in log.read(&here.kinds(FOLDED))? {
         if entry.kind == syzygy_runtime_storage::CONVERSATION {
-            if let Some(origin) = crate::branching::history_source(&entry)? {
+            if history && let Some(origin) = crate::branching::history_source(&entry)? {
                 state.prefix = engine.prefix_messages(origin)?;
             }
             continue;
@@ -512,5 +521,51 @@ impl Schedule {
             Self::Idle => Activity::Idle,
             Self::Cancelled => Activity::Cancelled,
         }
+    }
+}
+
+/// Only a UI read cache. The scheduler always makes its own decision.
+/// An append-only conversation cannot reuse an old cursor after deletion.
+#[derive(Default)]
+pub(crate) struct Availability(
+    std::sync::Mutex<std::collections::HashMap<String, (u64, String, Activity)>>,
+);
+
+impl Availability {
+    pub(crate) fn get(&self, engine: &Engine, chat: &str) -> Result<Activity, Error> {
+        let newest = engine
+            .log()
+            .read(
+                &Query::conversation(engine.workspace(), chat)
+                    .newest_first()
+                    .limit(1),
+            )?
+            .pop()
+            .ok_or_else(|| missing(chat))?;
+        let lock = || {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some((position, key, result)) = lock().get(chat)
+            && *position == newest.position
+            && *key == newest.id
+        {
+            return Ok(result.clone());
+        }
+        let state = local(engine, chat)?;
+        let result = state.next(engine.now()).activity();
+        // A future deadline can become runnable without a new entry.
+        if !matches!(result, Activity::Scheduled(_)) && state.newest == newest.position {
+            let mut cache = lock();
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+            cache.insert(
+                chat.to_owned(),
+                (newest.position, newest.id, result.clone()),
+            );
+        }
+        Ok(result)
     }
 }

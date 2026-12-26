@@ -87,3 +87,104 @@ fn durable_state_survives_deletion_and_refuses_corruption_or_an_occupied_destina
     assert!(other.engine.restore(&restored).is_err());
     assert!(texts_of(&other.script.requests()[0]).contains(&"answer".into()));
 }
+
+// Run with --ignored --nocapture. No credentials, network or timing assertions.
+#[test]
+#[ignore = "long history performance probe"]
+fn long_history_reads() {
+    use std::{
+        sync::{Arc, atomic::Ordering},
+        time::Instant,
+    };
+    use syzygy_runtime_contracts::{
+        MessageDirection,
+        session::{MessageContent, SessionMessage},
+    };
+    use syzygy_runtime_engine::{Append, Delivery, sources};
+    use syzygy_runtime_storage::{Log, Write};
+    for n in [1_000, 10_000, 100_000] {
+        let log = Arc::new(support::InterruptedLog::default());
+        let f = fixture(log.clone());
+        f.chat("a");
+        exchange(&f, "a", "hello", "done");
+        let content =
+            Arc::new(MessageContent::new("context", sources::TOOL, None, None, vec![]).unwrap());
+        for start in (0..n).step_by(1000) {
+            let mut entries = Vec::new();
+            for i in start..start + 1000 {
+                let msg = SessionMessage::new(
+                    format!("history-{i}"),
+                    MessageDirection::Instruction,
+                    content.clone(),
+                    0,
+                )
+                .unwrap();
+                entries.extend(
+                    Append::delivery("a", &Delivery::new(msg, sources::TOOL))
+                        .unwrap()
+                        .entries,
+                );
+            }
+            log.append(
+                f.engine.workspace(),
+                &[Write {
+                    conversation: "a",
+                    after: None,
+                    entries: &entries,
+                }],
+            )
+            .unwrap();
+        }
+        let cut = f
+            .engine
+            .entries(
+                "a",
+                Window {
+                    newest_first: true,
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap()[0]
+            .position;
+        let at = f.engine.checkpoint("a", cut).unwrap();
+        f.engine.fork(&at, "b").unwrap();
+        for chat in ["a", "b"] {
+            for operation in ["status", "capabilities"] {
+                let mut samples = vec![];
+                for _ in 0..5 {
+                    log.rows.store(0, Ordering::Relaxed);
+                    let start = Instant::now();
+                    if operation == "status" {
+                        f.engine.status(chat).unwrap();
+                    } else {
+                        assert!(f.engine.capabilities(chat, 0).unwrap().can_message);
+                    }
+                    samples.push(start.elapsed());
+                }
+                samples.sort();
+                println!(
+                    "{n} {chat} {operation} median {:?} worst {:?} rows {}",
+                    samples[2],
+                    samples[4],
+                    log.rows.load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn availability_is_bounded_until_the_next_append() {
+    use std::sync::{Arc, atomic::Ordering};
+    let log = Arc::new(support::InterruptedLog::default());
+    let f = fixture(log.clone());
+    f.chat("chat");
+    exchange(&f, "chat", "hello", "reply");
+    assert!(!f.engine.capabilities("chat", 0).unwrap().can_resume);
+    log.rows.store(0, Ordering::Relaxed);
+    assert!(!f.engine.capabilities("chat", 0).unwrap().can_resume);
+    assert!(log.rows.load(Ordering::Relaxed) < 10);
+    f.engine.send("chat", "next", "again", Value::Null).unwrap();
+    assert!(f.engine.capabilities("chat", 0).unwrap().can_resume);
+}

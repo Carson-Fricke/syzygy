@@ -176,35 +176,152 @@ fn usage_ring(used: usize, limit: Option<usize>, color: u32) -> impl IntoElement
     .size(px(20.))
 }
 
+#[derive(Clone)]
+pub(super) struct Meter {
+    model: String,
+    counts: [usize; 7],
+    measured: Option<usize>,
+    used: usize,
+    limit: Option<usize>,
+    color: u32,
+}
+
+impl Meter {
+    pub(super) fn details(&self) -> Div {
+        let Self {
+            counts,
+            measured,
+            used,
+            limit,
+            color,
+            ..
+        } = *self;
+        let mut panel = stack().gap_2();
+        let summary = match limit {
+            Some(n) => format!(
+                "{} of {} tokens · {} used",
+                number(used),
+                number(n),
+                percent(used, n)
+            ),
+            None => format!("{} tokens · Window size unknown", number(used)),
+        };
+        panel = panel.child(label(summary, TEXT).text_size(px(13.)));
+        if let Some(limit) = limit {
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .h(px(5.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(rgb(LINE))
+                    .child(
+                        div()
+                            .h_full()
+                            .min_w(px(if used > 0 { 2. } else { 0. }))
+                            .w(relative((used as f32 / limit as f32).min(1.)))
+                            .bg(rgb(color)),
+                    ),
+            );
+        }
+        panel = panel.child(label("Estimated breakdown", MUTED).mt_1());
+        let mut bar = row().w_full().h(px(7.)).rounded_full().overflow_hidden();
+        let mut rows = stack().gap_1();
+        for (i, ((name, color), count)) in CATEGORIES.into_iter().zip(counts).enumerate() {
+            if count == 0 && i >= 5 {
+                continue;
+            }
+            if count > 0 {
+                bar = bar.child(
+                    div()
+                        .h_full()
+                        .w(relative(count as f32 / used as f32))
+                        .bg(rgb(color)),
+                );
+            }
+            rows = rows.child(
+                row()
+                    .gap_2()
+                    .child(div().size(px(8.)).rounded(px(2.)).bg(rgb(color)))
+                    .child(label(name, TEXT).flex_1())
+                    .child(label(number(count), TEXT))
+                    .child(label(percent(count, used), MUTED).w(px(40.)).text_right()),
+            );
+        }
+        let mut foot = stack().pt_2().border_t_1().border_color(rgb(LINE));
+        if let Some(input) = measured {
+            foot = foot.child(label(
+                format!("Last request · {} input tokens reported", number(input)),
+                MUTED,
+            ));
+        }
+        panel
+            .child(bar)
+            .child(rows)
+            .child(foot.child(label("Shares are of the estimated next input.", MUTED)))
+    }
+}
+
 impl Desktop {
-    pub(super) fn context_meter(&self, id: usize) -> impl IntoElement + use<> {
+    pub(super) fn usage_meter(&self, id: usize) -> Meter {
         let tab = &self.tabs[&id];
         let chat = &self.chats[tab.page.index];
         let usage = &chat.transcript.usage;
         let counts = usage.breakdown(tab.draft_tokens);
         let measured = usage.measured.map(|(_, n)| n);
         let used = counts.iter().sum::<usize>();
-        let config = chat.shown();
+        let (config, served) = self.preview(id);
         let model = config.model().clone();
         let size = config.values().map(|values| values.context);
-        let limit = options::window(chat.served.as_ref(), size.unwrap_or_default());
+        let limit = options::window(served, size.unwrap_or_default());
         let limit = limit.map(|n| n as usize);
         let color = match limit {
             Some(n) if used >= n => 0xf0aaa2,
             Some(n) if used >= n * 4 / 5 => 0xe9bc79,
             _ => 0x80c3b2,
         };
+        Meter {
+            model,
+            counts,
+            measured,
+            used,
+            limit,
+            color,
+        }
+    }
+
+    pub(super) fn context_meter(
+        &self,
+        id: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let chat = &self.chats[self.tabs[&id].page.index];
+        let meter = self.usage_meter(id);
         row()
             .id(("context", id))
+            .debug_selector(|| format!("context-meter-{id}"))
+            .when(
+                !chat.busy
+                    && !chat.configuring
+                    && !chat.agent
+                    && (chat.options.is_some() || chat.can_configure),
+                |el| {
+                    el.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.focus_tab(id, cx);
+                            this.open_panel(true, w, cx)
+                        }))
+                },
+            )
             .size(px(28.))
             .justify_center()
             .rounded_md()
             .hover_fill(HOVER)
-            .child(usage_ring(used, limit, color))
+            .child(usage_ring(meter.used, meter.limit, meter.color))
             .hoverable_tooltip(move |window, cx| {
-                let model = model.clone();
+                let meter = meter.clone();
                 Tooltip::element(move |_, _| {
-                    let mut panel = stack()
+                    stack()
                         .w(px(302.))
                         .gap_2()
                         .font_family(".SystemUIFont")
@@ -216,72 +333,11 @@ impl Desktop {
                                         .text_size(px(15.))
                                         .font_weight(FontWeight::SEMIBOLD),
                                 )
-                                .child(label(model.clone(), MUTED).max_w(px(165.)).truncate()),
-                        );
-                    let summary = match limit {
-                        Some(n) => format!(
-                            "{} of {} tokens · {} used",
-                            number(used),
-                            number(n),
-                            percent(used, n)
-                        ),
-                        None => format!("{} tokens · Window size unknown", number(used)),
-                    };
-                    panel = panel.child(label(summary, TEXT).text_size(px(13.)));
-                    if let Some(limit) = limit {
-                        panel = panel.child(
-                            div()
-                                .w_full()
-                                .h(px(5.))
-                                .rounded_full()
-                                .overflow_hidden()
-                                .bg(rgb(LINE))
                                 .child(
-                                    div()
-                                        .h_full()
-                                        .min_w(px(if used > 0 { 2. } else { 0. }))
-                                        .w(relative((used as f32 / limit as f32).min(1.)))
-                                        .bg(rgb(color)),
+                                    label(meter.model.clone(), MUTED).max_w(px(165.)).truncate(),
                                 ),
-                        );
-                    }
-                    panel = panel.child(label("Estimated breakdown", MUTED).mt_1());
-                    let mut bar = row().w_full().h(px(7.)).rounded_full().overflow_hidden();
-                    let mut rows = stack().gap_1();
-                    for (i, ((name, color), count)) in
-                        CATEGORIES.into_iter().zip(counts).enumerate()
-                    {
-                        if count == 0 && i >= 5 {
-                            continue;
-                        }
-                        if count > 0 {
-                            bar = bar.child(
-                                div()
-                                    .h_full()
-                                    .w(relative(count as f32 / used as f32))
-                                    .bg(rgb(color)),
-                            );
-                        }
-                        rows = rows.child(
-                            row()
-                                .gap_2()
-                                .child(div().size(px(8.)).rounded(px(2.)).bg(rgb(color)))
-                                .child(label(name, TEXT).flex_1())
-                                .child(label(number(count), TEXT))
-                                .child(label(percent(count, used), MUTED).w(px(40.)).text_right()),
-                        );
-                    }
-                    let mut foot = stack().pt_2().border_t_1().border_color(rgb(LINE));
-                    if let Some(input) = measured {
-                        foot = foot.child(label(
-                            format!("Last request · {} input tokens reported", number(input)),
-                            MUTED,
-                        ));
-                    }
-                    panel
-                        .child(bar)
-                        .child(rows)
-                        .child(foot.child(label("Shares are of the estimated next input.", MUTED)))
+                        )
+                        .child(meter.details())
                 })
                 .p_3()
                 .build(window, cx)

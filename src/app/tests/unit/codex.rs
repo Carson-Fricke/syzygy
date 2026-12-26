@@ -9,7 +9,7 @@ fn session_for_model(dir: &std::path::Path, model: &str) -> (Chats, Session) {
     let chats = support::chats_with(&home);
     let mut binding = support::binding(dir);
     binding.account.provider = "chatgpt".into();
-    binding.config = crate::agents::Agent::plain("chatgpt", model)
+    binding.config = syzygy_app_definitions::agents::Agent::plain("chatgpt", model)
         .definition(Some("primary"))
         .unwrap()
         // The local App Server capture uses a custom, standard-tier provider.
@@ -47,7 +47,7 @@ fn both_coding_profiles_use_the_same_search_and_mcp_handlers() {
         } else {
             ("claude", "claude-scripted")
         };
-        let mut agent = crate::agents::Agent::plain(provider, model);
+        let mut agent = syzygy_app_definitions::agents::Agent::plain(provider, model);
         agent.tools = Some(vec![
             "shell".into(),
             "search_web".into(),
@@ -112,7 +112,7 @@ fn both_coding_profiles_use_the_same_search_and_mcp_handlers() {
 
 #[test]
 fn explicit_tools_do_not_control_codex_delegation() {
-    let mut agent = crate::agents::Agent::plain("codex", MODEL);
+    let mut agent = syzygy_app_definitions::agents::Agent::plain("codex", MODEL);
     agent.tools = Some(vec![
         "read-files".into(),
         "web-search".into(),
@@ -134,7 +134,7 @@ fn explicit_tools_do_not_control_codex_delegation() {
 #[test]
 fn opening_requests_match_the_model_catalog() {
     let openings: Value = serde_json::from_str(include_str!(
-        "../../../harness/tests/fixtures/codex-0.180.0-alpha.5/openings.json"
+        "../../../definitions/harness/tests/fixtures/codex-0.180.0-alpha.5/openings.json"
     ))
     .unwrap();
     for (model, reference) in openings.as_object().unwrap() {
@@ -192,7 +192,7 @@ fn app_server_catalog_and_replay() {
     let (chats, binding) = session(dir.path());
     let script = Arc::new(Script::serving(MODEL));
     let fixture: Value = serde_json::from_str(include_str!(
-        "../../../harness/tests/fixtures/codex-0.180.0-alpha.5/gpt-6.3-astra.json"
+        "../../../definitions/harness/tests/fixtures/codex-0.180.0-alpha.5/gpt-6.3-astra.json"
     ))
     .unwrap();
     let replay = fixture[1]["input"].as_array().unwrap();
@@ -340,7 +340,7 @@ fn web_search_is_an_explicit_hosted_grant() {
         blocked_domains: vec![],
     });
     let fixture: Value = serde_json::from_str(include_str!(
-        "../../../harness/tests/fixtures/codex-0.180.0-alpha.5/gpt-5.5.json"
+        "../../../definitions/harness/tests/fixtures/codex-0.180.0-alpha.5/gpt-5.5.json"
     ))
     .unwrap();
     let search = fixture[0]["tools"]
@@ -446,7 +446,7 @@ fn a_named_worker_returns_and_accepts_a_followup() {
     );
     assert_eq!(chats.engine().agents("chat").unwrap().len(), 1);
     let captured: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../harness/tests/fixtures/codex-0.180.0-alpha.5/collaboration.json"
+        "../../../definitions/harness/tests/fixtures/codex-0.180.0-alpha.5/collaboration.json"
     ))
     .unwrap();
     // The captured server used an opaque fixture token as its task. Only
@@ -783,7 +783,7 @@ fn codex_resumes_after_inline_compaction_with_the_same_tools() {
     let requests = script.requests();
     assert_eq!(requests.len(), 3);
     let fixture: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../harness/tests/fixtures/codex-0.180.0-alpha.5/gpt-6.3-astra.json"
+        "../../../definitions/harness/tests/fixtures/codex-0.180.0-alpha.5/gpt-6.3-astra.json"
     ))
     .unwrap();
     let summary = fixture[2]["input"].as_array().unwrap().last().unwrap()["content"][0]["text"]

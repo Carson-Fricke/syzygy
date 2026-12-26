@@ -256,12 +256,18 @@ impl From<Error> for ProviderError {
                     }
                     None => format!("OpenAI refused the request ({code_name})"),
                 };
-                let error = match code.as_deref() {
-                    Some("content_filter" | "content_policy_violation") => {
-                        Self::filtered(message).with_status(status)
-                    }
-                    _ => http_failure(status, retry_after, message),
-                };
+                let error =
+                    match code.as_deref() {
+                        // These fail before generation. Native transport has already
+                        // invalidated the stale cursor and selected full HTTP replay.
+                        Some(
+                            "previous_response_not_found" | "websocket_connection_limit_reached",
+                        ) if status == 400 => Self::disconnected(message).with_status(status),
+                        Some("content_filter" | "content_policy_violation") => {
+                            Self::filtered(message).with_status(status)
+                        }
+                        _ => http_failure(status, retry_after, message),
+                    };
                 match usage {
                     Some(usage) => http_failure_usage(error, &usage),
                     None => error,
@@ -418,12 +424,9 @@ impl ChatGpt {
         if self.backend == Backend::Codex {
             request = request.query(&[("client_version", CATALOG_CLIENT_VERSION)]);
         }
-        let list: Models = read_json(checked(
-            request
-                .timeout(Duration::from_secs(30))
-                .send()
-                .map_err(transport)?,
-        )?)?;
+        let list: Models = read_json(checked(dispatch(
+            request.timeout(Duration::from_secs(30)),
+        )?)?)?;
         Ok(list
             .models
             .into_iter()
@@ -518,9 +521,16 @@ pub(crate) fn error_code(value: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(crate) fn checked(
-    response: reqwest::blocking::Response,
+pub(crate) fn dispatch(
+    request: reqwest::blocking::RequestBuilder,
 ) -> Result<reqwest::blocking::Response, Error> {
+    let (client, request) = request.build_split();
+    let request = request.map_err(transport)?;
+    syzygy_provider_http::check_destination(request.url()).map_err(transport)?;
+    client.execute(request).map_err(transport)
+}
+
+fn checked(response: reqwest::blocking::Response) -> Result<reqwest::blocking::Response, Error> {
     check_status(response.status(), response.headers().clone(), response)
 }
 

@@ -1,10 +1,13 @@
 //! What the operator can choose for each setting, given what is known of the
 //! model. The panel and the agent editor both offer these.
 
-use super::super::agents::{GRANTS, Grant, PERMISSIONS, granted, harness_name};
 use runtime::{
     contracts::model::{MediaKind, ServedModel},
     engine::configuration::*,
+};
+use syzygy_app_definitions::{
+    agents::{PERMISSIONS, harness_name},
+    tools::{GRANTS, Grant, granted},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,7 +127,7 @@ pub(super) fn harnesses(
     served: Option<&ServedModel>,
     chosen: &HarnessPick,
 ) -> Vec<Choice<HarnessPick>> {
-    let own = served.map(|served| syzygy_agent::catalog(served).default_harness);
+    let own = served.map(|served| syzygy_harness::catalog::model_facts(served).default_harness);
     let automatic = match own {
         Some(id) => format!("Automatic ({})", harness_name(&id)),
         None => "Automatic".into(),
@@ -189,14 +192,14 @@ pub(super) fn grants(
             matches!(&values.harness,HarnessPick::Named(name) if name=="codex")
                 || matches!(&values.harness, HarnessPick::ModelDefault)
                     && served.is_some_and(|model| {
-                        model.id.starts_with("gpt-") || model.id.starts_with("codex-")
+                        syzygy_harness::catalog::family(&model.id).1 == "codex"
                     })
         }
         Grant::Local(Capability::ViewImages) => {
             served.is_none_or(|served| served.support.media.contains(&MediaKind::Image))
         }
         Grant::Local(_) => true,
-        Grant::Application(name) => name != syzygy_harness::web::BROWSER || cfg!(windows),
+        Grant::Application(name) => name != syzygy_local_tools::web::BROWSER || cfg!(windows),
         Grant::Hosted(kind) => {
             served.is_some_and(|served| served.support.provider_tools.contains(&kind))
         }

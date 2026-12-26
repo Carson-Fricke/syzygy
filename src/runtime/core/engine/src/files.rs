@@ -18,6 +18,7 @@ use crate::{Engine, Error};
 /// its workspace carries its key: messages and results that carry the file,
 /// and a host's own entries that hold it, such as an upload's record.
 pub const FILE_KEY: &str = "file:";
+pub(crate) const ARTIFACTS: &str = "artifacts";
 
 impl Engine {
     /// The same engine with a file store, which file parts refer to.
@@ -160,4 +161,59 @@ impl FileReader for Reader {
             .store
             .record_upload(&self.workspace, &file.sha256, account, &upload);
     }
+}
+
+// Keep exact evidence for retrieval without requiring it to fit in one model
+// request. Only model-facing text is shortened. Binary parts use store_parts.
+impl Engine {
+    pub(crate) fn bound_tool_text(
+        &self,
+        execution: &mut crate::tools::Execution,
+    ) -> Result<(), Error> {
+        if self.0.files.is_none() {
+            return Ok(());
+        }
+        let mut artifacts = Vec::new();
+        let mut bound = |text: &mut String| -> Result<(), Error> {
+            if text.len() <= 32 * 1024 {
+                return Ok(());
+            }
+            let file = self.store_file(text.as_bytes(), "text/plain", Some("tool-result.txt"))?;
+            let preview = excerpt(text, &file.sha256);
+            artifacts.push(file);
+            *text = preview;
+            Ok(())
+        };
+        bound(&mut execution.text)?;
+        for part in &mut execution.parts {
+            if let Part::Text { text } = part {
+                bound(text)?;
+            }
+        }
+        if let Some(serde_json::Value::String(text)) = execution.result.get_mut("text") {
+            bound(text)?;
+        }
+        if let Some(serde_json::Value::String(text)) = execution
+            .failure
+            .as_mut()
+            .and_then(|v| v.get_mut("message"))
+        {
+            bound(text)?;
+        }
+        if !artifacts.is_empty() {
+            artifacts.dedup_by(|a, b| a.sha256 == b.sha256);
+            execution
+                .result
+                .insert(ARTIFACTS.into(), serde_json::json!(artifacts));
+        }
+        Ok(())
+    }
+}
+fn excerpt(text: &str, key: &str) -> String {
+    let head = &text[..text.floor_char_boundary(4096)];
+    let tail = &text[text.ceil_char_boundary(text.len() - 4096)..];
+    format!(
+        "{head}\n[Full tool output stored as sha256:{key}, {} bytes]\n{tail}",
+        text.len()
+    )
 }

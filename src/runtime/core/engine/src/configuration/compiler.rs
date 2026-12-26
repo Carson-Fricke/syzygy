@@ -292,7 +292,7 @@ impl AgentConfig {
         }
         let support = &provider_model.support;
         let mut native = BTreeMap::<Capability, Vec<RegisteredTool>>::new();
-        for tool in profile.tools_for(self, variant, &resolved.capabilities, support) {
+        for tool in profile.tools(Some(self), variant, &resolved.capabilities, support) {
             if !resolved.capabilities.contains(tool.capability) {
                 return Err(Layer::Host.rejects("profile offered ungranted capability"));
             }
@@ -331,52 +331,14 @@ impl AgentConfig {
             blocks.sort_by_key(|b| b.position);
             tools.push(tool.install(support, &mut handlers)?);
         }
-        let completion = if phase {
-            Some(&registry.phase_completion)
-        } else if self.spec.completion == Some(CompletionMode::Explicit) {
-            Some(&registry.completion)
-        } else {
-            None
-        };
-        if let Some(handler) = completion {
-            let tool = handler
-                .as_ref()
-                .ok_or_else(|| Layer::Host.rejects("missing completion handler"))?;
-            let name = tool.declaration.name();
-            // A host can already advertise its completion tool in a specific position.
-            if resolved.application_tools.iter().any(|n| n == name) {
-                let registered = &registry.tools[name];
-                if !std::sync::Arc::ptr_eq(&tool.handler, &registered.handler)
-                    || tool.declaration != registered.declaration
-                    || tool.operation != registered.operation
-                {
-                    return Err(Layer::Host.rejects("conflicting completion handler"));
-                }
-            } else {
-                tools.push(tool.clone().install(support, &mut handlers)?)
-            }
-        }
-        for name in &resolved.application_tools {
-            let tool = &registry.tools[name];
-            if tool.declaration.name() != name
-                || !matches!(tool.declaration, Declaration::Function { .. })
-            {
-                return Err(
-                    Layer::Host.rejects(format!("invalid application declaration for {name}"))
-                );
-            }
-            tools.push(tool.clone().install(support, &mut handlers)?)
-        }
-        for ability in &resolved.provider_tools {
-            let name = match ability {
-                ProviderTool::WebSearch { .. } => "web_search",
-                ProviderTool::WebFetch => "web_fetch",
-                ProviderTool::CodeExecution => "code_execution",
-            };
-            if tools.iter().any(|tool| tool.name() == name) {
-                return Err(Layer::Host.rejects(format!("duplicate provider tool {name}")));
-            }
-        }
+        self.install_application_tools(
+            registry,
+            &resolved,
+            support,
+            phase,
+            &mut tools,
+            &mut handlers,
+        )?;
         let mut handlers = Arc::new(handlers);
         if let Some(package) = profile.package(variant, &tools, handlers.clone()) {
             let mut exposed = ToolSet::top_level();
@@ -542,5 +504,63 @@ impl Resolution {
             .into_iter()
             .filter_map(|(cause, applies)| applies.then_some(cause))
             .collect()
+    }
+}
+
+impl AgentConfig {
+    fn install_application_tools(
+        &self,
+        registry: &Registries,
+        resolved: &Resolved,
+        support: &Support,
+        phase: bool,
+        tools: &mut Vec<Declaration>,
+        handlers: &mut ToolSet,
+    ) -> Result<(), ConfigError> {
+        let completion = if phase {
+            Some(&registry.phase_completion)
+        } else if self.spec.completion == Some(CompletionMode::Explicit) {
+            Some(&registry.completion)
+        } else {
+            None
+        };
+        if let Some(handler) = completion {
+            let tool = handler
+                .as_ref()
+                .ok_or_else(|| Layer::Host.rejects("missing completion handler"))?;
+            let name = tool.declaration.name();
+            // A host can already advertise its completion tool in a specific position.
+            if resolved.application_tools.iter().any(|n| n == name) {
+                let registered = &registry.tools[name];
+                if !std::sync::Arc::ptr_eq(&tool.handler, &registered.handler)
+                    || tool.declaration != registered.declaration
+                    || tool.operation != registered.operation
+                {
+                    return Err(Layer::Host.rejects("conflicting completion handler"));
+                }
+            } else {
+                tools.push(tool.clone().install(support, handlers)?)
+            }
+        }
+        for name in &resolved.application_tools {
+            let tool = &registry.tools[name];
+            if tool.declaration.name() != name
+                || !matches!(tool.declaration, Declaration::Function { .. })
+            {
+                return Err(
+                    Layer::Host.rejects(format!("invalid application declaration for {name}"))
+                );
+            }
+            tools.push(tool.clone().install(support, handlers)?)
+        }
+        for ability in &resolved.provider_tools {
+            let Some(name) = registry.provider_tool_name.map(|name| name(ability)) else {
+                continue;
+            };
+            if tools.iter().any(|tool| tool.name() == name) {
+                return Err(Layer::Host.rejects(format!("duplicate provider tool {name}")));
+            }
+        }
+        Ok(())
     }
 }

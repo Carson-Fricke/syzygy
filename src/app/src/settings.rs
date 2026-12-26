@@ -3,9 +3,9 @@
 
 use runtime::engine::configuration::*;
 
+use crate::{Result, Session, catalog::Home, chats::Chats, providers};
 #[cfg(any(feature = "desktop", test))]
-use crate::agents::harness_name;
-use crate::{Result, Session, agents::Home, chats::Chats, providers};
+use syzygy_app_definitions::agents::harness_name;
 
 /// One change to a chat's settings.
 #[derive(Clone, Debug)]
@@ -233,7 +233,9 @@ pub(crate) fn describe(from: &Resolution, to: &Resolution) -> Vec<String> {
         harness_name(&b.harness.profile).to_owned(),
     );
     let mode = |mode: PermissionMode| {
-        let known = crate::agents::PERMISSIONS.into_iter().find(|p| p.0 == mode);
+        let known = syzygy_app_definitions::agents::PERMISSIONS
+            .into_iter()
+            .find(|p| p.0 == mode);
         known.map_or(String::new(), |(_, _, label)| label.to_owned())
     };
     changed("Permissions", mode(a.permissions), mode(b.permissions));

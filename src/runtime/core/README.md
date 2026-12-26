@@ -1,8 +1,8 @@
 # Runtime
 
-The `runtime` Rust crate exposes the portable workflow graph, callback execution,
+The `runtime` Rust crate exposes the portable workflow graph,
 contracts, provider projection, scheduling, tool policy, and storage
-policies. The `config` module resolves agent profiles. The
+policies. The `engine::configuration` module resolves agent profiles. The
 `contracts::model` module defines the provider contract, model messages, and
 tool types, with the checks every completed reply passes. The `engine` module
 keeps chats, sub-agents and workflow runs as conversations on the append-only
@@ -18,32 +18,10 @@ Enable the `postgres` feature for the PostgreSQL log, `responses` for
 ChatGPT subscriptions, `anthropic` for the Claude API, and `openrouter` for
 OpenRouter. Hosts can select a profile independently for each agent.
 
-## Workflow callbacks
-
-`callbacks::WorkflowCallback` accepts a `CallbackRequest` and returns a JSON
-object. An in-process Rust closure can implement it directly. `ProcessCallback`
-runs a configured program with an argument vector and a deadline. Use a bundle
-directory when the command needs paths relative to its workflow files.
-
-The command reads one UTF-8 JSON document from stdin until EOF. The envelope has
-`invocationId`, `operation`, an optional `phaseAttemptId`, and `payload`. The
-runtime sets `payload.protocolVersion` to 2. The payload for each operation is
-the same data passed to an in-process workflow extension.
-
-Write a single JSON document to stdout with the matching `invocationId` and
-either a `result` object or an `error` object with a nonempty `message`. Write
-diagnostics to stderr. An `execute` result contains a `completion` object. The
-host validates and accepts that proposed transition through its workflow store.
-The subprocess adapter bounds reply size to four MiB and waits for successful
-exit before accepting the reply.
-
-`JournaledCallback` reserves a durable invocation identity before calling the
-command. A retry joins its retained reply when available. A timeout, failed
-reply, or mismatched acknowledgement leaves a retained invocation requiring
-reconciliation. The callback invocation ID identifies the phase call. A harness
-submission inside that call retains its own canonical job ID.
-
-`FileInvocationJournal` gives local hosts durable request claims and terminal
-receipts. Replicated hosts can implement `InvocationJournal` using their shared
-persistence. File journals should reside in the local application's durable
-state directory.
+The optional `workspace` feature exposes `runtime::workspace` for canonical paths,
+bounded project files, YAML front matter and skill discovery. Profiles supply the
+search order and presentation. Hosts can call `Resources::from_grants` with
+an explicit profile factory to bind model grants, tools and summary overrides.
+The [Plain profile](../../definitions/harness/plain/) does this for hosts that
+supply their own instructions. Runtime crates and their test hosts remain
+independent of the definition crates.

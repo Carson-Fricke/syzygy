@@ -17,6 +17,7 @@ pub use syzygy_runtime_contracts::model::ProviderBinding;
 use url::Url;
 
 mod compiler;
+pub mod grants;
 pub use compiler::*;
 mod journal;
 pub use journal::*;
@@ -439,19 +440,9 @@ pub trait Profile: Send + Sync {
         None
     }
     /// An assigned child can have a narrower catalog than a top-level chat.
-    fn tools_for(
-        &self,
-        _agent: &AgentConfig,
-        variant: &Variant,
-        granted: &CapabilitySet,
-        support: &Support,
-    ) -> Vec<NativeTool> {
-        self.tools(variant, granted, support)
-    }
-    /// Native tools for the granted capabilities. A capability it
-    /// leaves out gets the system tool.
     fn tools(
         &self,
+        agent: Option<&AgentConfig>,
         variant: &Variant,
         granted: &CapabilitySet,
         support: &Support,
@@ -605,11 +596,11 @@ pub struct ProviderSpec {
 #[serde(deny_unknown_fields)]
 pub enum AuthKind {
     Session,
-    ApiKey { env: String }, // ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, ...
-    ChatGptAccount,         // OpenAI's sign-in for third-party apps
-    CodexAccount,           // linked Codex CLI account and workspace
-    ClaudeSubscription,     // Claude Code's subscription sign-in
-    GitHubDevice,           // Copilot, once its terms are checked
+    ApiKey {
+        env: String,
+    }, // ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, ...
+    /// The host resolves this opaque sign-in identifier to an account.
+    SignIn(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -152,6 +152,10 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
     assert!(session.needs_refresh());
     // Round-trip the credential record through the host's storage boundary.
     session = serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+    // Simulate losing the process between rotation and key lookup. The
+    // recovered grant must verify without a second exchange.
+    crate::auth::stage(&client, &mut session).unwrap();
+    session = serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
     client.refresh(&mut session).unwrap();
     assert!(!session.needs_refresh());
     assert_eq!(client.models(&session).unwrap()[0].id, "gpt-5.4");
@@ -689,7 +693,7 @@ fn top_level_tools_go_by_their_own_names() {
 #[test]
 fn codex_settings_match_the_pinned_capture() {
     let mut captured: Value = serde_json::from_str(include_str!(
-        "../../../../../harness/tests/fixtures/codex-rust-v0.179.0/gpt-5.5.json"
+        "../../../../../definitions/harness/tests/fixtures/codex-rust-v0.179.0/gpt-5.5.json"
     ))
     .unwrap();
     let options = RequestOptions {
@@ -831,4 +835,22 @@ fn a_reply_may_take_longer_than_the_wait_for_each_part() {
     assert_eq!(reply.unwrap().text, "01234567");
     assert_eq!(deltas.len(), 8);
     server.join().unwrap();
+}
+
+#[test]
+fn expired_websocket_cursors_are_retryable_but_invalid_requests_are_not() {
+    for (code, expected) in [
+        ("previous_response_not_found", true),
+        ("websocket_connection_limit_reached", true),
+        ("unknown_field", false),
+    ] {
+        let error = ProviderError::from(Error::Http {
+            status: 400,
+            code: Some(code.into()),
+            param: None,
+            retry_after: None,
+            usage: None,
+        });
+        assert_eq!(error.is_transient(), expected);
+    }
 }

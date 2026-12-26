@@ -184,6 +184,8 @@ fn connect(
 ) -> Result<(Socket, header::HeaderMap), Error> {
     let mut url = syzygy_provider_http::endpoint(&client.api, "responses", "Codex")
         .map_err(|_| Error::Invalid("Invalid Codex URL"))?;
+    syzygy_provider_http::check_destination(&url)
+        .map_err(|_| Error::Invalid("External provider requests disabled"))?;
     url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
         .map_err(|_| Error::Invalid("Invalid Codex scheme"))?;
     let host = url.host_str().ok_or(Error::Invalid("missing Codex host"))?;

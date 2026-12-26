@@ -1,6 +1,6 @@
 use super::*;
-use crate::agents::Agent;
 use runtime::contracts::model::ProviderToolKind;
+use syzygy_app_definitions::agents::Agent;
 
 fn codex(model: &str) -> ServedModel {
     runtime::responses::catalog::model(model)
@@ -76,7 +76,7 @@ fn harness_and_summary_choices_name_what_is_in_effect() {
     assert_eq!(selected(&custom), ["At 75%"]);
     // Every choice is one `agents.json` accepts.
     for choice in custom {
-        crate::agents::summaries(&choice.value).unwrap();
+        syzygy_app_definitions::agents::summaries(&choice.value).unwrap();
     }
 }
 
@@ -95,9 +95,9 @@ fn provider_tools_are_offered_where_the_model_has_them() {
     let chosen = regranted(&values, &[], search);
     let defaults = agent.grants().unwrap();
     let mut with_search = defaults.clone();
-    with_search.push(Grant::Application(syzygy_harness::web::SEARCH));
+    with_search.push(Grant::Application(syzygy_local_tools::web::SEARCH));
     assert_eq!(chosen, with_search);
-    let (local, hosted) = crate::agents::split(&chosen);
+    let (local, hosted) = syzygy_app_definitions::tools::split(&chosen);
     assert!(local.contains(Capability::Shell));
     assert!(hosted.is_empty());
     let shell = Grant::Local(Capability::Shell);
@@ -136,7 +136,7 @@ fn web_tools_round_trip_separately_from_hosted_tools() {
     assert!(values.provider_tools.is_empty());
     let switched = regranted(&values, apps, Grant::Application("browser"));
     assert_eq!(
-        crate::agents::application_tools(&switched),
+        syzygy_app_definitions::tools::application_tools(&switched),
         ["search_web".to_owned(), "fetch_url".to_owned()]
             .into_iter()
             .collect()

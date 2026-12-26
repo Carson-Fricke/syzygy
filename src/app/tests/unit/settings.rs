@@ -159,7 +159,7 @@ fn only_changes_that_cost_the_context_again_warn() {
         Some(reprocess)
     );
     assert_eq!(warning(Edit::Speed(Speed::Fast)), None);
-    let (local, hosted) = crate::agents::split(&[]);
+    let (local, hosted) = syzygy_app_definitions::tools::split(&[]);
     assert_eq!(
         warning(Edit::Tools(local, hosted)).as_deref(),
         Some(reprocess)
@@ -211,10 +211,10 @@ fn an_agent_replaces_the_chats_settings_and_older_requests_keep_theirs() {
     let f = fixture("claude-opus-5-5", true);
     f.apply(Edit::Reasoning("low".into()));
     let before = f.chats.settings("chat").unwrap();
-    let agent = crate::agents::Agent {
+    let agent = syzygy_app_definitions::agents::Agent {
         reasoning_effort: Some("max".into()),
         instructions: "Answer in one line.".into(),
-        ..crate::agents::Agent::plain("claude", "claude-opus-5-5")
+        ..syzygy_app_definitions::agents::Agent::plain("claude", "claude-opus-5-5")
     };
     let brief = agent.definition(Some("brief")).unwrap();
     f.apply(Edit::Agent(Box::new(brief.clone())));
@@ -235,7 +235,9 @@ fn the_history_describes_each_change() {
     f.apply(Edit::Permissions(PermissionMode::Autonomous));
     f.apply(Edit::Speed(Speed::Fast));
     f.apply(Edit::Context(ContextSize::Tokens(200_000)));
-    f.apply(Edit::Compaction(crate::agents::summaries("80%").unwrap()));
+    f.apply(Edit::Compaction(
+        syzygy_app_definitions::agents::summaries("80%").unwrap(),
+    ));
     f.apply(model("claude-sonnet-5-5"));
     let mut settings: Option<Resolution> = None;
     let mut lines = vec![];

@@ -97,9 +97,17 @@ fn catalog(connection: &str) -> Catalog {
         until: 0,
         audit: true,
     };
-    wire::prepare(MODEL, connection, &settings, &history, &options(), &sources)
-        .unwrap()
-        .0
+    wire::prepare(
+        MODEL,
+        connection,
+        &settings,
+        &history,
+        &options(),
+        &sources,
+        false,
+    )
+    .unwrap()
+    .0
 }
 
 /// Read one response's events as the provider's stream does.
@@ -176,6 +184,7 @@ fn profile_replays_raw_mcp_names_and_moves_the_cache_boundary_for_a_summary() {
         &[opening()],
         &options,
         &sources,
+        false,
     )
     .unwrap();
     assert_eq!(body["tools"][0]["name"], "mcp__research__read_trial");
@@ -201,6 +210,42 @@ fn profile_replays_raw_mcp_names_and_moves_the_cache_boundary_for_a_summary() {
     );
     assert_eq!(summary["messages"][2]["content"][1]["text"], "Summarize.");
     assert!(!summary["messages"][2].to_string().contains("cache_control"));
+}
+
+#[test]
+fn isolated_subscription_web_search_uses_supported_thinking_options() {
+    let options = RequestOptions {
+        provider_tools: vec![syzygy_runtime_contracts::model::ProviderTool::WebSearch {
+            allowed_domains: vec!["example.org".into()],
+            blocked_domains: vec![],
+        }],
+        ..Default::default()
+    };
+    let (server, claude) = subscription_server_for("claude-opus-5-6");
+    let peer = thread::spawn(move || {
+        let (request, body) = receive(&server);
+        let capture = fixture();
+        let answer = capture["streams"].as_array().unwrap().last().unwrap();
+        respond(
+            request,
+            200,
+            &[("Content-Type", "text/event-stream")],
+            events(answer.as_array().unwrap()),
+        );
+        body
+    });
+    let reply = complete_with(&claude, &[ModelItem::user("Find trial seven")], &options).unwrap();
+    assert_eq!(reply.text, "Trial seven passed.");
+    let body = peer.join().unwrap();
+    assert_eq!(
+        body["thinking"],
+        json!({"type":"adaptive","display":"omitted"})
+    );
+    assert_eq!(body["tools"][0]["name"], "web_search");
+    assert_eq!(body["tools"][0]["allowed_domains"], json!(["example.org"]));
+    assert!(body.get("context_management").is_none());
+    let api = prepare(&[opening()], &options).unwrap();
+    assert_eq!(api["thinking"]["display"], "updates");
 }
 
 #[test]
@@ -842,8 +887,8 @@ fn prepare_for(claude: &Claude, history: &[ModelItem]) -> Value {
     .unwrap()
 }
 
-#[test]
-fn subscription_requests_use_claude_codes_bearer_headers_and_endpoint() {
+// IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
+fn subscription_server_for(model: &str) -> (Server, Claude) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let settings = Settings {
         base_url: format!("http://{}/v1", server.server_addr()),
@@ -860,14 +905,20 @@ fn subscription_requests_use_claude_codes_bearer_headers_and_endpoint() {
     let claude = Claude {
         endpoint,
         files,
-        model: MODEL.into(),
+        model: model.into(),
         connection: "fixture-scope".into(),
         settings,
         auth: Authentication::Subscription(subscription),
     };
+    (server, claude)
+}
+
+#[test]
+fn subscription_requests_use_claude_codes_bearer_headers_and_endpoint() {
+    let (server, claude) = subscription_server_for(MODEL);
     let stream = events(fixture()["streams"][0].as_array().unwrap());
     let worker = thread::spawn(move || {
-        let (request, _) = receive(&server);
+        let (request, body) = receive(&server);
         assert_eq!(request.url(), "/v1/messages?beta=true");
         assert_eq!(
             header(&request, "authorization"),
@@ -879,12 +930,23 @@ fn subscription_requests_use_claude_codes_bearer_headers_and_endpoint() {
             header(&request, "anthropic-beta"),
             Some(claude_subscription::BETAS)
         );
+        assert!(
+            claude_subscription::BETAS
+                .split(',')
+                .any(|beta| beta == "per-turn-control-2026-07-01")
+        );
         assert_eq!(header(&request, "x-app"), Some("cli"));
         assert!(
             header(&request, "user-agent")
                 .unwrap()
                 .starts_with("claude-cli/")
         );
+        assert_eq!(
+            body["system"][0]["text"],
+            json!(claude_subscription::BILLING_HEADER)
+        );
+        assert!(body["system"][0].get("cache_control").is_none());
+        assert_eq!(body["system"][1]["cache_control"]["type"], "ephemeral");
         respond(
             request,
             200,
@@ -896,6 +958,10 @@ fn subscription_requests_use_claude_codes_bearer_headers_and_endpoint() {
     let reply = complete(&claude, &history).unwrap();
     assert_eq!(reply.calls[0].call_id, "toolu_fixture");
     assert_eq!(claude.connection(), "fixture-scope");
+    assert_eq!(
+        claude.audit(&history, &options()).unwrap()["system"][0]["text"],
+        json!(claude_subscription::BILLING_HEADER)
+    );
     worker.join().unwrap();
 }
 
@@ -1103,6 +1169,7 @@ fn user_parts_go_as_text_image_and_document_blocks() {
         &[ModelItem::User(parts)],
         &options,
         &sources,
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -1287,6 +1354,7 @@ fn top_level_tools_keep_their_own_names() {
         &history,
         &native,
         &sources,
+        false,
     )
     .unwrap()
     .0;
@@ -1520,4 +1588,40 @@ fn fast_requests_ask_for_the_faster_speed() {
     let model = "claude-sonnet-5-6";
     let refused = request_body(model, "fixture", &settings, &[opening()], &options);
     assert_eq!(refused.unwrap_err().kind, ErrorKind::Invalid);
+}
+
+#[test]
+fn server_search_continues_a_paused_reply_with_the_original_blocks() {
+    let (server, claude) = server();
+    let worker = thread::spawn(move || {
+        for (id, reason, text) in [
+            ("first", "pause_turn", "part one"),
+            ("second", "end_turn", "part two"),
+        ] {
+            let (request, body) = receive(&server);
+            if id == "second" {
+                let previous = body["messages"].as_array().unwrap().last().unwrap();
+                assert_eq!(previous["role"], "assistant");
+                assert_eq!(previous["content"][0]["text"], "part one");
+            }
+            let s = events(&[
+                json!({"type":"message_start","message":{"id":id,"model":MODEL,"type":"message","role":"assistant","content":[],"usage":{"input_tokens":10}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":2}}),
+                json!({"type":"message_stop"}),
+            ]);
+            respond(request, 200, &[("Content-Type", "text/event-stream")], s);
+        }
+    });
+    let mut opts = options();
+    opts.provider_tools = vec![syzygy_runtime_contracts::model::ProviderTool::WebSearch {
+        allowed_domains: vec![],
+        blocked_domains: vec![],
+    }];
+    let reply = complete_with(&claude, &[opening()], &opts).unwrap();
+    assert_eq!(reply.text, "part onepart two");
+    assert_eq!(reply.usage.unwrap().output_tokens, Some(4));
+    worker.join().unwrap();
 }

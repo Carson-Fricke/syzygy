@@ -64,7 +64,7 @@ pub use entries::{StoredEffect, StoredMessage, ids, kinds, sources};
 pub use files::FILE_KEY;
 pub use host::{Denial, Host, HostError, Interruption, Model};
 pub use jobs::{Job, JobEnd, JobStart, JobState, Tracked};
-pub use schedules::Schedule;
+pub use schedules::{Schedule, SchedulePolicy};
 pub use state::Activity;
 pub use syzygy_tool_dispatch::{Certainty, Operation};
 pub use tools::{
@@ -85,6 +85,7 @@ pub struct Engine(Arc<Inner>);
 
 #[derive(Clone)]
 struct Inner {
+    availability: Arc<state::Availability>,
     log: Arc<dyn Log>,
     workspace: String,
     host: Arc<dyn Host>,
@@ -114,6 +115,7 @@ impl Engine {
             ));
         }
         Ok(Self(Arc::new(Inner {
+            availability: Default::default(),
             log,
             workspace,
             host,

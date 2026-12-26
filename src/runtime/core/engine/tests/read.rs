@@ -83,6 +83,25 @@ fn notices(transcript: &Transcript) -> Vec<NoticeKind> {
 }
 
 #[test]
+fn scheduled_tool_input_starts_a_turn_but_attached_context_does_not() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.engine
+        .deliver("chat", incoming("tick-daily-1", "Run review", "tool"))
+        .unwrap();
+    f.engine
+        .deliver(
+            "chat",
+            incoming("context-Incoming-1-c1", "Extra context", "tool"),
+        )
+        .unwrap();
+    let transcript = f.engine.transcript("chat").unwrap();
+    assert_eq!(transcript.turns.len(), 1);
+    assert_eq!(transcript.turns[0].input.id(), "tick-daily-1");
+    assert_eq!(facts(&transcript, 0), ["notice"]);
+}
+
+#[test]
 fn calls_and_their_results_belong_to_the_turn_their_reply_answers() {
     let f = fixture(memory());
     f.chat("chat");

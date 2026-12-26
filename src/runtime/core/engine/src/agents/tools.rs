@@ -237,6 +237,35 @@ pub struct Delegation<'a> {
 }
 
 impl DelegateTool {
+    /// Every model listing, spawn and reopen is bound to the same actor
+    /// and the exact delegate definition offered to this invocation.
+    fn admitted(
+        ctx: &ToolContext,
+        caller: &Conversation,
+        saved: &crate::configuration::Configuration,
+        role: &str,
+    ) -> Result<crate::configuration::Resources, ToolError> {
+        let resources = ctx
+            .engine
+            .host()
+            .resources(caller, Some(saved))
+            .map_err(|e| format!("delegate resources: {e:?}"))?;
+        resources.policy.check_actor(&resources.actor)?;
+        let version = saved
+            .last_request
+            .as_ref()
+            .and_then(|r| r.delegate_versions.get(role))
+            .ok_or("unauthorized delegate")?;
+        if resources
+            .registry
+            .delegates
+            .get(role)
+            .is_none_or(|d| d.version() != *version)
+        {
+            return Err("the delegate definition has changed".into());
+        }
+        Ok(resources)
+    }
     /// Enumerate only models that resolve for the offered delegate with
     /// unchanged account, provider and authority.
     pub fn models(ctx: &ToolContext) -> Result<Vec<crate::configuration::ModelFacts>, ToolError> {
@@ -245,23 +274,13 @@ impl DelegateTool {
             .engine
             .conversation(&ctx.conversation)
             .map_err(tool_error)?;
-        let resources = ctx
-            .engine
-            .host()
-            .resources(&caller, Some(&saved))
-            .map_err(|e| e.to_string())?;
-        resources.policy.check_actor(&resources.actor)?;
         let offer = saved
             .last_request
             .as_ref()
             .ok_or("missing delegation offer")?;
         let role = offer.delegates.first().ok_or("missing delegate")?;
-        let config = resources
-            .registry
-            .delegates
-            .get(role)
-            .filter(|d| offer.delegate_versions.get(role) == Some(&d.version()))
-            .ok_or("delegate changed")?;
+        let resources = Self::admitted(ctx, &caller, &saved, role)?;
+        let config = &resources.registry.delegates[role];
         Ok(resources
             .registry
             .models
@@ -334,19 +353,7 @@ impl DelegateTool {
                 return Ok(rejected("the delegate definition has changed"));
             }
             let caller = engine.conversation(&ctx.conversation).map_err(tool_error)?;
-            let resources = engine
-                .host()
-                .resources(&caller, Some(&saved))
-                .map_err(|e| format!("delegate resources: {e:?}"))?;
-            resources.policy.check_actor(&resources.actor)?;
-            if resources
-                .registry
-                .delegates
-                .get(role)
-                .is_none_or(|d| d.version() != *version)
-            {
-                return Ok(rejected("the delegate definition has changed"));
-            }
+            let resources = Self::admitted(ctx, &caller, &saved, role)?;
             let previous = engine.configuration_at(id, u64::MAX).map_err(tool_error)?;
             if previous.facts.permissions > saved.facts.permissions {
                 return Ok(rejected("the delegate's permissions exceed its parent's"));
@@ -447,18 +454,8 @@ impl DelegateTool {
         let caller = engine
             .conversation(&context.conversation)
             .map_err(tool_error)?;
-        let resources = engine
-            .host()
-            .resources(&caller, Some(&saved))
-            .map_err(|error| format!("delegate resources: {error:?}"))?;
-        resources.policy.check_actor(&resources.actor)?;
-        let delegate = resources
-            .registry
-            .delegates
-            .get(&role)
-            .filter(|config| config.version() == *version)
-            .ok_or_else(|| format!("missing delegate version for {role}"))?;
-        let mut delegate = delegate.clone();
+        let resources = Self::admitted(context, &caller, &saved, &role)?;
+        let mut delegate = resources.registry.delegates[&role].clone();
         if let Some(model) = choices.model {
             delegate = Self::select(&delegate, &resources, model)?;
         }

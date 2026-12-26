@@ -12,7 +12,10 @@ use syzygy_runtime_storage::MemoryLog;
 struct TestProfile(&'static str);
 impl Profile for TestProfile {
     fn summary(&self, m: &ModelFacts) -> Option<syzygy_runtime_engine::Compaction> {
-        Some(syzygy_plain::summary(m))
+        Some(syzygy_runtime_engine::Compaction {
+            policy: syzygy_runtime_engine::ContextPolicy::for_model(m),
+            instructions: "Summarize the test conversation.".into(),
+        })
     }
     fn id(&self) -> String {
         self.0.into()
@@ -38,7 +41,13 @@ impl Profile for TestProfile {
             text: format!("{} {:?}", self.0, f.permissions),
         }]
     }
-    fn tools(&self, _: &Variant, _: &CapabilitySet, _: &Support) -> Vec<NativeTool> {
+    fn tools(
+        &self,
+        _: Option<&AgentConfig>,
+        _: &Variant,
+        _: &CapabilitySet,
+        _: &Support,
+    ) -> Vec<NativeTool> {
         vec![]
     }
     fn notice(&self, _: &Notice) -> Block {

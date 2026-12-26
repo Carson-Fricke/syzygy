@@ -44,6 +44,7 @@ pub struct Registries {
     pub plain: HarnessRef,
     pub tools: BTreeMap<String, RegisteredTool>,
     pub route_tools: Option<ToolRouting>,
+    pub provider_tool_name: Option<fn(&ProviderTool) -> &'static str>,
     pub completion: Option<RegisteredTool>,
     pub phase_completion: Option<RegisteredTool>,
     pub system: BTreeMap<Capability, Vec<RegisteredTool>>,
@@ -159,40 +160,8 @@ impl AgentConfig {
             }
         };
         let window = context_window.unwrap_or(facts.context_window);
-        let mut capabilities = spec.capabilities.value(s.capabilities.as_ref()).clone();
-        if !self.delegates().is_empty() {
-            capabilities.0.insert(Capability::SubAgents);
-        }
-        // Planning is an operator choice. Keep the original grants so
-        // leaving the mode restores exactly the previously allowed tools.
-        if !profile.supports_plan_mode() {
-            capabilities.0.remove(&Capability::Plan);
-        }
-        let planning = capabilities.contains(Capability::Plan);
-        let mut tools = if planning { vec![] } else { tools.to_vec() };
-        if planning {
-            capabilities.0.retain(|c| {
-                matches!(
-                    c,
-                    Capability::Plan
-                        | Capability::Search
-                        | Capability::ReadFiles
-                        | Capability::ViewImages
-                        | Capability::OperatorInput
-                )
-            });
-        }
-        let mut application_tools = spec
-            .application_tools
-            .value(s.application_tools.as_ref())
-            .0
-            .clone();
-        if planning {
-            application_tools.clear();
-        } else if let Some(route) = registries.route_tools {
-            route(harness, &capabilities, &mut application_tools, &mut tools)
-                .map_err(|e| Layer::Host.rejects(e))?;
-        }
+        let (capabilities, tools, application_tools) =
+            self.grants(registries, harness, profile.supports_plan_mode(), tools)?;
         let mut choices = registries
             .candidates(model)
             .filter(|(b, _)| match pick {
@@ -334,5 +303,53 @@ impl AgentConfig {
                 )
             })
             .collect()
+    }
+}
+
+impl AgentConfig {
+    fn grants(
+        &self,
+        registries: &Registries,
+        harness: &str,
+        supports_plan: bool,
+        tools: &[ProviderTool],
+    ) -> Result<(CapabilitySet, Vec<ProviderTool>, Vec<String>), ConfigError> {
+        let spec = &self.spec;
+        let s = &self.selections;
+        let mut capabilities = spec.capabilities.value(s.capabilities.as_ref()).clone();
+        if !self.delegates().is_empty() {
+            capabilities.0.insert(Capability::SubAgents);
+        }
+        // Planning is an operator choice. Keep the original grants so
+        // leaving the mode restores exactly the previously allowed tools.
+        if !supports_plan {
+            capabilities.0.remove(&Capability::Plan);
+        }
+        let planning = capabilities.contains(Capability::Plan);
+        let mut tools = if planning { vec![] } else { tools.to_vec() };
+        if planning {
+            capabilities.0.retain(|c| {
+                matches!(
+                    c,
+                    Capability::Plan
+                        | Capability::Search
+                        | Capability::ReadFiles
+                        | Capability::ViewImages
+                        | Capability::OperatorInput
+                )
+            });
+        }
+        let mut application_tools = spec
+            .application_tools
+            .value(s.application_tools.as_ref())
+            .0
+            .clone();
+        if planning {
+            application_tools.clear();
+        } else if let Some(route) = registries.route_tools {
+            route(harness, &capabilities, &mut application_tools, &mut tools)
+                .map_err(|e| Layer::Host.rejects(e))?;
+        }
+        Ok((capabilities, tools, application_tools))
     }
 }

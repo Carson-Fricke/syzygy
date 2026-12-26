@@ -52,6 +52,53 @@ impl Fixture {
 }
 
 #[test]
+fn loading_a_tool_stays_in_the_original_turn_during_replay() {
+    let f = fixture();
+    f.script.reply(
+        "r1",
+        "Checking availability.",
+        &[("load", "ToolSearch", r#"{"query":"select:WebSearch"}"#)],
+    );
+    f.script.reply("r2", "Ready.", &[]);
+    assert_eq!(f.drive("first", "Find boots"), Finish::Done);
+    // The literal words are still a valid prompt if a person sends them.
+    f.script.reply("r3", "Understood.", &[]);
+    assert_eq!(f.drive("second", "Tool loaded."), Finish::Done);
+    let mut transcript = Transcript::default();
+    let mut saw_context = false;
+    for event in f.events() {
+        transcript.apply(&event);
+        if let Fact::Notice(notice) = &event.fact
+            && notice.message.source == runtime::engine::sources::TOOL
+            && notice.text() == "Tool loaded."
+        {
+            saw_context = true;
+            assert_eq!(transcript.turns.len(), 1);
+        }
+    }
+    assert!(saw_context);
+    let [first, second] = &transcript.turns[..] else {
+        panic!("expected two prompts")
+    };
+    assert_eq!(first.prompt, "Find boots");
+    assert_eq!(first.summary.as_deref(), Some("Ready."));
+    assert!(first.ending.is_none());
+    assert!(
+        first
+            .work
+            .iter()
+            .any(|work| matches!(work, Work::Tool(call) if call.id=="load"))
+    );
+    assert!(
+        !first
+            .work
+            .iter()
+            .any(|work| matches!(work, Work::Message(_, text) if text=="Tool loaded."))
+    );
+    assert_eq!(second.prompt, "Tool loaded.");
+}
+
+#[test]
 fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
     let f = fixture();
     f.script.reply(

@@ -12,7 +12,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use runtime::engine::{ToolContext, ToolError};
 use serde_json::{Map, json};
 use std::{sync::OnceLock, time::Duration};
-use syzygy_harness::web::http_url;
+use syzygy_local_tools::web::http_url;
 use transport::{Connection, Geometry, Message};
 
 type Args = Map<String, Value>;

@@ -1,0 +1,19 @@
+[package]
+name = "syzygy-app-definitions"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+syzygy-coding-agent.workspace = true
+syzygy-harness.workspace = true
+syzygy-local-tools.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

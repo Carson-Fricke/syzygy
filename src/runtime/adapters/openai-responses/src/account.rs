@@ -163,7 +163,10 @@ impl AccountStore {
         let _guard = self.lock(Backend::ChatGpt)?;
         let mut session = self.stored()?.ok_or("Sign in with `syzygy login` first")?;
         if session.needs_refresh() {
-            client.refresh(&mut session)?;
+            crate::auth::stage(client, &mut session)?;
+            // Save the rotation before the separate verification-key request.
+            self.save(&session)?;
+            crate::auth::verify_pending(client, &mut session)?;
             self.save(&session)?;
         }
         Ok(session)
@@ -176,7 +179,8 @@ impl AccountStore {
 
     /// Identify only the selected account for offline projection, without refreshing.
     pub fn scope_for(&self, backend: Backend) -> AccountResult<String> {
-        let _guard = self.lock(backend)?;
+        // Both projections are atomically replaced. An offline identity
+        // lookup must not wait behind a network refresh holding the writer lock.
         match backend {
             Backend::ChatGpt => Ok(self
                 .stored()?

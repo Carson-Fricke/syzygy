@@ -24,8 +24,10 @@ context edits, `mid-conversation-output-config-2026-07-01` for a change of effor
 within a conversation, and `thinking-binding-controls-2026-08-01`. The last lets
 the default renderer drop a thinking block whose conversation changed, as after a compaction
 that keeps recent turns or a harness change, instead of failing. Subscription
-requests use Claude Code's bearer token, `?beta=true`, `anthropic-version:
-2023-06-01`, beta list and client identity.
+requests use Claude Code 2.1.355's bearer token, `?beta=true`,
+`anthropic-version: 2023-06-01`, beta list and client identity, and start the
+system prompt with its `x-anthropic-billing-header` block. The harness profile
+text, tools and fixtures remain the 2.1.347 captures.
 
 `catalog` holds what the documentation says of each model: its context window,
 effort levels, fast mode and the tools Anthropic runs. An account's own list adds
@@ -104,7 +106,7 @@ Claude Code's bearer authentication and request headers.
   and compares the complete bodies, including the replayed thinking
   signature, call arguments and result.
 - **2.1.347** runs the app against scripted models. The
-  [sanitized fixtures](../../../harness/tests/fixtures/PROVENANCE.md)
+  [sanitized fixtures](../../../definitions/harness/tests/fixtures/PROVENANCE.md)
   cover the working prompt, local tool declarations, generation settings,
   environmental messages, scoped instructions, skills, review tools, agent
   exchanges and compaction. The harness also renders the history after each
@@ -113,7 +115,7 @@ Claude Code's bearer authentication and request headers.
 
 The comparisons report request numbers and JSON paths for missing, extra,
 reordered and changed values. Host-specific differences and unsupported
-features are listed in the [profile documentation](../../../harness/README.md#claude-code).
+features are listed in the [profile documentation](../../../definitions/harness/README.md#claude-code).
 
 ```sh
 cargo test --locked -p syzygy-adapter-anthropic-messages --lib

@@ -1494,3 +1494,29 @@ fn a_message_between_participants_cannot_land_after_completion() {
             .any(|(_, text)| text == "Late advice")
     );
 }
+
+#[test]
+#[ignore = "concurrent workflow performance probe"]
+fn concurrent_workflow_starts() {
+    for width in [1, 4, 16] {
+        let f = fixture(memory());
+        let chats: Vec<_> = (0..width).map(|n| format!("chat-{n}")).collect();
+        for id in &chats {
+            f.chat(id);
+        }
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for id in &chats {
+                scope.spawn(|| {
+                    let run = f
+                        .engine
+                        .launch(id, Launch::new("review", json!({"topic":"logs"})))
+                        .unwrap()
+                        .id;
+                    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+                });
+            }
+        });
+        println!("{width} concurrent workflow starts {:?}", start.elapsed());
+    }
+}

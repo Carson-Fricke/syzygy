@@ -37,13 +37,7 @@ pub fn endpoint(base_url: &str, path: &str, label: &str) -> Result<Url, Provider
     {
         return Err(refused());
     }
-    let host = url.host_str().unwrap_or_default();
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback());
+    let loopback = is_loopback(&url);
     match url.scheme() {
         "https" => Ok(url),
         "http" if loopback => Ok(url),
@@ -159,8 +153,11 @@ pub fn send(
             .map_err(SendError::Local)?,
         cancellation: cancellation.cloned(),
     };
+    let (client, request) = request.build_split();
+    let request = request.map_err(SendError::Transport)?;
+    check_destination(request.url()).map_err(SendError::Local)?;
     let response = driver
-        .wait(async { request.send().await })
+        .wait(async { client.execute(request).await })
         .map_err(SendError::Local)?
         .map_err(SendError::Transport)?;
     Ok(Response::new(
@@ -202,3 +199,48 @@ impl Read for Reader {
 }
 
 pub mod exchange;
+
+fn is_loopback(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// Enforce the offline test policy at dispatch, allowing fixture servers and
+/// offline construction of requests for real provider URLs.
+pub fn check_destination(url: &Url) -> io::Result<()> {
+    if std::env::var_os("SYZYGY_TEST_LOOPBACK_ONLY").is_some() && !is_loopback(url) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "External provider requests are disabled for this test run",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_policy_limits_dispatch_without_blocking_projection() {
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            check_destination(&endpoint(&format!("http://{host}:8000"), "test", "mock").unwrap())
+                .unwrap();
+        }
+        let url = endpoint("https://provider.invalid", "models", "fixture").unwrap();
+        if std::env::var_os("SYZYGY_TEST_LOOPBACK_ONLY").is_some() {
+            assert_eq!(
+                check_destination(&url).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert!(
+                matches!(send(reqwest::Client::new().get(url), None), Err(SendError::Local(err)) if err.kind()==io::ErrorKind::PermissionDenied)
+            );
+        }
+    }
+}

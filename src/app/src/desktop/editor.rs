@@ -8,11 +8,7 @@ use super::{
     panel::{chips, field},
     view::{LINE, MUTED, TEXT, icon, label, row, stack},
 };
-use crate::{
-    Result,
-    agents::{self, Agent, Agents, GRANTS, PERMISSIONS},
-    providers,
-};
+use crate::{Result, catalog::Agents, providers};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, IconName, Selectable, Sizable,
@@ -21,6 +17,10 @@ use gpui_component::{
     tab::{Tab, TabBar},
 };
 use runtime::engine::configuration::*;
+use syzygy_app_definitions::{
+    agents::{self, Agent, PERMISSIONS},
+    tools::GRANTS,
+};
 
 pub(super) struct Editor {
     /// The agents as they were read.
@@ -414,8 +414,10 @@ impl Desktop {
             .child(label(format!("{model} · {provider}"), TEXT))
             .child(icon(IconName::ChevronDown, 14.))
             .on_click(cx.listener(|this, _, window, cx| {
-                this.filter
-                    .update(cx, |state, cx| state.set_value("", window, cx));
+                this.filter.update(cx, |state, cx| {
+                    state.set_placeholder("Find a model", window, cx);
+                    state.set_value("", window, cx);
+                });
                 if let Some(editor) = &mut this.editor {
                     editor.picking = !editor.picking;
                 }
@@ -516,7 +518,7 @@ impl Desktop {
             this.change_agent(|agent| agent.compaction = when, cx);
         });
         page.child(field("Harness", harnesses))
-            .child(field("Summarize the chat", summaries))
+            .child(field("Compaction setting", summaries))
     }
 
     fn instructions_tab(&self, editor: &Editor, cx: &mut Context<Self>) -> Div {

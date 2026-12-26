@@ -369,8 +369,8 @@ its bytes and any other document as a tenth.
 - `src/jobs.rs` submits, starts, ends and reads jobs.
 - `src/files.rs` stores files, stores the images and documents tools
   return, gives requests their files and forgets files nothing refers to.
-- `src/agents.rs` spawns, completes, asks, cancels, messages and views
-  sub-agents, and holds the control tools.
+- [The agent engine](src/agents/) runs sub-agents, handles messages and cancellation,
+  and provides control tools. Hosts supply the agent definitions.
 - `src/workflows/` holds workflow runs: `definitions.rs` what a host declares,
   `ledger.rs` the fold of a run's entries and its views, `launch.rs` launches,
   `driver.rs` the planner, phase entry and completion, and the start, stop and

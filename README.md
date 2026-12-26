@@ -327,7 +327,7 @@ OpenRouter. The coding agent uses Claude.
 `search_web`, `fetch_url`, `browser`, and the provider's own
 `web-fetch` and `code-execution` for a model that has them. The older
 `web-search` name selects `search_web`. Codex and Claude Code share the
-[web search and MCP configuration](src/harness/README.md#web-search-and-mcp).
+[web search and MCP configuration](src/definitions/harness/README.md#web-search-and-mcp).
 
 The primary Codex agent can delegate even with an explicit tool list.
 Set `"delegation_budget": 0` to turn off built-in delegation. Custom
@@ -358,24 +358,40 @@ trying again. Send a message to continue the chat.
 
 ## Embed the runtime
 
-The terminal app lives in `src/app/`. The coding agent it runs lives in
-[`src/agent/`](src/agent/). It uses the catalog's default harness unless you explicitly choose one. Claude,
-GPT, DeepSeek and unknown families default to Claude Code, Codex, DSH and
-Plain respectively. An agent can supply its own instructions with any harness.
+The terminal and desktop share the same [application defaults](src/app/definitions/).
+They compose the reusable coding agent with the operator's catalog and tool grants.
+The model family selects Claude Code, Codex, DSH or Plain unless the agent chooses
+a profile explicitly.
 
 | Location | Responsibility |
 | --- | --- |
-| [src/agent](src/agent/) and [src/app](src/app/) | Coding agent definition, installed provider rows, account access and UI |
-| [src/harness](src/harness/) | Coding profiles, variants and shared tool implementations |
-| [src/harness/plain](src/harness/plain/) | Plain profile, host grants and summary instructions |
+| [src/app/src](src/app/src/) | Saved catalogs, accounts, installed providers, terminal and desktop |
+| [src/app/definitions](src/app/definitions/) | Default chat settings, built-in delegates, grants and operator policy |
+| [src/definitions/agents](src/definitions/agents/) | Reusable coding agent and role descriptions |
+| [src/definitions/harness](src/definitions/harness/) | Model profiles, prompts, tool schemas and result formats |
+| [src/definitions/harness/plain](src/definitions/harness/plain/) | Standalone profile for hosts with their own tools and instructions |
+| [src/definitions/tools](src/definitions/tools/) | Files, patching, search, processes, approvals, web and MCP |
+| [src/definitions/skills](src/definitions/skills/) | Bundled skill content |
+| [runtime workspace](src/runtime/core/src/workspace.rs) | Workspace paths and shared instruction and skill discovery |
 | [engine/configuration](src/runtime/core/engine/src/configuration/) | Agent settings, validation, composition and log folding |
 | [contracts/model](src/runtime/core/contracts/src/model/) | Provider model rows, support, codec and transport boundary |
 | [adapters](src/runtime/adapters/) | Wire formats, shared HTTP delivery and PostgreSQL storage |
 | [bindings/python](src/bindings/python/) | PyO3 configuration and provider projection |
 
-The workflow callback contract supports Rust callables and local executable
-commands. See the [runtime documentation](src/runtime/core/README.md) for the JSON
-protocol, invocation retention, and timeout behavior.
+The runtime supplies the graph types and driver through `runtime::workflows`
+and `runtime::engine`. Register concrete workflows from the consuming application.
+Place shared workflows in `src/definitions/workflows/` and app defaults in
+`src/app/definitions/workflows/` when adding them. The same ownership rule
+applies to skills, tools and agents. Runtime crates never depend on definitions.
+Reusable definitions never depend on the app.
+
+Select only the crates the host needs. `syzygy-coding-agent` provides a configurable
+specification without a profile dependency. `syzygy-plain` accepts a host's own tools.
+`syzygy-harness` registers the coding profiles and uses `syzygy-local-tools` for
+workspace operations. Enable the runtime's `workspace` feature to use its file and
+skill readers independently.
+
+See the [runtime documentation](src/runtime/core/README.md) for execution and recovery.
 
 Create an immutable definition with `runtime::engine::configuration::AgentSpec`.
 Call `default_config()`, select parameters and pass the result and workspace
@@ -414,6 +430,13 @@ hosts.
 Run the workspace checks from this repository root, after starting the database.
 The tests use `SYZYGY_TEST_DATABASE_URL`, or read it from `.env`, and each one
 works in a schema of its own.
+
+Windows CI runs these checks against a disposable PostgreSQL cluster. It
+builds the tests first, then runs Cargo offline with
+`SYZYGY_TEST_LOOPBACK_ONLY=1`. Provider HTTP and WebSocket requests are
+restricted to loopback. Adapter tests use captured fixtures and local mock
+servers. Live Codex and web fetch tests are explicitly excluded. The CEF
+integration test and long-running performance probes are opt-in.
 
 ```text
 cargo fmt --all --check

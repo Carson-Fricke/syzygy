@@ -20,11 +20,11 @@ use runtime::{
     storage::{MemoryFiles, MemoryLog},
 };
 use serde_json::Value;
-use syzygy_agent::Approval;
+use syzygy_local_tools::Approval;
 
 use crate::{
     Session,
-    agents::Home,
+    catalog::Home,
     chats::{Chats, Run},
 };
 
@@ -230,10 +230,10 @@ pub(crate) fn chats_with(home: &Home) -> Chats {
 pub(crate) fn binding(workspace: &Path) -> Session {
     use runtime::engine::configuration::*;
     Session {
-        config: syzygy_agent::coding("claude-scripted".into(), None)
+        config: syzygy_coding_agent::coding("claude-scripted".into(), None)
             .with_provider(ProviderPick::Named("claude".into()))
             .unwrap(),
-        facts: syzygy_agent::facts(workspace.to_owned(), PermissionMode::Ask),
+        facts: syzygy_local_tools::environment::facts(workspace.to_owned(), PermissionMode::Ask),
         account: Account {
             provider: "claude".into(),
             fingerprint: "test-connection".into(),

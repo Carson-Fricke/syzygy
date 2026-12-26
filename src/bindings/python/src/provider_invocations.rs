@@ -4,10 +4,9 @@ mod declarations;
 mod values;
 
 use pyo3::{
-    PyTraverseError, PyVisit,
-    exceptions::{PyAttributeError, PyRuntimeError, PyValueError},
+    exceptions::{PyAttributeError, PyValueError},
     prelude::*,
-    types::{PyBool, PyBytes, PyDict, PyInt, PyList, PySet, PyString, PyTuple},
+    types::{PyBool, PyBytes, PyDict, PyInt, PySet, PyString},
 };
 use sha2::{Digest, Sha256};
 
@@ -274,78 +273,8 @@ fn bind_role<'py>(
     ))
 }
 
-#[pyclass(module = "syzygy", subclass)]
-struct InMemoryInvocationLedger {
-    clock: Option<Py<PyAny>>,
-    records: Option<Py<PyList>>,
-}
-
-impl InMemoryInvocationLedger {
-    fn records<'a, 'py>(&'a self, py: Python<'py>) -> PyResult<&'a Bound<'py, PyList>> {
-        self.records
-            .as_ref()
-            .map(|records| records.bind(py))
-            .ok_or_else(|| PyRuntimeError::new_err("invocation ledger was cleared"))
-    }
-}
-
-#[pymethods]
-impl InMemoryInvocationLedger {
-    #[new]
-    #[pyo3(signature = (clock = None))]
-    fn new(py: Python<'_>, clock: Option<Py<PyAny>>) -> Self {
-        Self {
-            clock,
-            records: Some(PyList::empty(py).unbind()),
-        }
-    }
-
-    #[pyo3(signature = (*, provider, model, version, role, request_digest, response_digest))]
-    fn record<'py>(
-        &self,
-        provider: &Bound<'py, PyAny>,
-        model: &Bound<'py, PyAny>,
-        version: &Bound<'py, PyAny>,
-        role: &Bound<'py, PyAny>,
-        request_digest: &Bound<'py, PyAny>,
-        response_digest: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let py = provider.py();
-        let created = match &self.clock {
-            Some(clock) => clock.bind(py).call0()?,
-            None => crate::utc_now(py)?,
-        };
-        let invocation = native(py)?.getattr("ProviderInvocation")?.call1((
-            provider,
-            model,
-            version,
-            role,
-            request_digest,
-            response_digest,
-            created,
-        ))?;
-        self.records(py)?.append(&invocation)?;
-        Ok(invocation)
-    }
-
-    fn list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, self.records(py)?.iter().collect::<Vec<_>>())
-    }
-
-    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.clock)?;
-        visit.call(&self.records)
-    }
-
-    fn __clear__(&mut self) {
-        self.clock = None;
-        self.records = None;
-    }
-}
-
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     declarations::register(module)?;
-    module.add_class::<InMemoryInvocationLedger>()?;
     module.add_function(wrap_pyfunction!(content_digest, module)?)?;
     module.add_function(wrap_pyfunction!(bind_role, module)?)?;
     module.add_function(wrap_pyfunction!(values::messages_payload, module)?)

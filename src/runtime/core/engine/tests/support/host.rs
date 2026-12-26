@@ -10,7 +10,6 @@ pub fn resources(
     tools: Arc<ToolSet>,
     summary: Option<Compaction>,
 ) -> Result<Resources, HostError> {
-    use syzygy_runtime_engine::configuration as cfg;
     let binding = cfg::ProviderBinding {
         provider: (&model.profile).into(),
         account: model.provider.connection().into(),
@@ -85,17 +84,66 @@ pub fn resources(
         git: false,
         permissions: cfg::PermissionMode::ReadOnly,
     };
-    syzygy_plain::resources(
+    Resources::from_grants(
         conversation.id.clone(),
         config,
         facts,
         tools,
-        vec![syzygy_plain::Grant {
+        vec![cfg::grants::Grant {
             binding,
             key,
             model,
             summary,
             reasoning: levels,
         }],
+        |summaries| Arc::new(Scripted(summaries)),
     )
+}
+
+use syzygy_runtime_engine::configuration as cfg;
+
+/// Scripted requests observe the engine's events without installing any product profile.
+struct Scripted(std::collections::BTreeMap<cfg::ModelRef, Compaction>);
+impl cfg::Profile for Scripted {
+    fn id(&self) -> String {
+        "scripted".into()
+    }
+    fn version(&self) -> &str {
+        "test"
+    }
+    fn variant(&self, _: &cfg::ModelFacts) -> String {
+        self.id()
+    }
+    fn needs(&self, _: &cfg::Variant) -> cfg::WireNeeds {
+        Default::default()
+    }
+    fn prompt(&self, _: &cfg::Variant) -> Option<cfg::Block> {
+        None
+    }
+    fn context(
+        &self,
+        _: &cfg::Facts,
+        _: &[cfg::FactKind],
+        _: &cfg::AgentConfig,
+    ) -> Vec<cfg::Block> {
+        vec![]
+    }
+    fn tools(
+        &self,
+        _: Option<&cfg::AgentConfig>,
+        _: &cfg::Variant,
+        _: &cfg::CapabilitySet,
+        _: &cfg::Support,
+    ) -> Vec<cfg::NativeTool> {
+        vec![]
+    }
+    fn notice(&self, notice: &cfg::Notice) -> cfg::Block {
+        cfg::Block {
+            role: cfg::Role::Instruction,
+            text: format!("{notice:?}"),
+        }
+    }
+    fn summary(&self, m: &cfg::ModelFacts) -> Option<Compaction> {
+        self.0.get(&m.model).cloned()
+    }
 }

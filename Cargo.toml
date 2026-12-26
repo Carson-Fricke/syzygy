@@ -1,10 +1,12 @@
 [workspace]
 members = [
-    "src/agent",
     "src/app",
+    "src/app/definitions",
     "src/bindings/python",
-    "src/harness",
-    "src/harness/plain",
+    "src/definitions/agents/coding",
+    "src/definitions/harness",
+    "src/definitions/harness/plain",
+    "src/definitions/tools",
     "src/runtime/adapters/anthropic-messages",
     "src/runtime/adapters/openai-responses",
     "src/runtime/adapters/openrouter",
@@ -29,7 +31,6 @@ edition = "2024"
 rust-version = "1.98"
 
 [workspace.dependencies]
-syzygy-plain = { path = "src/harness/plain" }
 indexmap = { version = "2", features = ["serde"] }
 runtime = { path = "src/runtime/core" }
 serde = { version = "1", features = ["derive"] }
@@ -39,8 +40,11 @@ syzygy-adapter-anthropic-messages = { path = "src/runtime/adapters/anthropic-mes
 syzygy-adapter-openai-responses = { path = "src/runtime/adapters/openai-responses" }
 syzygy-adapter-openrouter = { path = "src/runtime/adapters/openrouter" }
 syzygy-adapter-postgres = { path = "src/runtime/adapters/postgres" }
-syzygy-agent = { path = "src/agent" }
-syzygy-harness = { path = "src/harness" }
+syzygy-app-definitions = { path = "src/app/definitions" }
+syzygy-coding-agent = { path = "src/definitions/agents/coding" }
+syzygy-harness = { path = "src/definitions/harness" }
+syzygy-local-tools = { path = "src/definitions/tools" }
+syzygy-plain = { path = "src/definitions/harness/plain" }
 syzygy-provider-http = { path = "src/runtime/adapters/shared/http" }
 syzygy-provider-projection = { path = "src/runtime/adapters/shared/projection" }
 syzygy-runtime-contracts = { path = "src/runtime/core/contracts" }

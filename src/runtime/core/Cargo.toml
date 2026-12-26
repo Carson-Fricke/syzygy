@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
+workspace = ["dep:serde_yaml", "dep:serde_json"]
 evals = ["dep:syzygy-runtime-evals"]
 anthropic = ["dep:syzygy-adapter-anthropic-messages"]
 responses = ["dep:syzygy-adapter-openai-responses"]
@@ -12,8 +13,8 @@ postgres = ["dep:syzygy-adapter-postgres"]
 openrouter = ["dep:syzygy-adapter-openrouter"]
 
 [dependencies]
-serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
+serde_yaml = { version = "0.9", optional = true }
 syzygy-adapter-anthropic-messages = { workspace = true, optional = true }
 syzygy-adapter-openai-responses = { workspace = true, optional = true }
 syzygy-adapter-openrouter = { workspace = true, optional = true }
@@ -28,3 +29,6 @@ syzygy-subagent-tree.workspace = true
 syzygy-tool-dispatch.workspace = true
 syzygy-worker-execution.workspace = true
 syzygy-workflow-graph.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

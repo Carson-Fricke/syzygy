@@ -1,41 +1,121 @@
-//! The settings panel: what the open chat runs with, changed in place.
+//! Chat settings are previewed locally. Apply uses the normal chat edit and
+//! confirmation path once, regardless of how many pages the user visited.
+mod choices;
+mod layout;
 
-use super::motion::{Button, HoverDiv, HoverExt};
+use super::motion::{Button, HoverExt};
 use super::{
-    Chat, Desktop,
+    Desktop,
     options::{self, Choice},
     view::{HOVER, LINE, MUTED, PANEL, TEXT, icon, label, row, stack},
 };
 use crate::{
-    agents::{self, Agent, Agents},
+    catalog::Agents,
     providers,
-    settings::{Edit, Plan, plan},
+    settings::{self, Edit, Plan, plan},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
     IconName, Sizable, WindowExt, button::ButtonVariants, dialog::DialogButtonProps, input::Input,
-    switch::Switch,
 };
 use runtime::{contracts::model::ServedModel, engine::configuration::*};
 use std::rc::Rc;
+use syzygy_app_definitions::agents::{self, Agent};
 
-/// The most models of one provider shown at once. Typing finds the others.
 const SHOWN: usize = 40;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Settings,
     Agents,
     Models,
+    Harness,
+    Permissions,
+    Tools,
+    Context,
+    Compaction,
+    Usage,
+}
+impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Settings => "Chat settings",
+            Self::Agents => "Agent",
+            Self::Models => "Model",
+            Self::Harness => "Harness",
+            Self::Permissions => "Permissions",
+            Self::Tools => "Tools",
+            Self::Context => "Context window",
+            Self::Compaction => "Compaction setting",
+            Self::Usage => "Context usage",
+        }
+    }
+
+    fn fields(self) -> &'static [Field] {
+        match self {
+            Self::Models => &[Field::Provider, Field::Model],
+            Self::Harness => &[Field::Harness],
+            Self::Permissions => &[Field::Permissions],
+            Self::Tools => &[Field::Capabilities, Field::ProviderTools, Field::Tools],
+            Self::Context => &[Field::Context],
+            Self::Compaction => &[Field::Compaction, Field::Threshold],
+            _ => &[],
+        }
+    }
+
+    fn filter(self) -> Option<&'static str> {
+        match self {
+            Self::Models => Some("Search models…"),
+            Self::Tools => Some("Search tools…"),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct Panel {
-    anchor: Point<Pixels>,
     page: Page,
-    /// Also show the settings that change less often.
-    more: bool,
-    /// The saved agents, or why they can't be read.
+    focus: FocusHandle,
     agents: Result<Agents, String>,
+    draft: AgentConfig,
+    provider: String,
+    served: Option<ServedModel>,
+    edits: Vec<Edit>,
+    error: Option<String>,
+}
+
+impl Panel {
+    fn served<'a>(&'a self, desktop: &'a Desktop) -> Option<&'a ServedModel> {
+        self.served.as_ref().or_else(|| {
+            let Listing::Ready(models) = desktop.lists.get(self.provider.as_str())? else {
+                return None;
+            };
+            models.iter().find(|m| m.id == *self.draft.model())
+        })
+    }
+
+    fn stage(&mut self, edits: Vec<Edit>, desktop: &Desktop) -> crate::Result<()> {
+        let chat = &desktop.chats[desktop.active];
+        let base = chat.provider();
+        let mut next = self.draft.clone();
+        for edit in &edits {
+            next = edit.clone().apply(&next, &base)?;
+        }
+        let provider = settings::provider(&next, &base)?;
+        if provider != self.provider || next.model() != self.draft.model() {
+            self.served = if provider == base && *next.model() == *chat.shown().model() {
+                chat.served.clone()
+            } else {
+                providers::known(&provider, next.model(), &desktop.home.accounts)
+            };
+        }
+        if matches!(edits.first(), Some(Edit::Agent(_))) {
+            self.edits.clear();
+        }
+        self.provider = provider;
+        self.draft = next;
+        self.edits.extend(edits);
+        Ok(())
+    }
 }
 
 /// The models of one provider, as far as they are known.
@@ -84,34 +164,87 @@ pub(super) fn chips<T: Clone + 'static>(
     chips
 }
 
-/// A row that opens something: what it is, what it is now, and an arrow.
-fn opens(id: &'static str, name: &'static str, now: String) -> HoverDiv {
-    row()
-        .id(id)
-        .h(px(30.))
-        .px_2()
-        .gap_2()
-        .rounded_md()
-        .cursor_pointer()
-        .hover_fill(HOVER)
-        .child(label(name, MUTED).w(px(52.)).flex_none())
-        .child(label(now, TEXT).flex_1().min_w_0().truncate())
-        .child(icon(IconName::ChevronRight, 13.).text_color(rgb(MUTED)))
-}
-
 impl Desktop {
-    pub(super) fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panel.take().is_none() {
-            let agents = Agents::load(&self.home.catalog);
-            self.panel = Some(Panel {
-                anchor: window.mouse_position(),
-                page: Page::Settings,
-                more: false,
-                agents: agents
-                    .map(Option::unwrap_or_default)
-                    .map_err(|error| error.to_string()),
+    pub(super) fn open_panel(&mut self, usage: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = &self.chats[self.active];
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        self.panel = Some(Panel {
+            page: if usage { Page::Usage } else { Page::Settings },
+            focus,
+            agents: Agents::load(&self.home.catalog)
+                .map(Option::unwrap_or_default)
+                .map_err(|err| err.to_string()),
+            draft: chat.shown(),
+            provider: chat.provider(),
+            served: chat.served.clone(),
+            edits: vec![],
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn preview(&self, id: usize) -> (AgentConfig, Option<&ServedModel>) {
+        if id == self.focused
+            && let Some(panel) = &self.panel
+        {
+            return (panel.draft.clone(), panel.served(self));
+        }
+        let chat = &self.chats[self.tabs[&id].page.index];
+        (chat.shown(), chat.served.as_ref())
+    }
+
+    pub(super) fn back_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .panel
+            .as_ref()
+            .is_some_and(|p| p.page != Page::Settings)
+        {
+            self.show_page(Page::Settings, window, cx);
+        } else {
+            self.close_panel(window, cx);
+        }
+    }
+
+    fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.panel else { return };
+        panel.page = page;
+        panel.error = None;
+        if let Some(placeholder) = page.filter() {
+            self.filter.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.set_placeholder(placeholder, window, cx);
+                state.focus(window, cx);
             });
+        } else {
+            window.focus(&panel.focus);
+        }
+        if page == Page::Models {
             self.list_models(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn stage(&mut self, edits: Vec<Edit>, done: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut panel) = self.panel.take() else {
+            return;
+        };
+        panel.error = panel.stage(edits, self).err().map(|err| err.to_string());
+        let back = done && panel.error.is_none();
+        self.panel = Some(panel);
+        if back {
+            self.show_page(Page::Settings, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.panel.take() else {
+            return;
+        };
+        self.focus_input(window, cx);
+        if !panel.edits.is_empty() && panel.draft != self.chats[self.active].shown() {
+            self.edit(panel.edits, window, cx);
         }
         cx.notify();
     }
@@ -155,7 +288,7 @@ impl Desktop {
 
     /// Change the open chat's settings. A saved chat asks first when its next
     /// message would cost its context again.
-    pub(super) fn edit(&mut self, edits: Vec<Edit>, window: &mut Window, cx: &mut Context<Self>) {
+    fn edit(&mut self, edits: Vec<Edit>, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.active;
         let chat = &mut self.chats[index];
         if chat.busy || chat.configuring || (chat.options.is_none() && !chat.can_configure) {
@@ -233,322 +366,6 @@ impl Desktop {
         }
     }
 
-    /// The panel over the window. A click anywhere else closes it.
-    pub(super) fn panel_layer(
-        &self,
-        panel: &Panel,
-        viewport: Size<Pixels>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let body = match panel.page {
-            Page::Settings => self.settings_page(panel, cx),
-            Page::Agents => self.agents_page(panel, cx),
-            Page::Models => {
-                stack()
-                    .gap_2()
-                    .child(self.page_title("Model", cx))
-                    .child(self.model_list(cx, |this, provider, model, window, cx| {
-                        this.show_page(Page::Settings, cx);
-                        let edit = Edit::Model {
-                            provider: Some(provider),
-                            model: Some(model),
-                        };
-                        this.edit(vec![edit], window, cx);
-                    }))
-            }
-        };
-        div()
-            .id("panel-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_panel(window, cx)),
-            )
-            .child(
-                div()
-                    .id("panel")
-                    .absolute()
-                    .right(
-                        (viewport.width - panel.anchor.x - px(120.))
-                            .clamp(px(10.), (viewport.width - px(350.)).max(px(10.))),
-                    )
-                    .bottom(
-                        (viewport.height - panel.anchor.y + px(16.))
-                            .min((viewport.height - px(340.)).max(px(10.))),
-                    )
-                    .w(px(340.))
-                    .max_h((panel.anchor.y - px(64.)).clamp(px(280.), px(560.)))
-                    .overflow_y_scroll()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .p_2()
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .rounded_lg()
-                    .shadow_lg()
-                    .font_family(".SystemUIFont")
-                    .child(body),
-            )
-    }
-
-    fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        if let Some(panel) = &mut self.panel {
-            panel.page = page;
-        }
-        cx.notify();
-    }
-
-    fn page_title(&self, name: &'static str, cx: &mut Context<Self>) -> Div {
-        row()
-            .gap_1()
-            .child(
-                Button::new("panel-back")
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::ArrowLeft)
-                    .tooltip("Back")
-                    .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Settings, cx))),
-            )
-            .child(label(name, TEXT).text_size(px(13.)))
-    }
-
-    /// A dot and a way back for settings the chat changed.
-    fn changed(
-        &self,
-        id: &'static str,
-        chat: &Chat,
-        fields: &'static [Field],
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let views = chat.config.as_ref()?.inspect();
-        let explicit = |view: &ParameterView| view.explicit && fields.contains(&view.field);
-        views.iter().any(explicit).then(|| {
-            row()
-                .gap_1()
-                .child(div().size(px(6.)).rounded_full().bg(rgb(0x887bff)))
-                .child(
-                    Button::new(id)
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::Undo2)
-                        .tooltip("Return to the agent's setting")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let resets = fields.iter().map(|field| Edit::Reset(*field));
-                            this.edit(resets.collect(), window, cx);
-                        })),
-                )
-        })
-    }
-
-    fn settings_page(&self, panel: &Panel, cx: &mut Context<Self>) -> Div {
-        let chat = &self.chats[self.active];
-        let config = chat.shown();
-        let served = chat.served.as_ref();
-        let Ok(values) = config.values() else {
-            return stack().child(label("These settings can't be read.", MUTED));
-        };
-        let section = |name, reset: Option<Div>, body: AnyElement| {
-            let head = row().h(px(20.)).justify_between();
-            stack()
-                .px_2()
-                .gap_1()
-                .child(head.child(label(name, MUTED)).children(reset))
-                .child(body)
-        };
-        let provider = chat.provider();
-        let provider = providers::label(&provider);
-        let model = served.map_or(config.model().as_str(), |served| &served.name);
-        let agent = opens("panel-agent", "Agent", crate::label(&config));
-        let agent = agent.on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Agents, cx)));
-        let model = opens("panel-model", "Model", format!("{model} · {provider}")).on_click(
-            cx.listener(|this, _, window, cx| {
-                this.filter
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                this.filter.update(cx, |state, cx| state.focus(window, cx));
-                this.show_page(Page::Models, cx);
-            }),
-        );
-        let reset = self.changed("reset-model", chat, &[Field::Model, Field::Provider], cx);
-        let mut page = stack().gap_2().child(
-            stack()
-                .child(agent)
-                .child(row().child(model.flex_1().min_w_0()).children(reset)),
-        );
-        let efforts = options::efforts(served, &values.reasoning);
-        if !efforts.is_empty() {
-            let reset = self.changed("reset-reasoning", chat, &[Field::Reasoning], cx);
-            let chips = chips("reasoning", efforts, cx, |this, _, effort, window, cx| {
-                this.edit(vec![Edit::Reasoning(effort)], window, cx);
-            });
-            page = page.child(section("Reasoning", reset, chips.into_any_element()));
-        }
-        if let Some(fast) = options::fast(served, values.speed) {
-            let reset = self.changed("reset-fast", chat, &[Field::Speed], cx);
-            let switch = Switch::new("fast")
-                .small()
-                .checked(fast)
-                .on_click(cx.listener(|this, on: &bool, window, cx| {
-                    let speed = if *on { Speed::Fast } else { Speed::Standard };
-                    this.edit(vec![Edit::Speed(speed)], window, cx);
-                }));
-            page = page.child(
-                row()
-                    .px_2()
-                    .h(px(24.))
-                    .gap_2()
-                    .child(label("Fast mode", MUTED).flex_1())
-                    .children(reset)
-                    .child(switch),
-            );
-        }
-        let reset = self.changed("reset-permissions", chat, &[Field::Permissions], cx);
-        let modes = options::permissions(values.permissions);
-        let modes = chips("permissions", modes, cx, |this, _, mode, window, cx| {
-            this.edit(vec![Edit::Permissions(mode)], window, cx);
-        });
-        page = page.child(section("Permissions", reset, modes.into_any_element()));
-        if panel.more {
-            let windows = options::windows(served, values.context);
-            if !windows.is_empty() {
-                let reset = self.changed("reset-window", chat, &[Field::Context], cx);
-                let chips = chips("window", windows, cx, |this, _, size, window, cx| {
-                    this.edit(vec![Edit::Context(size)], window, cx);
-                });
-                page = page.child(section("Context window", reset, chips.into_any_element()));
-            }
-            let reset = self.changed("reset-harness", chat, &[Field::Harness], cx);
-            let harnesses = options::harnesses(served, &values.harness);
-            let chips_ = chips("harness", harnesses, cx, |this, _, harness, window, cx| {
-                this.edit(vec![Edit::Harness(harness)], window, cx);
-            });
-            page = page.child(section("Harness", reset, chips_.into_any_element()));
-            let reset = self.changed("reset-summaries", chat, &[Field::Compaction], cx);
-            let summaries = options::summaries(values.compaction);
-            let chips_ = chips("summaries", summaries, cx, |this, _, when, window, cx| {
-                if let Ok(mode) = agents::summaries(&when) {
-                    this.edit(vec![Edit::Compaction(mode)], window, cx);
-                }
-            });
-            page = page.child(section(
-                "Summarize the chat",
-                reset,
-                chips_.into_any_element(),
-            ));
-            let reset = self.changed(
-                "reset-tools",
-                chat,
-                &[Field::Capabilities, Field::ProviderTools, Field::Tools],
-                cx,
-            );
-            let apps = config.application_tools().to_vec();
-            let grants = options::grants(served, &values, &apps);
-            let chips_ = chips("tools", grants, cx, move |this, _, grant, window, cx| {
-                let chosen = options::regranted(&values, &apps, grant);
-                let edit = if matches!(grant, agents::Grant::Application(_)) {
-                    Edit::Application(agents::application_tools(&chosen))
-                } else {
-                    let (local, hosted) = agents::split(&chosen);
-                    Edit::Tools(local, hosted)
-                };
-                this.edit(vec![edit], window, cx);
-            });
-            page = page.child(section("Tools", reset, chips_.into_any_element()));
-        }
-        let more = Button::new("panel-more")
-            .xsmall()
-            .ghost()
-            .label(if panel.more { "Less" } else { "More" })
-            .icon(if panel.more {
-                IconName::ChevronUp
-            } else {
-                IconName::ChevronDown
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(panel) = &mut this.panel {
-                    panel.more = !panel.more;
-                }
-                cx.notify();
-            }));
-        let edit = Button::new("panel-edit")
-            .xsmall()
-            .ghost()
-            .label("Edit agent")
-            .on_click(cx.listener(|this, _, window, cx| {
-                let config = this.chats[this.active].shown();
-                let name = config.spec().metadata["label"].as_str().map(str::to_owned);
-                this.open_editor(name, window, cx);
-            }));
-        page.child(row().justify_between().child(more).child(edit))
-    }
-
-    fn agents_page(&self, panel: &Panel, cx: &mut Context<Self>) -> Div {
-        let page = stack().gap_1().child(self.page_title("Agent", cx));
-        let saved = match &panel.agents {
-            Ok(saved) => saved,
-            Err(error) => return page.child(label(error.clone(), 0xf0aaa2).px_2()),
-        };
-        let config = self.chats[self.active].shown();
-        let now = config.spec().metadata["label"].as_str();
-        let mut list = stack();
-        for (i, (name, agent)) in saved.agents.iter().enumerate() {
-            let (chosen, edited) = (name.clone(), name.clone());
-            let agent = agent.clone();
-            let detail = format!("{} · {}", agent.model, providers::label(&agent.provider));
-            let entry = row()
-                .id(("agent-choice", i))
-                .flex_1()
-                .min_w_0()
-                .px_2()
-                .py_1()
-                .gap_2()
-                .rounded_md()
-                .cursor_pointer()
-                .hover_fill(HOVER)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.show_page(Page::Settings, cx);
-                    this.use_agent(&chosen, &agent, window, cx);
-                }))
-                .child(
-                    stack()
-                        .flex_1()
-                        .min_w_0()
-                        .child(label(name.clone(), TEXT).text_size(px(13.)).truncate())
-                        .child(label(detail, MUTED).truncate()),
-                )
-                .when(now == Some(name), |el| el.child(icon(IconName::Check, 14.)));
-            list = list.child(
-                row().gap_1().child(entry).child(
-                    Button::new(("agent-edit", i))
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::Settings2)
-                        .tooltip("Edit")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_editor(Some(edited.clone()), window, cx);
-                        })),
-                ),
-            );
-        }
-        if saved.agents.is_empty() {
-            list = list.child(label("No saved agents yet.", MUTED).px_2().py_1());
-        }
-        page.child(list).child(
-            row().child(
-                Button::new("agent-new")
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::Plus)
-                    .label("New agent")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_editor(None, window, cx);
-                    })),
-            ),
-        )
-    }
-
     /// Give the open chat an agent's definition and settings.
     pub(super) fn use_agent(
         &mut self,
@@ -564,68 +381,5 @@ impl Desktop {
                 cx.notify();
             }
         }
-    }
-
-    /// Every connected provider's models, narrowed by the filter.
-    pub(super) fn model_list(
-        &self,
-        cx: &mut Context<Self>,
-        pick: impl Fn(&mut Self, String, String, &mut Window, &mut Context<Self>) + Clone + 'static,
-    ) -> Div {
-        let wanted = self.filter.read(cx).value().trim().to_ascii_lowercase();
-        let mut list = stack()
-            .id("model-list")
-            .max_h(px(380.))
-            .overflow_y_scroll()
-            .gap_2();
-        let mut n = 0usize;
-        for (provider, listing) in &self.lists {
-            let mut group = stack().child(label(providers::label(provider), MUTED).px_2());
-            match listing {
-                Listing::Loading => group = group.child(label("Loading…", MUTED).px_2()),
-                Listing::Failed(error) => {
-                    group = group.child(label(error.clone(), 0x8a8a8a).px_2());
-                }
-                Listing::Ready(models) => {
-                    let matches = |served: &&ServedModel| {
-                        served.id.to_ascii_lowercase().contains(&wanted)
-                            || served.name.to_ascii_lowercase().contains(&wanted)
-                    };
-                    let mut found = models.iter().filter(matches);
-                    for served in found.by_ref().take(SHOWN) {
-                        n += 1;
-                        let (provider, model) = ((*provider).to_owned(), served.id.clone());
-                        let pick = pick.clone();
-                        let window = options::window(Some(served), ContextSize::ModelDefault);
-                        group = group.child(
-                            row()
-                                .id(("model", n))
-                                .h(px(26.))
-                                .flex_none()
-                                .px_2()
-                                .gap_2()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .hover_fill(HOVER)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    pick(this, provider.clone(), model.clone(), window, cx);
-                                }))
-                                .child(label(served.name.clone(), TEXT).flex_1().truncate())
-                                .children(window.map(|n| label(options::size(n), MUTED))),
-                        );
-                    }
-                    let rest = found.count();
-                    if rest > 0 {
-                        let more = format!("{rest} more. Type to find one.");
-                        group = group.child(label(more, MUTED).px_2());
-                    }
-                }
-            }
-            list = list.child(group);
-        }
-        stack()
-            .gap_2()
-            .child(Input::new(&self.filter).small())
-            .child(list)
     }
 }

@@ -1,0 +1,200 @@
+use super::*;
+use runtime::engine::configuration::PermissionMode;
+
+fn click(cx: &mut gpui::VisualTestContext, id: &'static str) {
+    let rect = cx
+        .debug_bounds(id)
+        .unwrap_or_else(|| panic!("missing {id}"));
+    cx.simulate_click(rect.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn settings_preview_cancel_apply_and_reset(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    let opts = ChatOptions {
+        workspace: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let mut start = Startup::load(home, opts, None, store).unwrap();
+    let original = syzygy_coding_agent::coding("claude-opus-5-6".into(), None);
+    start.chats[start.active].config = Some(original.clone());
+    start.chats[start.active].chosen = true;
+    let (view, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    let read = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            let d = view.read(cx);
+            (d.chats[d.active].shown(), d.preview(d.focused).0)
+        })
+    };
+    click(cx, "agent-selector-1");
+    let panel = cx.debug_bounds("chat-settings").unwrap();
+    let composer = cx.debug_bounds("composer-1").unwrap();
+    assert!(
+        panel.bottom() <= composer.top() && panel.top() > px(40.),
+        "{panel:?} {composer:?}"
+    );
+    assert_eq!(panel.size.width, px(464.));
+    click(cx, "panel-permissions");
+    click(cx, "setting-choice-0");
+    let (saved, preview) = read(cx);
+    assert_eq!(saved, original);
+    assert_eq!(
+        preview.values().unwrap().permissions,
+        PermissionMode::ReadOnly
+    );
+    click(cx, "panel-compaction");
+    click(cx, "setting-choice-2");
+    assert_eq!(read(cx).1.values().unwrap().compaction, Some(0.6));
+    click(cx, "panel-cancel");
+    assert_eq!(read(cx).0, original);
+    assert!(cx.update(|_, cx| view.read(cx).panel.is_none()));
+    click(cx, "agent-selector-1");
+    click(cx, "panel-tools");
+    cx.simulate_input("search web");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tool-choice-0").is_some());
+    click(cx, "tool-choice-0");
+    let expected = read(cx).1;
+    assert_ne!(expected.application_tools(), original.application_tools());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    click(cx, "panel-compaction");
+    click(cx, "setting-choice-1");
+    click(cx, "panel-apply");
+    let (saved, _) = read(cx);
+    assert_eq!(saved.application_tools(), expected.application_tools());
+    assert_eq!(saved.values().unwrap().compaction, Some(0.8));
+    click(cx, "agent-selector-1");
+    click(cx, "panel-reset");
+    assert_eq!(read(cx).1, original);
+    click(cx, "panel-apply");
+    assert_eq!(read(cx).0, original);
+}
+
+#[gpui::test]
+fn selector_search_previews_provider_and_agent_defaults(cx: &mut gpui::TestAppContext) {
+    use crate::catalog::Agents;
+    use syzygy_app_definitions::agents::Agent;
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let agent = Agent::plain("claude", "claude-opus-5-6");
+    let alt = Agent::plain("chatgpt", "gpt-6");
+    let mut agents = Agents::default();
+    agents.put(None, "reviewer", alt, &agent).unwrap();
+    agents.save(&home.catalog).unwrap();
+    let store = support::chats_with(&home);
+    let options = ChatOptions {
+        workspace: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let start = Startup::load(home, options, None, store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    // Keep discovery offline, then deliver a catalog after opening the list.
+    cx.update(|_, cx| {
+        view.update(cx, |d, _| {
+            d.lists
+                .extend(providers::names().map(|p| (p, Listing::Loading)));
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "agent-selector-1");
+    click(cx, "panel-model");
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            let models = ["gpt-6", "gpt-5.4"]
+                .map(runtime::responses::catalog::model)
+                .to_vec();
+            d.lists.clear();
+            d.lists.insert("chatgpt", Listing::Ready(models));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_input("gpt-5.4");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let preview = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            let d = view.read(cx);
+            let (draft, served) = d.preview(d.focused);
+            (draft, served.unwrap().id.clone())
+        })
+    };
+    assert_eq!(preview(cx).1, "gpt-5.4");
+    click(cx, "panel-harness");
+    click(cx, "setting-choice-1");
+    assert_ne!(
+        preview(cx).0.values().unwrap().harness,
+        runtime::engine::configuration::HarnessPick::ModelDefault
+    );
+    click(cx, "panel-agent");
+    click(cx, "agent-choice-1");
+    let (draft, id) = preview(cx);
+    assert_eq!(crate::label(&draft), "reviewer");
+    assert_eq!(id, "gpt-6");
+    assert_eq!(
+        draft,
+        agents.agents["reviewer"]
+            .definition(Some("reviewer"))
+            .unwrap()
+    );
+    click(cx, "reasoning-0");
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = view.read(cx);
+        assert!(d.panel.is_none());
+        assert_eq!(crate::label(&d.chats[d.active].shown()), "reviewer");
+    });
+}
+
+#[gpui::test]
+fn saved_chat_settings_keep_controls_on_screen_and_commit_together(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    store.create("chat", &support::binding(dir.path())).unwrap();
+    let start = Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.simulate_resize(size(px(396.), px(540.)));
+    cx.run_until_parked();
+    click(cx, "context-meter-1");
+    click(cx, "panel-done");
+    let panel = cx.debug_bounds("chat-settings").unwrap();
+    let apply = cx.debug_bounds("panel-apply").unwrap();
+    assert!(
+        panel.left() >= px(0.) && panel.right() <= px(396.) && panel.top() >= px(40.),
+        "{panel:?}"
+    );
+    assert!(panel.contains(&apply.center()), "{panel:?} {apply:?}");
+    cx.simulate_resize(size(px(1300.), px(940.)));
+    cx.run_until_parked();
+    click(cx, "panel-permissions");
+    click(cx, "setting-choice-0");
+    click(cx, "panel-compaction");
+    click(cx, "setting-choice-1");
+    let saved = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .store
+                .settings("chat")
+                .unwrap()
+                .config
+                .values()
+                .unwrap()
+        })
+    };
+    assert_eq!(saved(cx).permissions, PermissionMode::Ask);
+    click(cx, "panel-apply");
+    let values = saved(cx);
+    assert_eq!(values.permissions, PermissionMode::ReadOnly);
+    assert_eq!(values.compaction, Some(0.8));
+}

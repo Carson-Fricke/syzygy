@@ -1,9 +1,9 @@
 use super::*;
-use crate::agents::{GRANTS, Grant};
 use runtime::engine::configuration::{
     Capability, HarnessPick, Instructions, PermissionMode, ProviderPick,
 };
 use std::fs;
+use syzygy_app_definitions::tools::{self, GRANTS, Grant};
 use tempfile::tempdir;
 
 fn options(args: &[&str]) -> ChatOptions {
@@ -66,12 +66,12 @@ fn one_model_can_be_registered_for_both_responses_providers() {
         (
             "chatgpt",
             "https://api.openai.com/v1",
-            AuthKind::ChatGptAccount,
+            AuthKind::SignIn("chatgpt".into()),
         ),
         (
             "codex",
             "https://chatgpt.com/backend-api/codex",
-            AuthKind::CodexAccount,
+            AuthKind::SignIn("codex".into()),
         ),
     ] {
         let account = Account {
@@ -180,7 +180,7 @@ fn explicit_selections_and_existing_catalogs_never_trigger_model_discovery() {
 }
 
 #[test]
-fn agent_selections_are_checked_as_a_whole_and_primary_serves_unmapped_roles() {
+fn agent_selections_are_checked_as_a_whole_and_unknown_roles_are_rejected() {
     let home = tempdir().unwrap();
     let config = home.path().join("agents.json");
     let resolve = |name: &str| {
@@ -189,7 +189,13 @@ fn agent_selections_are_checked_as_a_whole_and_primary_serves_unmapped_roles() {
     };
     let mut data = serde_json::json!({"agents":{"primary":{"provider":"chatgpt","model":"a","reasoning_effort":"medium"},"research":{"provider":"openrouter","model":"b"}}});
     fs::write(&config, data.to_string()).unwrap();
-    let fallback = resolve("other").unwrap();
+    assert!(
+        resolve("other")
+            .unwrap_err()
+            .to_string()
+            .contains("Unknown agent")
+    );
+    let fallback = resolve("primary").unwrap();
     assert_eq!(fallback.model, "a");
     assert_eq!(fallback.provider, "chatgpt");
     assert_eq!(fallback.reasoning_effort.as_deref(), Some("medium"));
@@ -238,7 +244,7 @@ fn an_agent_starts_chats_from_its_own_settings() {
     assert_eq!(values.skills, ["release"]);
     let granted = GRANTS
         .iter()
-        .filter(|(g, ..)| agents::granted(&values, config.application_tools(), *g));
+        .filter(|(g, ..)| tools::granted(&values, config.application_tools(), *g));
     let granted: Vec<_> = granted.map(|(_, id, _)| *id).collect();
     assert_eq!(granted, ["read-files", "search", "search_web"]);
     assert_eq!(config.delegates(), ["research"]);
@@ -255,7 +261,7 @@ fn an_agent_starts_chats_from_its_own_settings() {
     // An agent that names only a model is the plain coding definition.
     let plain = Agent::plain("claude", "claude-opus-5-5");
     let values = plain.definition(None).unwrap().values().unwrap();
-    assert!(agents::granted(
+    assert!(tools::granted(
         &values,
         &[],
         Grant::Local(Capability::Shell)
@@ -314,7 +320,7 @@ fn agents_saved_with_model_profiles_still_load() {
         reasoning_effort: Some("high".into()),
         ..Agent::plain("chatgpt", "gpt-6.3-astra")
     };
-    assert_eq!(*agents.get("primary"), expected);
+    assert_eq!(*agents.get("primary").unwrap(), expected);
     // Reading leaves the file alone.
     assert_eq!(fs::read_to_string(&path).unwrap(), saved);
 

@@ -54,7 +54,9 @@ fn due_prompts_coalesce_across_hosts_and_never_become_operator_input() {
             tool: "schedule".into(),
             idempotency_key: key.into(),
         };
-        let (_, append) = ctx.schedule("* * * * *", key, repeat, true).unwrap();
+        let (_, append) = ctx
+            .schedule("* * * * *", key, repeat, true, Default::default())
+            .unwrap();
         log.append(
             "tests",
             &[Write {

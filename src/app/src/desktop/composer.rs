@@ -53,8 +53,8 @@ impl Desktop {
         if let Some(status) = retry {
             panel = panel.child(notice("chat-retry", status, MUTED));
         }
-        if let Some((preview, _)) = chat.approvals.front() {
-            panel = panel.child(self.approval(index, preview, cx));
+        if let Some((request, preview, _)) = chat.approvals.front() {
+            panel = panel.child(self.approval(index, *request, preview, cx));
         }
         let action = if chat.busy && !has_text {
             Button::new("stop")
@@ -78,7 +78,25 @@ impl Desktop {
         .rounded(px(14.))
         .size(px(28.))
         .p_0();
+        let bounds = tab.composer_bounds.clone();
+        let overlay = (id == self.focused && self.panel.is_some()).then(|| cx.entity_id());
         let box_ = row()
+            .relative()
+            .child(
+                canvas(
+                    move |rect, _, cx| {
+                        if bounds.replace(rect) != rect
+                            && let Some(id) = overlay
+                        {
+                            cx.defer(move |cx| cx.notify(id));
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
             .debug_selector(|| format!("composer-{id}"))
             .key_context("Composer")
             .on_action(
@@ -101,18 +119,45 @@ impl Desktop {
                     .py(px(3.)),
             )
             .child(action);
-        let footer = row()
-            .w_full()
+        // Each split owns its location. Give the controls their own row
+        // when the pane is too narrow for both the path and the picker.
+        let narrow = column < px(490.);
+        let location = row()
+            .debug_selector(|| format!("chat-location-{id}"))
+            .min_w_0()
+            .gap_1()
+            .overflow_hidden()
+            .child(icon(IconName::FolderOpen, 13.).text_color(rgb(MUTED)))
+            .child(
+                label(self.workspaces[chat.workspace].name(), MUTED)
+                    .min_w_0()
+                    .max_w(px(142.))
+                    .truncate(),
+            )
+            .child(label("/", MUTED).flex_none())
+            .child(label(chat.title.clone(), MUTED).min_w_0().truncate())
+            .when(!chat.status.is_empty(), |el| {
+                el.child(label(chat.status.clone(), 0x80d1ae).flex_none())
+            });
+        let controls = row()
+            .min_w_0()
             .justify_end()
             .gap_2()
-            .font_family(".SystemUIFont")
-            .when_some(target, |el, text| el.child(label(text, MUTED).truncate()))
+            .when_some(target, |el, text| {
+                el.child(label(text, MUTED).min_w_0().truncate())
+            })
             .when(!chat.agent && chat.workflow.is_none(), |el| {
                 el.child(self.agent_picker(id, column, cx))
             })
             .when(chat.workflow.is_none(), |el| {
-                el.child(self.context_meter(id))
+                el.child(self.context_meter(id, cx))
             });
+        let footer = if narrow {
+            stack().gap_1().child(location).child(controls.w_full())
+        } else {
+            row().gap_2().child(location.flex_1()).child(controls)
+        };
+        let footer = footer.w_full().font_family(".SystemUIFont");
         container.py_2().child(panel.child(box_).child(footer))
     }
 
@@ -120,19 +165,20 @@ impl Desktop {
     /// settings it started with, so they open once it ends.
     fn agent_picker(&self, id: usize, column: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let chat = &self.chats[self.tabs[&id].page.index];
-        let config = chat.shown();
+        let (config, served) = self.preview(id);
+        let open = self.panel.is_some() && self.focused == id;
         let agent = crate::label(&config);
         let mut words = vec![agent.clone()];
         if agent != *config.model() {
-            words.push(config.model().clone());
+            words.push(served.map_or_else(|| config.model().clone(), |m| m.name.clone()));
         }
         let chosen = config.values().map(|values| values.reasoning);
         let chosen = chosen.unwrap_or_default();
-        let effort = options::effort(chat.served.as_ref(), &chosen);
+        let effort = options::effort(served, &chosen);
         if !effort.is_empty() {
             words.push(options::effort_name(effort));
         }
-        let name = label(words.join(" · "), TEXT)
+        let name = label(words.join(" · "), if open { 0xe0d9ff } else { TEXT })
             .text_size(px(13.))
             .line_height(px(18.))
             .h(px(18.))
@@ -145,26 +191,49 @@ impl Desktop {
                 .child(name)
                 .into_any_element();
         }
-        Button::new("agent")
-            .small()
-            .ghost()
-            .tooltip("Agent and settings")
-            .disabled(chat.configuring)
-            .child(name)
-            .child(icon(IconName::ChevronUp, 14.))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.focus_tab(id, cx);
-                this.toggle_panel(window, cx)
-            }))
+        div()
+            .debug_selector(|| format!("agent-selector-{id}"))
+            .rounded(px(8.))
+            .when(open, |el| el.bg(rgb(0x2e2d33)))
+            .child(
+                Button::new("agent")
+                    .small()
+                    .ghost()
+                    .tooltip("Agent and settings")
+                    .disabled(chat.configuring)
+                    .child(name)
+                    .child(icon(
+                        if open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        },
+                        14.,
+                    ))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_tab(id, cx);
+                        this.open_panel(false, window, cx)
+                    })),
+            )
             .into_any_element()
     }
 
-    fn approval(&self, index: usize, preview: &str, cx: &mut Context<Self>) -> Div {
+    fn approval(
+        &self,
+        index: usize,
+        request: uuid::Uuid,
+        preview: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut choices = row().gap_2().child(label("Allow this action?", TEXT));
         for (name, allow) in [("Deny", false), ("Allow once", true)] {
             choices = choices.child(Button::new(name).small().label(name).on_click(cx.listener(
                 move |this, _, _, cx| {
-                    if let Some((_, answer)) = this.chats[index].approvals.pop_front() {
+                    if let Some(chat) = this.chats.get_mut(index)
+                        && !chat.stopping
+                        && let Some((_, _, answer)) =
+                            chat.approvals.pop_front_if(|(id, ..)| *id == request)
+                    {
                         let _ = answer.send(allow);
                     }
                     cx.notify();

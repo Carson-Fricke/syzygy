@@ -12,7 +12,6 @@ use std::{
 use syzygy_runtime_storage::{LogError, NewEntry, Query, Write};
 
 const TIMER: &str = "schedule";
-const DAY: u64 = 86_400_000;
 fn process_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
@@ -106,6 +105,8 @@ pub struct Schedule {
     pub id: String,
     pub cron: String,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery: Option<String>,
     pub recurring: bool,
     session: Option<String>,
     next: u64,
@@ -139,6 +140,14 @@ impl Schedule {
     }
 }
 
+/// Host policy at admission. The engine persists the already-rendered input.
+#[derive(Default)]
+pub struct SchedulePolicy {
+    pub maximum: Option<usize>,
+    pub lifetime: Option<Duration>,
+    pub render: Option<fn(&str, &str) -> String>,
+}
+
 impl ToolContext {
     pub fn schedule(
         &self,
@@ -146,25 +155,34 @@ impl ToolContext {
         prompt: &str,
         recurring: bool,
         durable: bool,
+        policy: SchedulePolicy,
     ) -> Result<(Schedule, Append), Error> {
         if self.kind != Kind::Chat || prompt.trim().is_empty() {
             return Err(Error::Invalid(
                 "A scheduled prompt needs a chat and text.".into(),
             ));
         }
-        if self.engine.schedules(&self.conversation)?.len() >= 50 {
-            return Err(Error::Invalid("Maximum of 50 scheduled prompts.".into()));
+        if let Some(max) = policy.maximum
+            && self.engine.schedules(&self.conversation)?.len() >= max
+        {
+            return Err(Error::Invalid(format!(
+                "Maximum of {max} scheduled prompts."
+            )));
         }
         let now = self.engine.now();
+        let id =
+            agents::derived("timer", &self.conversation, &self.idempotency_key)[6..14].to_string();
         let schedule = Schedule {
-            id: agents::derived("timer", &self.conversation, &self.idempotency_key)[6..14]
-                .to_string(),
+            delivery: policy.render.map(|render| render(&id, prompt)),
+            id,
             cron: cron.into(),
             prompt: prompt.into(),
             recurring,
             session: (!durable).then(|| process_id().into()),
             next: Cron::parse(cron)?.next(now)?,
-            expires: recurring.then_some(now + 30 * DAY),
+            expires: policy
+                .lifetime
+                .map(|d| now.saturating_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))),
         };
         let append = Append {
             conversation: self.conversation.clone(),
@@ -242,10 +260,7 @@ impl Engine {
             let key = format!("tick-{}-{}", task.id, task.next);
             let message = agents::incoming(
                 &key,
-                &format!(
-                    "<scheduled-task id=\"{}\">\n{}\n</scheduled-task>",
-                    task.id, task.prompt
-                ),
+                task.delivery.as_deref().unwrap_or(&task.prompt),
                 sources::TOOL,
             )?;
             let mut append = Append::delivery(&id, &Delivery::new(message, sources::TOOL))?;

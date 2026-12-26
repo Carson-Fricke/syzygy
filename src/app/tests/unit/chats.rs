@@ -76,11 +76,12 @@ fn claude_code_profile_matches_the_captured_request_through_a_tool_call() {
 
     // The capture retained the working prompt and seven tools. Supply the
     // local environment and the one permitted delegate for this chat.
-    let capture =
-        include_str!("../../../harness/tests/fixtures/claude-2.1.347/claude-opus-5-5.json");
+    let capture = include_str!(
+        "../../../definitions/harness/tests/fixtures/claude-2.1.347/claude-opus-5-5.json"
+    );
     let mut first: Value = serde_json::from_str(capture).unwrap();
     let sessions = sessions();
-    let root = syzygy_harness::workspace::plain(directory.path());
+    let root = runtime::workspace::plain(directory.path());
     let path = root.display().to_string();
     let prompt_text = first["system"][0]["text"].as_str().unwrap().replace(
         "{memory}",
@@ -119,14 +120,14 @@ fn claude_code_profile_matches_the_captured_request_through_a_tool_call() {
 
 fn restricted() -> Value {
     serde_json::from_str(include_str!(
-        "../../../harness/tests/fixtures/claude-2.1.347/restricted.json"
+        "../../../definitions/harness/tests/fixtures/claude-2.1.347/restricted.json"
     ))
     .unwrap()
 }
 
 fn sessions() -> Value {
     serde_json::from_str(include_str!(
-        "../../../harness/tests/fixtures/claude-2.1.347/sessions.json"
+        "../../../definitions/harness/tests/fixtures/claude-2.1.347/sessions.json"
     ))
     .unwrap()
 }
@@ -191,7 +192,7 @@ fn review_and_tool_lookup_replay_the_captured_exchanges() {
 #[test]
 fn claude_rules_take_precedence_and_scoped_rules_follow_only_the_first_matching_read() {
     let dir = tempdir().unwrap();
-    let root = syzygy_harness::workspace::plain(dir.path());
+    let root = runtime::workspace::plain(dir.path());
     fs::create_dir_all(root.join(".claude/rules")).unwrap();
     fs::create_dir(root.join("src")).unwrap();
     for (file, text) in [
@@ -263,7 +264,7 @@ fn claude_rules_take_precedence_and_scoped_rules_follow_only_the_first_matching_
 #[test]
 fn project_rules_and_invoked_skills_follow_the_call_that_loaded_them() {
     let directory = tempdir().unwrap();
-    let root = syzygy_harness::workspace::plain(directory.path());
+    let root = runtime::workspace::plain(directory.path());
     let skill = root.join(".claude/skills/local-review");
     fs::create_dir_all(&skill).unwrap();
     fs::create_dir(root.join("src")).unwrap();
@@ -800,10 +801,16 @@ fn delegating_session(
         },
     }});
     fs::write(&home.catalog, agents.to_string()).unwrap();
-    let saved = crate::agents::Agents::load(&home.catalog).unwrap().unwrap();
+    let saved = crate::catalog::Agents::load(&home.catalog)
+        .unwrap()
+        .unwrap();
     let chats = support::chats_with(&home);
     let binding = Session {
-        config: saved.get("primary").definition(Some("primary")).unwrap(),
+        config: saved
+            .get("primary")
+            .unwrap()
+            .definition(Some("primary"))
+            .unwrap(),
         ..support::binding(directory)
     };
     (chats, binding)
@@ -1280,6 +1287,12 @@ fn a_completed_agent_resumes_with_the_same_history_and_a_new_return() {
     );
     let tree = chats.engine().agents("chat").unwrap();
     assert_eq!(tree.len(), 1);
+    let child = chats.engine().agent(tree[0].id()).unwrap();
+    assert_eq!(
+        chats.engine().agent("chat").unwrap().budget_spent,
+        2 * (1 + child.config.delegation_budget()),
+        "the follow-up uses another assignment even though the child is reused"
+    );
     let requests = script.requests();
     assert_eq!(
         chats.engine().conversation(tree[0].id()).unwrap().term,
@@ -1394,7 +1407,7 @@ fn builtin_fork_shares_history_without_repeating_its_launch_or_switching_models(
     let dir = tempdir().unwrap();
     let chats = support::chats_with(&support::home(dir.path()));
     let binding = Session {
-        config: crate::agents::Agent::plain("claude", "claude-scripted")
+        config: syzygy_app_definitions::agents::Agent::plain("claude", "claude-scripted")
             .definition(None)
             .unwrap(),
         ..support::binding(dir.path())
@@ -1558,7 +1571,7 @@ fn isolated_child_reads_the_commit_and_leaves_the_parent_checkout_alone() {
     };
     let child = chats.engine().agents("chat").unwrap()[0].id().to_owned();
     let checkout = chats.settings(&child).unwrap().facts.workspace;
-    assert!(checkout.starts_with(dir.path().join(".claude/worktrees")));
+    assert!(checkout.starts_with(runtime::workspace::plain(dir.path()).join(".claude/worktrees")));
     assert!(
         results[0]
             .output
@@ -1608,7 +1621,10 @@ fn isolated_child_reads_the_commit_and_leaves_the_parent_checkout_alone() {
         assert_eq!(results.last(), Some(&want), "{results:?}");
     }
     assert!(!dir.path().join(".claude/worktrees/demo").exists());
-    assert_eq!(chats.settings("chat").unwrap().facts.workspace, dir.path());
+    assert_eq!(
+        chats.settings("chat").unwrap().facts.workspace,
+        runtime::workspace::plain(dir.path())
+    );
 }
 
 #[test]
@@ -1754,4 +1770,51 @@ fn a_fork_during_a_live_delegate_request_has_no_stake_in_that_request() {
     assert!(text.contains("Waiting for the count."));
     assert!(!text.contains("Four files."));
     assert!(!text.contains("There are four files."));
+}
+
+#[test]
+fn hosted_fetch_is_a_cancellable_request_with_a_correlated_result() {
+    let dir = tempdir().unwrap();
+    let (chats, binding) = delegating(dir.path(), "ask");
+    let script = Arc::new(Script::default());
+    script.reply(
+        "1",
+        "",
+        &[("select", "ToolSearch", r#"{"query":"select:WebFetch"}"#)],
+    );
+    script.reply(
+        "2",
+        "",
+        &[(
+            "fetch",
+            "WebFetch",
+            r#"{"url":"https://example.invalid/fixture","prompt":"Read the fixture"}"#,
+        )],
+    );
+    script.reply("hosted", "Fixture answer.", &[]);
+    script.reply("3", "Done.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), true);
+    let keep_open = run.clone();
+    let status = chats.drive("chat", run, input("x", "Fetch")).unwrap();
+    assert_eq!(status, Finish::Done);
+    let entries = chats
+        .engine()
+        .entries(
+            "chat",
+            Window {
+                kinds: &["hosted.request", "hosted.result"],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0].body["call_id"], "fetch");
+    assert_eq!(entries[1].body["request"], entries[0].id);
+    assert_eq!(entries[1].body["ok"], true);
+    assert!(!entries[0].body.to_string().contains("example.invalid"));
+    let requests = script.requests();
+    let cancellation = requests[2].1.cancellation.as_ref().unwrap();
+    assert!(!cancellation.cancelled());
+    drop(keep_open);
+    assert!(cancellation.cancelled());
 }

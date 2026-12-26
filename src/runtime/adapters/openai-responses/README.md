@@ -103,8 +103,8 @@ Use the directory where you signed in with `syzygy login chatgpt`, typically `~/
 offers the separate browser flow if that directory has no account.
 
 ```text
-cargo run -p syzygy-adapter-openai-responses --example chatgpt -- <account-directory> --models
-cargo run -p syzygy-adapter-openai-responses --example chatgpt -- <account-directory> <model-slug> "Use the research tool to check trial-7."
+cargo run -p syzygy-plain --example chatgpt -- <account-directory> --models
+cargo run -p syzygy-plain --example chatgpt -- <account-directory> <model-slug> "Use the research tool to check trial-7."
 ```
 
 The model list depends on the selected account and workspace.
@@ -115,7 +115,7 @@ tools; a free-form tool keeps its format, such as a Lark grammar.
 
 ## Wire verification
 
-The current [profile captures](../../../harness/tests/fixtures/PROVENANCE.md)
+The current [profile captures](../../../definitions/harness/tests/fixtures/PROVENANCE.md)
 cover opening requests, script results, worker messages and compaction.
 The older adapter fixture independently checks transport replay across a restart.
 

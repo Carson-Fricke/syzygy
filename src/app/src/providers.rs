@@ -20,6 +20,7 @@ const PROVIDERS: [(&str, &str); 6] = [
     ("chatgpt", "ChatGPT"),
     ("codex", "Codex"),
     ("claude", "Claude"),
+    // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
     ("claude-subscription", "Claude Subscription"),
     ("deepseek", "DeepSeek"),
     ("openrouter", "OpenRouter"),
@@ -50,8 +51,8 @@ fn anthropic_settings() -> anthropic::Settings {
 
 fn responses_backend(auth: &AuthKind) -> Result<Backend, ProviderError> {
     match auth {
-        AuthKind::ChatGptAccount => Ok(Backend::ChatGpt),
-        AuthKind::CodexAccount => Ok(Backend::Codex),
+        AuthKind::SignIn(id) if id == "chatgpt" => Ok(Backend::ChatGpt),
+        AuthKind::SignIn(id) if id == "codex" => Ok(Backend::Codex),
         _ => Err(ProviderError::invalid(
             "missing Responses credential source",
         )),
@@ -66,16 +67,17 @@ fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
         Ok((endpoint, auth, WireKind::OpenAiResponses))
     };
     let (endpoint, auth, wire) = match id {
-        "chatgpt" => responses(AuthKind::ChatGptAccount)?,
-        "codex" => responses(AuthKind::CodexAccount)?,
+        "chatgpt" => responses(AuthKind::SignIn("chatgpt".into()))?,
+        "codex" => responses(AuthKind::SignIn("codex".into()))?,
         "claude" => (
             base(),
             api("ANTHROPIC_API_KEY"),
             WireKind::AnthropicMessages,
         ),
+        // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
         "claude-subscription" => (
             base(),
-            AuthKind::ClaudeSubscription,
+            AuthKind::SignIn("claude-subscription".into()),
             WireKind::AnthropicMessages,
         ),
         "deepseek" => (
@@ -123,7 +125,10 @@ fn claude(spec: &ProviderSpec, model: &str) -> Result<Claude, ProviderError> {
     let settings = anthropic_settings();
     match &spec.auth {
         AuthKind::ApiKey { .. } => Claude::new(&api_key(spec)?, model, settings),
-        AuthKind::ClaudeSubscription => Claude::subscription(model, settings),
+        // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
+        AuthKind::SignIn(id) if id == "claude-subscription" => {
+            Claude::subscription(model, settings)
+        }
         _ => Err(ProviderError::invalid("missing Claude credential source")),
     }
 }
@@ -317,8 +322,11 @@ pub(crate) fn account(provider: &str, accounts: &AccountStore) -> Result<Account
         WireKind::OpenAiResponses => accounts
             .scope_for(responses_backend(&spec.auth)?)
             .map_err(|error| ProviderError::auth(error.to_string()))?,
+        // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
         WireKind::AnthropicMessages => match &spec.auth {
-            AuthKind::ClaudeSubscription => anthropic::claude_subscription::subscription_scope()?,
+            AuthKind::SignIn(id) if id == "claude-subscription" => {
+                anthropic::claude_subscription::subscription_scope()?
+            }
             _ => anthropic::connection(&api_key(&spec)?),
         },
         WireKind::ChatCompletions(_) => openrouter::connection(&api_key(&spec)?),
@@ -357,7 +365,7 @@ pub(crate) fn add(
                 wire,
                 support: served.support.clone(),
             };
-            (syzygy_agent::catalog(&served), row)
+            (syzygy_harness::catalog::model_facts(&served), row)
         }
     };
     rows.push(row);

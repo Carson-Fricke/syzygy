@@ -22,7 +22,11 @@ impl Workspace {
 }
 
 pub(super) fn workspace(groups: &mut Vec<Workspace>, path: &Path) -> usize {
-    if let Some(index) = groups.iter().position(|w| w.path == path) {
+    let key = runtime::workspace::plain(path);
+    if let Some(index) = groups
+        .iter()
+        .position(|w| runtime::workspace::plain(&w.path) == key)
+    {
         return index;
     }
     groups.push(Workspace {

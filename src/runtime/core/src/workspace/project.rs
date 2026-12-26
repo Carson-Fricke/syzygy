@@ -1,0 +1,137 @@
+//! Common bounded instruction and skill readers. Resolve every file within its discovery root.
+use super::{Workspace, plain};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+pub fn file(ws: &Workspace, path: &Path) -> Option<(PathBuf, String)> {
+    let path = ws.resolve(path.to_str()?).ok()?;
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 1_048_576 {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    (!text.trim().is_empty()).then_some((plain(&path), text))
+}
+
+/// Rules and skills use the same YAML front matter. Keep the body's
+/// original line endings because the result is replayed as a text block.
+pub fn front_matter(text: &str) -> Option<(Value, &str)> {
+    let Some((header, body)) = ["\r\n", "\n"].into_iter().find_map(|nl| {
+        text.strip_prefix(&format!("---{nl}"))
+            .and_then(|v| v.split_once(&format!("{nl}---{nl}")))
+    }) else {
+        return Some((Value::Null, text));
+    };
+    Some((serde_yaml::from_str(header).ok()?, body))
+}
+
+pub fn entries(ws: &Workspace, dir: &Path) -> Vec<PathBuf> {
+    let mut paths = dir
+        .to_str()
+        .and_then(|s| ws.resolve(s).ok())
+        .and_then(|p| fs::read_dir(p).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths
+}
+
+/// A skill read under a discovery root. Profiles decide how its metadata,
+/// directory name, body and original Markdown should be presented.
+pub struct SkillFile {
+    pub folder: std::ffi::OsString,
+    pub path: PathBuf,
+    pub metadata: Value,
+    text: String,
+    body_start: usize,
+}
+
+impl SkillFile {
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
+    pub fn body(&self) -> &str {
+        &self.text[self.body_start..]
+    }
+
+    pub fn disabled(&self) -> bool {
+        self.metadata["disable-model-invocation"] == true
+    }
+}
+
+/// Discover only direct child directories, in deterministic order. Keep disabled
+/// entries so they can mask lower-priority skills in the host's search path.
+pub fn skill_files<'a>(ws: &'a Workspace, dir: &Path) -> impl Iterator<Item = SkillFile> + 'a {
+    entries(ws, dir).into_iter().filter_map(move |entry| {
+        let (path, text) = file(ws, &entry.join("SKILL.md"))?;
+        let (metadata, body) = front_matter(&text)?;
+        let body_start = text.len() - body.len();
+        Some(SkillFile {
+            folder: entry.file_name()?.to_owned(),
+            path,
+            metadata,
+            text,
+            body_start,
+        })
+    })
+}
+
+/// A trusted host catalog contains flat Markdown files keyed by their stems.
+/// Preserve the content verbatim, and report unreadable files to the host.
+pub fn saved_skills(directory: &Path) -> io::Result<BTreeMap<String, String>> {
+    let mut skills = BTreeMap::new();
+    let files = match fs::read_dir(directory) {
+        Ok(files) => files,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(skills),
+        Err(e) => return Err(e),
+    };
+    for file in files {
+        let path = file?.path();
+        let name = path.file_stem().and_then(|name| name.to_str());
+        if let Some(name) = name
+            && path.extension().is_some_and(|kind| kind == "md")
+        {
+            skills.insert(name.to_owned(), fs::read_to_string(&path)?);
+        }
+    }
+    Ok(skills)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_discovery_preserves_text_and_disabled_overrides_within_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(root.path()).unwrap();
+        let text = "---\r\nname: check\r\ndisable-model-invocation: true\r\n---\r\nbody\r\n";
+        for (folder, content) in [
+            ("z", "local"),
+            ("a", text),
+            ("broken", "---\n[\n---\ninvalid"),
+        ] {
+            let dir = ws.root().join(folder);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), content).unwrap();
+        }
+        let found: Vec<_> = skill_files(&ws, Path::new(".")).collect();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].folder, "a");
+        assert!(found[0].disabled());
+        assert_eq!(found[0].metadata["name"], "check");
+        assert_eq!(found[0].text, text);
+        assert_eq!(found[0].body(), "body\r\n");
+        assert_eq!(found[1].body(), "local");
+        assert!(!found[1].disabled());
+        assert!(skill_files(&ws, Path::new("..")).next().is_none());
+    }
+}

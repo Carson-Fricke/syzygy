@@ -86,6 +86,24 @@ impl Default for ContextPolicy {
 }
 
 impl ContextPolicy {
+    /// Fit the default budgets to a served model, retaining defaults for unknown limits.
+    pub fn for_model(model: &crate::configuration::ModelFacts) -> Self {
+        let mut policy = Self::default();
+        if model.context_window > 0 {
+            policy.window_tokens = model.context_window as usize;
+        }
+        let window = policy.window_tokens;
+        if model.output_limit > 0 {
+            policy.output_tokens = model.output_limit as usize;
+        }
+        policy.output_tokens = policy.output_tokens.min(window / 3).max(1);
+        policy.reserve_tokens = policy.reserve_tokens.min(window / 16);
+        policy.summary_tokens = policy.summary_tokens.min(window / 12).max(1);
+        policy.recent_tokens = policy.recent_tokens.min(window / 6);
+        policy.evidence_tokens = policy.evidence_tokens.min(window / 16);
+        policy
+    }
+
     /// The largest request that leaves room for the reply and the margin.
     /// A larger one is compacted before it is sent.
     pub fn input_limit(&self) -> usize {
@@ -714,75 +732,7 @@ impl Turn<'_> {
         let row_count = summary.plan.span.len() + usize::from(!focus.is_empty());
         let limit = policy.window_tokens.saturating_sub(policy.summary_tokens);
         let (anchor, through, last) = summary.plan.boundary.clone();
-        let inline = if summary.context.profile.inline_summary() {
-            let added = summary.context.added;
-            let mut history = context::assemble_matching(
-                state,
-                state.checkpoints.last(),
-                Origin(summary.context.binding),
-                host,
-                &added[..added.partition_point(|(at, _)| *at <= through)],
-                |order, message| order.key(message) <= (anchor, through),
-            )?;
-            summary
-                .context
-                .profile
-                .prepare_history(&mut history, state.checkpoints.last());
-            let mut prompt = summary.context.compaction.instructions.clone();
-            if !focus.is_empty() {
-                prompt.push_str(&format!("\n\nAdditional focus: {focus}"));
-            }
-            history.push(ModelItem::user(prompt));
-            let mut options = summary.options.clone();
-            options.summarizing = true;
-            (context::estimate(host, &history, &options) < limit).then_some((history, options))
-        } else {
-            None
-        };
-        // Use the lean transcript if the profile's declarations and replay
-        // would overflow the context window.
-        let (history, options) = inline.unwrap_or_else(|| {
-            let mut rows: Vec<_> = summary.plan.span.iter().copied().map(Unit::row).collect();
-            if !focus.is_empty() {
-                rows.push(synthetic(
-                    "compaction-focus",
-                    "incoming",
-                    FOCUS,
-                    sources::RUNTIME,
-                    json!({"compaction_focus":focus}),
-                ));
-            }
-            let history = vec![ModelItem::user(canonical_json(&json!({"transcript":rows})))];
-            let capabilities = &model
-                .options
-                .provider_model
-                .as_ref()
-                .expect("admitted model")
-                .support;
-            let options = RequestOptions {
-                context_management: false,
-                summarizing: false,
-                provider_model: model.options.provider_model.clone(),
-                typed_tools: Default::default(),
-                provider_tools: vec![],
-                cancellation: None,
-                instructions: Some(summary.context.compaction.instructions.clone()),
-                tools: Vec::new(),
-                tool_choice: if capabilities.tool_choice {
-                    ToolChoice::None
-                } else {
-                    ToolChoice::Auto
-                },
-                max_output_tokens: capabilities
-                    .max_output_tokens
-                    .then(|| u32::try_from(policy.summary_tokens).unwrap_or(u32::MAX)),
-                output_format: None,
-                reasoning_effort: model.options.reasoning_effort.clone(),
-                fast: model.options.fast,
-                files: None,
-            };
-            (history, options)
-        });
+        let (history, options) = self.summary_request(state, &summary, limit)?;
         if context::estimate(host, &history, &options) >= limit {
             let failure = failure("context_capacity", SPAN_TOO_LARGE);
             return self.overflow(state, failure, Vec::new());
@@ -1172,5 +1122,90 @@ impl Turn<'_> {
         let entry = notice(format!("{USAGE}{}", state.newest), text, Some(result))?;
         self.write(&[entry], &[])?;
         Ok(Some(Next::Continue))
+    }
+}
+
+impl Turn<'_> {
+    fn summary_request(
+        &self,
+        state: &State,
+        summary: &Summary<'_, '_>,
+        limit: usize,
+    ) -> Result<(Vec<ModelItem>, RequestOptions), Error> {
+        let host = self.engine.host();
+        let policy = &summary.context.compaction.policy;
+        let model = summary.model;
+        let focus = summary.requested.focus.as_str();
+        let (anchor, through, _) = summary.plan.boundary;
+        let inline = if summary.context.profile.inline_summary() {
+            let added = summary.context.added;
+            let mut history = context::assemble_matching(
+                state,
+                state.checkpoints.last(),
+                Origin(summary.context.binding),
+                host,
+                &added[..added.partition_point(|(at, _)| *at <= through)],
+                |order, message| order.key(message) <= (anchor, through),
+            )?;
+            summary
+                .context
+                .profile
+                .prepare_history(&mut history, state.checkpoints.last());
+            let mut prompt = summary.context.compaction.instructions.clone();
+            if !focus.is_empty() {
+                prompt.push_str(&format!("\n\nAdditional focus: {focus}"));
+            }
+            history.push(ModelItem::user(prompt));
+            let mut options = summary.options.clone();
+            options.summarizing = true;
+            (context::estimate(host, &history, &options) < limit).then_some((history, options))
+        } else {
+            None
+        };
+        // Use the lean transcript if the profile's declarations and replay
+        // would overflow the context window.
+        let (history, options) = inline.unwrap_or_else(|| {
+            let mut rows: Vec<_> = summary.plan.span.iter().copied().map(Unit::row).collect();
+            if !focus.is_empty() {
+                rows.push(synthetic(
+                    "compaction-focus",
+                    "incoming",
+                    FOCUS,
+                    sources::RUNTIME,
+                    json!({"compaction_focus":focus}),
+                ));
+            }
+            let history = vec![ModelItem::user(canonical_json(&json!({"transcript":rows})))];
+            let capabilities = &model
+                .options
+                .provider_model
+                .as_ref()
+                .expect("admitted model")
+                .support;
+            let options = RequestOptions {
+                context_management: false,
+                summarizing: false,
+                provider_model: model.options.provider_model.clone(),
+                typed_tools: Default::default(),
+                provider_tools: vec![],
+                cancellation: None,
+                instructions: Some(summary.context.compaction.instructions.clone()),
+                tools: Vec::new(),
+                tool_choice: if capabilities.tool_choice {
+                    ToolChoice::None
+                } else {
+                    ToolChoice::Auto
+                },
+                max_output_tokens: capabilities
+                    .max_output_tokens
+                    .then(|| u32::try_from(policy.summary_tokens).unwrap_or(u32::MAX)),
+                output_format: None,
+                reasoning_effort: model.options.reasoning_effort.clone(),
+                fast: model.options.fast,
+                files: None,
+            };
+            (history, options)
+        });
+        Ok((history, options))
     }
 }

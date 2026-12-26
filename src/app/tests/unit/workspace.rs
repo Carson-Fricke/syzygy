@@ -4,6 +4,9 @@ use clap::Parser;
 use core::prelude::v1::test;
 use tempfile::tempdir;
 
+#[path = "selector.rs"]
+mod selector;
+
 fn mount_desktop(
     cx: &mut gpui::TestAppContext,
     start: Startup,
@@ -622,6 +625,84 @@ impl runtime::engine::Extension for Review {
 }
 
 #[gpui::test]
+fn drag_selects_literal_prompt_text(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = support::home(&root);
+    let store = support::chats_with(&home);
+    let binding = support::binding(&root);
+    store.create("chat", &binding).unwrap();
+    let script = Arc::new(support::Script::default());
+    let prompt = "Keep  <b> & **bold**\n    code(\u{1f33f})";
+    script.reply("r", "Understood.", &[]);
+    store
+        .drive(
+            "chat",
+            support::run(&binding, &script, &Arc::default(), false),
+            Some(("first".into(), prompt.into())),
+        )
+        .unwrap();
+    script.reply("r2", "Done.", &[]);
+    store
+        .drive(
+            "chat",
+            support::run(&binding, &script, &Arc::default(), false),
+            Some(("second".into(), "Again?".into())),
+        )
+        .unwrap();
+    let start = Startup::load(
+        home,
+        ChatOptions {
+            workspace: root,
+            ..Default::default()
+        },
+        Some("chat".into()),
+        store,
+    )
+    .unwrap();
+    let (_, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    let bubble = cx.debug_bounds("prompt-1-0").unwrap();
+    let start = bubble.origin + point(px(6.), px(6.));
+    let end = bubble.bottom_right() - point(px(4.), px(4.));
+    let answer = cx.debug_bounds("reply-1-0").unwrap();
+    let reply = answer.center();
+    let last = cx.debug_bounds("reply-1-1").unwrap().center();
+    for (from, to, expected) in [
+        (start, end, prompt.to_owned()),
+        (end, start, prompt.to_owned()),
+        (
+            start,
+            last,
+            format!("{prompt}\n\nUnderstood.\n\nAgain?\n\nDone."),
+        ),
+        (
+            point(answer.left() + px(1.), reply.y),
+            reply,
+            "Understood.".into(),
+        ),
+        (start, reply, format!("{prompt}\n\nUnderstood.")),
+        (reply, start, format!("{prompt}\n\nUnderstood.")),
+    ] {
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(String::new())));
+        let (start, end) = (from, to);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied, Some(expected), "{bubble:?} {from:?} -> {to:?}");
+    }
+}
+
+#[gpui::test]
 fn narrow_chat_wraps_and_keeps_rename_in_view(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::Builder::new()
         .prefix("workspace-with-a-long-name-")
@@ -661,6 +742,14 @@ fn narrow_chat_wraps_and_keeps_rename_in_view(cx: &mut gpui::TestAppContext) {
     });
     cx.simulate_resize(size(px(790.), px(900.)));
     cx.run_until_parked();
+    for (input, location) in [
+        ("composer-1", "chat-location-1"),
+        ("composer-2", "chat-location-2"),
+    ] {
+        let input = cx.debug_bounds(input).unwrap();
+        let location = cx.debug_bounds(location).unwrap();
+        assert!(location.top() >= input.bottom());
+    }
     let bubble = cx.debug_bounds("prompt-1-0").unwrap();
     let answer = cx.debug_bounds("reply-1-0").unwrap();
     let menu = cx.debug_bounds("chat-menu-0").unwrap();

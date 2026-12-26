@@ -14,7 +14,7 @@ static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
     ))
 });
 
-fn glyph(path: &str, rgb: u32) -> Arc<Image> {
+pub(super) fn glyph(path: &str, rgb: u32) -> Arc<Image> {
     // GPUI 0.2.2 passes in-memory SVG pixels through as RGBA to a BGRA renderer.
     let [_, r, g, b] = rgb.to_be_bytes();
     let svg = format!(
@@ -83,7 +83,6 @@ pub(super) const LINE: u32 = 0x363636;
 pub(super) const PANEL: u32 = 0x242424;
 pub(super) const HOVER: u32 = 0x2d2d2d;
 pub(super) const SIDEBAR: u32 = 0x1c1d1e;
-pub(super) const STATUS_HEIGHT: Pixels = px(26.);
 pub(super) const HEADER_HEIGHT: Pixels = px(40.);
 const MAX_COLUMN: Pixels = px(780.);
 pub(super) const GUTTER: Pixels = px(44.);
@@ -94,142 +93,11 @@ pub(super) fn column_width(pane: Pixels) -> Pixels {
     (pane - gutter * 2.).clamp(px(0.), MAX_COLUMN)
 }
 
-struct MarkdownBlock {
-    text: SharedString,
-    heading: Option<(u8, SharedString)>,
-    gap: Pixels,
-}
+use markdown::*;
 
-// Non-scrolling TextView treats every root block as the last one, skipping
-// paragraph spacing. Use GFM boundaries so lists, tables and fences stay intact.
-fn markdown_blocks(text: &str) -> Vec<MarkdownBlock> {
-    use markdown::{ParseOptions, mdast::Node};
-    // Some replies use apostrophes for a text fence. Normalize those markers
-    // only for display. Never rewrite quoted text inside a Markdown code block.
-    let normalized;
-    let text = if text.contains("'''text") {
-        let mut quoted = false;
-        let mut fence = None;
-        let mut output = String::with_capacity(text.len());
-        for line in text.split_inclusive('\n') {
-            let trimmed = line.trim_end();
-            if quoted && trimmed == "'''" || !quoted && fence.is_none() && trimmed == "'''text" {
-                output.push_str("```");
-                output.push_str(&line[3..]);
-                quoted = !quoted;
-            } else {
-                if !quoted {
-                    let start = trimmed.trim_start();
-                    if let Some(mark) = fence {
-                        if start == mark {
-                            fence = None;
-                        }
-                    } else if start.starts_with("```") || start.starts_with("~~~") {
-                        fence = Some(&start[..3]);
-                    }
-                }
-                output.push_str(line);
-            }
-        }
-        normalized = output;
-        normalized.as_str()
-    } else {
-        text
-    };
-
-    let whole = || {
-        vec![MarkdownBlock {
-            text: text.to_owned().into(),
-            gap: px(0.),
-            heading: None,
-        }]
-    };
-    let Ok(Node::Root(root)) = markdown::to_mdast(text, &ParseOptions::gfm()) else {
-        return whole();
-    };
-    let mut blocks = Vec::new();
-    let mut previous: Option<&Node> = None;
-    for node in &root.children {
-        // Reference links need their definitions in the same Markdown document.
-        if matches!(node, Node::Definition(_) | Node::FootnoteDefinition(_)) {
-            return whole();
-        }
-        let Some(pos) = node.position() else {
-            return whole();
-        };
-        let gap = match previous {
-            None | Some(Node::Table(_)) => 0.,
-            Some(Node::Heading(_)) => 4.,
-            _ if matches!(node, Node::Heading(_)) => 18.,
-            _ => 11.,
-        };
-        let start = text[..pos.start.offset].rfind('\n').map_or(0, |i| i + 1);
-        // GPUI Component lays a heading out as a horizontal flex row. Its
-        // inline text can measure at max-content even when the pane is narrow.
-        // Use the same wrapping paragraph renderer, retaining inline Markdown.
-        let heading = if let Node::Heading(h) = node
-            && let Some(first) = h.children.first().and_then(Node::position)
-            && let Some(last) = h.children.last().and_then(Node::position)
-        {
-            Some((
-                h.depth,
-                text[first.start.offset..last.end.offset].to_owned().into(),
-            ))
-        } else {
-            None
-        };
-        blocks.push(MarkdownBlock {
-            heading,
-            text: text[start..pos.end.offset].to_owned().into(),
-            gap: px(gap),
-        });
-        previous = Some(node);
-    }
-    blocks
-}
-
-fn markdown_reply(id: &str, text: &str, window: &mut Window, cx: &mut App) -> Div {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let version = |s: &str| {
-        let mut hash = DefaultHasher::new();
-        s.hash(&mut hash);
-        hash.finish()
-    };
-    let key = SharedString::from(format!("{id}-blocks-{}", version(text)));
-    let blocks = window.use_keyed_state(key, cx, |_, _| Arc::new(markdown_blocks(text)));
-    let blocks = blocks.read(cx).clone();
-    let mut reply = stack().w_full().min_w_0().line_height(relative(1.65));
-    for (n, block) in blocks.iter().enumerate() {
-        // TextView debounces edits until the stream pauses. Give only a
-        // changed block a fresh identity so open fences render immediately.
-        let key = SharedString::from(format!("{id}-{n}-{}", version(&block.text)));
-        let content = block.heading.as_ref().map_or(&block.text, |(_, text)| text);
-        let mut view = TextView::markdown(key, content.clone(), window, cx)
-            .w_full()
-            .min_w_0()
-            .mt(block.gap)
-            .selectable(true);
-        if let Some((level, _)) = block.heading {
-            let size = match level {
-                1 => 28.,
-                2 => 21.,
-                3 => 17.5,
-                4 => 16.,
-                _ => 15.,
-            };
-            view = view
-                .text_size(px(size))
-                .line_height(relative(1.35))
-                .font_weight(if level == 1 {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::SEMIBOLD
-                });
-        }
-        reply = reply.child(view);
-    }
-    reply
-}
+mod selection;
+pub(super) use selection::Selection;
+use selection::{Message, Part};
 
 pub(super) fn icon(name: IconName, size: f32) -> Icon {
     Icon::new(name).size(px(size))
@@ -252,162 +120,6 @@ pub(super) fn label(text: impl Into<SharedString>, color: u32) -> Div {
 }
 
 impl Desktop {
-    fn work_toggle(
-        &self,
-        id: usize,
-        key: super::tabs::WorkKey,
-        caption: String,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let expanded = self.tabs[&id].disclosed.contains(&key);
-        let toggle = Button::new(SharedString::from(format!(
-            "disclosure-{}-{}-{:?}",
-            key.chat, key.turn, key.live_group
-        )))
-        .xsmall()
-        .ghost()
-        .child(label(caption, MUTED))
-        .child(
-            icon(
-                if expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                },
-                14.,
-            )
-            .text_color(rgb(MUTED)),
-        )
-        .tooltip(if expanded { "Hide work" } else { "Show work" })
-        .on_click(cx.listener(move |this, _, _, cx| {
-            let set = &mut this.tabs.get_mut(&id).unwrap().disclosed;
-            if !set.remove(&key) {
-                set.insert(key);
-            }
-            cx.notify();
-        }));
-        row().child(
-            div()
-                .debug_selector(|| match key.live_group {
-                    Some(start) => format!("live-toggle-{id}-{}-{start}", key.turn),
-                    None => format!("work-toggle-{id}-{}", key.turn),
-                })
-                .child(toggle),
-        )
-    }
-
-    fn work_details(
-        &self,
-        id: usize,
-        key: super::tabs::WorkKey,
-        group: &super::transcript::WorkGroup<'_>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        use super::transcript::Work;
-        let mut details = stack()
-            .min_w_0()
-            .gap_1()
-            .ml_1()
-            .pl_3()
-            .border_l_1()
-            .border_color(rgb(LINE));
-        let mono = cx.theme().mono_font_family.clone();
-        let code = |value: &str| {
-            div()
-                .font_family(mono.clone())
-                .text_size(px(13.))
-                .text_color(rgb(0xc5c5c5))
-                .child(value.to_owned())
-        };
-        for (offset, entry) in group.details.iter().enumerate() {
-            let n = group.start + offset;
-            details = match entry {
-                Work::Message(..) => unreachable!("updates separate activity groups"),
-                Work::Reasoning(text) => details.child(
-                    div()
-                        .py_1()
-                        .text_size(px(13.))
-                        .text_color(rgb(MUTED))
-                        .child(text.clone()),
-                ),
-                Work::Tool(tool) => {
-                    let open = self.tabs[&id].tool_details.contains(&(key, n));
-                    let state = if tool.result.is_some() {
-                        "Result"
-                    } else if key.live_group.is_none() {
-                        "No result"
-                    } else if tool.started {
-                        "Running"
-                    } else {
-                        "Requested"
-                    };
-                    let toggle = row()
-                        .id(SharedString::from(format!(
-                            "call-{}-{}-{n}",
-                            key.chat, key.turn
-                        )))
-                        .debug_selector(|| format!("tool-toggle-{id}-{}-{n}", key.turn))
-                        .gap_1()
-                        .min_w_0()
-                        .h(px(25.))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover_fill(HOVER)
-                        .child(
-                            icon(
-                                if open {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                },
-                                13.,
-                            )
-                            .text_color(rgb(MUTED))
-                            .flex_none(),
-                        )
-                        .child(
-                            label(tool.caption.clone(), TEXT)
-                                .text_size(px(13.))
-                                .truncate()
-                                .flex_1(),
-                        )
-                        .when(tool.result.is_none(), |el| el.child(label(state, MUTED)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let set = &mut this.tabs.get_mut(&id).unwrap().tool_details;
-                            if !set.remove(&(key, n)) {
-                                set.insert((key, n));
-                            }
-                            cx.notify();
-                        }));
-                    details.child(toggle).when(open, |el| {
-                        el.child(
-                            stack()
-                                .debug_selector(|| format!("tool-details-{id}-{}-{n}", key.turn))
-                                .ml_3()
-                                .p_2()
-                                .gap_1()
-                                .rounded_md()
-                                .bg(rgb(PANEL))
-                                .child(label(format!("Arguments · {}", tool.id), MUTED))
-                                .child(code(&tool.arguments))
-                                .child(label(state, MUTED))
-                                .when_some(tool.result.as_deref(), |el, text| el.child(code(text))),
-                        )
-                    })
-                }
-            };
-        }
-        if !group.thinking.is_empty() {
-            details = details.child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(MUTED))
-                    .child(group.thinking.to_owned()),
-            );
-        }
-        details
-    }
-
     pub(super) fn jump_to(&mut self, id: usize, index: usize, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(&id) else {
             return;
@@ -420,47 +132,6 @@ impl Desktop {
         cx.notify();
     }
 
-    fn status_bar(&self) -> Div {
-        let chat = &self.chats[self.active];
-        let count = self.layout.visible().len();
-        let message = if !chat.approvals.is_empty() {
-            "Approval needed"
-        } else if chat.busy {
-            "Running"
-        } else {
-            &chat.status
-        };
-        row()
-            .w_full()
-            .h(STATUS_HEIGHT)
-            .flex_none()
-            .gap_2()
-            .px_3()
-            .bg(rgb(SIDEBAR))
-            .border_t_1()
-            .border_color(rgb(LINE))
-            .font_family(".SystemUIFont")
-            .child(icon(IconName::FolderOpen, 13.).text_color(rgb(MUTED)))
-            .child(
-                label(self.workspaces[chat.workspace].name(), MUTED)
-                    .max_w(px(160.))
-                    .truncate(),
-            )
-            .child(label("/", MUTED))
-            .child(
-                label(chat.title.clone(), 0xc9cad0)
-                    .max_w(px(400.))
-                    .truncate(),
-            )
-            .when(!message.is_empty(), |el| {
-                el.child(label(message.to_owned(), 0x80d1ae))
-            })
-            .child(div().flex_1())
-            .child(label(
-                format!("{count} visible pane{}", if count == 1 { "" } else { "s" }),
-                MUTED,
-            ))
-    }
     fn header(&self, cx: &mut Context<Self>) -> TitleBar {
         let chat = &self.chats[self.active];
         let nav = row()
@@ -738,6 +409,12 @@ impl Desktop {
                 .unwrap_or_default();
             prompt_width = cap.min(natural.ceil() + px(32.));
         }
+        let message = |part| Message {
+            pane: id,
+            turn: i,
+            part,
+            selection: &tab.selection,
+        };
         let prompt = stack()
             .debug_selector(|| format!("prompt-{id}-{i}"))
             .w(prompt_width)
@@ -754,21 +431,14 @@ impl Desktop {
             }))
             .line_height(relative(1.5))
             .when(chat.agent, |el| el.child(label("Assignment", MUTED)))
-            .when(inherited, |el| el.child(label("Inherited", MUTED)))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .child(turn.prompt.clone()),
-            );
+            .when(inherited, |el| el.child(label("Inherited", MUTED)));
         let mut body = stack()
             .w(column)
             .min_w_0()
             .font_family(".SystemUIFont")
             .text_size(px(15.))
             .gap_3()
-            .child(row().w_full().justify_end().child(prompt));
+            .child(message(Part::Prompt).prompt(prompt, &turn.prompt, cx));
 
         let reply_id = SharedString::from(format!("reply-{id}-{}-{}-{i}", chat.id, turn.id));
         let key = super::tabs::WorkKey {
@@ -786,15 +456,20 @@ impl Desktop {
             for group in turn.work_groups() {
                 let start = group.start;
                 if let Some((name, text)) = group.message {
-                    let message =
-                        markdown_reply(&format!("{reply_id}-update-{start}"), text, window, cx)
-                            .debug_selector(|| {
-                                if group.current && !turn.partial.is_empty() {
-                                    format!("stream-{id}-{i}")
-                                } else {
-                                    format!("update-{id}-{i}-{start}")
-                                }
-                            });
+                    let message = markdown_reply(
+                        message(Part::Update(start)),
+                        &format!("{reply_id}-update-{start}"),
+                        text,
+                        window,
+                        cx,
+                    )
+                    .debug_selector(|| {
+                        if group.current && !turn.partial.is_empty() {
+                            format!("stream-{id}-{i}")
+                        } else {
+                            format!("update-{id}-{i}-{start}")
+                        }
+                    });
                     if name != "Assistant" {
                         body = body.child(label(name, MUTED));
                     }
@@ -835,7 +510,7 @@ impl Desktop {
                 }
             } else {
                 body = body.child(
-                    markdown_reply(&reply_id, text, window, cx)
+                    markdown_reply(message(Part::Answer), &reply_id, text, window, cx)
                         .debug_selector(|| format!("reply-{id}-{i}")),
                 );
             }
@@ -962,7 +637,6 @@ impl Render for Desktop {
                     .child(self.divider(sidebar_width, cx))
                     .children(self.resize_overlay(cx)),
             )
-            .child(self.status_bar())
             .children(panel)
             .children(search)
             .children(dialogs)
@@ -972,3 +646,7 @@ impl Render for Desktop {
 #[cfg(test)]
 #[path = "../../tests/unit/view.rs"]
 mod tests;
+
+mod work;
+
+mod markdown;

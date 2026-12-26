@@ -366,19 +366,12 @@ impl Frames {
                 "OpenRouter stream ended before [DONE]",
             ));
         }
-        let mut buffer = [0u8; 8192];
-        let count = self
-            .response
-            .read(&mut buffer)
-            .map_err(|_| ProviderError::disconnected("the OpenRouter stream broke off"))?;
-        self.received += count;
-        if self.received > STREAM_LIMIT {
-            return Err(ProviderError::invalid(
-                "OpenRouter stream exceeds its byte limit",
-            ));
-        }
-        self.eof = count == 0;
-        self.decoder.push(&buffer[..count])?;
+        self.eof = self.decoder.read_chunk(
+            &mut self.response,
+            &mut self.received,
+            STREAM_LIMIT,
+            "OpenRouter",
+        )?;
         Ok(())
     }
 }

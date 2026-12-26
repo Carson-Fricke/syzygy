@@ -32,6 +32,30 @@ pub struct SseDecoder {
 }
 
 impl SseDecoder {
+    /// Read one bounded chunk. The adapter still decides when a response
+    /// has completed and what each event means.
+    pub fn read_chunk(
+        &mut self,
+        input: &mut impl std::io::Read,
+        received: &mut usize,
+        limit: usize,
+        service: &str,
+    ) -> Result<bool, syzygy_runtime_contracts::model::ProviderError> {
+        use syzygy_runtime_contracts::model::ProviderError;
+        let mut buffer = [0u8; 8192];
+        let count = input
+            .read(&mut buffer)
+            .map_err(|_| ProviderError::disconnected(format!("the {service} stream broke off")))?;
+        *received = received.saturating_add(count);
+        if *received > limit {
+            return Err(ProviderError::invalid(format!(
+                "the {service} stream exceeds its byte limit"
+            )));
+        }
+        self.push(&buffer[..count])?;
+        Ok(count == 0)
+    }
+
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
         self.text.drain(..self.consumed);
         self.consumed = 0;

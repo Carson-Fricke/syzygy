@@ -223,3 +223,28 @@ fn without_a_file_store_tool_images_stay_inline() {
     );
     assert!(f.script.options()[0].files.is_none());
 }
+
+#[test]
+fn oversized_tool_text_keeps_the_original_and_bounds_the_receipt() {
+    let mut f = fixture(memory());
+    f.engine = f
+        .engine
+        .clone()
+        .with_files(Arc::new(MemoryFiles::default()));
+    f.chat("chat");
+    let text = "前🌲".repeat(7000);
+    let args = json!({"text":text}).to_string();
+    f.script.reply("r1", "Inspect.", &[("c1", "echo", &args)]);
+    f.script.reply("r2", "Done.", &[]);
+    f.engine.send("chat", "a", "Inspect.", Value::Null).unwrap();
+    assert_eq!(f.turn("chat").ended, Ended::Idle);
+    let result = f.result("chat", "result:c1");
+    let key = result["artifacts"][0]["sha256"].as_str().unwrap();
+    assert_eq!(key, file_hash(text.as_bytes()));
+    assert_eq!(f.engine.file(key).unwrap().unwrap(), text.as_bytes());
+    let preview = result["text"].as_str().unwrap();
+    assert!(preview.len() < 8500 && preview.contains(key));
+    assert!(preview.starts_with("前🌲") && preview.ends_with("前🌲"));
+    f.engine.delete("chat").unwrap();
+    assert!(f.engine.file(key).unwrap().is_none());
+}

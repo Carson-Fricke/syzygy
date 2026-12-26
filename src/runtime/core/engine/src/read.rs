@@ -1330,8 +1330,8 @@ fn body_of<T: DeserializeOwned>(entry: &Entry) -> Result<T, Error> {
 }
 
 /// What a message entry means: replies are outgoing, call results answer
-/// a request, returns answer an awaited handle, and notices come from the
-/// engine or about a child. Anything else is input.
+/// a request, returns answer an awaited handle, and notices include context
+/// appended alongside a tool result. Anything else is input.
 fn message(message: StoredMessage) -> Fact {
     if message.outgoing() {
         return Fact::Reply(Reply::read(message));
@@ -1348,6 +1348,9 @@ fn message(message: StoredMessage) -> Fact {
     }
     match message.source.as_str() {
         sources::RUNTIME | sources::CHILD => Fact::Notice(Notice::read(message)),
+        sources::TOOL if message.id().starts_with(ids::TOOL_CONTEXT) => {
+            Fact::Notice(Notice::read(message))
+        }
         _ => Fact::Input(message),
     }
 }

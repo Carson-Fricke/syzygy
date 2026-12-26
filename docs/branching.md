@@ -140,7 +140,7 @@ Expose `engine.capabilities(conversation, position)` with `can_message`, `can_st
 | Completed agent | Show its result. Offer **Fork as chat** at a valid cut. Offer **Continue task** only when the owner supports a new term or workflow revisit. |
 | Workflow | Use the workflow's steering contract. Respect phase, attempt and epoch checks. |
 
-Change the [ordinary delegate default](../src/app/src/agents.rs) for interactive app sessions to `InputKind::Conversation` with `CompletionMode::Text`. Accept steering until completion and still finish automatically on a final text response. Permission to initiate a question remains a separate tool grant. Preserve explicit one-shot, workflow and unattended policies. An eval host can prohibit human input entirely.
+Change the [ordinary delegate default](../src/app/definitions/agents/mod.rs) for interactive app sessions to `InputKind::Conversation` with `CompletionMode::Text`. Accept steering until completion and still finish automatically on a final text response. Permission to initiate a question remains a separate tool grant. Preserve explicit one-shot, workflow and unattended policies. An eval host can prohibit human input entirely.
 
 Deliver through `Engine::send` with the selected agent ID and a stable message ID. Preserve workflow targeting checks where required. Refresh the agent and wake its owning run if idle. Join an existing run if busy. Keep approvals and provider setup under the [existing delegate driver](../src/app/src/chats.rs). A user message should never start a second root driver for that agent. A permitted wait for an answer must survive restart. A terminal agent cannot be reopened by sending a late message.
 
