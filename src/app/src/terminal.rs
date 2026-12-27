@@ -83,7 +83,7 @@ impl Terminal {
             binding,
             provider,
             move |delta| output.output(delta),
-            move |action: Approval<'_>| approve.approve(action),
+            move |_, action: Approval<'_>| approve.approve(action),
             move |event: &Event| observe.observe(event),
         )?)
     }

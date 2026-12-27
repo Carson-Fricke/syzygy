@@ -29,7 +29,7 @@ pub(super) struct WorkKey {
     pub chat: usize,
     pub turn: usize,
     /// First activity after the preceding update. None identifies the whole completed turn.
-    pub live_group: Option<usize>,
+    pub group: Option<usize>,
 }
 
 pub(super) struct Tab {
@@ -269,30 +269,16 @@ impl Desktop {
         }
     }
 
-    pub(super) fn load_page(&mut self, id: Id) {
+    pub(super) fn load_page(&mut self, id: Id, cx: &mut Context<Self>) {
         self.reveal_tab(id);
         if self.tabs[&id].is_browser() {
             return;
         }
         let index = self.tabs[&id].page.index;
-        self.refresh_page(index);
+        self.chats[index].prepare(&self.home);
+        self.request_refresh(index, true, cx);
         if let Some(agent) = self.phase_agent(id) {
-            self.refresh_page(agent)
-        }
-    }
-
-    fn refresh_page(&mut self, index: usize) {
-        let chat = &mut self.chats[index];
-        chat.prepare(&self.home);
-        if chat.options.is_none() && !chat.busy {
-            let loaded = if chat.workflow.is_some() || chat.agent {
-                Ok(())
-            } else {
-                chat.load(&self.store)
-            };
-            if let Err(e) = loaded.and_then(|()| chat.refresh(&self.store)) {
-                chat.error = Some(e.to_string())
-            }
+            self.request_refresh(agent, false, cx);
         }
     }
 
@@ -321,6 +307,7 @@ impl Desktop {
         self.focused = id;
         self.active = index;
         self.layout.select(id);
+        self.sidebar_rows.take();
         self.workspaces[self.chats[index].workspace].collapsed = false;
         if tab.page.phase.is_some() {
             self.chats[index].expanded = true;
@@ -354,11 +341,12 @@ impl Desktop {
         let mounted: BTreeSet<_> = self.layout.visible().into_iter().collect();
         let old = std::mem::replace(&mut self.mounted, mounted.clone());
         for &shown in mounted.difference(&old) {
-            self.load_page(shown)
+            self.load_page(shown, cx)
         }
         if old.contains(&id) {
             self.reveal_tab(id)
         }
+        self.trim_transcripts();
         self.focus_input(window, cx);
         self.save_layout();
     }

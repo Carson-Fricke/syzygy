@@ -118,17 +118,19 @@ impl Chats {
     /// Interrupted tasks come back through the same path as new ones.
     fn delegate(&self, agent: &str, run: &Run) -> Result<Finish, Error> {
         let session = Session::of(&self.settings(agent)?);
-        let same = !run.provider.conversation_scoped()
-            && run.provider.connection() == session.account.fingerprint
-            && run.provider.model_id() == Some(session.config.model());
-        let provider = if same {
-            run.provider.clone()
-        } else {
-            let opened = session.open(&self.home.accounts, agent);
-            opened.map_err(|error| Error::Invalid(error.to_string()))?
+        let shared = {
+            let parent = run.provider.lock().unwrap_or_else(PoisonError::into_inner);
+            (parent.matches(&session) && !parent.transport.conversation_scoped())
+                .then(|| parent.transport.clone())
+        };
+        let provider = match shared {
+            Some(transport) => transport,
+            None => session
+                .open(&self.home.accounts, agent)
+                .map_err(|error| Error::Invalid(error.to_string()))?,
         };
         let mut quiet = Run {
-            provider,
+            provider: Arc::new(Mutex::new(OpenProvider::new(&session, provider))),
             output: Arc::new(|_| {}),
             ..run.clone()
         };

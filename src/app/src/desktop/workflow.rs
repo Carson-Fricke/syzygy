@@ -29,12 +29,33 @@ pub(super) struct Attempt {
     question: Option<String>,
     notes: Vec<String>,
 }
-impl Workflow {
-    pub fn refresh(&mut self, store: &Chats, id: &str) -> Result<String> {
+pub(super) struct Changes {
+    view: RunView,
+    events: Vec<Event>,
+}
+
+impl Changes {
+    pub(super) fn read(store: &Chats, id: &str, cursor: u64) -> Result<Self> {
         let view = store.engine().run(id)?;
-        for entry in store.engine().run_events(id, Some(self.cursor), None)? {
+        let events = store
+            .engine()
+            .run_events(id, Some(cursor), None)?
+            .into_iter()
+            .map(Event::read)
+            .collect();
+        Ok(Self { view, events })
+    }
+}
+
+impl Workflow {
+    pub(super) fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    pub(super) fn update(&mut self, Changes { view, events }: Changes) -> String {
+        for entry in events {
             self.cursor = entry.position;
-            match Event::read(entry).fact {
+            match entry.fact {
                 Fact::Phase(event) => self.apply(event),
                 Fact::Control(control)
                     if control.action == runtime::engine::read::ControlAction::Steer =>
@@ -48,7 +69,7 @@ impl Workflow {
         }
         let name = view.definition.clone();
         self.view = Some(view);
-        Ok(name)
+        name
     }
     fn apply(&mut self, event: PhaseEvent) {
         let PhaseEvent {
@@ -445,7 +466,7 @@ impl Desktop {
                             t.disclosed.clear();
                             t.tool_details.clear();
                             t.scroll.set_offset(Point::default());
-                            this.load_page(id);
+                            this.load_page(id, cx);
                             this.save_layout();
                             cx.notify()
                         })),

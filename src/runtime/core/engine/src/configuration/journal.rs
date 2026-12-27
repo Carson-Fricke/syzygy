@@ -11,6 +11,15 @@ pub const DEFINITIONS: &str = "syzygy:specs";
 pub const DEFINITION: &str = "agent.spec";
 pub const CREATED: &str = "config.created";
 pub const CHANGED: &str = "config.changed";
+const PERMISSIONS_ONLY: &str = "permissions";
+
+/// Permission changes invalidate tool bindings without discarding an in-flight reply.
+pub(crate) fn permissions_only(entry: &Entry) -> bool {
+    entry
+        .metadata
+        .get("scope")
+        .is_some_and(|v| v == PERMISSIONS_ONLY)
+}
 pub const RESOLVED: &str = "config.resolved";
 pub const FACT: &str = "fact";
 
@@ -474,11 +483,12 @@ impl Engine {
             selections: candidate.selections.clone(),
             effective,
         };
-        let mut entries = vec![NewEntry::new(
-            format!("{CHANGED}:{}", expected + 1),
-            CHANGED,
-            json!(event),
-        )];
+        let mut changed =
+            NewEntry::new(format!("{CHANGED}:{}", expected + 1), CHANGED, json!(event));
+        if current.config.differs_only_in_permissions(candidate) {
+            changed = changed.with("scope", PERMISSIONS_ONLY);
+        }
+        let mut entries = vec![changed];
         if !delta.changed.is_empty() {
             entries.push(NewEntry::new(
                 format!("fact:{}", expected + 2),
@@ -706,14 +716,32 @@ impl Engine {
         &self,
         conversation: &crate::Conversation,
         through: u64,
+        permissions_at: Option<u64>,
     ) -> Result<Arc<crate::ToolSet>, crate::HostError> {
-        let recorded = self.request_configuration(&conversation.id, through)?;
-        let resources = self.host().resources(conversation, Some(&recorded))?;
-        resources.policy.check_actor(&resources.actor)?;
+        let recorded = match permissions_at {
+            Some(at) => self.configuration_at(&conversation.id, at)?,
+            None => self.request_configuration(&conversation.id, through)?,
+        };
         let snapshot = recorded
             .last_request
             .as_ref()
             .ok_or("missing originating request configuration")?;
+        // Keep the original offer. Only the policy and its delegate caps may
+        // have changed since this model request was admitted.
+        let snapshot = if permissions_at.is_some() {
+            let next = &recorded.effective;
+            if snapshot.resolved.binding != next.resolved.binding
+                || snapshot.namespace != next.namespace
+                || snapshot.tool_versions != next.tool_versions
+            {
+                return Err("permission update changed the offered tools".into());
+            }
+            next
+        } else {
+            snapshot
+        };
+        let resources = self.host().resources(conversation, Some(&recorded))?;
+        resources.policy.check_actor(&resources.actor)?;
         let mut registry = (*resources.registry).clone();
         let binding = &snapshot.resolved.binding;
         registry
@@ -974,7 +1002,7 @@ impl Engine {
     /// Reconstruct the immutable definition used by an embedded assignment.
     pub fn assignment_config(&self, id: &str, through: u64) -> Result<AgentConfig, Error> {
         // Creation precedes the initial facts in the same append. This read is
-        // valid at that exact position, without reading beyond the caller’s cutoff.
+        // valid at that exact position, without reading beyond the callerâ€™s cutoff.
         let entries = self.entries(
             id,
             Window {

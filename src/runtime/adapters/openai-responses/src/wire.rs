@@ -86,6 +86,17 @@ pub(crate) fn prepare(
     options: &RequestOptions,
     settings: &Settings,
 ) -> Result<(ProviderBinding, String), Error> {
+    let (binding, body) = render(model, connection, history, options, settings)?;
+    Ok((binding, body.to_string()))
+}
+
+pub(crate) fn render(
+    model: &str,
+    connection: &str,
+    history: &[ModelItem],
+    options: &RequestOptions,
+    settings: &Settings,
+) -> Result<(ProviderBinding, Value), Error> {
     if model.trim().is_empty() || history.is_empty() {
         return Err(Error::Invalid(
             "a model and conversation input are required",
@@ -96,7 +107,7 @@ pub(crate) fn prepare(
         account: connection.into(),
         model_id: model.into(),
     };
-    let mut input = Vec::new();
+    let mut input = Vec::with_capacity(history.len() + 1);
     if let Some(instructions) = &options.instructions {
         input.push(text_message("developer", instructions));
     }
@@ -184,9 +195,7 @@ pub(crate) fn prepare(
             }
         }
     }
-    let payload = serde_json::to_string(&encode(model, input, options, settings, effort))
-        .map_err(|_| Error::Invalid("could not encode Responses request"))?;
-    Ok((binding, payload))
+    Ok((binding, encode(model, input, options, settings, effort)))
 }
 
 /// The retained output items of a reply produced for this model and account.
@@ -323,13 +332,17 @@ fn encode(
     let code_mode = code_mode(options);
     let mut request = json!({
         "model": model,
-        "input": input,
-        "tools": tools,
+        "input": null,
+        "tools": null,
         "tool_choice": options.tool_choice,
         "parallel_tool_calls": settings.parallel_tool_calls && !code_mode,
         "stream": true,
         "store": false,
     });
+    // Move already-rendered arrays into the ordered request. json! on those
+    // arrays would visit every item and copy each nested string again.
+    request["input"] = Value::Array(input);
+    request["tools"] = Value::Array(tools);
     if code_mode && settings.additional_tools {
         let tools = request.as_object_mut().unwrap().remove("tools").unwrap();
         request["input"].as_array_mut().unwrap().insert(

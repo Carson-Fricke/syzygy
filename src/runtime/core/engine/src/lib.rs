@@ -37,6 +37,7 @@ mod files;
 mod host;
 mod jobs;
 mod model;
+mod projection;
 pub mod read;
 mod schedules;
 mod state;
@@ -85,7 +86,7 @@ pub struct Engine(Arc<Inner>);
 
 #[derive(Clone)]
 struct Inner {
-    availability: Arc<state::Availability>,
+    views: Arc<projection::Projections>,
     log: Arc<dyn Log>,
     workspace: String,
     host: Arc<dyn Host>,
@@ -115,7 +116,7 @@ impl Engine {
             ));
         }
         Ok(Self(Arc::new(Inner {
-            availability: Default::default(),
+            views: Default::default(),
             log,
             workspace,
             host,

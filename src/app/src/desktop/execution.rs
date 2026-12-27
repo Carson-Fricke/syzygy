@@ -57,7 +57,11 @@ impl Desktop {
             }
         };
         let chat = &mut self.chats[index];
-        if chat.configuring || (chat.busy && chat.options.is_some()) || chat.removed {
+        if chat.loading()
+            || chat.configuring
+            || (chat.busy && chat.options.is_some())
+            || chat.removed
+        {
             return;
         }
         if chat.busy {
@@ -95,8 +99,8 @@ impl Desktop {
             match self.store.stop(&chat.id) {
                 Ok(()) => {
                     chat.stopping = true;
-                    for (_, _, answer) in chat.approvals.drain(..) {
-                        let _ = answer.send(false);
+                    for pending in chat.approvals.drain(..) {
+                        let _ = pending.answer.send(false);
                     }
                 }
                 Err(error) => chat.error = Some(error.to_string()),
@@ -114,6 +118,7 @@ impl Desktop {
     ) {
         let chat = &mut self.chats[index];
         chat.error = None;
+        chat.refresh.invalidate();
         chat.busy = true;
         chat.stopping = false;
         // A new message runs at once; resuming may first wait for a
@@ -205,17 +210,10 @@ impl Desktop {
                 self.save_layout();
             }
             Update::Changed(id) if id != chat.id => {
-                let find = |chats: &[Chat]| chats.iter().position(|chat| chat.id == id);
-                let mut agent = find(&self.chats);
-                if agent.is_none() && sidebar::sync_children(&self.store, &mut self.chats).is_ok() {
-                    agent = find(&self.chats);
-                }
-
-                if let Some(agent) = agent.filter(|agent| self.showing(*agent)) {
-                    let agent = &mut self.chats[agent];
-                    if let Err(error) = agent.refresh(&self.store) {
-                        agent.error = Some(error.to_string());
-                    }
+                if let Some(child) = self.chats.iter().position(|c| c.id == id) {
+                    self.request_refresh(child, false, cx);
+                } else {
+                    self.discover_children(cx);
                 }
             }
             Update::Changed(_) | Update::Committed(_) => {
@@ -250,12 +248,12 @@ impl Desktop {
                     }
                 }
             }
-            Update::Approval { preview, answer } => {
+            Update::Approval(pending) => {
                 if chat.stopping || !chat.busy {
-                    let _ = answer.send(false);
+                    let _ = pending.answer.send(false);
                 } else {
-                    chat.approvals
-                        .push_back((uuid::Uuid::new_v4(), preview, answer));
+                    chat.approvals.push_back(pending);
+                    chat.review_approvals();
                 }
             }
             Update::Finished(result) => {
@@ -277,11 +275,8 @@ impl Desktop {
                     (Ok(Finish::Failed(reason)), Ok(())) => Some(reason),
                 };
                 let resume = chat.error.is_none() && chat.resumable;
-                if let Err(error) = sidebar::sync_children(&self.store, &mut self.chats) {
-                    self.chats[index]
-                        .error
-                        .get_or_insert_with(|| error.to_string());
-                }
+                self.discover_children(cx);
+                self.trim_transcripts();
                 // A message sent as the run ended still needs a turn.
                 if resume {
                     self.start(index, None, window, cx);

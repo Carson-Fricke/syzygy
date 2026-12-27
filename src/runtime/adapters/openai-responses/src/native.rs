@@ -13,6 +13,7 @@ use syzygy_runtime_contracts::model::{Cancellation, ModelReply, ProviderBinding}
 use tungstenite::{Message, WebSocket, client::IntoClientRequest, stream::MaybeTlsStream};
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+pub(super) const MAX_IDLE: Duration = Duration::from_secs(240);
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(100);
 use crate::stream::STREAM_LIMIT as LIMIT;
@@ -25,6 +26,7 @@ pub(crate) struct Session {
 struct State {
     idle: Option<Idle>,
     http_only: bool,
+    authorization: Option<[u8; 32]>,
     turn_state: Option<header::HeaderValue>,
 }
 struct Idle {
@@ -49,9 +51,12 @@ impl Prefix {
         Self { digest, count: 0 }
     }
     fn append(&mut self, items: &[Value]) {
+        let mut scratch = Vec::new();
         for item in items {
             self.digest.update([0]);
-            self.digest.update(item.to_string().as_bytes());
+            scratch.clear();
+            serde_json::to_writer(&mut scratch, item).expect("JSON value to memory");
+            self.digest.update(&scratch);
             self.count += 1;
         }
     }
@@ -242,6 +247,14 @@ fn connect(
 }
 
 impl Session {
+    pub(super) fn reusable(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .http_only
+    }
+
     #[cfg(test)]
     pub(super) fn connected(&self) -> bool {
         self.state.lock().unwrap().idle.is_some()
@@ -259,7 +272,7 @@ impl Session {
         &self,
         client: &ChatGpt,
         access: &Access,
-        payload: String,
+        mut body: Value,
         cancel: Option<&Cancellation>,
         binding: &ProviderBinding,
     ) -> Result<ResponseStream, Error> {
@@ -270,8 +283,6 @@ impl Session {
             header::HeaderValue::from_static(super::CLIENT_NAME),
         );
         headers.insert("originator", header::HeaderValue::from_static("syzygy"));
-        let mut body: Value =
-            serde_json::from_str(&payload).map_err(|_| Error::Invalid("Invalid Responses body"))?;
         if let Some(id) = body["prompt_cache_key"].as_str() {
             let id = header::HeaderValue::from_str(id)
                 .map_err(|_| Error::Invalid("Invalid session identifier"))?;
@@ -287,6 +298,15 @@ impl Session {
         }
         let idle = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // An open socket is authenticated by its handshake. A fresh
+            // grant must never keep using a previous bearer on that socket.
+            let key: [u8; 32] = Sha256::digest(access.token.as_bytes()).into();
+            if state.authorization != Some(key) {
+                *state = State {
+                    authorization: Some(key),
+                    ..State::default()
+                };
+            }
             if let Some(value) = state.turn_state.clone() {
                 headers.insert("x-codex-turn-state", value);
             }
@@ -297,10 +317,7 @@ impl Session {
             // Only a validated completion reopens incremental delivery. If we
             // lose the connection after a write, the engine owns the retry.
             state.http_only = true;
-            state
-                .idle
-                .take()
-                .filter(|i| i.since.elapsed() < Duration::from_secs(240))
+            state.idle.take().filter(|i| i.since.elapsed() < MAX_IDLE)
         };
         let (socket, previous) = match idle {
             Some(idle) => (idle.socket, Some(idle.cursor)),

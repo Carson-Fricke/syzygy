@@ -49,3 +49,30 @@ fn markdown_preserves_code_indentation_and_reference_links() {
     let linked = "See [guide][g].\n\n[g]: https://example.org";
     assert_eq!(markdown_blocks(linked)[0].text.as_ref(), linked);
 }
+
+#[test]
+fn incremental_markdown_matches_whole_document_at_stream_boundaries() {
+    let mut doc = super::Markdown::default();
+    for source in [
+        "Intro ✓\n\n## Next\n\nDetails\n\n1. One\n2. Two\n\n\
+         \x20  body\n\n3. Three\n\n~~~rust\nfn f() {\n\n}\n~~~\n\nA | B\n--- | ---\n1 | 2",
+        "Prologue\n\nTitle\n-----\n\n> quoted\n> text\n\n- [x] check\n- [ ] later",
+        "See [guide][g].\n\nText.\n\n[g]: https://example.invalid\n\nDone",
+        "First\r\n\r\nSecond\r\n\r\n'''text\nmore\n'''\n\nDone",
+        "\n\n  indented\n\n    code\n\n    more",
+        "A\n\n---\n\n* group\n\n* second\n\n* third\n\nTail",
+    ] {
+        for (i, _) in source
+            .char_indices()
+            .chain(std::iter::once((source.len(), ' ')))
+        {
+            let partial = &source[..i];
+            assert_eq!(doc.update(partial), markdown_blocks(partial), "{partial:?}");
+        }
+    }
+    let before = doc.update("First paragraph\n\nSecond paragraph")[0]
+        .text
+        .clone();
+    let after = doc.update("First paragraph\n\nSecond paragraph (continued)");
+    assert_eq!(before.as_ptr(), after[0].text.as_ptr());
+}

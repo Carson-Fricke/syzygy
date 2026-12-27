@@ -1,7 +1,10 @@
 //! A conversation's events folded into turns, model requests, calls and
 //! returns.
 
-use std::{collections::HashMap, time::SystemTime};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::SystemTime,
+};
 
 use serde::Serialize;
 use syzygy_runtime_contracts::{OutputChannel, model::ToolEffect};
@@ -59,6 +62,8 @@ pub struct Transcript {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Index {
+    /// Only these turns can be closed by a join, acknowledgement or stop.
+    open: BTreeSet<usize>,
     requests: HashMap<String, usize>,
     calls: HashMap<String, usize>,
     returns: HashMap<String, usize>,
@@ -252,6 +257,13 @@ impl Transcript {
     /// An event at or before `position` was applied already and changes
     /// nothing.
     pub fn apply(&mut self, event: Event) -> Option<usize> {
+        self.apply_tracking(event, |_| {})
+    }
+
+    /// As for [Self::apply], also reporting turns closed by a bulk operation.
+    /// A stop can close its own target as well as other inputs, while an
+    /// acknowledgement can close several without having a target at all.
+    pub fn apply_tracking(&mut self, event: Event, mut closed: impl FnMut(usize)) -> Option<usize> {
         if event.position <= self.position {
             return None;
         }
@@ -262,6 +274,7 @@ impl Transcript {
                 fact: Fact::Input(input),
                 ..
             } => {
+                self.index.open.insert(self.turns.len());
                 self.turns.push(Turn {
                     input,
                     events: Vec::new(),
@@ -281,7 +294,7 @@ impl Transcript {
                 }
                 return request.turn;
             }
-            Fact::RequestStarted(start) => self.started(position, start),
+            Fact::RequestStarted(start) => self.started(position, start, &mut closed),
             Fact::RequestEnded(end) => self.ended(position, end),
             Fact::Reply(reply) => self.replied(position, reply),
             Fact::CallStarted(start) => self.claimed(position, start),
@@ -290,15 +303,15 @@ impl Transcript {
             Fact::Awaiting(awaiting) => self.awaiting(position, awaiting),
             Fact::Returned(returned) => self.returned(position, returned),
             Fact::Notice(notice) => self.noticed(position, &notice.kind),
-            Fact::Status(status) => self.statused(position, status),
-            Fact::Control(control) => self.controlled(position, &control.action),
+            Fact::Status(status) => self.statused(position, status, &mut closed),
+            Fact::Control(control) => self.controlled(position, &control.action, &mut closed),
             Fact::Checkpoint(checkpoint) => {
                 self.checkpoint = Some(checkpoint.clone());
                 self.current()
             }
             Fact::Acknowledged(through) => {
                 self.acknowledged = self.acknowledged.max(Some(*through));
-                self.finish_through(*through, Cause::Acknowledged, position);
+                self.finish_through(*through, Cause::Acknowledged, position, &mut closed);
                 None
             }
             Fact::Input(_)
@@ -370,7 +383,12 @@ impl Transcript {
             .rposition(|turn| turn.input.position() < position)
     }
 
-    fn started(&mut self, position: u64, start: &RequestStart) -> Option<usize> {
+    fn started(
+        &mut self,
+        position: u64,
+        start: &RequestStart,
+        closed: &mut dyn FnMut(usize),
+    ) -> Option<usize> {
         let turn = if start.own() {
             self.answering(position)
         } else {
@@ -395,14 +413,8 @@ impl Transcript {
         self.index.settled = None;
         let index = turn?;
         self.turns[index].end = None;
-        for older in &mut self.turns[..index] {
-            if older.end.is_none() && older.input.position() <= start.through {
-                older.end = Some(TurnEnd {
-                    cause: Cause::Joined,
-                    position,
-                });
-            }
-        }
+        self.index.open.insert(index);
+        self.finish_through(start.through, Cause::Joined, position, closed);
         Some(index)
     }
 
@@ -434,6 +446,7 @@ impl Transcript {
         }
         let cause = match (&end.outcome, &end.reason) {
             (RequestOutcome::Interrupted, Some(Interrupt::Steered)) => Cause::Steered,
+            (RequestOutcome::Interrupted, Some(Interrupt::Reconfigured)) => return turn,
             (RequestOutcome::Interrupted, Some(Interrupt::Stopped)) => Cause::Stopped,
             (RequestOutcome::Interrupted, Some(Interrupt::Cancelled)) => Cause::Cancelled,
             (RequestOutcome::Interrupted, _) => Cause::Interrupted,
@@ -545,6 +558,12 @@ impl Transcript {
 
     fn noticed(&mut self, position: u64, kind: &NoticeKind) -> Option<usize> {
         match kind {
+            NoticeKind::BackgroundTask {
+                call_id: Some(id), ..
+            } => self
+                .call(id)
+                .and_then(|call| call.turn)
+                .or_else(|| self.current()),
             NoticeKind::Recovery { invocation, .. } => self
                 .request(invocation)
                 .and_then(|request| request.turn)
@@ -580,7 +599,12 @@ impl Transcript {
             .and_then(|awaited| awaited.turn)
     }
 
-    fn statused(&mut self, position: u64, status: &Status) -> Option<usize> {
+    fn statused(
+        &mut self,
+        position: u64,
+        status: &Status,
+        closed: &mut dyn FnMut(usize),
+    ) -> Option<usize> {
         let turn = self.current();
         match status {
             Status::Retry {
@@ -601,7 +625,7 @@ impl Transcript {
             } => {
                 self.retry = None;
                 if let Some(covered) = covered {
-                    self.finish_through(*covered, Cause::Blocked, position);
+                    self.finish_through(*covered, Cause::Blocked, position, closed);
                 }
             }
             Status::Ended { outcome, .. } => {
@@ -611,7 +635,7 @@ impl Transcript {
                     Lifecycle::Cancelled => Cause::Cancelled,
                     _ => Cause::Failed,
                 };
-                self.finish_through(u64::MAX, cause, position);
+                self.finish_through(u64::MAX, cause, position, closed);
             }
             Status::Running | Status::NeedsInput { .. } | Status::Reopened { .. } => {
                 self.retry = None;
@@ -622,7 +646,12 @@ impl Transcript {
         turn
     }
 
-    fn controlled(&mut self, position: u64, action: &ControlAction) -> Option<usize> {
+    fn controlled(
+        &mut self,
+        position: u64,
+        action: &ControlAction,
+        closed: &mut dyn FnMut(usize),
+    ) -> Option<usize> {
         let turn = self.current();
         let cause = match action {
             ControlAction::Stop => Cause::Stopped,
@@ -630,22 +659,34 @@ impl Transcript {
             _ => return turn,
         };
         self.retry = None;
-        self.finish_through(u64::MAX, cause, position);
+        self.finish_through(u64::MAX, cause, position, closed);
         turn
     }
 
     /// End the open turns whose input landed at or before `through`.
-    fn finish_through(&mut self, through: u64, cause: Cause, position: u64) {
-        for index in 0..self.turns.len() {
-            if self.turns[index].input.position() <= through {
-                self.finish(index, cause, position);
+    fn finish_through(
+        &mut self,
+        through: u64,
+        cause: Cause,
+        position: u64,
+        closed: &mut dyn FnMut(usize),
+    ) {
+        while let Some(&index) = self.index.open.first() {
+            // Inputs are appended in position order. Joined applies only
+            // to inputs older than the request's own target.
+            if self.turns[index].input.position() > through
+                || (cause == Cause::Joined && Some(index) == self.index.current)
+            {
+                break;
             }
+            self.finish(index, cause, position);
+            closed(index);
         }
     }
 
     fn finish(&mut self, index: usize, cause: Cause, position: u64) {
-        if let Some(turn) = self.turns.get_mut(index).filter(|turn| turn.open()) {
-            turn.end = Some(TurnEnd { cause, position });
+        if self.index.open.remove(&index) {
+            self.turns[index].end = Some(TurnEnd { cause, position });
         }
     }
 }

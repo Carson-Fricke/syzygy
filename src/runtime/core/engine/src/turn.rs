@@ -84,6 +84,7 @@ pub(crate) enum Next {
 #[derive(Clone, Copy)]
 pub(crate) enum Interrupt {
     Steered,
+    Reconfigured,
     Stopped,
     Cancelled,
 }
@@ -92,6 +93,7 @@ impl From<Interrupt> for read::Interrupt {
     fn from(interrupt: Interrupt) -> Self {
         match interrupt {
             Interrupt::Steered => Self::Steered,
+            Interrupt::Reconfigured => Self::Reconfigured,
             Interrupt::Stopped => Self::Stopped,
             Interrupt::Cancelled => Self::Cancelled,
         }
@@ -102,6 +104,8 @@ impl From<Interrupt> for read::Interrupt {
 #[derive(Default)]
 pub(crate) struct Seen {
     pub operator: bool,
+    pub reconfigured: bool,
+    pub permissions_changed: bool,
     pub stop: bool,
     pub cancel: bool,
 }
@@ -112,6 +116,8 @@ impl Seen {
             Some(Interrupt::Cancelled)
         } else if self.stop {
             Some(Interrupt::Stopped)
+        } else if self.reconfigured {
+            Some(Interrupt::Reconfigured)
         } else if self.operator {
             Some(Interrupt::Steered)
         } else {
@@ -120,9 +126,24 @@ impl Seen {
     }
 }
 
+#[test]
+fn reconfiguration_discards_partial_output_but_respects_stop_and_cancel() {
+    let mut seen = Seen {
+        operator: true,
+        reconfigured: true,
+        ..Seen::default()
+    };
+    assert!(matches!(seen.interrupt(), Some(Interrupt::Reconfigured)));
+    seen.stop = true;
+    assert!(matches!(seen.interrupt(), Some(Interrupt::Stopped)));
+    seen.cancel = true;
+    assert!(matches!(seen.interrupt(), Some(Interrupt::Cancelled)));
+}
+
 #[derive(Clone, Copy)]
 enum Skip {
     Terminal,
+    Reconfigured,
     Cancelled,
     Stopped,
 }
@@ -270,14 +291,14 @@ impl Turn<'_> {
     /// (`settle_agent`): a final text reply completes a text-mode agent, and
     /// an explicit-mode phase root agent or one-shot agent that ended in
     /// prose gets a repair continuation.
-    fn finish(mut self, state: State, ended: Ended) -> Result<TurnOutcome, Error> {
+    fn finish(mut self, state: Arc<State>, ended: Ended) -> Result<TurnOutcome, Error> {
         self.outcome.ended = self.settle_agent(state, ended)?;
         Ok(self.outcome)
     }
 
     /// The conversation as it is now, carried on from what this turn last
     /// read of it.
-    fn load(&mut self, known: Option<State>) -> Result<State, Error> {
+    fn load(&mut self, known: Option<Arc<State>>) -> Result<Arc<State>, Error> {
         let id = &self.conversation.id;
         let state = match known {
             Some(known) => known.refresh(self.engine, id)?,
@@ -399,18 +420,26 @@ impl Turn<'_> {
     }
 
     /// A conversation or summary request covers exactly the state read.
-    pub(crate) fn start_model(&mut self, start: &RequestStart) -> Result<bool, Error> {
+    pub(crate) fn start_model(&mut self, start: &mut RequestStart) -> Result<bool, Error> {
         self.engine
             .host()
             .reserve_request(&self.conversation)
             .map_err(Error::host)?;
-        if !self.try_claim(&entries::model_start(start))? {
+        let entry = self.engine.model_entry(start)?;
+        let claimed = self.try_claim(&entry);
+        if !matches!(claimed, Ok(true))
+            && let Some(hash) = entry.metadata.get(crate::files::REQUEST_HASH)
+        {
+            self.engine.forget_files([hash.as_str()])?;
+        }
+        if !claimed? {
             return Ok(false);
         }
         // Boundary records do not spend a forced turn. Only an admitted request does.
         self.now = false;
         self.outcome.requests += 1;
         self.seen.operator = false;
+        self.seen.reconfigured = false;
         Ok(true)
     }
 
@@ -442,6 +471,10 @@ impl Turn<'_> {
                     _ => {}
                 },
                 Some(Fact::Status(Status::Ended { .. })) => self.seen.cancel = true,
+                Some(Fact::ConfigChanged(_)) if crate::configuration::permissions_only(entry) => {
+                    self.seen.permissions_changed = true;
+                }
+                Some(Fact::ConfigChanged(_)) => self.seen.reconfigured = true,
                 Some(fact) if fact.message().is_some_and(|message| message.steers()) => {
                     self.seen.operator = true;
                 }
@@ -634,6 +667,8 @@ impl Turn<'_> {
             Some(Skip::Cancelled)
         } else if state.barrier() > reply.position() {
             Some(Skip::Stopped)
+        } else if state.last_config_change > reply.position() {
+            Some(Skip::Reconfigured)
         } else {
             None
         };
@@ -644,18 +679,22 @@ impl Turn<'_> {
             .take()
             .filter(|(offered, _)| *offered == invocation)
             .map(|(_, tools)| tools);
-        let tools = match (skip, offered) {
+        let through = state
+            .runs
+            .iter()
+            .rev()
+            .find(|run| run.start.invocation == invocation)
+            .ok_or_else(|| Error::Invalid("missing request for call".into()))?
+            .start
+            .through;
+        let refresh = (state.last_permission_change > through).then_some(state.newest);
+        let tools = match (skip, offered.filter(|_| refresh.is_none())) {
             (None, Some(tools)) => Some(tools),
-            (None, None) => match answer({
-                let through = state
-                    .runs
-                    .iter()
-                    .find(|run| run.start.invocation == invocation)
-                    .ok_or_else(|| Error::Invalid("missing request for call".into()))?
-                    .start
-                    .through;
-                self.engine.recover_tools(&self.conversation, through)
-            })? {
+            (None, None) => match answer(self.engine.recover_tools(
+                &self.conversation,
+                through,
+                refresh,
+            ))? {
                 Ok(tools) => Some(tools),
                 // The batch waits, unclaimed, for its continuation.
                 Err(failure) => return self.interrupted(state, failure),
@@ -681,7 +720,20 @@ impl Turn<'_> {
                     if self.dispatch == Dispatch::Blocked {
                         return Ok(Next::End(Ended::Blocked));
                     }
-                    skip = Some(self.stopping().unwrap_or(Skip::Cancelled));
+                    // Nothing was claimed. Re-read policy and resume only the
+                    // unstarted calls, including after a concurrent settings edit.
+                    if self.seen.permissions_changed
+                        && !self.seen.reconfigured
+                        && self.stopping().is_none()
+                        && matches!(self.dispatch, Dispatch::Ready(_))
+                    {
+                        return Ok(Next::Continue);
+                    }
+                    skip = Some(self.stopping().unwrap_or(if self.seen.reconfigured {
+                        Skip::Reconfigured
+                    } else {
+                        Skip::Cancelled
+                    }));
                 }
             }
             let (None, Some(tools), Some(context)) = (skip, tools.as_deref(), context) else {
@@ -713,11 +765,11 @@ impl Turn<'_> {
             }
             self.settle(&reply_id, request, execution, Vec::new())?;
         }
-        match skip.or_else(|| self.stopping()) {
+        match self.stopping().or(skip) {
             Some(Skip::Cancelled) => return Ok(Next::End(Ended::Cancelled)),
             Some(Skip::Stopped) => return Ok(Next::End(Ended::Stopped)),
             Some(Skip::Terminal) => return Ok(Next::End(Ended::Completed)),
-            None => {}
+            None | Some(Skip::Reconfigured) => {}
         }
         // A batch of nothing but schema failures counts toward the loop
         // limit, unless the operator has spoken since.
@@ -756,6 +808,7 @@ impl Turn<'_> {
     pub(crate) fn claim(&mut self, entry: NewEntry) -> Result<bool, Error> {
         loop {
             if self.stopping().is_some()
+                || (entry.kind == CALL && (self.seen.reconfigured || self.seen.permissions_changed))
                 || matches!(self.dispatch, Dispatch::Closed | Dispatch::Blocked)
             {
                 return Ok(false);
@@ -777,6 +830,10 @@ impl Turn<'_> {
             Skip::Terminal => ("skipped", "tool call skipped after terminal completion"),
             Skip::Cancelled => ("cancelled", "tool call cancelled before execution"),
             Skip::Stopped => ("stopped", "tool call stopped before execution"),
+            Skip::Reconfigured => (
+                "skipped",
+                "Settings changed before execution. Request this tool again if still needed.",
+            ),
         };
         let skipped = Execution::skipped(kind, message, request.name());
         self.receipt(reply_id, request, &skipped, false, false)

@@ -11,7 +11,7 @@ impl Desktop {
         let expanded = self.tabs[&id].disclosed.contains(&key);
         let toggle = Button::new(SharedString::from(format!(
             "disclosure-{}-{}-{:?}",
-            key.chat, key.turn, key.live_group
+            key.chat, key.turn, key.group
         )))
         .xsmall()
         .ghost()
@@ -37,8 +37,8 @@ impl Desktop {
         }));
         row().child(
             div()
-                .debug_selector(|| match key.live_group {
-                    Some(start) => format!("live-toggle-{id}-{}-{start}", key.turn),
+                .debug_selector(|| match key.group {
+                    Some(start) => format!("group-toggle-{id}-{}-{start}", key.turn),
                     None => format!("work-toggle-{id}-{}", key.turn),
                 })
                 .child(toggle),
@@ -72,6 +72,13 @@ impl Desktop {
             let n = group.start + offset;
             details = match entry {
                 Work::Message(..) => unreachable!("updates separate activity groups"),
+                Work::Background(summary) => details.child(
+                    label(summary.clone(), MUTED)
+                        .debug_selector(|| format!("background-{id}-{}-{n}", key.turn))
+                        .h(px(20.))
+                        .line_height(px(20.))
+                        .truncate(),
+                ),
                 Work::Reasoning(text) => details.child(
                     div()
                         .py_1()
@@ -83,7 +90,10 @@ impl Desktop {
                     let open = self.tabs[&id].tool_details.contains(&(key, n));
                     let state = if tool.result.is_some() {
                         "Result"
-                    } else if key.live_group.is_none() {
+                    } else if self.chats[key.chat].transcript.turns[key.turn]
+                        .summary
+                        .is_some()
+                    {
                         "No result"
                     } else if tool.started {
                         "Running"

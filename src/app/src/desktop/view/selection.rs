@@ -104,7 +104,8 @@ impl Desktop {
             return None;
         }
         let chat = self.phase_agent(id).unwrap_or(tab.page.index);
-        let turns = &self.chats[chat].transcript.turns;
+        let transcript = &self.chats[chat].transcript;
+        let turns = &transcript.turns;
         let start = a.0.turn.min(b.0.turn);
         let mut chunks = Vec::new();
         for (n, turn) in turns
@@ -139,10 +140,11 @@ impl Desktop {
             let key = WorkKey {
                 chat,
                 turn: i,
-                live_group: None,
+                group: None,
             };
-            if turn.summary.is_none() || tab.disclosed.contains(&key) {
-                for group in turn.work_groups() {
+            let work = transcript.turn_work(i);
+            if work.visible(tab.disclosed.contains(&key)) {
+                for group in work.groups() {
                     if let Some((_, text)) = group.message {
                         append(Part::Update(group.start), text);
                     }

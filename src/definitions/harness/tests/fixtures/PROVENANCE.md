@@ -122,6 +122,22 @@ The app uses the App Server envelope for `codex` and standard Responses
 declarations for `chatgpt`. Captures check normalized fields and behavior.
 They cannot establish network identity or live service acceptance.
 
+The Windows permission probes used the same loopback setup. Claude Code
+2.1.347 and 2.1.358 supplied the same bypass guidance in `claude_code/bypass.md`.
+The probes covered initial bypass, switching while a reply streamed, leaving
+and reentering bypass, and accepting edits. Codex App Server 0.180.0-alpha.5
+supplied the developer and environment items in `permissions.json`. Item IDs
+were removed and the environment uses placeholders for date, time zone and
+workspace. The thread update appeared at the next user prompt, after an
+intervening tool result request.
+
+For progress reminders, the Windows Claude Code 2.1.358 loopback probe used
+Opus 5.6 and 47 Read calls across 11 silent replies. The next requests after
+replies 5 and 10 carried the reminder. Continuing to 21 silent replies added
+one more reminder after reply 15. A dropped connection, a partial stream
+and a 503 after reply 3 each retried the same messages. The older 2.1.347
+client emitted these reminders for Opus 5.5 but omitted them for 5.6.
+
 The separate DSH results capture used the same release and a fresh temporary
 workspace containing example.txt with two lines, alpha and bravo. The local
 Messages SSE server requested the seven operations in results.json in order,

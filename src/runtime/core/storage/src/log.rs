@@ -199,10 +199,19 @@ pub struct Query<'a> {
     /// Positions before this one.
     pub before: Option<u64>,
     pub newest_first: bool,
+    /// Keep only the first matching row per conversation in the requested order.
+    pub per_conversation: bool,
     pub limit: Option<usize>,
 }
 
 impl<'a> Query<'a> {
+    pub fn per_conversation(self) -> Self {
+        Self {
+            per_conversation: true,
+            ..self
+        }
+    }
+
     pub fn everywhere() -> Self {
         Self::default()
     }
@@ -351,6 +360,15 @@ impl Hold {
     }
 }
 
+/// Cheap identity for an immutable conversation prefix. Stores that allow
+/// reuse after deletion change the generation when a stream is replaced.
+/// Generation zero is reserved for stores with immutable stream identities.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct Revision {
+    pub generation: u64,
+    pub position: u64,
+    pub id: String,
+}
 pub trait Log: Send + Sync {
     /// Append every write as one unit. Each write's entries land in order at
     /// its conversation's next positions. Creating a conversation requires a
@@ -374,6 +392,18 @@ pub trait Log: Send + Sync {
     }
 
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError>;
+
+    /// Stores with immutable conversation IDs may use this fallback.
+    fn revision(&self, workspace: &str, id: &str) -> Result<Option<Revision>, LogError> {
+        Ok(self
+            .read(&Query::conversation(workspace, id).newest_first().limit(1))?
+            .pop()
+            .map(|e| Revision {
+                generation: 0,
+                position: e.position,
+                id: e.id,
+            }))
+    }
 
     /// Hold `key` until the result is dropped, or until this process or its
     /// connection to the store dies. `None` while someone else holds it.
@@ -438,6 +468,10 @@ impl<L: Log + ?Sized> Log for &L {
         (**self).read(query)
     }
 
+    fn revision(&self, workspace: &str, id: &str) -> Result<Option<Revision>, LogError> {
+        (**self).revision(workspace, id)
+    }
+
     fn hold(&self, key: &str) -> Result<Option<Hold>, LogError> {
         (**self).hold(key)
     }
@@ -478,6 +512,10 @@ impl<L: Log + ?Sized> Log for Arc<L> {
 
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {
         (**self).read(query)
+    }
+
+    fn revision(&self, workspace: &str, id: &str) -> Result<Option<Revision>, LogError> {
+        (**self).revision(workspace, id)
     }
 
     fn hold(&self, key: &str) -> Result<Option<Hold>, LogError> {

@@ -267,7 +267,7 @@ fn an_agent_starts_chats_from_its_own_settings() {
         Grant::Local(Capability::Shell)
     ));
     assert_eq!(values.compaction, Some(1.0));
-    assert_eq!(values.permissions, PermissionMode::Ask);
+    assert_eq!(values.permissions, PermissionMode::Autonomous);
 }
 
 #[test]

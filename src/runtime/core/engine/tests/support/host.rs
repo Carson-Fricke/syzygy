@@ -125,6 +125,7 @@ impl cfg::Profile for Scripted {
         _: &cfg::Facts,
         _: &[cfg::FactKind],
         _: &cfg::AgentConfig,
+        _: &[cfg::PermissionMode],
     ) -> Vec<cfg::Block> {
         vec![]
     }

@@ -480,7 +480,7 @@ fn plan<'s>(
     let order = Order::new(state);
     let previous = state.checkpoints.last();
     let mut messages: Vec<&StoredMessage> = state
-        .prefix
+        .prefix()
         .iter()
         .chain(&state.messages)
         .filter(|message| previous.is_none_or(|checkpoint| checkpoint.keeps(message, &order)))
@@ -610,7 +610,7 @@ fn requested(state: &State) -> Requested {
 /// Every call id requested at or before `boundary` in the model's order.
 fn reserved(state: &State, order: &Order<'_>, boundary: (u64, u64)) -> Vec<String> {
     let ids: BTreeSet<&str> = state
-        .prefix
+        .prefix()
         .iter()
         .chain(&state.messages)
         .filter(|message| order.key(message) <= boundary)
@@ -673,7 +673,7 @@ impl Turn<'_> {
         state: &State,
         model: &Model,
         tools: &ToolSet,
-        history: &[ModelItem],
+        usage: usize,
         options: &RequestOptions,
         summary: Option<SummaryContext<'_>>,
     ) -> Result<Option<Next>, Error> {
@@ -687,7 +687,6 @@ impl Turn<'_> {
             ..
         } = context;
         compaction.policy.validate()?;
-        let usage = context::estimate(host, history, options);
         let at_capacity = usage >= compaction.policy.input_limit();
         let requested = requested(state);
         let trigger =
@@ -732,16 +731,16 @@ impl Turn<'_> {
         let row_count = summary.plan.span.len() + usize::from(!focus.is_empty());
         let limit = policy.window_tokens.saturating_sub(policy.summary_tokens);
         let (anchor, through, last) = summary.plan.boundary.clone();
-        let (history, options) = self.summary_request(state, &summary, limit)?;
-        if context::estimate(host, &history, &options) >= limit {
+        let (history, options, measured) = self.summary_request(state, &summary, limit)?;
+        if measured.usage >= limit {
             let failure = failure("context_capacity", SPAN_TOO_LARGE);
             return self.overflow(state, failure, Vec::new());
         }
         let n = state.checkpoints.len() + 1;
-        let start = RequestStart {
+        let mut start = RequestStart {
             invocation: crate::entries::ids::invocation(self.newest + 1),
             through,
-            snapshot: context::snapshot(&history, &options),
+            snapshot: measured.snapshot,
             profile: model.profile.clone(),
             binding: summary.context.binding.clone(),
             purpose: Some(SUMMARY.into()),
@@ -753,7 +752,7 @@ impl Turn<'_> {
             })),
             audit: model.provider.audit(&history, &options),
         };
-        if !self.start_model(&start)? {
+        if !self.start_model(&mut start)? {
             return Ok(Next::Continue);
         }
         let mut invocation = Invocation::new(&start);
@@ -839,18 +838,15 @@ impl Turn<'_> {
             position: 0,
         };
         let origin = Origin(summary.context.binding);
-        let mut view = context::assemble_view(
+        let view = context::assemble_view(
             state,
             Some(&checkpoint),
             state.newest,
             origin,
             host,
+            summary.context.profile,
             summary.context.added,
         )?;
-        summary
-            .context
-            .profile
-            .prepare_history(&mut view, Some(&checkpoint));
         let after = context::estimate(host, &view, summary.options);
         if after >= summary.usage {
             // A checkpoint the model asked for that would not help is
@@ -887,7 +883,7 @@ impl Turn<'_> {
         let end = RequestEnd::interrupted(invocation, interrupt.into());
         self.write(&[entries::model_end(&end)], &[])?;
         Ok(match interrupt {
-            Interrupt::Steered => Next::Continue,
+            Interrupt::Steered | Interrupt::Reconfigured => Next::Continue,
             Interrupt::Stopped => Next::End(Ended::Stopped),
             Interrupt::Cancelled => Next::End(Ended::Cancelled),
         })
@@ -1131,7 +1127,7 @@ impl Turn<'_> {
         state: &State,
         summary: &Summary<'_, '_>,
         limit: usize,
-    ) -> Result<(Vec<ModelItem>, RequestOptions), Error> {
+    ) -> Result<(Vec<ModelItem>, RequestOptions, context::Measurement), Error> {
         let host = self.engine.host();
         let policy = &summary.context.compaction.policy;
         let model = summary.model;
@@ -1144,13 +1140,10 @@ impl Turn<'_> {
                 state.checkpoints.last(),
                 Origin(summary.context.binding),
                 host,
+                summary.context.profile,
                 &added[..added.partition_point(|(at, _)| *at <= through)],
                 |order, message| order.key(message) <= (anchor, through),
             )?;
-            summary
-                .context
-                .profile
-                .prepare_history(&mut history, state.checkpoints.last());
             let mut prompt = summary.context.compaction.instructions.clone();
             if !focus.is_empty() {
                 prompt.push_str(&format!("\n\nAdditional focus: {focus}"));
@@ -1158,13 +1151,17 @@ impl Turn<'_> {
             history.push(ModelItem::user(prompt));
             let mut options = summary.options.clone();
             options.summarizing = true;
-            (context::estimate(host, &history, &options) < limit).then_some((history, options))
+            let measured = context::measure(Some(host), &history, &options);
+            (measured.usage < limit).then_some((history, options, measured))
         } else {
             None
         };
         // Use the lean transcript if the profile's declarations and replay
         // would overflow the context window.
-        let (history, options) = inline.unwrap_or_else(|| {
+        if let Some(request) = inline {
+            return Ok(request);
+        }
+        let (history, options) = {
             let mut rows: Vec<_> = summary.plan.span.iter().copied().map(Unit::row).collect();
             if !focus.is_empty() {
                 rows.push(synthetic(
@@ -1205,7 +1202,8 @@ impl Turn<'_> {
                 files: None,
             };
             (history, options)
-        });
-        Ok((history, options))
+        };
+        let measured = context::measure(Some(host), &history, &options);
+        Ok((history, options, measured))
     }
 }

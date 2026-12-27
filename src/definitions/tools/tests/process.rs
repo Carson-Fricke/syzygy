@@ -282,6 +282,41 @@ fn a_command_that_ends_within_its_wait_needs_no_session() {
 }
 
 #[test]
+fn an_unpolled_completed_session_keeps_one_final_read_for_its_owner() {
+    let engine = engine();
+    let dir = tempdir().unwrap();
+    let processes = LocalShell::default();
+    let chat = owner(&engine);
+    let (session, first) = processes
+        .open(
+            &command("sleep 0.2; echo done", dir.path(), Duration::ZERO),
+            &chat,
+        )
+        .unwrap();
+    let session = session.unwrap();
+    assert!(first.running);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while engine.jobs(Some("chat")).unwrap()[0].state == JobState::Running {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stranger = Owner {
+        conversation: "other".into(),
+        ..owner(&engine)
+    };
+    assert!(
+        processes
+            .poll(&stranger, &session, "", Duration::ZERO)
+            .is_err()
+    );
+    let final_read = processes.poll(&chat, &session, "", Duration::ZERO).unwrap();
+    assert!(!final_read.running);
+    assert_eq!(final_read.code, Some(0));
+    assert_eq!(final_read.output, "done\n");
+    assert!(processes.poll(&chat, &session, "", Duration::ZERO).is_err());
+}
+
+#[test]
 fn a_session_runs_past_its_call_and_takes_input() {
     let engine = engine();
     let dir = tempdir().unwrap();

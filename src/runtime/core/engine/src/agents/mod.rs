@@ -303,14 +303,10 @@ pub(crate) fn ancestors(
 
 /// The conversations whose parent this one is, oldest first.
 pub(crate) fn children(engine: &Engine, parent: &str) -> Result<Vec<Conversation>, Error> {
-    let query = Query::workspace(engine.workspace())
-        .kinds(&[CONVERSATION])
-        .children_of(parent);
     engine
-        .log()
-        .read(&query)?
-        .iter()
-        .map(|entry| engine.conversation(&entry.conversation))
+        .child_ids(parent)?
+        .into_iter()
+        .map(|id| engine.conversation(&id))
         .collect()
 }
 
@@ -500,9 +496,20 @@ impl Engine {
         self.live_agent(&conversation)
     }
 
+    pub(crate) fn accepts_agent(&self, conversation: &Conversation) -> Result<bool, Error> {
+        let agent = self.bound_agent(conversation)?;
+        Admission::default().accepts(self, conversation, &agent)
+    }
+
     fn live_agent(&self, conversation: &Conversation) -> Result<Agent, Error> {
+        let mut agent = self.bound_agent(conversation)?;
+        agent.budget_spent = spent(self, &conversation.id)?;
+        Ok(agent)
+    }
+
+    fn bound_agent(&self, conversation: &Conversation) -> Result<Agent, Error> {
         let id = &conversation.id;
-        let state = state::load(self, id)?;
+        let state = state::local(self, id)?;
         let mut agent = match conversation.kind {
             Kind::Workflow => return Err(Error::NotFound(format!("agent {id:?}"))),
             Kind::Agent => Agent::assignment(conversation)
@@ -514,7 +521,6 @@ impl Engine {
         }
         agent.id = id.clone();
         agent.status = lifecycle_of(&state);
-        agent.budget_spent = spent(self, id)?;
         Ok(agent)
     }
 

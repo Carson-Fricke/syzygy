@@ -3,7 +3,7 @@
 
 use runtime::engine::{
     configuration::Resolution,
-    read::{self, Cause, Event, Fact, failures},
+    read::{self, Cause, Event, Fact, NoticeKind, failures},
 };
 
 use super::super::{
@@ -47,6 +47,7 @@ pub(super) enum Work {
     Message(&'static str, String),
     Reasoning(String),
     Tool(ToolActivity),
+    Background(String),
 }
 
 /// One top-level update followed by its own contiguous run of activity.
@@ -60,6 +61,10 @@ pub(super) struct WorkGroup<'a> {
 }
 
 impl WorkGroup<'_> {
+    pub fn has_activity(&self) -> bool {
+        !self.details.is_empty() || !self.thinking.is_empty()
+    }
+
     pub fn label(&self) -> Option<String> {
         work_label(self.details, self.thinking, self.current)
     }
@@ -118,20 +123,53 @@ impl Turn {
         tool
     }
 
-    pub fn work_label(&self) -> Option<String> {
-        work_label(&self.work, &self.thinking, self.summary.is_none())
+    fn finish(&mut self, summary: String, ending: Option<&'static str>) {
+        self.partial.clear();
+        self.thinking.clear();
+        self.summary = Some(summary);
+        self.ending = ending;
+    }
+}
+
+/// The same work is visible to the renderer and to text selection. Live
+/// fragments belong only to the latest unfinished, non-inherited turn.
+#[derive(Clone, Copy)]
+pub(super) struct TurnWork<'a> {
+    work: &'a [Work],
+    partial: &'a str,
+    thinking: &'a str,
+    pub active: bool,
+}
+
+impl<'a> TurnWork<'a> {
+    pub fn label(self) -> Option<String> {
+        work_label(self.work, self.thinking, self.active)
     }
 
-    pub fn work_groups(&self) -> impl Iterator<Item = WorkGroup<'_>> {
+    pub fn visible(self, expanded: bool) -> bool {
+        self.active || expanded
+    }
+
+    pub fn group_toggles(self) -> bool {
+        // A completed turn's toggle already controls a lone activity group.
+        self.active
+            || self
+                .groups()
+                .filter(WorkGroup::has_activity)
+                .nth(1)
+                .is_some()
+    }
+
+    pub fn groups(self) -> impl Iterator<Item = WorkGroup<'a>> {
         let mut start: usize = 0;
         // Provisional text occupies the same slot as the next committed update.
         // Its reasoning belongs below that text, never above it or with earlier calls.
         let streaming = !self.partial.is_empty();
         let tail = streaming.then_some(WorkGroup {
             start: self.work.len() + 1,
-            message: Some(("Assistant", self.partial.as_str())),
+            message: Some(("Assistant", self.partial)),
             details: &[],
-            thinking: &self.thinking,
+            thinking: self.thinking,
             current: true,
         });
         self.work
@@ -142,54 +180,79 @@ impl Turn {
                     Some(Work::Message(label, text)) => Some((*label, text.as_str())),
                     _ => None,
                 };
-                let current = end == self.work.len() && !streaming && self.summary.is_none();
+                let current = self.active && end == self.work.len() && !streaming;
                 let group = WorkGroup {
                     start,
                     message,
                     details,
                     current,
-                    thinking: if current { &self.thinking } else { "" },
+                    thinking: if current { self.thinking } else { "" },
                 };
                 start = end + 1;
                 group
             })
-            .filter(|group| {
-                group.message.is_some() || !group.details.is_empty() || !group.thinking.is_empty()
-            })
+            .filter(|group| group.message.is_some() || group.has_activity())
             .chain(tail)
-    }
-
-    fn finish(&mut self, summary: String, ending: Option<&'static str>) {
-        self.partial.clear();
-        self.thinking.clear();
-        self.summary = Some(summary);
-        self.ending = ending;
     }
 }
 
 fn work_label(work: &[Work], thinking: &str, live: bool) -> Option<String> {
     let calls = work.iter().filter(|w| matches!(w, Work::Tool(_))).count();
-    match calls {
-        0 if !thinking.is_empty() => Some("Thinking…".into()),
-        0 if live && work.iter().any(|w| matches!(w, Work::Reasoning(_))) => {
-            Some("Working…".into())
+    let tasks = work
+        .iter()
+        .filter(|w| matches!(w, Work::Background(_)))
+        .count();
+    if calls + tasks > 0 {
+        let mut parts = Vec::new();
+        if live {
+            parts.push("Working".to_owned());
         }
-        0 if !live && !work.is_empty() => Some("Work details".into()),
-        0 => None,
-        n => {
-            let prefix = if live { "Working · " } else { "" };
-            let suffix = if n == 1 { "" } else { "s" };
-            Some(format!("{prefix}{n} tool call{suffix}"))
+        for (count, name) in [(calls, "tool call"), (tasks, "background task")] {
+            if count != 0 {
+                let plural = if count == 1 { "" } else { "s" };
+                parts.push(format!("{count} {name}{plural}"));
+            }
         }
+        return Some(parts.join(" · "));
+    }
+    if !thinking.is_empty() {
+        Some("Thinking…".into())
+    } else if live && work.iter().any(|w| matches!(w, Work::Reasoning(_))) {
+        Some("Working…".into())
+    } else if !live && !work.is_empty() {
+        Some("Work details".into())
+    } else {
+        None
     }
 }
 
+// Older task deliveries carried only the model-facing envelope. Read the
+// summary only after the engine has identified a trusted task notification.
+fn task_summary(text: &str) -> Option<&str> {
+    let (_, task) = text.split_once("<task-notification>")?;
+    let (_, summary) = task.split_once("<summary>")?;
+    Some(summary.split_once("</summary>")?.0)
+}
+
 impl Transcript {
+    pub fn turn_work(&self, index: usize) -> TurnWork<'_> {
+        let turn = &self.turns[index];
+        // An operator prompt can land before the old request has sealed.
+        let active =
+            index >= self.inherited && index + 1 == self.turns.len() && turn.summary.is_none();
+        TurnWork {
+            work: &turn.work,
+            partial: if active { &turn.partial } else { "" },
+            thinking: if active { &turn.thinking } else { "" },
+            active,
+        }
+    }
+
     pub fn inherit(&mut self, segments: Vec<Vec<Event>>) {
         for segment in segments {
             let mut source = Self::default();
             for event in segment {
-                source.apply(&event);
+                source.apply_counted(&event);
             }
             self.turns.extend(source.turns);
         }
@@ -205,10 +268,32 @@ impl Transcript {
         if event.position <= self.position {
             return;
         }
-        self.position = event.position;
-        if let Some(message) = event.fact.message() {
-            self.usage.message(message);
+        self.usage.record(&event.fact);
+        self.apply_counted(event);
+    }
+
+    /// A loaded suffix has already been tokenized on the reader thread.
+    pub(super) fn replay(&mut self, events: Vec<Event>, streaming: bool) {
+        for event in events {
+            self.apply_counted(&event);
+            if streaming
+                && let Fact::Output(output) = event.fact
+                && let Some(turn) = self.streaming()
+            {
+                let text = match output.channel {
+                    super::OutputChannel::Text => &mut turn.partial,
+                    super::OutputChannel::Reasoning => &mut turn.thinking,
+                };
+                if output.offset == 0 {
+                    text.clear()
+                }
+                text.push_str(&output.text);
+            }
         }
+    }
+
+    fn apply_counted(&mut self, event: &Event) {
+        self.position = event.position;
         match &event.fact {
             Fact::Bound(bound) => {
                 self.assignment = bound
@@ -224,11 +309,12 @@ impl Transcript {
                 self.resolve(&c.effective);
             }
             Fact::ConfigResolved(c) => self.resolve(c),
-            Fact::RequestStarted(start) => self.usage.begin(start),
-            Fact::RequestEnded(end) => self.usage.finish(end),
             _ => {}
         }
-        let touched = self.read.apply(event.clone());
+        let mut closed = Vec::new();
+        let touched = self
+            .read
+            .apply_tracking(event.clone(), |index| closed.push(index));
         if matches!(event.fact, Fact::Output(_)) {
             return;
         }
@@ -261,11 +347,16 @@ impl Transcript {
                 .unwrap_or_else(|| self.turns.len().saturating_sub(1));
             self.runs.push((at, pending.handle.clone()));
         }
-        self.settle(touched);
+        for index in closed
+            .into_iter()
+            .filter(|index| Some(*index) != touched)
+            .chain(touched)
+        {
+            self.settle(index);
+        }
     }
 
     fn resolve(&mut self, settings: &Resolution) {
-        self.usage.resolve(settings);
         self.settings = Some(Box::new(settings.clone()));
     }
 
@@ -289,6 +380,12 @@ impl Transcript {
             }
         }
         match fact {
+            Fact::RequestEnded(end)
+                if end.reason == Some(runtime::engine::read::Interrupt::Reconfigured) =>
+            {
+                turn.partial.clear();
+                turn.thinking.clear();
+            }
             Fact::Reply(reply) if reply.interrupted => {
                 // A failed request is retried, so what it streamed is
                 // superseded. Other cut-off replies end their turn.
@@ -333,63 +430,78 @@ impl Transcript {
                         .push(Work::Message("Assistant", message.to_owned()));
                 }
             }
-            Fact::Returned(returned) => turn.work.push(Work::Message(
-                "Notice",
-                returned.message.message.content().text().to_owned(),
-            )),
+            Fact::Returned(returned) => {
+                let text = returned.message.message.content().text();
+                if let Some(summary) = task_summary(text) {
+                    turn.work.push(Work::Background(preview(summary)));
+                } else {
+                    turn.work.push(Work::Message("Notice", text.to_owned()));
+                }
+            }
+            Fact::Notice(
+                notice @ read::Notice {
+                    kind: NoticeKind::BackgroundTask { id, summary, .. },
+                    ..
+                },
+            ) => {
+                let label = summary
+                    .as_deref()
+                    .or_else(|| task_summary(notice.text()))
+                    .map(preview)
+                    .unwrap_or_else(|| format!("Background task {id}"));
+                turn.work.push(Work::Background(label));
+            }
             // The tool call already appears in the work group. Its extra
             // model context belongs in replay, not in the conversation UI.
             Fact::Notice(notice) if notice.message.source == runtime::engine::sources::TOOL => {}
-            Fact::Notice(notice) => {
-                if let Some(retry) = retrying(notice) {
-                    let wait = if retry.later {
-                        "Continuing automatically"
-                    } else {
-                        "Retrying"
+            // Automatic retries are temporary status, not transcript messages.
+            Fact::Notice(notice) if retrying(notice).is_some() => {
+                self.retry = self.read.retry.as_ref().map(|retry| {
+                    let action = match retry.failure.as_ref().map(|f| f.kind.as_str()) {
+                        Some(failures::UNREACHABLE) => "Reconnecting",
+                        _ => "Retrying",
                     };
-                    self.retry = Some(format!("{}. {wait} in {}s…", retry.reason, retry.seconds));
-                }
-                turn.work
-                    .push(Work::Message("Notice", notice.text().to_owned()));
+                    format!("{action} · attempt {}", retry.attempt)
+                });
             }
+            Fact::Notice(notice) => turn
+                .work
+                .push(Work::Message("Notice", notice.text().to_owned())),
             _ => {}
         }
     }
 
-    /// Show how turns ended: every turn still showing as open, and the turn
-    /// the newest event touched.
-    fn settle(&mut self, touched: Option<usize>) {
-        for (index, (turn, read)) in self.turns[self.inherited..]
-            .iter_mut()
-            .zip(&self.read.turns)
-            .enumerate()
-        {
-            let Some(end) = read.end else {
-                // A resumed request can reopen a previously settled turn.
-                turn.summary = None;
-                turn.ending = None;
-                turn.through = None;
-                continue;
-            };
-            if turn.summary.is_some() && touched != Some(index) {
-                continue;
+    /// Only the event's target and turns closed by a bulk operation changed.
+    fn settle(&mut self, index: usize) {
+        let read = &self.read.turns[index];
+        let turn = &mut self.turns[index + self.inherited];
+        let Some(end) = read.end else {
+            // A resumed request can reopen a previously settled turn.
+            if let Some(text) = turn.summary.take()
+                && turn.ending.is_none()
+                && !text.is_empty()
+            {
+                turn.work.push(Work::Message("Assistant", text));
             }
-            turn.through = end.fork_position();
-            let answer = || read.answer().map(|reply| reply.text().to_owned());
-            let (summary, ending) = match end.cause {
-                Cause::Replied => (answer(), None),
-                Cause::Stopped | Cause::Steered => (answer(), Some("Stopped")),
-                Cause::Interrupted => (answer(), Some("Interrupted")),
-                Cause::Filtered => (answer(), Some("Filtered")),
-                Cause::Blocked => (answer(), Some("Blocked")),
-                Cause::Cancelled => (answer(), Some("Cancelled")),
-                Cause::Terminal | Cause::Completed => (None, Some("Completed")),
-                Cause::Failed => (None, Some("Failed")),
-                Cause::Joined => (None, Some("Answered with the next message")),
-                Cause::Acknowledged => (None, Some("Acknowledged")),
-            };
-            turn.finish(summary.unwrap_or_default(), ending);
-        }
+            turn.ending = None;
+            turn.through = None;
+            return;
+        };
+        turn.through = end.fork_position();
+        let answer = || read.answer().map(|reply| reply.text().to_owned());
+        let (summary, ending) = match end.cause {
+            Cause::Replied => (answer(), None),
+            Cause::Stopped | Cause::Steered => (answer(), Some("Stopped")),
+            Cause::Interrupted => (answer(), Some("Interrupted")),
+            Cause::Filtered => (answer(), Some("Filtered")),
+            Cause::Blocked => (answer(), Some("Blocked")),
+            Cause::Cancelled => (answer(), Some("Cancelled")),
+            Cause::Terminal | Cause::Completed => (None, Some("Completed")),
+            Cause::Failed => (None, Some("Failed")),
+            Cause::Joined => (None, Some("Answered with the next message")),
+            Cause::Acknowledged => (None, Some("Acknowledged")),
+        };
+        turn.finish(summary.unwrap_or_default(), ending);
     }
 }
 

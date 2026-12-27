@@ -164,44 +164,14 @@ impl Desktop {
                 }
                 if this
                     .update(cx, |this, cx| {
-                        let follow = this.following();
                         let unknown = changed.as_ref().is_none_or(|set| {
                             set.iter()
                                 .any(|key| !this.chats.iter().any(|c| c.id == *key))
                         });
-                        if unknown
-                            && let Err(e) = sidebar::sync_children(&this.store, &mut this.chats)
-                        {
-                            eprintln!("Refreshing sidebar: {e}")
+                        if unknown {
+                            this.discover_children(cx);
                         }
-                        let visible: BTreeSet<_> = this
-                            .mounted
-                            .iter()
-                            .map(|id| this.tabs[id].page.index)
-                            .collect();
-                        let mut redraw = unknown;
-                        for (i, c) in this.chats.iter_mut().enumerate() {
-                            if c.removed
-                                || c.busy
-                                || c.options.is_some()
-                                || changed.as_ref().is_some_and(|ids| !ids.contains(&c.id))
-                            {
-                                continue;
-                            }
-                            if visible.contains(&i)
-                                || c.workflow.is_some()
-                                || c.agent && c.parent.is_some_and(|p| visible.contains(&p))
-                            {
-                                if let Err(e) = c.refresh(&this.store) {
-                                    c.error = Some(e.to_string())
-                                }
-                                redraw = true
-                            }
-                        }
-                        if redraw {
-                            this.follow(&follow);
-                            cx.notify();
-                        }
+                        this.refresh_changed(changed.as_ref(), cx);
                     })
                     .is_err()
                 {
@@ -403,12 +373,19 @@ impl Desktop {
         } else if chat.workflow.is_some() {
             let pane = self.workflow_pane(id, column, window, cx);
             self.selectable_pane(pane, id, cx)
-        } else if chat.transcript.turns.is_empty() && chat.agent {
+        } else if chat.loading() || (chat.transcript.turns.is_empty() && chat.agent) {
+            // An evicted chat can still have a draft. Do not offer starter
+            // prompts that replace it while its transcript is loading.
+            let message = if chat.loading() {
+                "Loading chat..."
+            } else {
+                "No subagent messages yet."
+            };
             stack()
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .child(label("No subagent messages yet.", MUTED))
+                .child(label(message, MUTED))
         } else if chat.transcript.turns.is_empty() && chat.transcript.runs.is_empty() {
             div()
                 .size_full()

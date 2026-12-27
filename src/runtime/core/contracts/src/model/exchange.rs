@@ -55,10 +55,11 @@ type Decode = Box<dyn FnOnce(Response) -> Reply + Send>;
 
 pub enum Body {
     Encoded(Encoded),
+    Json(Encoded<serde_json::Value>),
     Session(Box<(ProviderBinding, Vec<ModelItem>, RequestOptions)>),
 }
-pub struct Encoded {
-    pub payload: String,
+pub struct Encoded<T = String> {
+    pub payload: T,
     binding: ProviderBinding,
     cancellation: Option<Cancellation>,
     decode: Decode,
@@ -67,18 +68,53 @@ pub struct EventStream {
     binding: ProviderBinding,
     decode: Box<dyn FnOnce() -> Reply + Send>,
 }
+impl<T> Encoded<T> {
+    fn new(
+        request: &Prepared<'_>,
+        payload: T,
+        decode: impl FnOnce(Response) -> Reply + Send + 'static,
+    ) -> Self {
+        Self {
+            payload,
+            binding: request.binding.clone(),
+            cancellation: request.options.cancellation.clone(),
+            decode: Box::new(decode),
+        }
+    }
+    fn checked(self, account: &Account) -> Result<Self, ProviderError> {
+        if self.binding.provider != account.provider || self.binding.account != account.fingerprint
+        {
+            return Err(ProviderError::auth("request account changed"));
+        }
+        Ok(self)
+    }
+    fn deliver_stream(
+        self,
+        send: impl FnOnce(T, Option<&Cancellation>, &ProviderBinding) -> Reply,
+    ) -> Result<EventStream, ProviderError> {
+        let frames = send(self.payload, self.cancellation.as_ref(), &self.binding)?;
+        Ok(EventStream {
+            binding: self.binding,
+            decode: Box::new(move || Ok(frames)),
+        })
+    }
+}
 impl Body {
     pub fn new(
         request: &Prepared<'_>,
         payload: String,
         decode: impl FnOnce(Response) -> Reply + Send + 'static,
     ) -> Self {
-        Self::Encoded(Encoded {
-            payload,
-            binding: request.binding.clone(),
-            cancellation: request.options.cancellation.clone(),
-            decode: Box::new(decode),
-        })
+        Self::Encoded(Encoded::new(request, payload, decode))
+    }
+    /// Keep a rendered JSON tree intact until the transport chooses its
+    /// framing. HTTP still receives the same serialized request bytes.
+    pub fn json(
+        request: &Prepared<'_>,
+        payload: serde_json::Value,
+        decode: impl FnOnce(Response) -> Reply + Send + 'static,
+    ) -> Self {
+        Self::Json(Encoded::new(request, payload, decode))
     }
     /// A host session accepts logical items directly and yields model frames.
     pub fn frames(
@@ -119,28 +155,32 @@ impl Body {
         account: &Account,
         send: impl FnOnce(String, Option<&Cancellation>, &ProviderBinding) -> Reply,
     ) -> Result<EventStream, ProviderError> {
-        let encoded = self.encoded(account)?;
-        let frames = send(
-            encoded.payload,
-            encoded.cancellation.as_ref(),
-            &encoded.binding,
-        )?;
-        Ok(EventStream {
-            binding: encoded.binding,
-            decode: Box::new(move || Ok(frames)),
-        })
+        self.encoded(account)?.deliver_stream(send)
+    }
+
+    pub fn deliver_json_stream(
+        self,
+        account: &Account,
+        send: impl FnOnce(serde_json::Value, Option<&Cancellation>, &ProviderBinding) -> Reply,
+    ) -> Result<EventStream, ProviderError> {
+        let Self::Json(encoded) = self else {
+            return Err(ProviderError::invalid("expected JSON body"));
+        };
+        encoded.checked(account)?.deliver_stream(send)
     }
 
     fn encoded(self, account: &Account) -> Result<Encoded, ProviderError> {
-        let Self::Encoded(encoded) = self else {
-            return Err(ProviderError::invalid("expected encoded body"));
+        let encoded = match self {
+            Self::Encoded(encoded) => encoded,
+            Self::Json(json) => Encoded {
+                payload: json.payload.to_string(),
+                binding: json.binding,
+                cancellation: json.cancellation,
+                decode: json.decode,
+            },
+            Self::Session(_) => return Err(ProviderError::invalid("expected encoded body")),
         };
-        if encoded.binding.provider != account.provider
-            || encoded.binding.account != account.fingerprint
-        {
-            return Err(ProviderError::auth("request account changed"));
-        }
-        Ok(encoded)
+        encoded.checked(account)
     }
 }
 

@@ -77,9 +77,7 @@ impl Desktop {
             }
             Err(e) => self.chats[index].error = Some(e.to_string()),
         }
-        if let Err(e) = self.chats[index].refresh(&self.store) {
-            self.chats[index].error = Some(e.to_string());
-        }
+        self.request_refresh(index, false, cx);
         cx.notify();
     }
 
@@ -98,6 +96,7 @@ impl Desktop {
         )?;
         chat.title = title.to_owned();
         chat.renamed = true;
+        chat.refresh.invalidate();
         Ok(())
     }
 
@@ -161,6 +160,7 @@ impl Desktop {
         match self.store.engine().archive(&chat.id, !chat.archived) {
             Ok(()) => {
                 chat.archived = !chat.archived;
+                self.sidebar_rows.take();
                 if chat.archived && index == self.active {
                     let workspace = chat.workspace;
                     self.new_in(workspace, window, cx);

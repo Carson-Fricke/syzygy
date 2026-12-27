@@ -14,11 +14,17 @@ use super::{
 #[derive(Default)]
 pub struct MemoryLog {
     /// Every entry in the order it landed.
-    entries: Mutex<Vec<Entry>>,
+    journal: Mutex<Journal>,
     holds: Arc<Mutex<HashSet<String>>>,
     watchers: Mutex<Vec<Weak<Feed>>>,
 }
 
+#[derive(Default)]
+struct Journal {
+    entries: Vec<Entry>,
+    heads: HashMap<String, HashMap<String, super::Revision>>,
+    next_generation: u64,
+}
 impl MemoryLog {
     /// Tell every live watcher about these conversations.
     fn announce<'a>(&self, workspace: &str, conversations: impl IntoIterator<Item = &'a str>) {
@@ -43,7 +49,7 @@ impl MemoryLog {
 impl Log for MemoryLog {
     fn append(&self, workspace: &str, writes: &[Write<'_>]) -> Result<Vec<Appended>, LogError> {
         validate(workspace, writes)?;
-        let mut entries = lock(&self.entries);
+        let mut journal = lock(&self.journal);
         let plans = writes
             .iter()
             .map(|write| {
@@ -55,7 +61,7 @@ impl Log for MemoryLog {
                     })
                     .collect();
                 let mut found = Found::default();
-                for entry in entries.iter().filter(|entry| {
+                for entry in journal.entries.iter().filter(|entry| {
                     entry.workspace == workspace && entry.conversation == write.conversation
                 }) {
                     found.newest = found.newest.max(entry.position);
@@ -77,7 +83,7 @@ impl Log for MemoryLog {
             };
             changed.push(write.conversation);
             for (position, entry) in (first..).zip(write.entries) {
-                entries.push(Entry {
+                journal.entries.push(Entry {
                     workspace: workspace.to_owned(),
                     conversation: write.conversation.to_owned(),
                     position,
@@ -92,14 +98,43 @@ impl Log for MemoryLog {
                     new: true,
                 });
             }
+            let Journal {
+                entries,
+                heads,
+                next_generation,
+            } = &mut *journal;
+            let last = entries.last().expect("an append has entries");
+            let head = heads
+                .entry(workspace.to_owned())
+                .or_default()
+                .entry(write.conversation.to_owned())
+                .or_insert_with(|| {
+                    *next_generation += 1;
+                    super::Revision {
+                        generation: *next_generation,
+                        position: 0,
+                        id: String::new(),
+                    }
+                });
+            head.id.clone_from(&last.id);
+            head.position = last.position;
         }
-        drop(entries);
+        drop(journal);
         self.announce(workspace, changed);
         Ok(appended)
     }
 
+    fn revision(&self, workspace: &str, id: &str) -> Result<Option<super::Revision>, LogError> {
+        Ok(lock(&self.journal)
+            .heads
+            .get(workspace)
+            .and_then(|heads| heads.get(id))
+            .cloned())
+    }
+
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {
-        let entries = lock(&self.entries);
+        let journal = lock(&self.journal);
+        let entries = &journal.entries;
         // The kinds of the entries that answer each entry.
         let mut answered: HashMap<(&str, &str, &str), Vec<&str>> = HashMap::new();
         if query.unanswered.is_some() {
@@ -130,8 +165,12 @@ impl Log for MemoryLog {
         } else {
             Box::new(entries.iter())
         };
+        let mut seen = HashSet::new();
         Ok(ordered
             .filter(|entry| selects(query, entry) && open(entry))
+            .filter(|entry| {
+                !query.per_conversation || seen.insert((&entry.workspace, &entry.conversation))
+            })
             .take(query.limit.unwrap_or(usize::MAX))
             .cloned()
             .collect())
@@ -159,9 +198,19 @@ impl Log for MemoryLog {
         for conversation in conversations {
             require(conversation, "conversation")?;
         }
-        lock(&self.entries).retain(|entry| {
+        let mut journal = lock(&self.journal);
+        if let Some(heads) = journal.heads.get_mut(workspace) {
+            for id in conversations {
+                heads.remove(*id);
+            }
+            if heads.is_empty() {
+                journal.heads.remove(workspace);
+            }
+        }
+        journal.entries.retain(|entry| {
             entry.workspace != workspace || !conversations.contains(&entry.conversation.as_str())
         });
+        drop(journal);
         self.announce(workspace, conversations.iter().copied());
         Ok(())
     }

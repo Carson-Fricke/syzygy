@@ -353,7 +353,7 @@ impl Desktop {
                     } else {
                         "Use in this chat"
                     })
-                    .disabled(self.chats[self.active].busy)
+                    .disabled(!self.chats[self.active].can_edit_settings())
                     .on_click(cx.listener(|this, _, window, cx| this.save_agent(true, window, cx))),
             )
             .child(
@@ -551,7 +551,7 @@ impl Desktop {
         let served = providers::known(&agent.provider, &agent.model, &self.home.accounts);
         let mode = agent.permissions.as_deref();
         let mode = mode.and_then(|id| agents::permission_mode(id).ok());
-        let modes = options::permissions(mode.unwrap_or(PermissionMode::Ask));
+        let modes = options::permissions(mode.unwrap_or(agents::DEFAULT_PERMISSIONS));
         let modes = chips("agent-permissions", modes, cx, |this, _, mode, _, cx| {
             let known = PERMISSIONS.iter().find(|(known, ..)| *known == mode);
             let id = known.map(|(_, id, _)| (*id).to_owned());

@@ -60,7 +60,7 @@ fn output(call: &Value) -> String {
 fn the_permissions_message_reads_as_codex_writes_it() {
     assert_eq!(
         codex::permissions(PermissionMode::Autonomous),
-        "<permissions instructions>\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.\n</permissions instructions>"
+        "<permissions instructions>\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.\r\n</permissions instructions>"
     );
     assert!(
         codex::permissions(PermissionMode::Ask)
@@ -71,12 +71,16 @@ fn the_permissions_message_reads_as_codex_writes_it() {
 /// Codex calls either PowerShell `powershell`, and ran `pwsh` when captured.
 #[test]
 fn the_environment_context_reads_as_codex_sent_it() {
-    let text = codex::environment_context(&Environment {
-        cwd: Path::new(r"C:\work"),
-        shell: "pwsh",
-        date: "2026-12-17",
-        timezone: "America/Los_Angeles",
-    });
+    let text = codex::environment_context(
+        &Environment {
+            cwd: Path::new(r"C:\work"),
+            shell: "pwsh",
+            date: "2026-12-17",
+            timezone: "America/Los_Angeles",
+        },
+        PermissionMode::Autonomous,
+        true,
+    );
     assert_eq!(
         text,
         "<environment_context>\n  <cwd>C:\\work</cwd>\n  <shell>powershell</shell>\n  <current_date>2026-12-17</current_date>\n  <timezone>America/Los_Angeles</timezone>\n  <filesystem><workspace_roots><root>C:\\work</root></workspace_roots><permission_profile type=\"disabled\"><file_system type=\"unrestricted\" /></permission_profile></filesystem>\n</environment_context>"

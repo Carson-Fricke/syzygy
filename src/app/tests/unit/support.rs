@@ -274,7 +274,7 @@ pub(crate) fn run(binding: &Session, script: &Arc<Script>, seen: &Arc<Seen>, all
         binding,
         Arc::clone(script) as Arc<dyn Transport>,
         move |delta| lock(&output.output).push(delta),
-        move |_: Approval<'_>| Ok(allow),
+        move |_, _: Approval<'_>| Ok(allow),
         move |event: &Event| lock(&observe.events).push(event.clone()),
     )
     .unwrap()

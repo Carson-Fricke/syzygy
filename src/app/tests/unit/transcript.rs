@@ -99,6 +99,72 @@ fn loading_a_tool_stays_in_the_original_turn_during_replay() {
 }
 
 #[test]
+fn background_tasks_stay_in_the_work_block_and_only_real_prompts_start_turns() {
+    use runtime::{
+        contracts::session::{MessageContent, MessageDirection, SessionMessage},
+        engine::{Delivery, sources},
+    };
+    let f = fixture();
+    let read = r#"{"file_path":"main.rs"}"#;
+    f.script.reply("r1", "Checking.", &[("c1", "Read", read)]);
+    let gate = Gate::new();
+    f.script.then(vec![
+        Step::Gate(gate.clone()),
+        Step::Complete(support::reply("r2", "Next.", &[("c2", "Read", read)])),
+    ]);
+    f.script.reply("r3", "Finished.", &[]);
+    let text = "A background task ended. This notice comes from the harness, not from the user.\n\n<task-notification>\n<tool-use-id>c1</tool-use-id>\n<summary>Tests completed</summary>\n</task-notification>";
+    thread::scope(|scope| {
+        let drive = scope.spawn(|| f.drive("start", "Read this"));
+        gate.reached();
+        for (id, data) in [
+            ("old", serde_json::json!({"job_wakeup":"old"})),
+            (
+                "new",
+                serde_json::json!({"job_wakeup":"new","summary":"Finished tests","tool_call_id":"c1"}),
+            ),
+        ] {
+            let content =
+                MessageContent::new(text.to_owned(), sources::TOOL, None, None, Vec::new())
+                    .unwrap();
+            let message = SessionMessage::new(
+                format!("task-notification-{id}"),
+                MessageDirection::Instruction,
+                Arc::new(content),
+                0,
+            )
+            .unwrap();
+            f.chats
+                .engine()
+                .deliver("chat", Delivery::new(message, sources::TOOL).data(data))
+                .unwrap();
+        }
+        gate.open();
+        assert_eq!(drive.join().unwrap(), Finish::Done);
+    });
+    f.script.reply("r4", "Understood.", &[]);
+    assert_eq!(f.drive("next", text), Finish::Done);
+    let mut transcript = Transcript::default();
+    for event in f.events() {
+        transcript.apply(&event);
+    }
+    let [first, second] = &transcript.turns[..] else {
+        panic!("expected two prompts")
+    };
+    assert_eq!(second.prompt, text);
+    assert_eq!(first.summary.as_deref(), Some("Finished."));
+    let groups = transcript.turn_work(0).groups().collect::<Vec<_>>();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].message, Some(("Assistant", "Checking.")));
+    assert!(
+        matches!(groups[0].details, [Work::Tool(_), Work::Background(old), Work::Background(new)]
+        if old == "Tests completed" && new == "Finished tests")
+    );
+    assert_eq!(groups[1].message, Some(("Assistant", "Next.")));
+    assert!(matches!(groups[1].details, [Work::Tool(_)]));
+}
+
+#[test]
 fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
     let f = fixture();
     f.script.reply(
@@ -120,7 +186,10 @@ fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
     }
     let turn = &transcript.turns[0];
     assert_eq!(turn.prompt, "Read main.rs");
-    assert_eq!(turn.work_label().as_deref(), Some("Working · 1 tool call"));
+    assert_eq!(
+        transcript.turn_work(0).label().as_deref(),
+        Some("Working · 1 tool call")
+    );
     assert!(turn.summary.is_none());
     let [Work::Message("Assistant", _), Work::Tool(call)] = &turn.work[..] else {
         panic!("one request, start and result should render as a single call");
@@ -131,7 +200,7 @@ fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
     assert_eq!(call.arguments, r#"{"file_path":"main.rs"}"#);
     assert!(call.result.as_ref().unwrap().contains("fn main() {}"));
     {
-        let mut groups = turn.work_groups();
+        let mut groups = transcript.turn_work(0).groups();
         let group = groups.next().unwrap();
         assert_eq!(
             group.message,
@@ -145,7 +214,7 @@ fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
     live.partial = "The entry".into();
     live.thinking = "Checking the answer.".into();
     {
-        let groups = live.work_groups().collect::<Vec<_>>();
+        let groups = transcript.turn_work(0).groups().collect::<Vec<_>>();
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].label().as_deref(), Some("1 tool call"));
         assert!(groups[0].thinking.is_empty());
@@ -164,7 +233,10 @@ fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
     assert_eq!(transcript.usage.breakdown(0), counts);
     let turn = &transcript.turns[0];
     assert_eq!(turn.prompt, "Read main.rs");
-    assert_eq!(turn.work_label().as_deref(), Some("1 tool call"));
+    assert_eq!(
+        transcript.turn_work(0).label().as_deref(),
+        Some("1 tool call")
+    );
     assert!(turn.partial.is_empty());
     assert_eq!(turn.summary.as_deref(), Some("The entry point is empty."));
     assert_eq!(turn.ending, None);
@@ -178,10 +250,10 @@ fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
         transcript.apply(&event);
     }
     assert_eq!(
-        transcript.turns[0].work_label().as_deref(),
+        transcript.turn_work(0).label().as_deref(),
         Some("1 tool call")
     );
-    assert_eq!(transcript.turns[1].work_label(), None);
+    assert_eq!(transcript.turn_work(1).label(), None);
     assert_eq!(
         transcript.turns[1].summary.as_deref(),
         Some("Nothing else.")
@@ -193,7 +265,7 @@ fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
     }
     assert_eq!(reopened.turns[0].prompt, "Read main.rs");
     assert_eq!(
-        reopened.turns[0].work_label().as_deref(),
+        reopened.turn_work(0).label().as_deref(),
         Some("1 tool call")
     );
     assert_eq!(reopened.turns[0].work.len(), 2);
@@ -210,14 +282,20 @@ fn reasoning_moves_from_the_live_disclosure_to_the_saved_work() {
         if let Fact::Reply(reply) = &mut event.fact {
             let turn = transcript.streaming().unwrap();
             turn.thinking = "Checking".into();
-            assert_eq!(turn.work_label().as_deref(), Some("Thinking…"));
+            assert_eq!(
+                transcript.turn_work(0).label().as_deref(),
+                Some("Thinking…")
+            );
             reply.reasoning = "Checking the result.".into();
         }
         transcript.apply(&event);
     }
     let turn = &transcript.turns[0];
     assert!(turn.thinking.is_empty());
-    assert_eq!(turn.work_label().as_deref(), Some("Work details"));
+    assert_eq!(
+        transcript.turn_work(0).label().as_deref(),
+        Some("Work details")
+    );
     assert!(matches!(&turn.work[..], [Work::Reasoning(text)] if text == "Checking the result."));
     assert_eq!(turn.summary.as_deref(), Some("Answer."));
 }
@@ -271,6 +349,11 @@ fn a_stopped_turn_folds_to_its_streamed_text() {
 fn steering_ends_the_running_turn_and_the_reply_answers_the_new_one() {
     let f = fixture();
     let gate = Gate::new();
+    f.script.reply(
+        "working",
+        "Reading.",
+        &[("c1", "Read", r#"{"file_path":"main.rs"}"#)],
+    );
     f.script.then(vec![
         Step::Text("Partial "),
         Step::Gate(Arc::clone(&gate)),
@@ -304,6 +387,16 @@ fn steering_ends_the_running_turn_and_the_reply_answers_the_new_one() {
     }
     // Output still streaming belongs to the request the first turn started.
     assert_eq!(transcript.streaming().unwrap().id, "first");
+    // The new input folds the old work before its interrupted reply lands.
+    let prior = transcript.turn_work(0);
+    assert!(!prior.visible(false));
+    assert!(prior.visible(true));
+    assert_eq!(prior.label().as_deref(), Some("1 tool call"));
+    assert_eq!(
+        prior.groups().next().unwrap().message,
+        Some(("Assistant", "Reading."))
+    );
+    assert!(transcript.turn_work(1).visible(false));
     assert_eq!(driving.join().unwrap().unwrap(), Finish::Done);
     for event in f.chats.events("chat", transcript.position).unwrap() {
         transcript.apply(&event);
@@ -320,6 +413,35 @@ fn steering_ends_the_running_turn_and_the_reply_answers_the_new_one() {
         (None, Some("Answering both."))
     );
     assert_eq!(transcript.streaming().unwrap().id, "second");
+    assert!(!transcript.turn_work(1).visible(false));
+}
+
+#[test]
+fn disconnects_show_only_the_current_reconnect_attempt() {
+    let f = fixture();
+    for _ in 0..2 {
+        f.script.then(vec![Step::Refuse(ProviderError::disconnected(
+            "A long provider error\nwith multiple lines",
+        ))]);
+    }
+    f.script.reply("reconnected", "Back online.", &[]);
+    assert_eq!(f.drive("first", "Question"), Finish::Done);
+    let mut transcript = Transcript::default();
+    let mut statuses = Vec::new();
+    for event in f.events() {
+        transcript.apply(&event);
+        if let Some(status) = &transcript.retry {
+            statuses.push(status.clone());
+        }
+    }
+    statuses.dedup();
+    assert_eq!(
+        statuses,
+        ["Reconnecting · attempt 1", "Reconnecting · attempt 2"]
+    );
+    assert!(transcript.retry.is_none());
+    assert!(transcript.turns[0].work.is_empty());
+    assert_eq!(transcript.turns[0].summary.as_deref(), Some("Back online."));
 }
 
 #[test]
@@ -411,4 +533,69 @@ fn a_settings_change_is_noted_after_the_turn_it_follows() {
         notes.collect::<Vec<_>>(),
         [vec!["Permissions: Ask → Read only".to_owned()], vec![]]
     );
+}
+
+#[test]
+fn bulk_settlement_reopens_only_the_latest_target_when_resumed() {
+    let f = fixture();
+    for i in 0..3 {
+        f.chats
+            .engine()
+            .send("chat", &format!("in-{i}"), "pending", Value::Null)
+            .unwrap();
+    }
+    f.script.reply("r1", "answer", &[]);
+    assert_eq!(f.drive("latest", "finish"), Finish::Done);
+    let events = f.events();
+    let inputs: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e.fact, Fact::Input(_)))
+        .collect();
+    assert_eq!(inputs.len(), 4);
+    let mut transcript = Transcript::default();
+    for input in &inputs {
+        transcript.apply(input);
+    }
+    let through = inputs[1].position;
+    let pos = transcript.position;
+    let mut event = Event {
+        conversation: "chat".into(),
+        id: "ack".into(),
+        position: pos + 1,
+        fact: Fact::Acknowledged(through),
+    };
+    transcript.apply(&event);
+    assert!(
+        transcript.turns[..2]
+            .iter()
+            .all(|t| t.ending == Some("Acknowledged"))
+    );
+    assert!(transcript.turns[2..].iter().all(|t| t.summary.is_none()));
+    event.position += 1;
+    event.fact = Fact::Control(read::ControlRequest {
+        request: "stop".into(),
+        action: read::ControlAction::Stop,
+        epoch: None,
+        detail: Value::Null,
+    });
+    transcript.apply(&event);
+    assert!(
+        transcript.turns[2..]
+            .iter()
+            .all(|t| t.ending == Some("Stopped"))
+    );
+    event.position += 1;
+    event.fact = events
+        .iter()
+        .find(|e| matches!(e.fact, Fact::RequestStarted(_)))
+        .unwrap()
+        .fact
+        .clone();
+    transcript.apply(&event);
+    assert!(transcript.turns[3].summary.is_none());
+    assert_eq!(transcript.turns[2].ending, Some("Stopped"));
+    event.position += 1;
+    event.fact = Fact::Acknowledged(pos);
+    transcript.apply(&event);
+    assert_eq!(transcript.turns[3].ending, Some("Acknowledged"));
 }

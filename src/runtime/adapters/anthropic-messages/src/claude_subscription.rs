@@ -433,7 +433,6 @@ impl Subscription {
             "grant_type": "refresh_token",
             "refresh_token": refresh,
             "client_id": OAUTH_CLIENT_ID,
-            "scope": OAUTH_SCOPE,
         });
         let response = deliver(|| self.http.post(&self.token_url).json(&body), None, LABEL)?;
         if !response.status().is_success() {

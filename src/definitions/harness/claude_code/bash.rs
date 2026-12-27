@@ -92,21 +92,23 @@ fn seconds(duration: Duration) -> String {
 }
 
 /// The notice that wakes the conversation when a detached command ends.
-fn notice(ended: &Ended, call: &str, output: &Path, description: &str) -> String {
+fn notice(ended: &Ended, call: &str, output: &Path, description: &str) -> (String, String) {
     let (status, summary) = match (ended.timed_out, ended.code) {
         (true, _) => ("killed", "was stopped at its time limit".to_owned()),
         (false, Some(0)) => ("completed", "completed (exit code 0)".to_owned()),
         (false, Some(code)) => ("failed", format!("failed with exit code {code}")),
         (false, None) => ("failed", "was stopped before it exited".to_owned()),
     };
-    format!(
-        "A background task ended. This notice comes from the harness, not from the user.\n\n<task-notification>\n<task-id>{}</task-id>\n<tool-use-id>{call}</tool-use-id>\n<output-file>{}</output-file>\n<status>{status}</status>\n<summary>Background command \"{description}\" {summary}</summary>\n</task-notification>",
+    let summary = format!("Background command \"{description}\" {summary}");
+    let text = format!(
+        "A background task ended. This notice comes from the harness, not from the user.\n\n<task-notification>\n<task-id>{}</task-id>\n<tool-use-id>{call}</tool-use-id>\n<output-file>{}</output-file>\n<status>{status}</status>\n<summary>{summary}</summary>\n</task-notification>",
         ended.id,
         output.display()
-    )
+    );
+    (text, format!("{status} · {description}"))
 }
 
-fn deliver(owner: &Owner, id: &str, text: String, finished: bool) {
+fn deliver(owner: &Owner, id: &str, text: String, data: Value) {
     let message =
         MessageContent::new(text, sources::TOOL, None, None, Vec::new()).and_then(|content| {
             SessionMessage::new(
@@ -120,11 +122,7 @@ fn deliver(owner: &Owner, id: &str, text: String, finished: bool) {
         // A conversation removed meanwhile has no one left to tell.
         let _ = owner.engine.deliver(
             &owner.conversation,
-            Delivery::new(message, sources::TOOL).data(if finished {
-                serde_json::json!({"job_wakeup":id})
-            } else {
-                serde_json::json!({"monitor_event":id})
-            }),
+            Delivery::new(message, sources::TOOL).data(data),
         );
     }
 }
@@ -257,12 +255,14 @@ impl Bash {
             .to_owned();
         let (notify, call, file) = (owner.clone(), context.call_id.clone(), output.clone());
         let on_line = monitor.then(|| {
+            let call = call.clone();
             let (owner,id,description) = (owner.clone(),id.clone(),super::delegation::escape(&description));
             let mut number = 0u64;
             Box::new(move |line:String| {
                 number+=1;
                 let text=format!("{}\n\n<task-notification>\n<task-id>{id}</task-id>\n<summary>{description}</summary>\n<result>{}</result>\n</task-notification>\n</system-reminder>",include_str!("notice.md"),super::delegation::escape(&line));
-                deliver(&owner,&format!("{id}-{number}"),text,false);
+                let event = format!("{id}-{number}");
+                deliver(&owner, &event, text, serde_json::json!({"monitor_event":event,"tool_call_id":call,"summary":description}));
             }) as Box<dyn FnMut(String)+Send>
         });
         let task = Background {
@@ -271,8 +271,13 @@ impl Bash {
             job: id.clone(),
             output: output.clone(),
             ended: Box::new(move |ended| {
-                let text = notice(&ended, &call, &file, &description);
-                deliver(&notify, &ended.id, text, true)
+                let (text, summary) = notice(&ended, &call, &file, &description);
+                deliver(
+                    &notify,
+                    &ended.id,
+                    text,
+                    serde_json::json!({"job_wakeup":ended.id,"tool_call_id":call,"summary":summary}),
+                )
             }),
         };
         match self.processes.background(&cmd, owner, task) {

@@ -131,6 +131,7 @@ fn starts() -> bool {
     true
 }
 
+#[derive(Clone)]
 pub(crate) struct Entered {
     pub phase: String,
     pub attempt: u64,
@@ -140,6 +141,7 @@ pub(crate) struct Entered {
     pub handle: Option<String>,
 }
 
+#[derive(Clone)]
 pub(super) struct Done {
     pub phase: String,
     pub attempt: u64,
@@ -150,7 +152,7 @@ pub(super) struct Done {
 }
 
 /// A run's ledger, folded.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Ledger {
     pub(super) id: String,
     pub newest: u64,
@@ -176,28 +178,30 @@ pub(crate) struct Ledger {
 }
 
 impl Ledger {
-    pub(crate) fn load(engine: &Engine, run: &str) -> Result<Self, Error> {
-        let entries = engine
-            .log()
-            .read(&Query::conversation(engine.workspace(), run))?;
-        let mut ledger = Self {
-            id: run.to_owned(),
-            ..Self::default()
-        };
-        let mut workflow = false;
-        for entry in &entries {
-            ledger.newest = ledger.newest.max(entry.position);
-            match read::decode(entry)? {
-                Some(Fact::Created(created)) => workflow = created.kind == Kind::Workflow,
-                Some(fact) => ledger.fold(fact),
-                None => {}
-            }
-        }
-        if !workflow {
-            return Err(Error::NotFound(format!("workflow run {run:?}")));
-        }
-        ledger.started |= ledger.launch.as_ref().is_some_and(|launch| launch.start);
-        Ok(ledger)
+    pub(crate) fn load(engine: &Engine, run: &str) -> Result<Arc<Self>, Error> {
+        engine
+            .0
+            .views
+            .workflow
+            .read(engine, run, &[], |ledger, entries, head| {
+                let mut rows = entries.iter();
+                if ledger.newest == 0 {
+                    let first = rows.next().map(read::decode).transpose()?.flatten();
+                    if !matches!(first, Some(Fact::Created(c)) if c.kind == Kind::Workflow) {
+                        return Err(Error::NotFound(format!("workflow run {run:?}")));
+                    }
+                    ledger.id = run.to_owned();
+                }
+                for entry in rows {
+                    ledger.newest = entry.position;
+                    if let Some(fact) = read::decode(entry)? {
+                        ledger.fold(fact);
+                    }
+                }
+                ledger.newest = head.position;
+                ledger.started |= ledger.launch.as_ref().is_some_and(|launch| launch.start);
+                Ok(())
+            })
     }
 
     fn fold(&mut self, fact: Fact) {
@@ -620,7 +624,7 @@ impl Engine {
     }
 
     /// The run's ledger, when it has not ended.
-    pub(super) fn open_run(&self, run: &str, verb: &str) -> Result<Ledger, Error> {
+    pub(super) fn open_run(&self, run: &str, verb: &str) -> Result<Arc<Ledger>, Error> {
         let ledger = Ledger::load(self, run)?;
         if ledger.closed() {
             return Err(Error::Invalid(format!(

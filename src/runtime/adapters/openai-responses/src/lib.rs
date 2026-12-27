@@ -8,10 +8,11 @@ mod auth;
 pub mod catalog;
 mod codex_account;
 mod native;
+mod pool;
 mod stream;
 mod wire;
 
-use std::{error::Error as StdError, fmt, io::Read, time::Duration};
+use std::{error::Error as StdError, fmt, io::Read, sync::Arc, time::Duration};
 
 use reqwest::{Url, blocking::Client, header};
 use serde::de::DeserializeOwned;
@@ -43,7 +44,7 @@ pub const SUPPORT: Support = {
 /// Streams Responses for the account signed in to an `AccountStore`. The turn
 /// runtime admits completed replies and authorizes tool dispatch.
 pub struct ResponsesProvider {
-    client: ChatGpt,
+    client: Arc<ChatGpt>,
     accounts: AccountStore,
     connection: String,
     model: String,
@@ -58,10 +59,43 @@ impl ResponsesProvider {
         model: &str,
         settings: Settings,
     ) -> Result<Self, ProviderError> {
+        Self::bind(accounts, model, settings, client.backend, |_, _| {
+            Ok(Arc::new(client))
+        })
+    }
+
+    /// Open an app conversation. Only clients for the same account, backend,
+    /// model and chat can pick up that conversation's existing connection.
+    pub fn for_chat(
+        accounts: AccountStore,
+        backend: Backend,
+        model: &str,
+        chat: &str,
+    ) -> Result<Self, ProviderError> {
+        let settings = Settings {
+            prompt_cache_key: Some(chat.into()),
+            ..match backend {
+                Backend::Codex => Settings::app_server(model),
+                Backend::ChatGpt => Settings::codex(model),
+            }
+        };
+        Self::bind(accounts, model, settings, backend, |accounts, scope| {
+            accounts.clients.get(backend, scope, model, chat)
+        })
+    }
+
+    fn bind(
+        accounts: AccountStore,
+        model: &str,
+        settings: Settings,
+        backend: Backend,
+        open: impl FnOnce(&AccountStore, &str) -> Result<Arc<ChatGpt>, Error>,
+    ) -> Result<Self, ProviderError> {
         if model.trim().is_empty() {
             return Err(ProviderError::invalid("a Responses model is required"));
         }
-        let connection = accounts.scope_for(client.backend).map_err(account_error)?;
+        let connection = accounts.scope_for(backend).map_err(account_error)?;
+        let client = open(&accounts, &connection)?;
         Ok(Self {
             client,
             accounts,
@@ -78,7 +112,7 @@ use syzygy_runtime_contracts::model::{Body, Codec, EventStream, Prepared};
 pub struct Responses<'a>(pub &'a Settings);
 impl Codec for Responses<'_> {
     fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
-        let (_, payload) = wire::prepare(
+        let (_, payload) = wire::render(
             &model.id,
             &request.binding.account,
             request.history,
@@ -86,7 +120,7 @@ impl Codec for Responses<'_> {
             self.0,
         )?;
         let binding = request.binding.clone();
-        Ok(Body::new(request, payload, move |response| {
+        Ok(Body::json(request, payload, move |response| {
             Ok(Box::new(ChatGpt::decode(response, binding)?))
         }))
     }
@@ -107,7 +141,7 @@ impl Transport for ResponsesProvider {
             Ok(access)
         };
         if self.client.backend == Backend::Codex {
-            body.deliver_stream(account, |payload, cancellation, binding| {
+            body.deliver_json_stream(account, |payload, cancellation, binding| {
                 let access = authorize()?;
                 let stream = self.client.native.stream(
                     &self.client,
@@ -357,11 +391,8 @@ impl ChatGpt {
         Ok(Self {
             backend,
             native: Default::default(),
-            responses: reqwest::Client::builder()
-                .read_timeout(idle)
+            responses: syzygy_provider_http::client(Duration::from_secs(15), idle)
                 .user_agent(CLIENT_NAME)
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(15))
                 .build()
                 .map_err(transport)?,
             http: Client::builder()

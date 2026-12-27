@@ -305,6 +305,16 @@ impl StoredMessage {
         self.message.direction() == MessageDirection::Outgoing
     }
 
+    /// Only a tool delivery can wake a chat for a finished job. Text in an
+    /// operator's message is never evidence of a task notification.
+    pub(crate) fn job_wakeup(&self) -> Option<&str> {
+        if self.source != sources::TOOL || self.message.direction() != MessageDirection::Instruction
+        {
+            return None;
+        }
+        self.data.get("job_wakeup")?.as_str()
+    }
+
     /// A field of the content's structured result.
     pub fn result(&self, key: &str) -> Option<&Value> {
         self.message.content().result()?.get(key)

@@ -2,7 +2,7 @@
 use super::super::{Chat, ChatOptions, Chats, Result, preview};
 use runtime::engine::Kind;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 #[derive(Default)]
@@ -51,27 +51,20 @@ pub(in super::super) fn load(
             pending.len()
         );
     }
-    let (saved, unreadable) = store.list()?;
-    let metadata: HashMap<_, _> = store
-        .engine()
-        .chats()?
-        .into_iter()
-        .map(|c| (c.id, c.attributes))
-        .collect();
-    for (id, binding) in saved {
-        let attr = |name: &str| metadata.get(&id).and_then(|a| a.get(name));
+    let (saved, unreadable) = store.sidebar_rows()?;
+    for (meta, path, opening) in saved {
+        let attr = |name: &str| meta.attributes.get(name);
         let renamed = attr("title").and_then(|v| v.as_str());
         let title = match renamed {
             Some(title) => title.to_owned(),
-            None => store
-                .opening(&id)?
-                .map_or_else(|| "Untitled chat".into(), |text| preview(&text)),
+            None if opening.is_empty() => "Untitled chat".into(),
+            None => preview(&opening),
         };
         chats.push(Chat {
             archived: attr("archived").and_then(|v| v.as_bool()) == Some(true),
             renamed: renamed.is_some(),
-            workspace: workspace(&mut groups, &binding.facts.workspace),
-            id,
+            workspace: workspace(&mut groups, &path),
+            id: meta.id,
             title,
             ..Chat::default()
         });
@@ -83,63 +76,101 @@ pub(in super::super) fn load(
 /// Creation records arrive parent first. Keep indices stable for running turns,
 /// including runs so their agents remain under the right owner.
 pub(in super::super) fn sync_children(store: &Chats, chats: &mut Vec<Chat>) -> Result<()> {
-    let engine = store.engine();
-    let mut known: HashMap<_, _> = chats
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.id.clone(), i))
-        .collect();
-    let mut forks = vec![];
-    for (id, created) in engine.hierarchy()? {
-        if let Some(runtime::engine::Parent::Fork {
-            conversation,
-            through,
-        }) = created.relationship()?
-        {
-            forks.push((id, conversation, through));
-            continue;
-        }
-        let Some(&parent) = created.parent.as_ref().and_then(|id| known.get(id)) else {
-            continue;
-        };
-        if known.contains_key(&id) {
-            continue;
-        }
-        let workflow = created.kind == Kind::Workflow;
-        let title = if workflow {
-            id.clone()
-        } else {
-            engine.agent(&id)?.config.spec().name.clone()
-        };
-        let index = chats.len();
-        known.insert(id.clone(), index);
-        chats[parent].children.push(index);
-        chats.push(Chat {
-            id,
-            title,
-            workspace: chats[parent].workspace,
-            agent: !workflow,
-            workflow: workflow.then(Default::default),
-            parent: Some(parent),
-            ..Chat::default()
-        });
-        if workflow && let Err(e) = chats[index].refresh(store) {
-            chats[index].error = Some(e.to_string())
-        }
-    }
-    for (id, source, through) in forks {
-        if let (Some(&index), Some(&parent)) = (known.get(&id), known.get(&source)) {
-            chats[index].fork_at = Some(through);
-            chats[index].parent = Some(parent);
-            if !chats[index].renamed && chats[index].title == "Untitled chat" {
-                chats[index].title = format!("Fork of {}", chats[parent].title);
-            }
-            if !chats[parent].children.contains(&index) {
-                chats[parent].children.push(index);
-            }
-        }
-    }
+    Changes::read(store, known(chats))?.merge(chats);
     Ok(())
+}
+
+pub(in super::super) fn known(chats: &[Chat]) -> HashSet<String> {
+    chats.iter().map(|c| c.id.clone()).collect()
+}
+
+/// Discovery can block on storage. Merge by stable ID on the foreground
+/// thread in case a fork or draft was added while reading.
+pub(in super::super) struct Changes {
+    children: Vec<(String, Chat)>,
+    forks: Vec<(String, String, u64)>,
+}
+
+impl Changes {
+    pub(in super::super) fn read(store: &Chats, mut known: HashSet<String>) -> Result<Self> {
+        let engine = store.engine();
+        let mut forks = vec![];
+        let mut children = vec![];
+        for (id, created) in engine.hierarchy()? {
+            if let Some(runtime::engine::Parent::Fork {
+                conversation,
+                through,
+            }) = created.relationship()?
+            {
+                forks.push((id, conversation, through));
+                continue;
+            }
+            let Some(parent) = created.parent.filter(|p| known.contains(p)) else {
+                continue;
+            };
+            if !known.insert(id.clone()) {
+                continue;
+            }
+            let workflow = created.kind == Kind::Workflow;
+            let title = if workflow {
+                id.clone()
+            } else {
+                engine.agent(&id)?.config.spec().name.clone()
+            };
+            let mut child = Chat {
+                id,
+                title,
+                agent: !workflow,
+                workflow: workflow.then(Default::default),
+                ..Chat::default()
+            };
+            if workflow && let Err(e) = child.refresh(store) {
+                child.error = Some(e.to_string())
+            }
+            children.push((parent, child));
+        }
+        Ok(Self { children, forks })
+    }
+
+    pub(in super::super) fn merge(self, chats: &mut Vec<Chat>) {
+        if self.children.is_empty() && self.forks.is_empty() {
+            return;
+        }
+        let mut known: HashMap<_, _> = chats
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id.clone(), i))
+            .collect();
+        for (parent, mut child) in self.children {
+            let Some(&p) = known.get(&parent) else {
+                continue;
+            };
+            if chats[p].removed || known.contains_key(&child.id) {
+                continue;
+            }
+            let index = chats.len();
+            known.insert(child.id.clone(), index);
+            chats[p].children.push(index);
+            child.parent = Some(p);
+            child.workspace = chats[p].workspace;
+            chats.push(child);
+        }
+        for (id, source, through) in self.forks {
+            if let (Some(&index), Some(&parent)) = (known.get(&id), known.get(&source))
+                && !chats[index].removed
+                && !chats[parent].removed
+            {
+                chats[index].fork_at = Some(through);
+                chats[index].parent = Some(parent);
+                if !chats[index].renamed && chats[index].title == "Untitled chat" {
+                    chats[index].title = format!("Fork of {}", chats[parent].title);
+                }
+                if !chats[parent].children.contains(&index) {
+                    chats[parent].children.push(index);
+                }
+            }
+        }
+    }
 }
 
 pub(in super::super) fn draft(
@@ -159,24 +190,30 @@ pub(in super::super) fn draft(
 
 #[cfg(test)]
 pub(super) fn visible(chats: &[Chat], group: usize, workspace: &Workspace) -> Vec<(usize, usize)> {
-    rows_for(chats, group, workspace, false)
+    let mut roots = vec![vec![]; group + 1];
+    group_roots(chats, &mut roots);
+    rows_for(chats, roots.pop().unwrap(), workspace, false)
+}
+
+pub(super) fn group_roots(chats: &[Chat], groups: &mut [Vec<(usize, usize)>]) {
+    for (i, c) in chats.iter().enumerate() {
+        if c.parent.is_none()
+            && let Some(group) = groups.get_mut(c.workspace)
+        {
+            group.push((i, 0));
+        }
+    }
 }
 
 pub(super) fn rows_for(
     chats: &[Chat],
-    group: usize,
+    mut roots: Vec<(usize, usize)>,
     workspace: &Workspace,
     archived: bool,
 ) -> Vec<(usize, usize)> {
     if workspace.collapsed {
-        return vec![];
+        return Vec::new();
     }
-    let mut roots: Vec<_> = chats
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.workspace == group && c.parent.is_none())
-        .map(|(i, _)| (i, 0))
-        .collect();
     let mut rows = vec![];
     while let Some((i, depth)) = roots.pop() {
         if chats[i].removed || (chats[i].archived && !archived) {

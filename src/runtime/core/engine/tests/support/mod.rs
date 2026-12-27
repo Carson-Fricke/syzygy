@@ -215,6 +215,7 @@ pub enum Step {
 /// A provider that plays queued responses and records every request.
 #[derive(Default)]
 pub struct Script {
+    pub wire_audit: Mutex<Option<Value>>,
     responses: Mutex<VecDeque<Vec<Step>>>,
     requests: Mutex<Vec<Vec<ModelItem>>>,
     options: Mutex<Vec<RequestOptions>>,
@@ -297,6 +298,9 @@ impl Transport for Script {
     }
 
     fn audit(&self, history: &[ModelItem], options: &RequestOptions) -> Option<Value> {
+        if let Some(value) = self.wire_audit.lock().unwrap().clone() {
+            return Some(value);
+        }
         Some(json!({"items": history.len(), "tools": options.tools.len()}))
     }
 }

@@ -1,6 +1,10 @@
 use super::*;
 
 impl Profile for Claude {
+    fn replay_transport_failures(&self) -> bool {
+        // Claude Code retries the same input, even after a partial stream.
+        false
+    }
     fn inline_summary(&self) -> bool {
         true
     }
@@ -108,6 +112,8 @@ impl Profile for Claude {
                     if !results.is_empty() && reply.text.is_empty() =>
                 {
                     silent += 1;
+                    // Claude Code 2.1.358 counts replies, regardless of how
+                    // many parallel calls each reply contains.
                     if matches!(silent, 5 | 10 | 15) {
                         i += 1;
                         history.insert(
@@ -161,9 +167,25 @@ impl Profile for Claude {
             None => tools,
         }
     }
-    fn context(&self, f: &Facts, changed: &[FactKind], agent: &AgentConfig) -> Vec<Block> {
-        if let Some(update) = permission_update(f, changed) {
-            return vec![update];
+    fn context(
+        &self,
+        f: &Facts,
+        changed: &[FactKind],
+        agent: &AgentConfig,
+        prior_modes: &[PermissionMode],
+    ) -> Vec<Block> {
+        // Claude Code introduces bypass guidance once, either in the initial
+        // environment or after the input that first uses the new mode.
+        let bypass = changed.contains(&FactKind::Permissions)
+            && f.permissions == PermissionMode::Autonomous
+            && !prior_modes.contains(&PermissionMode::Autonomous);
+        let guidance = include_str!("../claude_code/bypass.md").trim_end();
+        if changed == [FactKind::Permissions] {
+            return if bypass {
+                vec![block(Role::Instruction, guidance.to_owned())]
+            } else {
+                Vec::new()
+            };
         }
         if changed.is_empty() {
             return vec![];
@@ -230,13 +252,13 @@ impl Profile for Claude {
         {
             blocks.push(block(Role::UserNote, rules));
         }
+        if bypass {
+            text.push_str("\n\n");
+            text.push_str(guidance);
+        }
         blocks.push(block(
             Role::Instruction,
-            format!(
-                "{text}\n\n{}\n\nToday's date is {}.",
-                permissions(f.permissions),
-                f.date
-            ),
+            format!("{text}\n\nToday's date is {}.", f.date),
         ));
         blocks
     }
@@ -269,14 +291,15 @@ impl Local {
         use Capability::*;
         let workspace = &monitor.workspace;
         let approve = &monitor.approve;
-        let agent =
-            serde_json::from_str(include_str!("../claude_code/agent.json")).expect("pinned Agent");
+        static AGENT: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!("../claude_code/agent.json")).expect("pinned Agent")
+        });
         let root = workspace.clone();
         let agent_approval = approve.clone();
         let tasks = self.tasks.clone();
         claude.push(function(
             SubAgents,
-            &agent,
+            &AGENT,
             move |ctx: &ToolContext, args: &Map<String, Value>| {
                 claude_code::delegation::launch(ctx, args, &root, agent_approval.as_ref(), &tasks)
             },

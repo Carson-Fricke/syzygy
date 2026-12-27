@@ -34,17 +34,45 @@ where
     }
 }
 
+/// The part of a pending approval that determines its permission policy.
+#[derive(Clone, Copy, Debug)]
+pub enum ActionKind {
+    Edit,
+    Command,
+}
+
+impl Approval<'_> {
+    pub fn kind(&self) -> ActionKind {
+        match self {
+            Self::Edit { .. } => ActionKind::Edit,
+            Self::Command { .. } => ActionKind::Command,
+        }
+    }
+}
+
+impl ActionKind {
+    /// None leaves the decision with the operator.
+    pub fn decision(self, mode: runtime::engine::configuration::PermissionMode) -> Option<bool> {
+        use runtime::engine::configuration::PermissionMode::*;
+        match (mode, self) {
+            (ReadOnly, _) => Some(false),
+            (Autonomous, _) | (AcceptEdits, Self::Edit) => Some(true),
+            _ => None,
+        }
+    }
+}
+
 /// Apply the same policy that the active profile describes to the model.
 pub fn gate(
     mode: runtime::engine::configuration::PermissionMode,
     prompt: std::sync::Arc<dyn Approve>,
 ) -> std::sync::Arc<dyn Approve> {
-    use runtime::engine::configuration::PermissionMode::*;
-    std::sync::Arc::new(move |action: Approval<'_>| match (mode, &action) {
-        (ReadOnly, _) => Ok(false),
-        (Autonomous, _) | (AcceptEdits, Approval::Edit { .. }) => Ok(true),
-        _ => prompt.approve(action),
-    })
+    std::sync::Arc::new(
+        move |action: Approval<'_>| match action.kind().decision(mode) {
+            Some(allow) => Ok(allow),
+            None => prompt.approve(action),
+        },
+    )
 }
 
 // A nested script can expire while the operator is reading a prompt.

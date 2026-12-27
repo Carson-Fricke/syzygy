@@ -95,7 +95,13 @@ impl Profile for Plain {
     ) -> Vec<NativeTool> {
         vec![]
     }
-    fn context(&self, f: &Facts, changed: &[FactKind], _agent: &AgentConfig) -> Vec<Block> {
+    fn context(
+        &self,
+        f: &Facts,
+        changed: &[FactKind],
+        _agent: &AgentConfig,
+        _: &[PermissionMode],
+    ) -> Vec<Block> {
         if changed.is_empty() || f.workspace.as_os_str().is_empty() {
             return vec![];
         }

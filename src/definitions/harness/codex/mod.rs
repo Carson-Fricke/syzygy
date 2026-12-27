@@ -44,26 +44,31 @@ pub const TRUNCATION_TOKENS: usize = 10_000;
 const DANGER_FULL_ACCESS: &str = include_str!("vendor/permissions/danger_full_access.md");
 const UNLESS_TRUSTED: &str = include_str!("vendor/permissions/unless_trusted.md");
 const NEVER_FULL_ACCESS: &str = include_str!("vendor/permissions/never_full_access.md");
+const NEVER: &str = include_str!("vendor/permissions/never.md");
 
 pub use runtime::engine::configuration::PermissionMode;
 
-/// The permissions message, sent as a developer message after the
-/// instructions. Commands run unsandboxed with the network on.
-pub fn permissions(approvals: PermissionMode) -> String {
-    let mut text = DANGER_FULL_ACCESS.replace("{{ network_access }}", "enabled");
-    if !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(match approvals {
-        PermissionMode::Ask => UNLESS_TRUSTED,
-        PermissionMode::ReadOnly => "Only reads are permitted. Commands and edits are denied.",
-        PermissionMode::AcceptEdits => "Edits are accepted. Ask before running commands.",
+/// Accepting edits is local. The command approval policy is still untrusted.
+pub(crate) fn approval(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask | PermissionMode::AcceptEdits => UNLESS_TRUSTED,
+        PermissionMode::ReadOnly => NEVER,
         PermissionMode::Autonomous => NEVER_FULL_ACCESS,
-    });
-    if !text.ends_with('\n') {
-        text.push('\n');
     }
-    format!("<permissions instructions>\n{text}</permissions instructions>")
+}
+
+pub fn permissions(approvals: PermissionMode) -> String {
+    let sandbox = if approvals == PermissionMode::ReadOnly {
+        "Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `read-only`: The sandbox only permits reading files. Network access is restricted.".to_owned()
+    } else {
+        DANGER_FULL_ACCESS.replace("{{ network_access }}", "enabled")
+    };
+    // The pinned Windows App Server terminates the policy with CRLF.
+    format!(
+        "<permissions instructions>\n{}\n{}\r\n</permissions instructions>",
+        sandbox.trim_end(),
+        approval(approvals).trim_end()
+    )
 }
 
 /// Where the session runs, as the context message tells the model.
@@ -80,14 +85,31 @@ pub struct Environment<'a> {
 
 /// The environment context, sent as a user message before the first
 /// prompt.
-pub fn environment_context(environment: &Environment<'_>) -> String {
+pub fn environment_context(
+    environment: &Environment<'_>,
+    mode: PermissionMode,
+    full: bool,
+) -> String {
     let cwd = environment.cwd.display();
     let shell = match environment.shell {
         "pwsh" => "powershell",
         shell => shell,
     };
+    let profile = match mode {
+        PermissionMode::ReadOnly => {
+            r#"<permission_profile type="managed"><file_system type="restricted"><entry access="read"><special>:root</special></entry></file_system></permission_profile>"#
+        }
+        _ => {
+            r#"<permission_profile type="disabled"><file_system type="unrestricted" /></permission_profile>"#
+        }
+    };
+    let location = if full {
+        format!("  <cwd>{cwd}</cwd>\n  <shell>{shell}</shell>\n")
+    } else {
+        String::new()
+    };
     format!(
-        "<environment_context>\n  <cwd>{cwd}</cwd>\n  <shell>{shell}</shell>\n  <current_date>{}</current_date>\n  <timezone>{}</timezone>\n  <filesystem><workspace_roots><root>{cwd}</root></workspace_roots><permission_profile type=\"disabled\"><file_system type=\"unrestricted\" /></permission_profile></filesystem>\n</environment_context>",
+        "<environment_context>\n{location}  <current_date>{}</current_date>\n  <timezone>{}</timezone>\n  <filesystem><workspace_roots><root>{cwd}</root></workspace_roots>{profile}</filesystem>\n</environment_context>",
         environment.date, environment.timezone
     )
 }

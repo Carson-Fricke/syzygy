@@ -1,6 +1,11 @@
 use super::*;
 
+#[derive(Debug, PartialEq)]
 pub(super) struct MarkdownBlock {
+    start: usize,
+    end: usize,
+    table: bool,
+    version: u64,
     pub(super) text: SharedString,
     pub(super) heading: Option<(u8, SharedString)>,
     pub(super) gap: Pixels,
@@ -9,6 +14,17 @@ pub(super) struct MarkdownBlock {
 // Non-scrolling TextView treats every root block as the last one, skipping
 // paragraph spacing. Use GFM boundaries so lists, tables and fences stay intact.
 pub(super) fn markdown_blocks(text: &str) -> Vec<MarkdownBlock> {
+    parse(text, 0, None)
+}
+
+fn version(s: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    s.hash(&mut hash);
+    hash.finish()
+}
+
+fn parse(text: &str, offset: usize, prior: Option<&MarkdownBlock>) -> Vec<MarkdownBlock> {
     use ::markdown::{ParseOptions, mdast::Node};
     // Some replies use apostrophes for a text fence. Normalize those markers
     // only for display. Never rewrite quoted text inside a Markdown code block.
@@ -45,6 +61,10 @@ pub(super) fn markdown_blocks(text: &str) -> Vec<MarkdownBlock> {
 
     let whole = || {
         vec![MarkdownBlock {
+            start: offset,
+            end: offset + text.len(),
+            table: false,
+            version: version(text),
             text: text.to_owned().into(),
             gap: px(0.),
             heading: None,
@@ -54,7 +74,7 @@ pub(super) fn markdown_blocks(text: &str) -> Vec<MarkdownBlock> {
         return whole();
     };
     let mut blocks = Vec::new();
-    let mut previous: Option<&Node> = None;
+    let mut previous = prior;
     for node in &root.children {
         // Reference links need their definitions in the same Markdown document.
         if matches!(node, Node::Definition(_) | Node::FootnoteDefinition(_)) {
@@ -64,8 +84,10 @@ pub(super) fn markdown_blocks(text: &str) -> Vec<MarkdownBlock> {
             return whole();
         };
         let gap = match previous {
-            None | Some(Node::Table(_)) => 0.,
-            Some(Node::Heading(_)) => 4.,
+            None | Some(MarkdownBlock { table: true, .. }) => 0.,
+            Some(MarkdownBlock {
+                heading: Some(_), ..
+            }) => 4.,
             _ if matches!(node, Node::Heading(_)) => 18.,
             _ => 11.,
         };
@@ -85,60 +107,126 @@ pub(super) fn markdown_blocks(text: &str) -> Vec<MarkdownBlock> {
             None
         };
         blocks.push(MarkdownBlock {
+            start: offset + start,
+            end: offset + pos.end.offset,
+            table: matches!(node, Node::Table(_)),
+            version: version(&text[start..pos.end.offset]),
             heading,
             text: text[start..pos.end.offset].to_owned().into(),
             gap: px(gap),
         });
-        previous = Some(node);
+        previous = blocks.last();
     }
     blocks
 }
 
-pub(super) fn markdown_reply(
-    message: Message<'_>,
-    id: &str,
-    text: &str,
-    window: &mut Window,
-    cx: &mut Context<Desktop>,
-) -> Div {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let version = |s: &str| {
-        let mut hash = DefaultHasher::new();
-        s.hash(&mut hash);
-        hash.finish()
-    };
-    let key = SharedString::from(format!("{id}-blocks-{}", version(text)));
-    let blocks = window.use_keyed_state(key, cx, |_, _| Arc::new(markdown_blocks(text)));
-    let blocks = blocks.read(cx).clone();
-    let mut reply = stack().w_full().min_w_0().line_height(relative(1.65));
-    for (n, block) in blocks.iter().enumerate() {
-        // TextView debounces edits until the stream pauses. Give only a
-        // changed block a fresh identity so open fences render immediately.
-        let key = SharedString::from(format!("{id}-{n}-{}", version(&block.text)));
-        let content = block.heading.as_ref().map_or(&block.text, |(_, text)| text);
-        let mut view = TextView::markdown(key, content.clone(), window, cx)
-            .w_full()
-            .min_w_0()
-            .mt(block.gap)
-            .selectable(true);
-        if let Some((level, _)) = block.heading {
-            let size = match level {
-                1 => 28.,
-                2 => 21.,
-                3 => 17.5,
-                4 => 16.,
-                _ => 15.,
-            };
-            view = view
-                .text_size(px(size))
-                .line_height(relative(1.35))
-                .font_weight(if level == 1 {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::SEMIBOLD
-                });
+/// Streaming changes only the last open group of blocks. Restart at a
+/// blank line before that group so setext headings, tables, lists and
+/// unclosed fences can still absorb earlier lines.
+#[derive(Default)]
+pub(super) struct Markdown {
+    source: String,
+    blocks: Vec<MarkdownBlock>,
+}
+
+impl Markdown {
+    pub(super) fn update(&mut self, text: &str) -> &[MarkdownBlock] {
+        if self.source == text {
+            return &self.blocks;
         }
-        reply = reply.child(message.markdown(n, view, cx));
+        // Definitions can resolve links anywhere. Non-standard fences
+        // need to know whether earlier lines opened a quoted block.
+        let restart = if text.starts_with(&self.source)
+            && !text.contains("]:")
+            && !text.contains("[^")
+            && !text.contains("'''")
+        {
+            self.blocks
+                .windows(2)
+                .rposition(|pair| text[pair[0].end..pair[1].start].contains("\n\n"))
+                .map_or(0, |i| i + 1)
+        } else {
+            0
+        };
+        let offset = if restart == 0 {
+            0
+        } else {
+            self.blocks[restart].start
+        };
+        self.blocks.truncate(restart);
+        let tail = parse(&text[offset..], offset, self.blocks.last());
+        self.blocks.extend(tail);
+        self.source.truncate(offset);
+        self.source.push_str(&text[offset..]);
+        &self.blocks
     }
-    reply
+}
+
+type CachedDocument = ((usize, usize, Part), Markdown);
+
+/// Parsed blocks belong to a message. Selection and TextView identities
+/// stay local to each pane. Keep only recently displayed messages.
+#[derive(Default)]
+pub(in crate::desktop) struct MarkdownCache(
+    std::cell::RefCell<std::collections::VecDeque<CachedDocument>>,
+);
+
+impl MarkdownCache {
+    pub(in crate::desktop) fn evict(&self, chat: usize) {
+        self.0
+            .borrow_mut()
+            .retain(|((index, _, _), _)| *index != chat);
+    }
+
+    pub(super) fn reply(
+        &self,
+        chat: usize,
+        message: Message<'_>,
+        id: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) -> Div {
+        let key = (chat, message.turn, message.part);
+        let mut entries = self.0.borrow_mut();
+        let entry = entries
+            .iter()
+            .position(|e| e.0 == key)
+            .and_then(|i| entries.remove(i))
+            .unwrap_or_else(|| (key, Markdown::default()));
+        entries.push_front(entry);
+        entries.truncate(64);
+        let blocks = entries[0].1.update(text);
+        let mut reply = stack().w_full().min_w_0().line_height(relative(1.65));
+        for (n, block) in blocks.iter().enumerate() {
+            // TextView debounces edits until the stream pauses. Give only a
+            // changed block a fresh identity so open fences render immediately.
+            let key = SharedString::from(format!("{id}-{n}-{}", block.version));
+            let content = block.heading.as_ref().map_or(&block.text, |(_, text)| text);
+            let mut view = TextView::markdown(key, content.clone(), window, cx)
+                .w_full()
+                .min_w_0()
+                .mt(block.gap)
+                .selectable(true);
+            if let Some((level, _)) = block.heading {
+                let size = match level {
+                    1 => 28.,
+                    2 => 21.,
+                    3 => 17.5,
+                    4 => 16.,
+                    _ => 15.,
+                };
+                view = view
+                    .text_size(px(size))
+                    .line_height(relative(1.35))
+                    .font_weight(if level == 1 {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::SEMIBOLD
+                    });
+            }
+            reply = reply.child(message.markdown(n, view, cx));
+        }
+        reply
+    }
 }

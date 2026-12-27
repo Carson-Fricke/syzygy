@@ -248,3 +248,74 @@ fn oversized_tool_text_keeps_the_original_and_bounds_the_receipt() {
     f.engine.delete("chat").unwrap();
     assert!(f.engine.file(key).unwrap().is_none());
 }
+
+#[test]
+#[ignore = "scripted request history performance probe"]
+fn perf_probe_audit() {
+    use syzygy_runtime_engine::Window;
+    let mut f = fixture(memory());
+    f.engine = f
+        .engine
+        .clone()
+        .with_files(Arc::new(MemoryFiles::default()));
+    f.chat("chat");
+    for i in 0..16 {
+        *f.script.wire_audit.lock().unwrap() =
+            Some(json!({"history":"a".repeat(256*1024),"call":i}));
+        f.engine
+            .send("chat", &format!("m{i}"), "hello", Value::Null)
+            .unwrap();
+        f.script.reply(&format!("r{i}"), "done", &[]);
+        f.turn("chat");
+    }
+    let mut elapsed = vec![];
+    for _ in 0..11 {
+        let now = std::time::Instant::now();
+        let events = f.engine.events("chat", Window::default()).unwrap();
+        elapsed.push(now.elapsed());
+        assert!(events.len() >= 16);
+    }
+    elapsed.sort();
+    let bytes = f
+        .engine
+        .entries("chat", Window::default())
+        .unwrap()
+        .iter()
+        .map(|e| e.body.to_string().len())
+        .sum::<usize>();
+    println!(
+        "PERF 16 x 256KiB audits event replay median {:?}, {bytes} bytes in event bodies",
+        elapsed[5]
+    );
+}
+
+#[test]
+fn wire_audits_are_lazy_readable_and_collected() {
+    let mut f = fixture(memory());
+    f.engine = f
+        .engine
+        .clone()
+        .with_files(Arc::new(MemoryFiles::default()));
+    f.chat("chat");
+    for size in [4, 8192] {
+        let audit = json!({"history":"a".repeat(size)});
+        *f.script.wire_audit.lock().unwrap() = Some(audit.clone());
+        f.engine
+            .send("chat", &format!("m{size}"), "hello", Value::Null)
+            .unwrap();
+        f.script.reply(&format!("r{size}"), "done", &[]);
+        f.turn("chat");
+        let body = f.newest("chat", syzygy_runtime_engine::kinds::MODEL);
+        assert_eq!(body.get("request").is_some(), size == 4);
+        assert_eq!(
+            f.engine
+                .request_audit("chat", body["invocation"].as_str().unwrap())
+                .unwrap(),
+            Some(audit)
+        );
+    }
+    let hash = file_hash(&serde_json::to_vec(&json!({"history":"a".repeat(8192)})).unwrap());
+    assert!(f.engine.file(&hash).unwrap().is_some());
+    f.engine.delete("chat").unwrap();
+    assert!(f.engine.file(&hash).unwrap().is_none());
+}

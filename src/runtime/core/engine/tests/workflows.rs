@@ -1520,3 +1520,29 @@ fn concurrent_workflow_starts() {
         println!("{width} concurrent workflow starts {:?}", start.elapsed());
     }
 }
+
+#[test]
+#[ignore = "scripted workflow performance probe"]
+fn perf_probe_workflow() {
+    let log = Arc::new(InterruptedLog::default());
+    let f = fixture(log.clone());
+    let (run, _) = drafting(&f);
+    let mut samples = Vec::new();
+    for i in 0..60 {
+        f.engine
+            .steer_workflow(&run, steering(&format!("note-{i}"), "Check one more file"))
+            .unwrap();
+        log.rows.store(0, std::sync::atomic::Ordering::Relaxed);
+        let now = std::time::Instant::now();
+        std::hint::black_box(f.engine.run(&run).unwrap());
+        if i >= 30 {
+            samples.push(now.elapsed());
+        }
+    }
+    samples.sort();
+    println!(
+        "PERF workflow after steering median {:?}, last rows {}",
+        samples[15],
+        log.rows.load(std::sync::atomic::Ordering::Relaxed)
+    );
+}

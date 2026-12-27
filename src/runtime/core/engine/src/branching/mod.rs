@@ -241,16 +241,17 @@ impl Engine {
 
     pub fn capabilities(&self, id: &str, position: u64) -> Result<Capabilities, Error> {
         self.live_source(id)?;
-        let kind = self.conversation(id)?.kind;
+        let conversation = self.conversation(id)?;
+        let kind = conversation.kind;
         let chat = kind == Kind::Chat;
         let activity = if chat {
-            self.0.availability.get(self, id)?
+            crate::state::local(self, id)?.next(self.now()).activity()
         } else {
             self.activity(id)?
         };
         let can_message = match kind {
             Kind::Chat => activity != Activity::Cancelled,
-            Kind::Agent => self.tree_entry(id)?.accepts_input,
+            Kind::Agent => self.accepts_agent(&conversation)?,
             Kind::Workflow => false,
         };
         let active = matches!(
@@ -270,7 +271,7 @@ impl Engine {
             can_resume: chat
                 && active
                 && (activity != Activity::Waiting || !self.ready_agents(id)?.is_empty()),
-            can_configure: chat && can_message && !active,
+            can_configure: chat && can_message,
             can_fork,
         })
     }

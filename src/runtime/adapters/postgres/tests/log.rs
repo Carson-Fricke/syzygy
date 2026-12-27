@@ -274,3 +274,43 @@ fn a_set_of_holds_releases_together_including_on_contention() {
     drop(group);
     assert!(log.hold(&keys[127]).unwrap().is_some());
 }
+
+#[test]
+#[ignore = "local postgres performance probe"]
+fn perf_probe_append() {
+    let schema = Schema::new();
+    let log = schema.log();
+    create(&log, "streaming");
+    for width in [1, 8, 64] {
+        let mut times = Vec::new();
+        for n in 0..21 {
+            let entries: Vec<_> = (0..width)
+                .map(|i| {
+                    NewEntry::new(
+                        format!("{width}-{n}-{i}"),
+                        "output",
+                        json!({"text":"x".repeat(256)}),
+                    )
+                })
+                .collect();
+            let now = std::time::Instant::now();
+            let landed = log
+                .append(
+                    "workspace",
+                    &[Write {
+                        conversation: "streaming",
+                        after: None,
+                        entries: &entries,
+                    }],
+                )
+                .unwrap();
+            times.push(now.elapsed());
+            assert_eq!(landed.len(), width);
+        }
+        times.sort();
+        println!(
+            "PERF postgres {width} entries per append median {:?}",
+            times[10]
+        );
+    }
+}

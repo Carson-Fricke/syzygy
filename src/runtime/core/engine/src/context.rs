@@ -28,6 +28,7 @@ use syzygy_runtime_contracts::{
 
 use crate::{
     CompactionCheckpoint, Error, Host,
+    configuration::Profile,
     entries::{PARTS, StoredMessage},
     state::{Run, State},
 };
@@ -71,7 +72,7 @@ impl<'s> Order<'s> {
             .map(|run| (run.start.invocation.as_str(), run))
             .collect();
         let prefix = state
-            .prefix
+            .prefix()
             .iter()
             .enumerate()
             .map(|(index, m)| (m.id(), index as u64 + 1))
@@ -113,11 +114,18 @@ pub(crate) fn assemble_view(
     through: u64,
     origin: Origin<'_>,
     host: &dyn Host,
+    profile: &dyn Profile,
     added: &[(u64, ModelItem)],
 ) -> Result<Vec<ModelItem>, Error> {
-    assemble_matching(state, checkpoint, origin, host, added, |_, message| {
-        message.position() <= through
-    })
+    assemble_matching(
+        state,
+        checkpoint,
+        origin,
+        host,
+        profile,
+        added,
+        |_, message| message.position() <= through,
+    )
 }
 
 /// Summaries use model order, which can differ from append order when
@@ -127,22 +135,21 @@ pub(crate) fn assemble_matching(
     checkpoint: Option<&CompactionCheckpoint>,
     origin: Origin<'_>,
     host: &dyn Host,
+    profile: &dyn Profile,
     added: &[(u64, ModelItem)],
     include: impl Fn(&Order<'_>, &StoredMessage) -> bool,
 ) -> Result<Vec<ModelItem>, Error> {
     let order = Order::new(state);
+    let replay_failures = profile.replay_transport_failures();
     let mut scope: Vec<&StoredMessage> = state
-        .prefix
+        .prefix()
         .iter()
         .chain(&state.messages)
         .filter(|message| include(&order, message))
         // A job wakeup schedules a turn. The active profile renders the
         // corresponding job end exactly once, including after a switch.
-        .filter(|m| {
-            !(m.source == crate::entries::sources::TOOL
-                && m.message.direction() == MessageDirection::Instruction
-                && m.data.get("job_wakeup").is_some())
-        })
+        .filter(|m| m.job_wakeup().is_none())
+        .filter(|m| replay_failures || !m.transport_failure())
         .filter(|message| checkpoint.is_none_or(|checkpoint| checkpoint.keeps(message, &order)))
         .collect();
     scope.sort_by_key(|message| order.key(message));
@@ -188,6 +195,7 @@ pub(crate) fn assemble_matching(
         });
     }
     items.extend(added.map(|(_, item)| item.clone()));
+    profile.prepare_history(&mut items, checkpoint);
     Ok(items)
 }
 
@@ -524,7 +532,7 @@ fn request(history: &[ModelItem], options: &RequestOptions, bytes: bool) -> (Str
         })
         .collect();
     let mut request = json!({
-        "items": items,
+        "items": null,
         "instructions": options.instructions,
         "tools": options.tools,
         "tool_choice": options.tool_choice,
@@ -534,6 +542,7 @@ fn request(history: &[ModelItem], options: &RequestOptions, bytes: bool) -> (Str
         "provider_tools":options.provider_tools,
         "context_management":options.context_management,
     });
+    request["items"] = Value::Array(items);
     if options.fast {
         request["fast"] = true.into();
     }
@@ -566,10 +575,27 @@ fn elide(parts: Option<&mut Vec<Value>>, keep: bool) -> usize {
     tokens
 }
 
-/// A digest of everything a request sends.
-pub(crate) fn snapshot(history: &[ModelItem], options: &RequestOptions) -> String {
-    let (request, _) = request(history, options, true);
-    format!("sha256:{:x}", Sha256::digest(request.as_bytes()))
+/// Use the same serialized request for the digest and the token estimate.
+/// Inline media needs a second encoding with its payloads elided.
+pub(crate) struct Measurement {
+    pub snapshot: String,
+    pub usage: usize,
+}
+pub(crate) fn measure(
+    host: Option<&dyn Host>,
+    history: &[ModelItem],
+    options: &RequestOptions,
+) -> Measurement {
+    let (text, media) = request(history, options, true);
+    let snapshot = format!("sha256:{:x}", Sha256::digest(text.as_bytes()));
+    let usage = host.map_or(0, |host| {
+        if media == 0 {
+            host.estimate_tokens(&text)
+        } else {
+            estimate(host, history, options)
+        }
+    });
+    Measurement { snapshot, usage }
 }
 
 /// The approximate size of everything a request sends: its instructions,

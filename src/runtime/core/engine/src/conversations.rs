@@ -345,7 +345,7 @@ impl Engine {
     /// Every chat in the workspace that is not deleted, oldest first.
     pub fn chats(&self) -> Result<Vec<Chat>, Error> {
         let workspace = Query::workspace(self.workspace());
-        let deleted: Vec<String> = self
+        let deleted: std::collections::HashSet<String> = self
             .deletions()?
             .into_iter()
             .map(|record| record.id)
@@ -423,26 +423,15 @@ impl Engine {
     /// The conversation and its descendants, each parent before its
     /// children.
     pub fn tree(&self, root: &str) -> Result<Vec<String>, Error> {
-        self.descendants(root, true)
-    }
-
-    /// The root and only the work that it owns. Forks run independently.
-    pub fn execution_tree(&self, root: &str) -> Result<Vec<String>, Error> {
-        self.descendants(root, false)
-    }
-
-    fn descendants(&self, root: &str, structural: bool) -> Result<Vec<String>, Error> {
         let created = self
             .log()
             .read(&Query::workspace(self.workspace()).kinds(&[CONVERSATION]))?;
         let records: Vec<(&str, Option<&str>)> = created
             .iter()
             .map(|entry| {
-                let parent = entry.parent().or_else(|| {
-                    structural
-                        .then(|| crate::branching::source(&entry.metadata))
-                        .flatten()
-                });
+                let parent = entry
+                    .parent()
+                    .or_else(|| crate::branching::source(&entry.metadata));
                 (entry.conversation.as_str(), parent)
             })
             .collect();
@@ -451,6 +440,17 @@ impl Engine {
             return Err(Error::NotFound(format!("conversation {root:?}")));
         }
         Ok(order.into_iter().map(str::to_owned).collect())
+    }
+
+    /// The root and only the work that it owns. Forks run independently.
+    pub fn execution_tree(&self, root: &str) -> Result<Vec<String>, Error> {
+        self.conversation(root)?;
+        let mut ids = vec![root.to_owned()];
+        self.walk_children(root, |child| {
+            ids.push(child.to_owned());
+            Ok(true)
+        })?;
+        Ok(ids)
     }
 
     /// Mark a conversation tree deleted and cancel its work. From then on its

@@ -82,7 +82,34 @@ fn a_change_is_saved_at_once_and_sent_with_the_next_message() {
 }
 
 #[test]
-fn local_permission_edits_append_a_short_note_and_preserve_prior_input() {
+fn only_permissions_seen_at_a_request_boundary_enter_the_model_history() {
+    let f = fixture("claude-opus-5-5", false);
+    f.apply(Edit::Permissions(PermissionMode::Autonomous));
+    f.apply(Edit::Permissions(PermissionMode::Ask));
+    let bypass = "While bypass permissions mode is active:";
+    for id in ["first", "second"] {
+        let history = f.say(id, "Hello.");
+        assert!(
+            !history
+                .iter()
+                .any(|item| matches!(item, ModelItem::Developer(t) if t.contains(bypass)))
+        );
+        f.apply(Edit::Permissions(PermissionMode::Autonomous));
+        f.apply(Edit::Permissions(PermissionMode::Ask));
+    }
+    f.apply(Edit::Permissions(PermissionMode::Autonomous));
+    let history = f.say("third", "Hello.");
+    assert_eq!(
+        history
+            .iter()
+            .filter(|item| matches!(item, ModelItem::Developer(t) if t.starts_with(bypass)))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn claude_permission_changes_preserve_history_and_introduce_bypass_only_once() {
     let f = fixture("claude-opus-5-5", false);
     let first = f.say("first", "Hello.");
     assert!(
@@ -102,15 +129,119 @@ fn local_permission_edits_append_a_short_note_and_preserve_prior_input() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(
-        updates,
-        ["Local permissions changed. Commands and edits are denied."]
-    );
+    assert!(updates.is_empty());
 
     assert!(f.apply(Edit::Reset(Field::Permissions)).is_empty());
     assert_eq!(
         f.chats.settings("chat").unwrap().facts.permissions,
         PermissionMode::Ask
+    );
+    let mut expected = 0;
+    for (i, mode) in [
+        PermissionMode::AcceptEdits,
+        PermissionMode::Autonomous,
+        PermissionMode::Ask,
+        PermissionMode::Autonomous,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.apply(Edit::Permissions(mode));
+        let history = f.say(&format!("next-{i}"), "Continue.");
+        if mode == PermissionMode::Autonomous {
+            expected = 1;
+        }
+        assert_eq!(history.iter().filter(|item|matches!(item, ModelItem::Developer(text) if text.contains("While bypass permissions mode is active:"))).count(), expected);
+        assert!(!history.iter().any(|item| matches!(item, ModelItem::Developer(text) if text.contains("Local permissions changed."))));
+    }
+}
+
+#[test]
+fn changing_settings_restarts_the_reply_without_inventing_input() {
+    use crate::support::{Gate, Step};
+    let f = fixture("claude-opus-5-5", false);
+    let binding = f.chats.binding("chat").unwrap();
+    let script = Arc::new(Script::serving(binding.config.model()));
+    let gate = Gate::new();
+    script.then(vec![
+        Step::Text("discard this"),
+        Step::Gate(gate.clone()),
+        Step::Complete(support::reply("old", "discard this", &[])),
+    ]);
+    script.then(vec![
+        // Only the new request can release the old provider stream.
+        Step::Release(gate.clone()),
+        Step::Complete(support::reply("new", "finished", &[])),
+    ]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            f.chats
+                .drive("chat", run, Some(("1".into(), "Do this".into())))
+        });
+        gate.reached();
+        assert!(
+            f.chats
+                .engine()
+                .capabilities("chat", 0)
+                .unwrap()
+                .can_configure
+        );
+        let next = plan(
+            &f.chats,
+            &f.home,
+            "chat",
+            vec![
+                Edit::Reasoning("high".into()),
+                Edit::Permissions(PermissionMode::Autonomous),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(next.warning(1000).is_none());
+        next.save(&f.chats, "chat").unwrap();
+        assert_eq!(task.join().unwrap().unwrap(), crate::chats::Finish::Done);
+    });
+    let requests = script.requests();
+    assert_eq!(requests.len(), 2);
+    // Claude keeps the original prefix and adds an incremental effort update.
+    assert!(requests[1].0.contains(&ModelItem::Reasoning("high".into())));
+    assert_eq!(
+        f.chats.settings("chat").unwrap().facts.permissions,
+        PermissionMode::Autonomous
+    );
+    let events = f.chats.events("chat", 0).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.fact, Fact::RequestEnded(end)
+        if end.reason == Some(runtime::engine::read::Interrupt::Reconfigured)))
+    );
+    let messages = f
+        .chats
+        .engine()
+        .messages("chat", Default::default())
+        .unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|m| m.message.content().text())
+            .collect::<Vec<_>>(),
+        ["Do this", "finished"]
+    );
+}
+
+#[test]
+fn live_plan_accepts_new_output_but_rejects_competing_edits() {
+    let f = fixture("claude-opus-5-5", true);
+    let older = f.plan(Edit::Reasoning("high".into())).unwrap();
+    let change = f.plan(Edit::Permissions(PermissionMode::ReadOnly)).unwrap();
+    f.say("second", "Continue.");
+    change.save(&f.chats, "chat").unwrap();
+    assert!(older.save(&f.chats, "chat").is_err());
+    assert_eq!(
+        f.chats.settings("chat").unwrap().facts.permissions,
+        PermissionMode::ReadOnly
     );
 }
 

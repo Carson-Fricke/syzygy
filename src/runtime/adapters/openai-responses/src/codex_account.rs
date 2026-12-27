@@ -8,13 +8,15 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
-    time::Duration,
 };
+
+mod service;
+use service::Server;
+pub(super) use service::Services;
 
 /// Bind to a specific installation and workspace. The file contains no bearer,
 /// refresh grant or transcript. The CLI retains control of its login.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Link {
     pub scope: String,
@@ -31,7 +33,7 @@ impl Link {
             .ok_or(Error::SignIn(
                 "Codex CLI is required to connect a Codex account",
             ))?;
-        let (home, access) = request(dir, &executable, home)?;
+        let (home, access) = launch(dir, &executable, home)?.read()?;
         Ok((
             Self {
                 scope: access.scope.clone(),
@@ -40,14 +42,6 @@ impl Link {
             },
             access,
         ))
-    }
-
-    pub fn access(&self, dir: &Path) -> Result<Access, Error> {
-        if !self.executable.is_absolute() || !self.home.is_absolute() {
-            return Err(Error::SignIn("Invalid local Codex connection"));
-        }
-        let (_, grant) = request(dir, &self.executable, Some(&self.home))?;
-        self.validate(grant)
     }
 
     fn validate(&self, grant: Access) -> Result<Access, Error> {
@@ -60,7 +54,7 @@ impl Link {
     }
 }
 
-fn request(dir: &Path, executable: &Path, home: Option<&Path>) -> Result<(PathBuf, Access), Error> {
+fn launch(dir: &Path, executable: &Path, home: Option<&Path>) -> Result<Server, Error> {
     let mut command = Command::new(executable);
     command
         .current_dir(dir)
@@ -89,74 +83,99 @@ fn request(dir: &Path, executable: &Path, home: Option<&Path>) -> Result<(PathBu
         .map_err(|_| Error::SignIn("Could not start the local Codex account service"))?;
     let input = child.stdin.take().expect("piped stdin");
     let output = child.stdout.take().expect("piped stdout");
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let _ = tx.send(exchange(input, output));
-    });
-    let result = rx.recv_timeout(Duration::from_secs(30));
-    let _ = child.kill();
-    let _ = child.wait();
-    result.map_err(|_| Error::SignIn("Timed out reading the local Codex account"))?
+    Server::start(Some(child), input, output)
 }
 
 const PROTOCOL: Error =
     Error::SignIn("Codex did not return a usable ChatGPT account. Check your Codex sign-in.");
 const CHANGED: Error = Error::SignIn("The signed-in Codex account changed during authorization");
 
-fn exchange(mut input: impl Write, output: impl Read) -> Result<(PathBuf, Access), Error> {
-    let mut lines = BufReader::new(output.take(4 * 1024 * 1024)).lines();
-    let mut rpc = |request: Value| -> Result<Value, Error> {
-        writeln!(input, "{request}")
-            .and_then(|_| input.flush())
-            .map_err(|_| PROTOCOL)?;
-        let Some(id) = request.get("id") else {
-            return Ok(Value::Null);
-        };
-        for line in lines.by_ref() {
-            let mut response: Value =
-                serde_json::from_str(&line.map_err(|_| PROTOCOL)?).map_err(|_| PROTOCOL)?;
-            if response.get("id") != Some(id) || response.get("method").is_some() {
-                continue;
-            }
-            return response.get_mut("result").map(Value::take).ok_or(PROTOCOL);
+struct Protocol<W, R> {
+    input: W,
+    output: BufReader<R>,
+    home: Option<PathBuf>,
+    sequence: u64,
+}
+
+impl<W: Write, R: Read> Protocol<W, R> {
+    fn new(input: W, output: R) -> Self {
+        Self {
+            input,
+            output: BufReader::new(output),
+            home: None,
+            sequence: 0,
         }
-        Err(PROTOCOL)
-    };
-    let init = rpc(json!({"id":1,"method":"initialize","params":{
-        "clientInfo":{"name":"syzygy","version":env!("CARGO_PKG_VERSION")},
-        "capabilities":{"experimentalApi":true}
-    }}))?;
-    let home = PathBuf::from(init["codexHome"].as_str().ok_or(PROTOCOL)?);
-    if !home.is_absolute() {
-        return Err(PROTOCOL);
     }
-    rpc(json!({"method":"initialized","params":{}}))?;
-    let read = |id: u8| json!({"id":id,"method":"account/read","params":{"refreshToken":false}});
-    let before = account(&rpc(read(2))?)?;
-    let mut auth = rpc(
-        json!({"id":3,"method":"getAuthStatus","params":{"includeToken":true,"refreshToken":false}}),
-    )?;
-    if auth["authMethod"] != "chatgpt" {
-        return Err(PROTOCOL);
+
+    fn access(&mut self) -> Result<(PathBuf, Access), Error> {
+        // Limit each exchange independently. Keep the buffered reader so an
+        // asynchronous notification cannot consume part of the next reply.
+        let mut lines = self.output.by_ref().take(4 * 1024 * 1024).lines();
+        let mut rpc = |method: &str, params: Value| -> Result<Value, Error> {
+            let mut request = json!({"method":method, "params":params});
+            if method != "initialized" {
+                self.sequence += 1;
+                request["id"] = json!(self.sequence);
+            }
+            writeln!(self.input, "{request}")
+                .and_then(|_| self.input.flush())
+                .map_err(|_| PROTOCOL)?;
+            let Some(id) = request.get("id") else {
+                return Ok(Value::Null);
+            };
+            for line in lines.by_ref() {
+                let mut response: Value =
+                    serde_json::from_str(&line.map_err(|_| PROTOCOL)?).map_err(|_| PROTOCOL)?;
+                if response.get("id") != Some(id) || response.get("method").is_some() {
+                    continue;
+                }
+                return response.get_mut("result").map(Value::take).ok_or(PROTOCOL);
+            }
+            Err(PROTOCOL)
+        };
+        if self.home.is_none() {
+            let init = rpc(
+                "initialize",
+                json!({
+                    "clientInfo":{"name":"syzygy","version":env!("CARGO_PKG_VERSION")},
+                    "capabilities":{"experimentalApi":true}
+                }),
+            )?;
+            let home = PathBuf::from(init["codexHome"].as_str().ok_or(PROTOCOL)?);
+            if !home.is_absolute() {
+                return Err(PROTOCOL);
+            }
+            rpc("initialized", json!({}))?;
+            self.home = Some(home);
+        }
+        let read = || json!({"refreshToken":false});
+        let before = account(&rpc("account/read", read())?)?;
+        let mut auth = rpc(
+            "getAuthStatus",
+            json!({"includeToken":true,"refreshToken":false}),
+        )?;
+        if auth["authMethod"] != "chatgpt" {
+            return Err(PROTOCOL);
+        }
+        let Value::String(token) = auth["authToken"].take() else {
+            return Err(PROTOCOL);
+        };
+        if token.is_empty() || token.bytes().any(|c| !c.is_ascii_graphic()) {
+            return Err(PROTOCOL);
+        }
+        let (scope, workspace) = account(&rpc("account/read", read())?)?;
+        if before.0 != scope {
+            return Err(CHANGED);
+        }
+        Ok((
+            self.home.clone().ok_or(PROTOCOL)?,
+            Access {
+                scope,
+                token,
+                workspace: Some(workspace),
+            },
+        ))
     }
-    let Value::String(token) = auth["authToken"].take() else {
-        return Err(PROTOCOL);
-    };
-    if token.is_empty() || token.bytes().any(|c| !c.is_ascii_graphic()) {
-        return Err(PROTOCOL);
-    }
-    let (scope, workspace) = account(&rpc(read(4))?)?;
-    if before.0 != scope {
-        return Err(CHANGED);
-    }
-    Ok((
-        home,
-        Access {
-            scope,
-            token,
-            workspace: Some(workspace),
-        },
-    ))
 }
 
 #[cfg(test)]

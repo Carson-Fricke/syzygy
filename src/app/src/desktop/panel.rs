@@ -291,7 +291,7 @@ impl Desktop {
     fn edit(&mut self, edits: Vec<Edit>, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.active;
         let chat = &mut self.chats[index];
-        if chat.busy || chat.configuring || (chat.options.is_none() && !chat.can_configure) {
+        if !chat.can_edit_settings() {
             return;
         }
         chat.error = None;
@@ -357,6 +357,7 @@ impl Desktop {
 
     fn save(&mut self, index: usize, plan: &Plan) {
         let chat = &mut self.chats[index];
+        chat.refresh.invalidate();
         let saved = plan
             .save(&self.store, &chat.id)
             .and_then(|()| chat.refresh(&self.store))

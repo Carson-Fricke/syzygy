@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock, RwLock},
 };
 
 pub const MEMORY: &str = ".claude/memory";
@@ -133,6 +133,37 @@ fn rules(ws: &Workspace, dir: &Path, agents: bool) -> Vec<(PathBuf, String)> {
     }
 }
 
+/// Cache only compiled patterns. Read rules and their scope afresh so a
+/// changed instruction or project boundary always takes effect immediately.
+fn matches_rule(pattern: &str, name: &str) -> bool {
+    static PATTERNS: LazyLock<RwLock<BTreeMap<String, Arc<globset::GlobMatcher>>>> =
+        LazyLock::new(RwLock::default);
+    let cached = PATTERNS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(pattern)
+        .cloned();
+    if let Some(matcher) = cached {
+        return matcher.is_match(name);
+    }
+    let matcher = {
+        let Ok(glob) = globset::GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+        else {
+            return false;
+        };
+        let matcher = Arc::new(glob.compile_matcher());
+        let mut cache = PATTERNS.write().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(pattern.to_owned(), Arc::clone(&matcher));
+        matcher
+    };
+    matcher.is_match(name)
+}
+
 fn rule_files(ws: &Workspace, target: Option<&str>) -> Vec<(PathBuf, String)> {
     let Ok(dir) = ws.resolve(".claude/rules") else {
         return vec![];
@@ -153,12 +184,10 @@ fn rule_files(ws: &Workspace, target: Option<&str>) -> Vec<(PathBuf, String)> {
                         .as_array()
                         .map(Vec::as_slice)
                         .unwrap_or(std::slice::from_ref(globs));
-                    patterns.iter().filter_map(Value::as_str).any(|glob| {
-                        globset::GlobBuilder::new(glob)
-                            .literal_separator(true)
-                            .build()
-                            .is_ok_and(|g| g.compile_matcher().is_match(name))
-                    })
+                    patterns
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|glob| matches_rule(glob, name))
                 }
                 _ => false,
             };
@@ -287,6 +316,7 @@ pub fn after_read(
     Ok(outcome)
 }
 
+#[derive(Clone)]
 struct Skill {
     dir: Option<PathBuf>,
     description: String,
@@ -294,12 +324,13 @@ struct Skill {
 }
 impl Skill {
     fn expand(&self, args: &str) -> String {
-        let placeholders =
+        static PLACEHOLDERS: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(r"\$ARGUMENTS\[(\d+)\]|\$(\d+)|\$ARGUMENTS|\$\{CLAUDE_SKILL_DIR\}")
-                .expect("skill variables");
+                .expect("skill variables")
+        });
         let words = args.split_whitespace().collect::<Vec<_>>();
         let mut used = false;
-        let mut text = placeholders
+        let mut text = PLACEHOLDERS
             .replace_all(&self.body, |c: &regex::Captures<'_>| {
                 if &c[0] == "${CLAUDE_SKILL_DIR}" {
                     return self
@@ -350,15 +381,20 @@ pub fn skills(
     selected: &BTreeMap<String, String>,
     bundled: bool,
 ) -> Option<(String, RegisteredTool)> {
-    let mut skills = BTreeMap::new();
-    if bundled {
+    static DEFAULTS: LazyLock<BTreeMap<String, Skill>> = LazyLock::new(|| {
         let defaults: BTreeMap<String, String> =
             serde_json::from_str(include_str!("../../skills/claude_code.json"))
                 .expect("local skills");
-        for (name, text) in defaults {
-            skills.insert(name, Skill::parse(None, &text));
-        }
-    }
+        defaults
+            .into_iter()
+            .map(|(name, text)| (name, Skill::parse(None, &text)))
+            .collect()
+    });
+    let mut skills = if bundled {
+        DEFAULTS.clone()
+    } else {
+        BTreeMap::new()
+    };
     for command in entries(ws, Path::new(".claude/commands")) {
         if command.extension().is_some_and(|e| e == "md")
             && let Some(name) = command.file_stem().and_then(|s| s.to_str())
@@ -399,7 +435,9 @@ pub fn skills(
         .map(|(name, s)| format!("- {name}: {}", s.description))
         .collect::<Vec<_>>()
         .join("\n");
-    let tool: Value = serde_json::from_str(include_str!("skill.json")).expect("pinned Skill");
+    static TOOL: LazyLock<Value> =
+        LazyLock::new(|| serde_json::from_str(include_str!("skill.json")).expect("pinned Skill"));
+    let tool = &*TOOL;
     let declaration = Declaration::Function {
         name: "Skill".into(),
         description: tool["description"].as_str().unwrap().into(),

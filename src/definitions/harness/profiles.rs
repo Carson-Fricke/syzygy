@@ -96,6 +96,16 @@ impl Local {
         f: &Facts,
         mcp: Option<PathBuf>,
     ) -> Result<(), Error> {
+        self.register_with_sessions(r, f, mcp, Default::default())
+    }
+    /// Rebuilding the run's registry need not restart approved MCP servers.
+    pub fn register_with_sessions(
+        &self,
+        r: &mut Registries,
+        f: &Facts,
+        mcp: Option<PathBuf>,
+        sessions: syzygy_local_tools::mcp::Sessions,
+    ) -> Result<(), Error> {
         use Capability::*;
         let workspace = Workspace::new(&f.workspace).map_err(|e| Error::Invalid(e.to_string()))?;
         let approve = approve::gate(f.permissions, self.approve.clone());
@@ -159,13 +169,15 @@ impl Local {
         let configured = mcp.as_ref().is_some_and(|p| p.is_file());
         for spec in syzygy_local_tools::mcp::specs(configured) {
             let config = mcp.clone();
+            let sessions = sessions.clone();
             let ws = workspace.clone();
             let approval = approve.clone();
             let tool = function(
                 Shell,
-                &spec,
+                spec,
                 move |ctx: &ToolContext, args: &Map<String, Value>| {
-                    syzygy_local_tools::mcp::call(
+                    sessions.call(
+                        &ctx.conversation,
                         config.as_deref(),
                         &ws,
                         approval.as_ref(),
@@ -186,7 +198,7 @@ impl Local {
             } else {
                 Shell
             };
-            let tool = function(cap, &spec, codex::tools::call);
+            let tool = function(cap, spec, codex::tools::call);
             if cap == Plan {
                 codex.push(tool.clone());
             }

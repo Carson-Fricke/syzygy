@@ -376,6 +376,49 @@ fn grep_omits_long_lines() {
 }
 
 #[test]
+fn page_limits_cover_partial_lines_context_breaks_and_exact_fits() {
+    let (dir, ws) = workspace();
+    for name in ["a", "b"] {
+        fs::write(dir.path().join(name), "before\nx x x\nafter\n").unwrap();
+    }
+    let content = |o: &mut GrepOptions| {
+        o.output_mode = OutputMode::Content;
+        o.head_limit = Some(2);
+        o.only_matching = true;
+    };
+    assert_eq!(
+        grep(&ws, "x", |o| {
+            content(o);
+            o.offset = Some(2)
+        }),
+        "a:2:x\nb:2:x\n\n[Showing results with pagination = limit: 2, offset: 2]"
+    );
+    assert_eq!(
+        grep(&ws, "x", |o| {
+            content(o);
+            o.offset = Some(4)
+        }),
+        "b:2:x\nb:2:x\n\n[Showing results with pagination = offset: 4]"
+    );
+    assert_eq!(
+        grep(&ws, "x", |o| {
+            o.output_mode = OutputMode::Content;
+            o.context = Some(1);
+            o.offset = Some(3);
+            o.head_limit = Some(2);
+        }),
+        "--\nb-1-before\n\n[Showing results with pagination = limit: 2, offset: 3]"
+    );
+    assert!(
+        grep(&ws, "x", |o| {
+            content(o);
+            o.offset = Some(usize::MAX)
+        })
+        .starts_with("No matches found")
+    );
+}
+
+#[test]
 fn grep_reports_bad_input() {
     let (_dir, ws) = workspace();
     let options = |pattern: &str, path: Option<&str>| GrepOptions {
@@ -421,4 +464,41 @@ fn grep_options_take_claude_codes_argument_names() {
     let defaults: GrepOptions =
         serde_json::from_value(serde_json::json!({"pattern": "p"})).unwrap();
     assert_eq!(defaults.output_mode, OutputMode::FilesWithMatches);
+}
+
+#[test]
+#[ignore = "deterministic local file and search performance probe"]
+fn perf_probe_local_tools() {
+    use std::{hint::black_box, time::Instant};
+    use syzygy_local_tools::files::{self, Read};
+
+    let (dir, ws) = workspace();
+    let record = "needle: a short line with a match and more text to skip.\n";
+    let name = "many.txt";
+    fs::write(dir.path().join(name), record.repeat(100_000)).unwrap();
+    let sample = |label: &str, run: &dyn Fn()| {
+        run();
+        let mut times = [Duration::ZERO; 9];
+        for time in &mut times {
+            let start = Instant::now();
+            run();
+            *time = start.elapsed();
+        }
+        times.sort();
+        println!(
+            "{label} 100000 lines median {:?} max {:?}",
+            times[4], times[8]
+        );
+    };
+    sample("grep-250", &|| {
+        let text = grep(&ws, "needle", |g| {
+            g.output_mode = OutputMode::Content;
+            g.path = Some(name.to_owned());
+        });
+        assert!(black_box(text).contains("limit: 250"));
+    });
+    sample("read-10", &|| {
+        let read = files::read(&ws, name, Some(20), Some(10)).unwrap();
+        assert!(matches!(black_box(read), Read::Text(s) if s.lines().count() == 10));
+    });
 }

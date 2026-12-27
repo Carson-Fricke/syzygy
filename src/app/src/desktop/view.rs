@@ -16,17 +16,22 @@ impl Asset for TitleLogo {
     type Output = Arc<RenderImage>;
 
     fn load(side: u32, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
-        async move {
-            let mut pixels = image::load_from_memory(include_bytes!("../../assets/syzygy.png"))
-                .expect("valid embedded Syzygy logo")
-                .resize_exact(side, side, image::imageops::FilterType::Lanczos3)
-                .into_rgba8();
-            // RenderImage stores BGRA.
-            for pixel in pixels.pixels_mut() {
-                pixel.0.swap(0, 2);
-            }
-            Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+        Self::render(side)
+    }
+}
+
+impl TitleLogo {
+    // The asset future must be static and Send. It cannot borrow App.
+    async fn render(side: u32) -> Arc<RenderImage> {
+        let mut pixels = image::load_from_memory(include_bytes!("../../assets/syzygy.png"))
+            .expect("valid embedded Syzygy logo")
+            .resize_exact(side, side, image::imageops::FilterType::Lanczos3)
+            .into_rgba8();
+        // RenderImage stores BGRA.
+        for pixel in pixels.pixels_mut() {
+            pixel.0.swap(0, 2);
         }
+        Arc::new(RenderImage::new([image::Frame::new(pixels)]))
     }
 }
 
@@ -119,6 +124,7 @@ pub(super) fn column_width(pane: Pixels) -> Pixels {
     (pane - gutter * 2.).clamp(px(0.), MAX_COLUMN)
 }
 
+pub(super) use markdown::MarkdownCache;
 use markdown::*;
 
 mod selection;
@@ -470,55 +476,56 @@ impl Desktop {
         let key = super::tabs::WorkKey {
             chat: index,
             turn: i,
-            live_group: None,
+            group: None,
         };
-        let complete = turn.summary.is_some();
-        if complete && let Some(caption) = turn.work_label() {
+        let work = chat.transcript.turn_work(i);
+        if !work.active
+            && let Some(caption) = work.label()
+        {
             body = body.child(self.work_toggle(id, key, caption, cx));
         }
-        // Live messages stay at the top level. Once the answer arrives the
-        // whole history shares a single disclosure, initially closed.
-        if !complete || tab.disclosed.contains(&key) {
-            for group in turn.work_groups() {
+        if work.visible(tab.disclosed.contains(&key)) {
+            let group_toggles = work.group_toggles();
+            for group in work.groups() {
                 let start = group.start;
                 if let Some((name, text)) = group.message {
-                    let message = markdown_reply(
-                        message(Part::Update(start)),
-                        &format!("{reply_id}-update-{start}"),
-                        text,
-                        window,
-                        cx,
-                    )
-                    .debug_selector(|| {
-                        if group.current && !turn.partial.is_empty() {
-                            format!("stream-{id}-{i}")
-                        } else {
-                            format!("update-{id}-{i}-{start}")
-                        }
-                    });
+                    let message = self
+                        .markdown
+                        .reply(
+                            index,
+                            message(Part::Update(start)),
+                            &format!("{reply_id}-update-{start}"),
+                            text,
+                            window,
+                            cx,
+                        )
+                        .debug_selector(|| {
+                            if group.current && !turn.partial.is_empty() {
+                                format!("stream-{id}-{i}")
+                            } else {
+                                format!("update-{id}-{i}-{start}")
+                            }
+                        });
                     if name != "Assistant" {
                         body = body.child(label(name, MUTED));
                     }
                     body = body.child(message);
                 }
-                if group.details.is_empty() && group.thinking.is_empty() {
+                if !group.has_activity() {
                     continue;
                 }
-                let activity_key = if complete {
-                    key
-                } else {
-                    let group_key = super::tabs::WorkKey {
-                        live_group: Some(start),
-                        ..key
-                    };
+                let activity_key = super::tabs::WorkKey {
+                    group: Some(start),
+                    ..key
+                };
+                if group_toggles {
                     if let Some(caption) = group.label() {
-                        body = body.child(self.work_toggle(id, group_key, caption, cx));
+                        body = body.child(self.work_toggle(id, activity_key, caption, cx));
                     }
-                    if !tab.disclosed.contains(&group_key) {
+                    if !tab.disclosed.contains(&activity_key) {
                         continue;
                     }
-                    group_key
-                };
+                }
                 body = body.child(
                     self.work_details(id, activity_key, &group, cx)
                         .debug_selector(|| format!("work-{id}-{i}-{start}")),
@@ -536,7 +543,8 @@ impl Desktop {
                 }
             } else {
                 body = body.child(
-                    markdown_reply(message(Part::Answer), &reply_id, text, window, cx)
+                    self.markdown
+                        .reply(index, message(Part::Answer), &reply_id, text, window, cx)
                         .debug_selector(|| format!("reply-{id}-{i}")),
                 );
             }
@@ -676,3 +684,7 @@ mod tests;
 mod work;
 
 mod markdown;
+
+#[cfg(test)]
+#[path = "../../tests/unit/desktop_perf.rs"]
+mod desktop_perf;

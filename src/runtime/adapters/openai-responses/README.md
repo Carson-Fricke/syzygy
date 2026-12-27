@@ -11,9 +11,12 @@ The CLI and desktop expose two providers with one Responses codec.
 | `codex` | `https://chatgpt.com/backend-api/codex` | `GET /models?client_version=0.180.0-alpha.5` |
 
 The `codex` provider opens a WebSocket at `/responses` and prewarms it
-with `generate: false`. Each worker has its own connection. On a completed
-response the transport keeps a digest of the acknowledged prefix and the
-response ID. A matching prefix and request settings permit an incremental
+with `generate: false`. `ResponsesProvider::for_chat` lets the app reopen a
+connection for the same backend, account, chat and model. A store keeps up
+to eight recent clients. A rotated bearer requires a new handshake and a
+socket idle for four minutes expires. On a completed response the transport
+keeps the response ID and a digest of the acknowledged prefix.
+A matching prefix and request settings permit an incremental
 `response.create`. Edits, permission changes and compaction force a full
 request. Restarting always rebuilds the conversation from the journal.
 
@@ -33,7 +36,11 @@ list before saving the connection. The protected `codex.link` stores the
 executable path, Codex home and a hash identifying the user and workspace.
 The CLI manages its own login. Syzygy uses the local App Server account
 protocol over stdio to authorize requests, then sends model traffic itself.
-It never submits agent turns to the CLI. The adapter rejects changes in
+Syzygy never submits agent turns to the CLI. A store and its clones share
+one local account process. Each request
+reads a fresh grant and checks the account before and after the read. The
+process shuts down after two idle minutes, on failure or unlinking, or
+when the last store handle drops. The adapter rejects changes in
 account, workspace or required backend origin. Remove the link with
 `syzygy logout codex`. This leaves any separate Syzygy grant intact.
 
@@ -139,6 +146,14 @@ streams.
 ```text
 python src/runtime/adapters/openai-responses/tests/capture_codex.py src/runtime/adapters/openai-responses/tests/codex_wire.json
 cargo test --locked -p syzygy-adapter-openai-responses
+```
+
+The ignored `perf_probe` tests use a loopback WebSocket and a temporary
+stdio fixture compiled with the local Rust toolchain. They measure a
+1,000-item continuation and the number of process launches for 20 grants.
+
+```text
+cargo test --locked --offline -p syzygy-adapter-openai-responses --lib perf_probe -- --ignored --nocapture --test-threads=1
 ```
 
 The reference uses a [custom App Server provider](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)

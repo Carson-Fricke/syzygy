@@ -320,9 +320,22 @@ impl Desktop {
                         .on_click(cx.listener(|this, _, w, cx| this.close_panel(w, cx))),
                 )
                 .child(
-                    control("panel-apply", "Apply", true)
-                        .flex_none()
-                        .on_click(cx.listener(|this, _, w, cx| this.apply_panel(w, cx))),
+                    control(
+                        "panel-apply",
+                        if self.chats[self.active].busy
+                            && !panel.edits.is_empty()
+                            && !self.chats[self.active]
+                                .shown()
+                                .differs_only_in_permissions(&panel.draft)
+                        {
+                            "Apply and continue"
+                        } else {
+                            "Apply"
+                        },
+                        true,
+                    )
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, w, cx| this.apply_panel(w, cx))),
                 );
         }
         let hint = match page {

@@ -421,6 +421,11 @@ pub trait Profile: Send + Sync {
     fn inline_summary(&self) -> bool {
         false
     }
+    /// Whether the model sees interrupted attempts and retry notices for
+    /// transient transport failures. The log always retains both.
+    fn replay_transport_failures(&self) -> bool {
+        true
+    }
     /// Prepare the model-visible history after the host has assembled the log.
     fn prepare_history(
         &self,
@@ -428,8 +433,20 @@ pub trait Profile: Send + Sync {
         _checkpoint: Option<&crate::CompactionCheckpoint>,
     ) {
     }
-    /// Context for the facts that changed at one log position.
-    fn context(&self, facts: &Facts, changed: &[FactKind], _agent: &AgentConfig) -> Vec<Block>;
+    /// Thread-level policies take effect in model context at the next
+    /// operator prompt. Tool authorization always uses the live policy.
+    fn permissions_on_prompt(&self) -> bool {
+        false
+    }
+    /// Context at one log position. Prior modes come from the replayed
+    /// conversation, so a shared profile never carries state across chats.
+    fn context(
+        &self,
+        facts: &Facts,
+        changed: &[FactKind],
+        agent: &AgentConfig,
+        prior_modes: &[PermissionMode],
+    ) -> Vec<Block>;
     /// Profiles with on-demand skills offer their descriptions and a
     /// checked invocation tool. Other profiles receive the selected text.
     fn skill_tool(

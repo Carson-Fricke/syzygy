@@ -64,18 +64,24 @@ pub(crate) fn lifecycle_of(state: &State) -> Lifecycle {
 }
 
 pub(crate) fn lifecycle(engine: &Engine, conversation: &Conversation) -> Result<Lifecycle, Error> {
-    let lifecycle = lifecycle_of(&state::load(engine, &conversation.id)?);
-    if conversation.kind == Kind::Workflow && lifecycle == Lifecycle::Pending {
-        let here = Query::conversation(engine.workspace(), &conversation.id);
-        if !engine
-            .log()
-            .read(&here.kinds(&[PHASE]).limit(1))?
-            .is_empty()
-        {
-            return Ok(Lifecycle::Running);
+    engine.agent_status(&conversation.id)
+}
+
+impl Engine {
+    /// Current lifecycle without loading settings, descendants or budget.
+    pub fn agent_status(&self, id: &str) -> Result<Lifecycle, Error> {
+        let state = state::local(self, id)?;
+        let lifecycle = lifecycle_of(&state);
+        if state.kind == Some(Kind::Workflow) && lifecycle == Lifecycle::Pending {
+            let phases = Query::conversation(self.workspace(), id)
+                .kinds(&[PHASE])
+                .limit(1);
+            if !self.log().read(&phases)?.is_empty() {
+                return Ok(Lifecycle::Running);
+            }
         }
+        Ok(lifecycle)
     }
-    Ok(lifecycle)
 }
 
 /// The entries that bind an ended agent again for a new term: its new
@@ -322,13 +328,13 @@ pub(crate) fn ending(spec: &Agent, state: &State) -> Option<Ending> {
 impl Turn<'_> {
     /// The end of an agent's turn: a completion or repair that is due (see
     /// [`ending`]), and `NeedsInput` for a turn an operator question ended.
-    pub(crate) fn settle_agent(&mut self, state: State, ended: Ended) -> Result<Ended, Error> {
+    pub(crate) fn settle_agent(&mut self, state: Arc<State>, ended: Ended) -> Result<Ended, Error> {
         let (engine, id) = (self.engine, &self.conversation.id);
         if ended == Ended::Cancelled {
             // A cancel can land while a call that spawns is running, and the
             // child then lands behind it. Whatever ended this conversation
             // didn't see that child, so it is cancelled here.
-            if lifecycle_of(&state.refresh(engine, id)?).terminal() {
+            if lifecycle_of(state.refresh(engine, id)?.as_ref()).terminal() {
                 engine.cancel_tree(id)?;
             }
             return Ok(ended);

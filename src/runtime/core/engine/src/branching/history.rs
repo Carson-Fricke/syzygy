@@ -6,22 +6,36 @@ use syzygy_runtime_contracts::{
 };
 use syzygy_runtime_storage::{Entry, Query};
 
+type InheritedView = (Vec<Vec<Event>>, Vec<StoredMessage>);
+
+fn events(segments: Vec<Vec<Entry>>) -> Vec<Vec<Event>> {
+    segments
+        .into_iter()
+        .map(|rows| rows.into_iter().map(Event::read).collect())
+        .collect()
+}
 impl Engine {
     /// Each segment keeps its own position and invocation space. Accounting and
     /// incremental consumers should continue to read the branch's local events.
     pub fn inherited_events(&self, id: &str) -> Result<Vec<Vec<Event>>, Error> {
-        let Some(super::Parent::Fork {
-            conversation,
-            through,
-        }) = self.conversation(id)?.relationship()?
-        else {
-            return Ok(vec![]);
-        };
-        Ok(self
-            .segments((conversation, through))?
-            .into_iter()
-            .map(|rows| rows.into_iter().map(Event::read).collect())
-            .collect())
+        Ok(events(self.inherited_segments(id)?))
+    }
+
+    fn inherited_segments(&self, id: &str) -> Result<Vec<Vec<Entry>>, Error> {
+        match self.conversation(id)?.relationship()? {
+            Some(super::Parent::Fork {
+                conversation,
+                through,
+            }) => self.segments((conversation, through)),
+            _ => Ok(vec![]),
+        }
+    }
+
+    /// Project the transcript and model context from the same historical cut.
+    pub fn inherited_view(&self, id: &str) -> Result<InheritedView, Error> {
+        let segments = self.inherited_segments(id)?;
+        let context = Self::project_prefix(&segments)?;
+        Ok((events(segments), context))
     }
 
     fn segments(&self, mut cut: (String, u64)) -> Result<Vec<Vec<Entry>>, Error> {
@@ -52,7 +66,7 @@ impl Engine {
             Some(super::Parent::Fork {
                 conversation,
                 through,
-            }) => self.prefix_messages((conversation, through)),
+            }) => Ok(self.prefix_messages((conversation, through))?.to_vec()),
             _ => Ok(vec![]),
         }
     }
@@ -60,14 +74,33 @@ impl Engine {
     pub(crate) fn prefix_messages(
         &self,
         origin: (String, u64),
-    ) -> Result<Vec<StoredMessage>, Error> {
+    ) -> Result<crate::projection::Prefix, Error> {
+        let rev = self
+            .log()
+            .revision(self.workspace(), &origin.0)?
+            .ok_or_else(|| {
+                Error::NotFound(format!("fork boundary {} at {}", origin.0, origin.1))
+            })?;
+        let key = (origin.0.clone(), origin.1, rev.generation);
+        let cache = &self.0.views.prefixes;
+        let messages = match cache.take(&key) {
+            Some(cached) => cached,
+            None => Self::project_prefix(&self.segments(origin)?)?.into(),
+        };
+        cache.put(key, messages.clone());
+        Ok(messages)
+    }
+
+    fn project_prefix(segments: &[Vec<Entry>]) -> Result<Vec<StoredMessage>, Error> {
         let mut messages = vec![];
-        for (index, rows) in self.segments(origin)?.into_iter().enumerate() {
+        for (index, rows) in segments.iter().enumerate() {
             let mut state = State::default();
-            for row in &rows {
+            for row in rows {
                 state.apply(row)?;
             }
-            state.prefix = std::mem::take(&mut messages);
+            state.prefix = std::sync::OnceLock::from(crate::projection::Prefix::from(
+                std::mem::take(&mut messages),
+            ));
             let order = Order::new(&state);
             // Only summaries committed by this cut are eligible. Preserve the
             // exact retained evidence and never restore provider continuation.
@@ -98,7 +131,7 @@ impl Engine {
             }
             messages.extend(
                 state
-                    .prefix
+                    .prefix()
                     .iter()
                     .filter(|m| checkpoint.is_none_or(|cp| cp.keeps(m, &order)))
                     .cloned(),

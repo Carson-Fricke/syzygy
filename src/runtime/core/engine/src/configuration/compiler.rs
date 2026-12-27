@@ -268,6 +268,7 @@ impl AgentConfig {
         let mut reasoning = resolved.reasoning.clone();
         reasoning = reasoning.or(catalog.default_reasoning.clone());
         let mut efforts = vec![];
+        let mut prior_modes = Vec::new();
         for (position, event) in events {
             match event {
                 ContextEvent::Reasoning { from, to } => {
@@ -283,8 +284,12 @@ impl AgentConfig {
                     }),
                 ),
                 ContextEvent::Facts(change) => {
-                    for block in profile.context(&change.facts, &change.changed, self) {
+                    for block in profile.context(&change.facts, &change.changed, self, &prior_modes)
+                    {
                         add(*position, block)
+                    }
+                    if change.changed.contains(&FactKind::Permissions) {
+                        prior_modes.push(change.facts.permissions);
                     }
                 }
                 ContextEvent::Notice(notice) => add(*position, profile.notice(notice)),

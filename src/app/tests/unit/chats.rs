@@ -102,7 +102,7 @@ fn claude_code_profile_matches_the_captured_request_through_a_tool_call() {
         .unwrap()
         .replace("{date}", "2026-12-17");
     let environment = format!(
-        "{env}\n\n{model}\n\n{}\n\n{agents}\n\nCommands and edits require approval.\n\n{date}\n\nThe following skills are available for use with the Skill tool:\n\n- local-review: Review a component",
+        "{env}\n\n{model}\n\n{}\n\n{agents}\n\n{date}\n\nThe following skills are available for use with the Skill tool:\n\n- local-review: Review a component",
         restricted["deferred"].as_str().unwrap()
     );
     first["messages"] = json!([
@@ -388,6 +388,21 @@ fn a_chat_from_an_older_version_leaves_the_rest_readable() {
         chats.list().unwrap(),
         (vec![("new".to_owned(), binding)], 1)
     );
+    #[cfg(feature = "desktop")]
+    {
+        engine
+            .send("new", "first", "the opening", Value::Null)
+            .unwrap();
+        engine
+            .send("new", "second", "the latest", Value::Null)
+            .unwrap();
+        let (rows, unreadable) = chats.sidebar_rows().unwrap();
+        assert_eq!((rows.len(), unreadable), (1, 1));
+        let (chat, path, title) = &rows[0];
+        assert_eq!(chat.id, "new");
+        assert_eq!(path, workspace.path());
+        assert_eq!(title, "the opening");
+    }
     assert_eq!(Value::Object(kept("old")), attributes);
     assert_eq!(super::unreadable(0), None);
     assert!(super::unreadable(1).unwrap().starts_with("1 chat from"));
@@ -536,6 +551,256 @@ fn a_chat_that_outgrows_its_model_is_summarized_and_continues() {
     assert!(summary.contains("Resume directly"));
     assert!(environment.contains("# Environment"));
     assert!(second.starts_with("second x"));
+}
+
+#[test]
+fn claude_autonomous_runs_commands_edits_and_fetch_without_prompting() {
+    use crate::settings::{Edit, plan};
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = support::home(&root);
+    let chats = support::chats_with(&home);
+    let mut binding = support::binding(&root);
+    let tools = ["fetch_url"].into_iter().map(str::to_owned).collect();
+    binding.config = binding.config.with_tools(tools).unwrap();
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    script.reply("old", "Ready.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    chats.drive("chat", run, input("start", "Hello")).unwrap();
+    plan(
+        &chats,
+        &home,
+        "chat",
+        vec![Edit::Permissions(PermissionMode::Autonomous)],
+    )
+    .unwrap()
+    .unwrap()
+    .save(&chats, "chat")
+    .unwrap();
+    let binding = chats.binding("chat").unwrap();
+    let write = json!({"file_path": root.join("edited"), "content": "saved"}).to_string();
+    // Local addresses are blocked after checking approval. No external request.
+    script.reply(
+        "tools",
+        "",
+        &[
+            (
+                "cmd",
+                "Bash",
+                r#"{"command":"printf shell-ran > from-bash"}"#,
+            ),
+            ("edit", "Write", &write),
+            ("fetch", "fetch_url", r#"{"url":"http://127.0.0.1/"}"#),
+        ],
+    );
+    script.reply("done", "Done.", &[]);
+    let (tx, prompts) = mpsc::channel();
+    let run = Run::new(
+        &binding,
+        script.clone(),
+        |_| {},
+        move |_, action| {
+            tx.send(action.kind()).unwrap();
+            Ok(false)
+        },
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        chats
+            .drive("chat", run, input("test", "Check tools"))
+            .unwrap(),
+        Finish::Done
+    );
+    assert!(prompts.try_recv().is_err());
+    assert_eq!(fs::read_to_string(root.join("edited")).unwrap(), "saved");
+    let results = chats
+        .events("chat", 0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.fact {
+            Fact::CallResult(result) => Some(display_result(&result.message)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        results
+            .iter()
+            .any(|result| result.contains("public destination")),
+        "{results:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("from-bash")).unwrap(),
+        "shell-ran"
+    );
+}
+
+#[test]
+fn a_permission_switch_keeps_the_live_reply_and_applies_to_its_tools() {
+    use crate::settings::{Edit, plan};
+    for (before, after, allowed) in [
+        (PermissionMode::Ask, PermissionMode::Autonomous, true),
+        (PermissionMode::Autonomous, PermissionMode::ReadOnly, false),
+    ] {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = support::home(&root);
+        let chats = support::chats_with(&home);
+        let mut binding = support::binding(&root);
+        binding.config = binding.config.with_permissions(before).unwrap();
+        binding.facts.permissions = before;
+        chats.create("chat", &binding).unwrap();
+        let script = Arc::new(Script::default());
+        let gate = Gate::new();
+        let file = root.join("approval-probe");
+        let write = json!({"file_path":file, "content":"once"}).to_string();
+        script.then(vec![
+            Step::Text("Working"),
+            Step::Gate(gate.clone()),
+            Step::Complete(support::reply(
+                "first",
+                "Working",
+                &[("one", "Write", &write)],
+            )),
+        ]);
+        script.reply("done", "Finished.", &[]);
+        let run = Run::new(
+            &binding,
+            script.clone(),
+            |_| {},
+            |_, _| panic!("unexpected approval"),
+            |_| {},
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            let drive = scope.spawn(|| chats.drive("chat", run, input("start", "Prepare file.")));
+            gate.reached();
+            plan(&chats, &home, "chat", vec![Edit::Permissions(after)])
+                .unwrap()
+                .unwrap()
+                .save(&chats, "chat")
+                .unwrap();
+            gate.open();
+            assert_eq!(drive.join().unwrap().unwrap(), Finish::Done);
+        });
+        assert_eq!(file.exists(), allowed);
+        let events = chats.events("chat", 0).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.fact, Fact::CallStarted(_)))
+                .count(),
+            1
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.fact, Fact::RequestEnded(end) if end.reason.is_some()))
+        );
+        let requests = bodies(&script, &binding);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+        let messages = requests[1]["messages"].as_array().unwrap();
+        let bypass = include_str!("../../../definitions/harness/claude_code/bypass.md").trim_end();
+        if allowed {
+            assert_eq!(
+                messages[messages.len() - 2]["content"][0]["type"],
+                "tool_result"
+            );
+            assert_eq!(
+                messages.last().unwrap(),
+                &json!({"role":"system","content":[{"type":"text","text":bypass,"cache_control":{"type":"ephemeral"}}]})
+            );
+        } else {
+            assert!(
+                requests[0]
+                    .to_string()
+                    .contains("While bypass permissions mode is active:")
+            );
+            assert_eq!(
+                messages.last().unwrap()["content"][0]["type"],
+                "tool_result"
+            );
+        }
+    }
+}
+
+#[test]
+fn live_agent_change_finishes_claimed_work_and_discards_stale_calls() {
+    change_during_a_tool_batch(true);
+}
+
+#[test]
+fn live_permission_change_keeps_unstarted_calls_and_checks_them_under_the_new_policy() {
+    change_during_a_tool_batch(false);
+}
+
+fn change_during_a_tool_batch(replace_agent: bool) {
+    use crate::settings::{Edit, plan};
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = support::home(&root);
+    let chats = support::chats_with(&home);
+    let binding = support::binding(&root);
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    let write = |name: &str| json!({"file_path":root.join(name), "content":name}).to_string();
+    script.reply(
+        "first",
+        "",
+        &[
+            ("started", "Write", &write("one")),
+            ("stale", "Write", &write("two")),
+        ],
+    );
+    script.reply("new", "", &[("fresh", "Write", &write("three"))]);
+    script.reply("done", "All done.", &[]);
+    let (tx, rx) = mpsc::channel();
+    let run = Run::new(
+        &binding,
+        script.clone(),
+        |_| {},
+        move |owner, _| {
+            assert_eq!(owner, "chat");
+            let (answer, pending) = mpsc::channel();
+            tx.send(answer).unwrap();
+            Ok(pending
+                .recv_timeout(Duration::from_secs(5))
+                .expect("unexpected approval"))
+        },
+        |_| {},
+    )
+    .unwrap();
+    thread::scope(|scope| {
+        let driving = scope.spawn(|| chats.drive("chat", run, input("prompt", "Write.")));
+        let approval = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let edit = if replace_agent {
+            let agent = syzygy_app_definitions::agents::Agent::plain("claude", "claude-scripted");
+            Edit::Agent(Box::new(agent.definition(Some("replacement")).unwrap()))
+        } else {
+            Edit::Permissions(PermissionMode::Autonomous)
+        };
+        plan(&chats, &home, "chat", vec![edit])
+            .unwrap()
+            .unwrap()
+            .save(&chats, "chat")
+            .unwrap();
+        approval.send(true).unwrap();
+        assert_eq!(driving.join().unwrap().unwrap(), Finish::Done);
+    });
+    assert_eq!(fs::read_to_string(root.join("one")).unwrap(), "one");
+    if replace_agent {
+        assert!(!root.join("two").exists());
+        assert_eq!(
+            chats.settings("chat").unwrap().config.spec().name,
+            "replacement"
+        );
+    } else {
+        assert_eq!(fs::read_to_string(root.join("two")).unwrap(), "two");
+    }
+    assert_eq!(fs::read_to_string(root.join("three")).unwrap(), "three");
+    assert_eq!(script.requests().len(), 3);
 }
 
 #[test]
@@ -792,7 +1057,7 @@ fn delegating_session(
 ) -> (Chats, Session) {
     let home = support::home(directory);
     let agents = json!({"agents": {
-        "primary": {"provider": "claude", "model": model, "delegates": ["helper"]},
+        "primary": {"provider": "claude", "model": model, "permissions": "ask", "delegates": ["helper"]},
         "helper": {
             "provider": "claude",
             "model": helper_model,
@@ -921,19 +1186,38 @@ fn a_delegate_works_in_its_own_chat_and_its_report_continues_the_turn() {
 }
 
 #[test]
-fn progress_reminders_follow_silent_batches_and_reset_after_visible_text() {
+fn progress_reminders_count_silent_batches_across_retries_and_reset_after_visible_text() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("a"), "example").unwrap();
     let chats = support::chats();
     let binding = support::binding(dir.path());
     chats.create("chat", &binding).unwrap();
     let script = Arc::new(Script::default());
-    for i in 1..=11 {
+    // The first 11 replies reproduce the 47-call trace, including a retry
+    // after batch 3. Continue past the final reminder and a visible update.
+    let sizes = [3, 3, 6, 5, 5, 4, 4, 4, 5, 4, 4];
+    for i in 1..=27 {
+        let ids = (0..sizes.get(i - 1).copied().unwrap_or(1))
+            .map(|j| format!("c{i}_{j}"))
+            .collect::<Vec<_>>();
+        let calls = ids
+            .iter()
+            .map(|id| (id.as_str(), "Read", r#"{"file_path":"a"}"#))
+            .collect::<Vec<_>>();
         script.reply(
             &format!("r{i}"),
-            if i == 6 { "Working on it." } else { "" },
-            &[(&format!("c{i}"), "Read", r#"{"file_path":"a"}"#)],
+            if i == 22 { "Working on it." } else { "" },
+            &calls,
         );
+        if i == 3 {
+            script.then(vec![Step::Refuse(
+                ProviderError::transient("temporary overload").with_status(503),
+            )]);
+            script.then(vec![
+                Step::Text("Incomplete"),
+                Step::Refuse(ProviderError::disconnected("connection lost")),
+            ]);
+        }
     }
     script.reply("end", "Done.", &[]);
     let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
@@ -945,8 +1229,19 @@ fn progress_reminders_follow_silent_batches_and_reset_after_visible_text() {
     );
     let progress = sessions()["progress"].as_str().unwrap().to_owned();
     let requests = bodies(&script, &binding);
-    assert_eq!(requests.len(), 12);
+    assert_eq!(requests.len(), 30);
+    for attempt in &requests[4..=5] {
+        assert!(
+            attempt["messages"] == requests[3]["messages"],
+            "retry changed Claude's input"
+        );
+    }
     for (index, body) in requests.iter().enumerate() {
+        let completed = if index <= 3 {
+            index
+        } else {
+            (index - 2).max(3)
+        };
         let notes = body["messages"]
             .as_array()
             .unwrap()
@@ -956,11 +1251,11 @@ fn progress_reminders_follow_silent_batches_and_reset_after_visible_text() {
                     && (m["content"] == progress || m["content"][0]["text"] == progress)
             })
             .count();
-        assert_eq!(
-            notes,
-            usize::from(index >= 5) + usize::from(index >= 11),
-            "request {index}"
-        );
+        let expected = [5, 10, 15, 27]
+            .into_iter()
+            .filter(|n| *n <= completed)
+            .count();
+        assert_eq!(notes, expected, "after batch {completed}");
     }
 }
 
@@ -1817,4 +2112,40 @@ fn hosted_fetch_is_a_cancellable_request_with_a_correlated_result() {
     assert!(!cancellation.cancelled());
     drop(keep_open);
     assert!(cancellation.cancelled());
+}
+
+#[test]
+#[ignore = "scripted app performance probe"]
+fn perf_probe_chat() {
+    let dir = tempdir().unwrap();
+    let store = support::chats();
+    let binding = support::binding(dir.path());
+    store.create("chat", &binding).unwrap();
+    let mut samples = Vec::new();
+    for n in 0..7 {
+        let script = Arc::new(Script::default());
+        let run = support::run(&binding, &script, &Arc::default(), false);
+        for i in 0..4 {
+            script.reply(
+                &format!("reply-{n}-{i}"),
+                "Looking.",
+                &[(&format!("g-{n}-{i}"), "Glob", r#"{"pattern":"*.txt"}"#)],
+            );
+        }
+        script.reply(&format!("done-{n}"), "Done.", &[]);
+        let now = std::time::Instant::now();
+        assert_eq!(
+            store
+                .drive("chat", run, input(&format!("x-{n}"), "Look for text"))
+                .unwrap(),
+            Finish::Done
+        );
+        samples.push(now.elapsed());
+        assert_eq!(script.requests().len(), 5);
+    }
+    samples.sort();
+    println!(
+        "PERF scripted desktop chat 4 tools + final, median {:?}",
+        samples[3]
+    );
 }

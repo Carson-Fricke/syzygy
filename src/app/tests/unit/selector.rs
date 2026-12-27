@@ -157,6 +157,63 @@ fn selector_search_previews_provider_and_agent_defaults(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
+fn active_chat_applies_permissions_to_its_own_waiting_approval(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    store.create("chat", &support::binding(dir.path())).unwrap();
+    let start = Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    let pending = |owner: &str| {
+        let (answer, reply) = std::sync::mpsc::channel();
+        (
+            worker::PendingApproval {
+                id: Uuid::new_v4(),
+                owner: owner.into(),
+                kind: syzygy_local_tools::approve::ActionKind::Command,
+                preview: "test".into(),
+                answer,
+            },
+            reply,
+        )
+    };
+    let (root, answer) = pending("chat");
+    let (child, child_answer) = pending("delegate");
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            let chat = &mut d.chats[d.active];
+            chat.busy = true;
+            chat.can_configure = false;
+            chat.approvals.extend([root, child]);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "agent-selector-1");
+    click(cx, "panel-permissions");
+    click(cx, "setting-choice-3");
+    assert!(answer.try_recv().is_err());
+    click(cx, "panel-apply");
+    assert_eq!(answer.try_recv(), Ok(true));
+    assert_eq!(
+        child_answer.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    );
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx)
+                .store
+                .settings("chat")
+                .unwrap()
+                .facts
+                .permissions,
+            PermissionMode::Autonomous
+        )
+    });
+}
+
+#[gpui::test]
 fn saved_chat_settings_keep_controls_on_screen_and_commit_together(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
     let home = support::home(dir.path());

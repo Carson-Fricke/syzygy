@@ -35,7 +35,13 @@ impl Profile for TestProfile {
             text: "base".into(),
         })
     }
-    fn context(&self, f: &Facts, _: &[FactKind], _agent: &AgentConfig) -> Vec<Block> {
+    fn context(
+        &self,
+        f: &Facts,
+        _: &[FactKind],
+        _agent: &AgentConfig,
+        _: &[PermissionMode],
+    ) -> Vec<Block> {
         vec![Block {
             role: Role::UserNote,
             text: format!("{} {:?}", self.0, f.permissions),

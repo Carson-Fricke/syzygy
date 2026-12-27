@@ -210,7 +210,7 @@ impl Admission {
         target: &Conversation,
         spec: &Agent,
         binding: &Binding,
-    ) -> Result<Ledger, Error> {
+    ) -> Result<std::sync::Arc<Ledger>, Error> {
         let ledger = Ledger::load(engine, &binding.run).map_err(missing)?;
         self.positions
             .entry(binding.run.clone())

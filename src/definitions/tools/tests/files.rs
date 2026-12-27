@@ -78,6 +78,45 @@ fn read_stops_at_the_line_limit_and_cuts_long_lines() {
 }
 
 #[test]
+fn windows_cross_reader_boundaries_and_an_observation_covers_the_entire_file() {
+    let (dir, ws) = workspace();
+    let body = format!(
+        "{}\r\n{}\nz\n",
+        "x".repeat(7999),
+        "\u{1fa90}".repeat(LINE_CHARS + 1)
+    );
+    fs::write(dir.path().join("wide"), body.as_bytes()).unwrap();
+    let mut digest = String::new();
+    let window = files::read_snapshot(&ws, "wide", Some(2), Some(1), |bytes| {
+        assert_eq!(bytes, body.as_bytes());
+        digest = runtime::storage::file_hash(bytes);
+    })
+    .unwrap();
+    assert_eq!(
+        window,
+        Read::Text(format!("2\t{}", "\u{1fa90}".repeat(LINE_CHARS)))
+    );
+    assert_eq!(read_text(&ws, "wide", Some(3), None), "3\tz\n4\t");
+    let path = ws.resolve("wide").unwrap();
+    let previous = files::Previous::Read {
+        path: &path,
+        digest: Some(&digest),
+    };
+    fs::write(&path, body.replace('z', "y")).unwrap();
+    let never = |_: Approval<'_>| -> io::Result<bool> { panic!("stale edit reached approval") };
+    assert!(
+        files::edit_checked(&ws, "wide", "y", "q", false, &never, previous)
+            .unwrap_err()
+            .contains("Read the current")
+    );
+    assert!(
+        files::write_checked(&ws, "wide", "q", &never, previous)
+            .unwrap_err()
+            .contains("Read the current")
+    );
+}
+
+#[test]
 fn read_reminds_of_an_empty_file_or_an_offset_past_the_end() {
     let (dir, ws) = workspace();
     fs::write(dir.path().join("empty.txt"), "").unwrap();

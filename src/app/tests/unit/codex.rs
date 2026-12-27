@@ -48,6 +48,7 @@ fn both_coding_profiles_use_the_same_search_and_mcp_handlers() {
             ("claude", "claude-scripted")
         };
         let mut agent = syzygy_app_definitions::agents::Agent::plain(provider, model);
+        agent.permissions = Some("ask".into());
         agent.tools = Some(vec![
             "shell".into(),
             "search_web".into(),
@@ -229,6 +230,133 @@ fn opening_requests_match_the_model_catalog() {
             .unwrap()
             .retain(|k, _| k != "input" && k != "model");
         assert_eq!(body, reference["options"], "{model}");
+    }
+}
+
+#[test]
+fn codex_thread_permission_updates_wait_for_operator_input_even_across_tool_results() {
+    use crate::settings::{Edit, plan};
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let (chats, binding) = session(dir.path());
+    let script = Arc::new(Script::serving(MODEL));
+    let gate = Gate::new();
+    let mut reply = support::reply("r1", "", &[("list", "list_agents", "{}")]);
+    reply.calls[0].namespace = Some("collaboration".into());
+    script.then(vec![Step::Gate(gate.clone()), Step::Complete(reply)]);
+    script.reply("r2", "OK", &[]);
+    script.reply("r3", "OK", &[]);
+    let run = || support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    thread::scope(|scope| {
+        let drive = scope.spawn(|| chats.drive("chat", run(), input("start", "Check.")));
+        gate.reached();
+        plan(
+            &chats,
+            &home,
+            "chat",
+            vec![Edit::Permissions(PermissionMode::Ask)],
+        )
+        .unwrap()
+        .unwrap()
+        .save(&chats, "chat")
+        .unwrap();
+        gate.open();
+        assert_eq!(drive.join().unwrap().unwrap(), Finish::Done);
+    });
+    assert_eq!(
+        chats
+            .drive("chat", run(), input("next", "Continue."))
+            .unwrap(),
+        Finish::Done
+    );
+    let requests = script.requests();
+    assert_eq!(requests.len(), 3);
+    for (i, (history, _)) in requests.iter().enumerate() {
+        let count = history.iter().filter(|item| matches!(item, ModelItem::Developer(t) if t.starts_with("<permissions instructions>"))).count();
+        assert_eq!(count, if i == 2 { 2 } else { 1 });
+    }
+    assert!(
+        matches!(requests[1].0.last(), Some(ModelItem::Assistant { results, .. }) if results.len() == 1)
+    );
+    assert!(
+        matches!(requests[2].0.as_slice(), [.., ModelItem::Developer(policy), ModelItem::User(_)] if policy.starts_with("<permissions instructions>"))
+    );
+}
+
+#[test]
+fn changed_approval_policy_is_a_native_developer_item_before_the_next_prompt() {
+    use crate::settings::{Edit, plan};
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let (chats, binding) = session(dir.path());
+    let script = Arc::new(Script::serving(MODEL));
+    let mut capture: Value = serde_json::from_str(include_str!(
+        "../../../definitions/harness/tests/fixtures/codex-0.180.0-alpha.5/permissions.json"
+    ))
+    .unwrap();
+    let facts = chats.settings("chat").unwrap().facts;
+    let env = &mut capture["environment"]["content"][0]["text"];
+    *env = env
+        .as_str()
+        .unwrap()
+        .replace("{root}", &facts.workspace.display().to_string())
+        .replace("{current_date}", &facts.date.to_string())
+        .replace("{timezone}", &facts.timezone)
+        .into();
+    for (i, mode) in [
+        None,
+        Some(PermissionMode::Ask),
+        Some(PermissionMode::Autonomous),
+        None,
+        Some(PermissionMode::ReadOnly),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(mode) = mode {
+            plan(&chats, &home, "chat", vec![Edit::Permissions(mode)])
+                .unwrap()
+                .unwrap()
+                .save(&chats, "chat")
+                .unwrap();
+        }
+        script.reply(&format!("reply-{i}"), "OK", &[]);
+        let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+        assert_eq!(
+            chats
+                .drive("chat", run, input(&format!("turn-{i}"), "Continue."))
+                .unwrap(),
+            Finish::Done
+        );
+        let (history, options) = &script.requests()[i];
+        let body: Value = serde_json::from_str(
+            &runtime::responses::request_body(
+                MODEL,
+                "test-connection",
+                history,
+                options,
+                &runtime::responses::Settings::app_server(MODEL),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let items = body["input"].as_array().unwrap();
+        assert_eq!(items.last().unwrap()["role"], "user");
+        let normalized = |offset: usize| {
+            let mut item = items[items.len() - offset].clone();
+            item.as_object_mut().unwrap().remove("id");
+            item
+        };
+        match i {
+            1 => assert_eq!(normalized(2), capture["ask"]),
+            2 => assert_eq!(normalized(2), capture["autonomous"]),
+            3 => assert_eq!(normalized(2)["role"], "assistant"),
+            4 => {
+                assert_eq!(normalized(3), capture["read_only"]);
+                assert_eq!(normalized(2), capture["environment"]);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1002,6 +1130,8 @@ fn live_web_tools() {
     for profile in ["codex", "claude-code"] {
         let mut agent = syzygy_app_definitions::agents::Agent::plain(&service, MODEL);
         agent.harness = Some(profile.into());
+        // The live test restricts execution to its allowlist below.
+        agent.permissions = Some("ask".into());
         let binding = Session::new(
             agent.definition(None).unwrap(),
             workspace.path().to_owned(),
@@ -1010,7 +1140,7 @@ fn live_web_tools() {
         .unwrap();
         chats.create(profile, &binding).unwrap();
         let provider = crate::providers::open(&service, MODEL, profile, &auth.accounts).unwrap();
-        let approve = |action: Approval<'_>| {
+        let approve = |_: &str, action: Approval<'_>| {
             let Approval::Command { command, .. } = action else {
                 return Ok(false);
             };

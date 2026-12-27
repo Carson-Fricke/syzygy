@@ -9,7 +9,9 @@
 //! Every change is put to the host through [`Approve`] before it is written.
 
 use std::{
+    fmt::Write as _,
     fs, io,
+    io::{BufRead, BufReader, Read as _},
     path::{Path, PathBuf},
 };
 
@@ -82,9 +84,11 @@ pub fn read(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<Read, String> {
-    read_snapshot(ws, file_path, offset, limit, |_| {})
+    read_inner(ws, file_path, offset, limit, None::<fn(&[u8])>)
 }
 
+/// Observe exactly the bytes used to prepare a read, including those
+/// outside the returned window. This binds an edit to the full file.
 pub fn read_snapshot(
     ws: &Workspace,
     file_path: &str,
@@ -92,24 +96,27 @@ pub fn read_snapshot(
     limit: Option<usize>,
     observe: impl FnOnce(&[u8]),
 ) -> Result<Read, String> {
+    read_inner(ws, file_path, offset, limit, Some(observe))
+}
+
+fn read_inner(
+    ws: &Workspace,
+    file_path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    observe: Option<impl FnOnce(&[u8])>,
+) -> Result<Read, String> {
     let path = resolve(ws, file_path)?;
-    let Some(bytes) = contents(&path)? else {
-        return Err(missing(ws));
-    };
-    observe(&bytes);
-    if let Some(media_type) = image_type(&path, &bytes) {
-        return Ok(Read::Image {
-            media_type,
-            data: bytes,
-        });
-    }
-    if extension(&path).as_deref() == Some("pdf") {
-        return Ok(Read::Document {
-            media_type: "application/pdf",
-            data: bytes,
-        });
-    }
-    if !bytes.starts_with(&UTF16_BOM) && bytes[..bytes.len().min(SNIFFED)].contains(&0) {
+    let mut file = open(&path)?.ok_or_else(|| missing(ws))?;
+    let mut bytes = Vec::with_capacity(SNIFFED);
+    (&mut file)
+        .take(SNIFFED as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let image = image_type(&path, &bytes);
+    let pdf = extension(&path).as_deref() == Some("pdf");
+    let wide = bytes.starts_with(&UTF16_BOM);
+    if image.is_none() && !pdf && !wide && bytes.contains(&0) {
         let kind = path
             .extension()
             .map(|extension| format!(".{} ", extension.to_string_lossy()))
@@ -118,7 +125,74 @@ pub fn read_snapshot(
             "This tool cannot read binary files. The file appears to be a binary {kind}file."
         ));
     }
-    Ok(Read::Text(numbered(&text_of(&bytes), offset, limit)))
+    let observe_full = observe.is_some() || image.is_some() || pdf || wide;
+    if observe_full {
+        file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if let Some(observe) = observe {
+            observe(&bytes);
+        }
+        if let Some(media_type) = image {
+            return Ok(Read::Image {
+                media_type,
+                data: bytes,
+            });
+        }
+        if pdf {
+            return Ok(Read::Document {
+                media_type: "application/pdf",
+                data: bytes,
+            });
+        }
+        if wide {
+            bytes = text_of(&bytes).into_bytes();
+        }
+    }
+    let header = if wide {
+        &bytes[..]
+    } else {
+        bytes.strip_prefix(&UTF8_BOM).unwrap_or(&bytes)
+    };
+    // A plain UTF-8 read only touches the header and the requested window.
+    // For a snapshot the file has already been consumed: never append bytes
+    // that could have been written after the observation.
+    let result = if observe_full {
+        numbered(header, offset, limit)
+    } else {
+        numbered(header.chain(BufReader::new(file)), offset, limit)
+    };
+    result.map(Read::Text).map_err(|e| e.to_string())
+}
+
+/// An existing file must match the version the caller actually read.
+/// Check the same bytes used for the preview, before requesting approval.
+#[derive(Default, Clone, Copy)]
+pub enum Previous<'a> {
+    #[default]
+    Unchecked,
+    Read {
+        path: &'a Path,
+        digest: Option<&'a str>,
+    },
+}
+
+impl Previous<'_> {
+    fn contents(self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+        let bytes = contents(path)?;
+        if let Self::Read {
+            path: expected,
+            digest,
+        } = self
+            && (path != expected
+                || bytes.as_ref().is_some_and(|data| {
+                    digest.is_none_or(|d| d != runtime::storage::file_hash(data))
+                }))
+        {
+            return Err(
+                "Read the current version of this file before editing or overwriting it.".into(),
+            );
+        }
+        Ok(bytes)
+    }
 }
 
 /// Claude Code's Write: `content` as the whole of the file at `file_path`,
@@ -130,8 +204,18 @@ pub fn write(
     content: &str,
     approve: &dyn Approve,
 ) -> Result<Written, String> {
+    write_checked(ws, file_path, content, approve, Previous::Unchecked)
+}
+
+pub fn write_checked(
+    ws: &Workspace,
+    file_path: &str,
+    content: &str,
+    approve: &dyn Approve,
+    previous: Previous<'_>,
+) -> Result<Written, String> {
     let path = resolve(ws, file_path)?;
-    let original = contents(&path)?;
+    let original = previous.contents(&path)?;
     let before = original.as_deref().map(text_of);
     let text = match before {
         None => format!(
@@ -168,6 +252,26 @@ pub fn edit(
     replace_all: bool,
     approve: &dyn Approve,
 ) -> Result<Edited, String> {
+    edit_checked(
+        ws,
+        file_path,
+        old_string,
+        new_string,
+        replace_all,
+        approve,
+        Previous::Unchecked,
+    )
+}
+
+pub fn edit_checked(
+    ws: &Workspace,
+    file_path: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+    approve: &dyn Approve,
+    previous: Previous<'_>,
+) -> Result<Edited, String> {
     if old_string == new_string {
         return Err(refused(
             "No changes to make: old_string and new_string are exactly the same.",
@@ -177,7 +281,7 @@ pub fn edit(
     let old = old_string.replace("\r\n", "\n");
     let new = new_string.replace("\r\n", "\n");
     let updated = format!("The file {file_path} has been updated successfully.");
-    let Some(bytes) = contents(&path)? else {
+    let Some(bytes) = previous.contents(&path)? else {
         if !old.is_empty() {
             return Err(refused(&missing(ws)));
         }
@@ -396,45 +500,68 @@ fn replace(body: &str, old: &str, new: &str, all: bool) -> String {
 /// numbers them, or the reminder Read sends when they hold no text. A line
 /// ends at LF, and a CR before the LF is dropped; text that ends in a line
 /// break has an empty last line.
-fn numbered(text: &str, offset: Option<usize>, limit: Option<usize>) -> String {
-    let lines: Vec<&str> = if text.is_empty() {
-        Vec::new()
-    } else {
-        text.split('\n')
-            .map(|line| line.strip_suffix('\r').unwrap_or(line))
-            .collect()
-    };
-    let first = offset.unwrap_or(1).max(1);
-    let limit = match limit {
-        None | Some(0) => LINE_LIMIT,
-        Some(limit) => limit,
-    };
-    let chosen = &lines[(first - 1).min(lines.len())..];
-    let chosen = &chosen[..chosen.len().min(limit)];
-    if chosen.is_empty() || chosen == [""] {
-        return if lines.is_empty() {
-            "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>"
-                .to_owned()
-        } else {
-            format!(
-                "<system-reminder>Warning: the file exists but is shorter than the provided offset ({}). The file has {} lines.</system-reminder>",
-                offset.unwrap_or(1),
-                lines.len()
-            )
-        };
+fn numbered(
+    mut input: impl BufRead,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> io::Result<String> {
+    if input.fill_buf()?.is_empty() {
+        return Ok("<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>".to_owned());
     }
-    let numbered: Vec<String> = chosen
-        .iter()
-        .zip(first..)
-        .map(|(line, number)| {
-            let line = match line.char_indices().nth(LINE_CHARS) {
-                Some((end, _)) => &line[..end],
-                None => line,
-            };
-            format!("{number}\t{line}")
-        })
-        .collect();
-    numbered.join("\n")
+    let first = offset.unwrap_or(1).max(1);
+    let limit = limit.filter(|n| *n > 0).unwrap_or(LINE_LIMIT);
+    let mut output = String::new();
+    let mut line = Vec::new();
+    let mut number = 1;
+    let mut has_text = false;
+    loop {
+        let selected = (first..=first.saturating_add(limit - 1)).contains(&number);
+        line.clear();
+        let more = read_line(&mut input, &mut line, selected)?;
+        if selected {
+            let text = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line));
+            if number > first {
+                output.push('\n');
+            }
+            has_text |= number > first || !text.is_empty();
+            write!(output, "{number}\t").unwrap();
+            output.extend(text.chars().take(LINE_CHARS));
+            if has_text && number - first + 1 == limit {
+                break;
+            }
+        }
+        if !more {
+            break;
+        }
+        number += 1;
+    }
+    if !has_text {
+        return Ok(format!(
+            "<system-reminder>Warning: the file exists but is shorter than the provided offset ({}). The file has {number} lines.</system-reminder>",
+            offset.unwrap_or(1)
+        ));
+    }
+    Ok(output)
+}
+
+/// Consume one logical line. Retain at most four bytes per returned
+/// Unicode scalar and report whether LF started another (possibly empty) line.
+fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>, selected: bool) -> io::Result<bool> {
+    loop {
+        let bytes = input.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        let end = bytes.iter().position(|b| *b == b'\n');
+        let n = end.unwrap_or(bytes.len());
+        if selected {
+            line.extend_from_slice(&bytes[..n.min(LINE_CHARS * 4 - line.len())]);
+        }
+        input.consume(n + usize::from(end.is_some()));
+        if end.is_some() {
+            return Ok(true);
+        }
+    }
 }
 
 /// The media type of an image file, judged by its extension and then by
@@ -469,12 +596,24 @@ fn extension(path: &Path) -> Option<String> {
 /// The bytes of the file at `path`, or `None` when there is none. A
 /// directory is an error, worded as Node words it.
 fn contents(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    open(path)?
+        .map(|mut file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            Ok(bytes)
+        })
+        .transpose()
+}
+
+fn open(path: &Path) -> Result<Option<fs::File>, String> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => Err(format!(
             "EISDIR: illegal operation on a directory, read '{}'",
             shown(path)
         )),
-        Ok(_) => fs::read(path).map(Some).map_err(|error| error.to_string()),
+        Ok(_) => fs::File::open(path)
+            .map(Some)
+            .map_err(|error| error.to_string()),
         Err(error) if absent(&error) => Ok(None),
         Err(error) => Err(error.to_string()),
     }

@@ -15,7 +15,7 @@ pub use local_projection::{
 };
 pub use log::{
     Appended, CONVERSATION, Changed, Entry, Found, Hold, Holding, Log, LogError, MemoryLog,
-    Metadata, NewEntry, Plan, Query, Watch, Write, combine, plan, selects, validate,
+    Metadata, NewEntry, Plan, Query, Revision, Watch, Write, combine, plan, selects, validate,
 };
 pub use notifications::{CommitVersions, ConversationKey};
 pub use timeline::{

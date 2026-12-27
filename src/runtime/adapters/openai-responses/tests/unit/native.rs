@@ -21,8 +21,17 @@ fn send_with_options(
     items: &[ModelItem],
     options: &RequestOptions,
 ) -> Result<ResponseStream, Error> {
+    send_authorized(client, items, options, "test")
+}
+
+fn send_authorized(
+    client: &ChatGpt,
+    items: &[ModelItem],
+    options: &RequestOptions,
+    token: &str,
+) -> Result<ResponseStream, Error> {
     let model = "gpt-6.3-astra";
-    let (binding, payload) = crate::wire::prepare(
+    let (binding, payload) = crate::wire::render(
         model,
         "fixture",
         items,
@@ -32,7 +41,7 @@ fn send_with_options(
     .unwrap();
     let grant = Access {
         scope: "fixture".into(),
-        token: "test".into(),
+        token: token.into(),
         workspace: Some("test".into()),
     };
     client
@@ -102,6 +111,33 @@ fn prewarm_surfaces_throttling_and_never_repeats_unexpected_output() {
             ));
         }
     }
+}
+
+#[test]
+fn rotating_the_grant_requires_a_new_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = loopback_client(listener.local_addr().unwrap(), Backend::Codex);
+    let server = thread::spawn(move || {
+        for id in ["first", "second"] {
+            let mut peer = accept(&listener);
+            complete(
+                &mut peer,
+                id,
+                json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]),
+            );
+        }
+    });
+    for token in ["first", "second"] {
+        let stream = send_authorized(
+            &client,
+            &[ModelItem::user("test")],
+            &RequestOptions::default(),
+            token,
+        )
+        .unwrap();
+        assert_eq!(drain(stream).1.unwrap().id, token);
+    }
+    server.join().unwrap();
 }
 
 #[test]
@@ -259,4 +295,51 @@ fn disconnect_after_generation_does_not_repeat_the_request() {
     server.join().unwrap();
     let state = client.native.state.lock().unwrap();
     assert!(state.http_only && state.idle.is_none());
+}
+
+#[test]
+#[ignore = "loopback only, measures long-context continuation"]
+fn perf_probe_codex_continuation() {
+    const N: usize = 15;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = loopback_client(listener.local_addr().unwrap(), Backend::Codex);
+    let server = thread::spawn(move || {
+        let mut peer = accept(&listener);
+        for id in 0..=N {
+            if id > 0 {
+                let frame = read(&mut peer);
+                assert_eq!(frame["previous_response_id"], format!("r{}", id - 1));
+                assert_eq!(frame["input"].as_array().unwrap().len(), 1);
+            }
+            complete(
+                &mut peer,
+                &format!("r{id}"),
+                json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]),
+            );
+        }
+    });
+    let mut history: Vec<_> = (0..1000)
+        .map(|i| ModelItem::user(format!("sample {i} {}", "x".repeat(512))))
+        .collect();
+    let mut samples = Vec::new();
+    for i in 0..=N {
+        let start = Instant::now();
+        let reply = drain(send(&client, &history)).1.unwrap();
+        if i > 0 {
+            samples.push(start.elapsed());
+        }
+        assert_eq!(reply.text, "OK");
+        history.push(ModelItem::Assistant {
+            reply,
+            results: vec![],
+        });
+        history.push(ModelItem::user("next"));
+    }
+    server.join().unwrap();
+    samples.sort();
+    println!(
+        "codex 1000 items, mock warm continuation, median {:?}, worst {:?}",
+        samples[N / 2],
+        samples[N - 1]
+    );
 }

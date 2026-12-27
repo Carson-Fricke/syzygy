@@ -160,30 +160,33 @@ fn shell(setup: &Setup) -> bash::Bash {
 
 /// Claude Code's Read.
 pub fn read(setup: &Setup, arguments: &Map<String, Value>) -> ToolOutcome {
-    read_versioned(setup, arguments, &mut None)
+    read_versioned(setup, arguments, &mut Version::default())
 }
 
 fn read_versioned(
     setup: &Setup,
     arguments: &Map<String, Value>,
-    version: &mut Option<String>,
+    version: &mut Version<'_>,
 ) -> ToolOutcome {
     let path = string(arguments, "file_path").unwrap_or_default();
     let tasks = Workspace::new(&setup.tasks).ok();
     let workspace = reading(setup, &tasks, path);
     let encode = |data: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(data);
-    match files::read_snapshot(
-        workspace,
-        path,
-        count(arguments, "offset"),
-        count(arguments, "limit")
-            .filter(|limit| *limit > 0)
-            .or_else(|| {
-                (arguments.get("allow_large").and_then(Value::as_bool) == Some(true))
-                    .then_some(usize::MAX)
-            }),
-        |bytes| *version = Some(runtime::storage::file_hash(bytes)),
-    ) {
+    let offset = count(arguments, "offset");
+    let limit = count(arguments, "limit")
+        .filter(|limit| *limit > 0)
+        .or_else(|| {
+            (arguments.get("allow_large").and_then(Value::as_bool) == Some(true))
+                .then_some(usize::MAX)
+        });
+    let result = if matches!(version.previous, files::Previous::Read { .. }) {
+        files::read_snapshot(workspace, path, offset, limit, |bytes| {
+            version.committed = Some(runtime::storage::file_hash(bytes))
+        })
+    } else {
+        files::read(workspace, path, offset, limit)
+    };
+    match result {
         Ok(Read::Text(text)) => ToolOutcome::ok(text),
         Ok(Read::Image { media_type, data }) => ToolOutcome::ok("").with_part(Part::Image {
             media_type: media_type.into(),
@@ -211,11 +214,11 @@ fn changed(
     setup: &Setup,
     tool: &str,
     result: Result<files::Written, String>,
-    version: &mut Option<String>,
+    version: &mut Version<'_>,
 ) -> ToolOutcome {
     match result {
         Ok(written) => {
-            *version = Some(written.sha256);
+            version.committed = Some(written.sha256);
             let path = setup.workspace.relative(&written.path);
             ToolOutcome::ok(written.text).with_effect(diff::effect(
                 &path,
@@ -229,34 +232,35 @@ fn changed(
 
 /// Claude Code's Write.
 pub fn write(setup: &Setup, arguments: &Map<String, Value>) -> ToolOutcome {
-    write_versioned(setup, arguments, &mut None)
+    write_versioned(setup, arguments, &mut Version::default())
 }
 
 fn write_versioned(
     setup: &Setup,
     arguments: &Map<String, Value>,
-    version: &mut Option<String>,
+    version: &mut Version<'_>,
 ) -> ToolOutcome {
-    let result = files::write(
+    let result = files::write_checked(
         &setup.workspace,
         string(arguments, "file_path").unwrap_or_default(),
         string(arguments, "content").unwrap_or_default(),
         setup.approve.as_ref(),
+        version.previous,
     );
     changed(setup, "Write", result, version)
 }
 
 /// Claude Code's Edit.
 pub fn edit(setup: &Setup, arguments: &Map<String, Value>) -> ToolOutcome {
-    edit_versioned(setup, arguments, &mut None)
+    edit_versioned(setup, arguments, &mut Version::default())
 }
 
 fn edit_versioned(
     setup: &Setup,
     arguments: &Map<String, Value>,
-    version: &mut Option<String>,
+    version: &mut Version<'_>,
 ) -> ToolOutcome {
-    let result = files::edit(
+    let result = files::edit_checked(
         &setup.workspace,
         string(arguments, "file_path").unwrap_or_default(),
         string(arguments, "old_string").unwrap_or_default(),
@@ -266,6 +270,7 @@ fn edit_versioned(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         setup.approve.as_ref(),
+        version.previous,
     );
     changed(setup, "Edit", result, version)
 }
@@ -294,7 +299,12 @@ pub fn grep(setup: &Setup, arguments: &Map<String, Value>) -> ToolOutcome {
 }
 
 type Call = fn(&Setup, &Map<String, Value>) -> ToolOutcome;
-type FileCall = fn(&Setup, &Map<String, Value>, &mut Option<String>) -> ToolOutcome;
+#[derive(Default)]
+struct Version<'a> {
+    previous: files::Previous<'a>,
+    committed: Option<String>,
+}
+type FileCall = fn(&Setup, &Map<String, Value>, &mut Version<'_>) -> ToolOutcome;
 
 /// Claude Code's tools, offered at the top level by their own names.
 pub fn tools(setup: Setup) -> Result<ToolSet, Error> {

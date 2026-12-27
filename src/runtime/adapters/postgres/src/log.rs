@@ -18,16 +18,17 @@ use std::{
     time::Duration,
 };
 
-use postgres::{
-    Client, Config, Row, error::SqlState, fallible_iterator::FallibleIterator, types::ToSql,
-};
+use postgres::{Config, Row, error::SqlState, fallible_iterator::FallibleIterator, types::ToSql};
 use serde_json::{Value, json};
 use syzygy_runtime_storage::{
     AppendFailure, Appended, CONVERSATION, Changed, Entry, Found, Hold, Holding, Log, LogError,
     Metadata, Plan, Query, Watch, Write, append_log_transaction, combine, plan, validate,
 };
 
-use crate::{PostgresFiles, lock_key, pool::Pool};
+use crate::{
+    PostgresFiles, lock_key,
+    pool::{Connection, Pool},
+};
 
 /// How a log reaches and uses its table.
 #[derive(Clone, Debug)]
@@ -166,7 +167,7 @@ impl PostgresLog {
 
     fn attempt(
         &self,
-        client: &mut Client,
+        client: &mut Connection,
         workspace: &str,
         writes: &[Write<'_>],
     ) -> Result<Vec<Appended>, AppendFailure<LogError>> {
@@ -186,9 +187,14 @@ impl PostgresLog {
             client.batch_execute("ROLLBACK").map_err(before_commit)?;
             return Ok(joined);
         }
+        // A single parameter array per column keeps statement size constant.
+        // Body stays text so arbitrary JSON, including escaped NULs, round-trips.
         let insert = format!(
-            "INSERT INTO {} (workspace, conversation, position, id, kind, answers, parent, \
-             metadata, body) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text::jsonb, $9)",
+            "WITH added AS (INSERT INTO {} (workspace,conversation,position,id,kind,answers,parent,metadata,body) \
+             SELECT $1,$2,$3::bigint+(ordinal-1),id,kind,answers,parent,metadata::jsonb,body \
+             FROM unnest($4::text[],$5::text[],$6::text[],$7::text[],$8::text[],$9::text[]) \
+             WITH ORDINALITY AS items(id,kind,answers,parent,metadata,body,ordinal) ORDER BY ordinal) \
+             SELECT pg_notify($10,$11)",
             self.table
         );
         let mut appended = Vec::new();
@@ -196,37 +202,29 @@ impl PostgresLog {
             let &Plan::Append(first) = plan else {
                 continue;
             };
+            let stored = i64::try_from(first).map_err(|_| {
+                AppendFailure::Rejected(LogError::Invalid(
+                    "a conversation ran out of positions".into(),
+                ))
+            })?;
+            let mut ids = Vec::new();
+            let mut kinds = Vec::new();
+            let mut answers = Vec::new();
+            let mut parents = Vec::new();
+            let mut metadata = Vec::new();
+            let mut bodies = Vec::new();
+            let invalid = |error| AppendFailure::Rejected(store(error));
             for (position, entry) in (first..).zip(write.entries) {
-                let parent = if entry.kind == CONVERSATION {
+                ids.push(&entry.id);
+                kinds.push(&entry.kind);
+                answers.push(entry.answers.as_deref());
+                parents.push(if entry.kind == CONVERSATION {
                     entry.body.get("parent").and_then(Value::as_str)
                 } else {
                     None
-                };
-                let metadata = serde_json::to_string(&entry.metadata)
-                    .map_err(|error| AppendFailure::Rejected(store(error)))?;
-                let body = serde_json::to_string(&entry.body)
-                    .map_err(|error| AppendFailure::Rejected(store(error)))?;
-                let stored = i64::try_from(position).map_err(|_| {
-                    AppendFailure::Rejected(LogError::Invalid(
-                        "a conversation ran out of positions".into(),
-                    ))
-                })?;
-                client
-                    .execute(
-                        &insert,
-                        &[
-                            &workspace,
-                            &write.conversation,
-                            &stored,
-                            &entry.id,
-                            &entry.kind,
-                            &entry.answers,
-                            &parent,
-                            &metadata,
-                            &body,
-                        ],
-                    )
-                    .map_err(before_commit)?;
+                });
+                metadata.push(serde_json::to_string(&entry.metadata).map_err(invalid)?);
+                bodies.push(serde_json::to_string(&entry.body).map_err(invalid)?);
                 appended.push(Appended {
                     position,
                     new: true,
@@ -234,8 +232,20 @@ impl PostgresLog {
             }
             client
                 .execute(
-                    "SELECT pg_notify($1, $2)",
-                    &[&&*self.channel, &notice(workspace, write.conversation)],
+                    &insert,
+                    &[
+                        &workspace,
+                        &write.conversation,
+                        &stored,
+                        &ids,
+                        &kinds,
+                        &answers,
+                        &parents,
+                        &metadata,
+                        &bodies,
+                        &&*self.channel,
+                        &notice(workspace, write.conversation),
+                    ],
                 )
                 .map_err(before_commit)?;
         }
@@ -249,7 +259,7 @@ impl PostgresLog {
     /// This also keeps an absent conversation absent through the commit.
     fn lock<'a>(
         &self,
-        client: &mut Client,
+        client: &mut Connection,
         workspace: &str,
         conversations: impl Iterator<Item = &'a str>,
     ) -> Result<(), postgres::Error> {
@@ -263,66 +273,51 @@ impl PostgresLog {
             .collect();
         keys.sort_unstable();
         keys.dedup();
-        for key in keys {
-            client.execute("SELECT pg_advisory_xact_lock($1)", &[&key])?;
-        }
+        client.execute(
+            "SELECT pg_advisory_xact_lock(key) FROM unnest($1::bigint[]) AS locks(key) ORDER BY key",
+            &[&keys],
+        )?;
         Ok(())
     }
 
     fn found(
         &self,
-        client: &mut Client,
+        client: &mut Connection,
         workspace: &str,
         write: &Write<'_>,
     ) -> Result<Found, AppendFailure<LogError>> {
-        let newest: i64 = client
-            .query_one(
-                &format!(
-                    "SELECT COALESCE(max(position), 0) FROM {} \
-                     WHERE workspace = $1 AND conversation = $2",
-                    self.table
-                ),
-                &[&workspace, &write.conversation],
-            )
-            .map_err(before_commit)?
-            .get(0);
         let names: Vec<&str> = write
             .entries
             .iter()
             .flat_map(|entry| std::iter::once(entry.id.as_str()).chain(entry.answers.as_deref()))
             .collect();
-        let entries = self
+        let rows = self
             .named(client, workspace, write.conversation, &names)
-            .map_err(AppendFailure::Rejected)?;
+            .map_err(before_commit)?;
         Ok(Found {
-            newest: newest.unsigned_abs(),
-            entries,
+            newest: rows[0].get::<_, i64>(8).unsigned_abs(),
+            entries: matching_entries(&rows).map_err(AppendFailure::Rejected)?,
         })
     }
 
+    /// Get the tip and any matching rows in the same snapshot. The outer join
+    /// also returns a tip when every id in the batch is new.
     fn named(
         &self,
-        client: &mut Client,
+        client: &mut Connection,
         workspace: &str,
         conversation: &str,
         ids: &[&str],
-    ) -> Result<Vec<Entry>, LogError> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        client
-            .query(
-                &format!(
-                    "SELECT {COLUMNS} FROM {} \
-                     WHERE workspace = $1 AND conversation = $2 AND id = ANY($3)",
-                    self.table
-                ),
-                &[&workspace, &conversation, &ids],
-            )
-            .map_err(store)?
-            .iter()
-            .map(entry)
-            .collect()
+    ) -> Result<Vec<Row>, postgres::Error> {
+        client.query(
+            &format!(
+                "SELECT {COLUMNS},tip FROM (SELECT COALESCE(max(position),0) AS tip FROM {0} \
+                WHERE workspace=$1 AND conversation=$2) head \
+             LEFT JOIN {0} ON workspace=$1 AND conversation=$2 AND id=ANY($3)",
+                self.table
+            ),
+            &[&workspace, &conversation, &ids],
+        )
     }
 
     /// After an append failed, what of it landed: all of it, joined; none of
@@ -340,8 +335,10 @@ impl PostgresLog {
                 .iter()
                 .map(|entry| entry.id.as_str())
                 .collect();
-            let stored: HashMap<String, Entry> = self
-                .named(&mut client, workspace, write.conversation, &ids)?
+            let rows = self
+                .named(&mut client, workspace, write.conversation, &ids)
+                .map_err(store)?;
+            let stored: HashMap<String, Entry> = matching_entries(&rows)?
                 .into_iter()
                 .map(|entry| (entry.id.clone(), entry))
                 .collect();
@@ -377,9 +374,41 @@ impl Log for PostgresLog {
         )
     }
 
+    fn revision(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> Result<Option<syzygy_runtime_storage::Revision>, LogError> {
+        // The creation sequence distinguishes a replaced conversation even
+        // when both end at the same deterministic position and event ID.
+        let sql = format!(
+            "SELECT first.seq, last.position, last.id FROM {0} first JOIN {0} last \
+            USING (workspace,conversation) WHERE first.workspace=$1 AND first.conversation=$2 \
+            AND first.position=1 ORDER BY last.position DESC LIMIT 1",
+            self.table
+        );
+        Ok(self
+            .pool
+            .get()?
+            .query_opt(&sql, &[&workspace, &id])
+            .map_err(store)?
+            .map(|row| syzygy_runtime_storage::Revision {
+                generation: row.get::<_, i64>(0).unsigned_abs(),
+                position: row.get::<_, i64>(1).unsigned_abs(),
+                id: row.get(2),
+            }))
+    }
+
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {
         let mut params = Params::default();
-        let mut sql = format!("SELECT {COLUMNS} FROM {} e WHERE true", self.table);
+        let mut sql = if query.per_conversation {
+            format!(
+                "SELECT {COLUMNS} FROM (SELECT DISTINCT ON (workspace,conversation) e.* FROM {} e WHERE true",
+                self.table
+            )
+        } else {
+            format!("SELECT {COLUMNS} FROM {} e WHERE true", self.table)
+        };
         if let Some(workspace) = query.workspace {
             sql += &format!(" AND e.workspace = {}", params.bind(workspace.to_owned()));
         }
@@ -433,11 +462,16 @@ impl Log for PostgresLog {
         if let Some(before) = query.before.and_then(|before| i64::try_from(before).ok()) {
             sql += &format!(" AND e.position < {}", params.bind(before));
         }
-        sql += if query.newest_first {
-            " ORDER BY e.seq DESC"
+        let order = if query.newest_first { " DESC" } else { "" };
+        if query.per_conversation {
+            sql += &format!(" ORDER BY workspace,conversation,position{order}) e");
+        }
+        sql += if query.workspace.is_some() && query.conversation.is_some() {
+            " ORDER BY e.position"
         } else {
             " ORDER BY e.seq"
         };
+        sql += order;
         if let Some(limit) = query.limit {
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
             sql += &format!(" LIMIT {}", params.bind(limit));
@@ -605,6 +639,13 @@ fn owned(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
 
+fn matching_entries(rows: &[Row]) -> Result<Vec<Entry>, LogError> {
+    rows.iter()
+        .filter(|r| r.get::<_, Option<&str>>(3).is_some())
+        .map(entry)
+        .collect()
+}
+
 fn entry(row: &Row) -> Result<Entry, LogError> {
     let position: i64 = row.try_get(2).map_err(store)?;
     let metadata: String = row.try_get(6).map_err(store)?;
@@ -628,7 +669,7 @@ fn notice(workspace: &str, conversation: &str) -> String {
 /// A session advisory lock, released when dropped or when its connection
 /// closes.
 struct SessionLock {
-    client: Client,
+    client: Connection,
     locks: Vec<i64>,
     log: PostgresLog,
 }
@@ -682,7 +723,7 @@ impl Drop for SessionLock {
 
 /// A connection listening on the log's channel.
 struct Notices {
-    client: Client,
+    client: Connection,
 }
 
 impl Watch for Notices {

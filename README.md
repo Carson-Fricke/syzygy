@@ -169,8 +169,23 @@ Click it to change the agent, model, reasoning, Fast mode or permissions.
 offers only what the model supports. A dot marks a setting that differs from
 the agent's own, and the arrow beside it returns to that.
 
-Changing a setting saves it locally without sending a request. Syzygy enforces
-permissions locally and includes a short policy update with the next message.
+Choose **Apply** to save the changes. If a reply is streaming, **Apply and
+continue** interrupts it and retries the same input with the new settings.
+Completed work stays in the chat. A running tool finishes, and any remaining
+calls from the old reply are skipped. An idle chat stays idle.
+
+New Syzygy chats default to **Autonomous** unless the agent or operator
+sets another mode. Enabled tools can edit files and run commands without
+an approval prompt. Use **Ask** for per-action review. Existing chats keep
+their saved mode. Changing permissions also updates pending approvals for
+that chat. A delegate keeps its own restrictions.
+
+Applying only permissions leaves the current reply running. A running tool
+finishes, and the next tool uses the new policy. Claude Code adds its bypass
+guidance once, on the first request in Autonomous mode. Codex sends policy
+changes before the next user prompt, including a filesystem update when
+switching into or out of Read Only. Accept Edits keeps the Ask command policy
+for Codex. Claude has no separate Read Only message.
 Fast mode selects the service tier for the next request. Reasoning changes
 use a request option or an incremental update, depending on the provider.
 All three keep earlier messages intact. A normal request may still
@@ -178,7 +193,7 @@ include the conversation history. The provider controls cache reuse.
 
 Syzygy asks before sending the chat to a different provider or account,
 changing settings that require reprocessing, or shrinking the window enough
-to require a summary. Settings stay locked while a turn runs.
+to require a summary.
 
 **Edit agent** opens the saved agents, each with three tabs. **General** has the
 name, model, reasoning, Fast mode, context window, harness and summaries.
@@ -253,9 +268,9 @@ keep their provider and account binding. See the
 Pick a slug from `syzygy models`. Add `--provider claude`, `deepseek` or `openrouter` to list
 another provider's models. The terminal prints a chat ID. Use `syzygy list`, `syzygy show ID`,
 and `syzygy resume ID` to return to it. Enter `/quit` to leave an interactive
-chat. Workspace reads are available automatically. Edits show an exact
-replacement preview. Edits and commands require approval in an interactive
-terminal. Approved commands run with the current OS user's permissions.
+chat. Workspace reads are available automatically. Use `--permissions ask`
+to review edits and commands in an interactive terminal. Commands run with
+the current OS user's permissions.
 
 To use Claude with an API key, set `ANTHROPIC_API_KEY` to a key from the
 [Claude Console](https://platform.claude.com) and start a chat.
@@ -323,7 +338,7 @@ OpenRouter. The coding agent uses Claude.
 | `harness` | `claude-code`, `codex`, `dsh` or `plain`. The model's own when left out |
 | `compaction` | `on` summarizes a chat that no longer fits, `80%` does so at that share of the window, `off` never does |
 | `instructions` | Added to the harness's prompt, or used alone with `"replace_prompt": true` |
-| `permissions` | `read-only`, `ask`, `accept-edits` or `autonomous` |
+| `permissions` | `read-only`, `ask`, `accept-edits` or `autonomous` (default) |
 | `tools` | What the agent may use. A coding agent's tools when left out |
 | `skills` | Names of Markdown files in `SYZYGY_HOME/skills`, without `.md` |
 | `delegates` | Saved agents it can hand tasks to |

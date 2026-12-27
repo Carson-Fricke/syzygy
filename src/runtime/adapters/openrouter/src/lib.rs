@@ -156,14 +156,8 @@ impl ChatCompletions {
                 headers.insert(header::HeaderName::from_static(name), value);
             }
         }
-        // Each response runs its own runtime, so a pooled connection would be
-        // driven by a runtime no later request runs: none is kept.
-        let http = Client::builder()
+        let http = syzygy_provider_http::client(settings.connect_timeout, settings.timeout)
             .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(0)
-            .connect_timeout(settings.connect_timeout)
-            .read_timeout(settings.timeout)
             .build()
             .map_err(|_| ProviderError::invalid("could not build the OpenRouter client"))?;
         Ok(Self {

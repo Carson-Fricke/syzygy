@@ -200,7 +200,7 @@ impl Home {
             {
                 let delegate = builtin(config, &name, most, self.interactive)?;
                 if name == "worker" {
-                    for model in providers::agent_models(account) {
+                    for model in providers::agent_models(account).iter() {
                         providers::add(registry, account, &model.id, None)?;
                     }
                 } else {

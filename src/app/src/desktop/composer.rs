@@ -2,11 +2,20 @@ use super::motion::Button;
 use super::{
     Desktop, SendPrompt, options,
     view::{LINE, MUTED, PANEL, TEXT, icon, label, row, stack},
+    worker,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Disableable, IconName, Sizable, button::ButtonVariants, input::Input,
 };
+use std::sync::{Arc, LazyLock};
+
+static WIFI: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Svg,
+        include_bytes!("../../assets/wifi.svg").to_vec(),
+    ))
+});
 
 impl Desktop {
     pub(super) fn composer(&self, id: usize, column: Pixels, cx: &mut Context<Self>) -> Div {
@@ -51,10 +60,17 @@ impl Desktop {
             );
         }
         if let Some(status) = retry {
-            panel = panel.child(notice("chat-retry", status, MUTED));
+            panel = panel.child(
+                row()
+                    .id("chat-retry")
+                    .h(px(16.))
+                    .gap_1p5()
+                    .child(img(Arc::clone(&WIFI)).size(px(14.)).flex_none())
+                    .child(label(status.clone(), MUTED).min_w_0().truncate()),
+            );
         }
-        if let Some((request, preview, _)) = chat.approvals.front() {
-            panel = panel.child(self.approval(index, *request, preview, cx));
+        if let Some(pending) = chat.approvals.front() {
+            panel = panel.child(self.approval(index, pending, cx));
         }
         let action = if chat.busy && !has_text {
             Button::new("stop")
@@ -71,7 +87,7 @@ impl Desktop {
                     IconName::ArrowUp
                 })
                 .tooltip(if resume { "Resume" } else { "Send" })
-                .disabled(stale || (!has_text && !resume))
+                .disabled(chat.loading() || stale || (!has_text && !resume))
                 .on_click(cx.listener(move |this, _, window, cx| this.send(id, window, cx)))
         }
         .primary()
@@ -184,7 +200,7 @@ impl Desktop {
             .h(px(18.))
             .max_w((column - px(95.)).clamp(px(48.), px(320.)))
             .truncate();
-        if chat.busy || (chat.options.is_none() && !chat.can_configure) {
+        if !chat.can_edit_settings() {
             return row()
                 .gap_1()
                 .child(icon(IconName::Bot, 15.).text_color(rgb(MUTED)))
@@ -200,7 +216,6 @@ impl Desktop {
                     .small()
                     .ghost()
                     .tooltip("Agent and settings")
-                    .disabled(chat.configuring)
                     .child(name)
                     .child(icon(
                         if open {
@@ -221,20 +236,25 @@ impl Desktop {
     fn approval(
         &self,
         index: usize,
-        request: uuid::Uuid,
-        preview: &str,
+        pending: &worker::PendingApproval,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut choices = row().gap_2().child(label("Allow this action?", TEXT));
+        let request = pending.id;
+        let question = if pending.owner == self.chats[index].id {
+            "Allow this action?"
+        } else {
+            "Allow this delegate's action?"
+        };
+        let mut choices = row().gap_2().child(label(question, TEXT));
         for (name, allow) in [("Deny", false), ("Allow once", true)] {
             choices = choices.child(Button::new(name).small().label(name).on_click(cx.listener(
                 move |this, _, _, cx| {
                     if let Some(chat) = this.chats.get_mut(index)
                         && !chat.stopping
-                        && let Some((_, _, answer)) =
-                            chat.approvals.pop_front_if(|(id, ..)| *id == request)
+                        && let Some(pending) =
+                            chat.approvals.pop_front_if(|pending| pending.id == request)
                     {
-                        let _ = answer.send(allow);
+                        let _ = pending.answer.send(allow);
                     }
                     cx.notify();
                 },
@@ -252,7 +272,7 @@ impl Desktop {
                     .overflow_y_scroll()
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_size(px(13.))
-                    .child(preview.to_owned()),
+                    .child(pending.preview.clone()),
             )
             .child(choices)
     }

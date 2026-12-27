@@ -375,6 +375,15 @@ fn queries_select_entries(log: &dyn Log) {
             .collect()
     };
     let here = Query::conversation(WORKSPACE, "queries");
+    let tip = log.revision(WORKSPACE, "queries").unwrap().unwrap();
+    assert_eq!((tip.position, tip.id.as_str()), (6, "n2"));
+    let latest = Query::everywhere()
+        .kinds(&["job.started"])
+        .ids(&["j1", "j2", "j3"])
+        .per_conversation();
+    assert_eq!(ids(latest), ["j1", "j1"]);
+    assert_eq!(ids(latest.newest_first()), ["j1", "j3"]);
+    assert_eq!(ids(latest.newest_first().limit(1)), ["j1"]);
     assert_eq!(ids(here.kinds(&["job.started"])), ["j1", "j2", "j3"]);
     assert_eq!(
         ids(here.kinds(&["job.started"]).unanswered(&[])),

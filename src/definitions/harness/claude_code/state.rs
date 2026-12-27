@@ -38,47 +38,35 @@ pub(super) fn file(
     // Other profiles share these handlers under their own tool names.
     // Their edit rules do not include Claude's read-before-write check.
     if !matches!(ctx.tool.as_str(), "Read" | "Write" | "Edit") {
-        return Ok(call(setup, args, &mut None));
+        return Ok(call(setup, args, &mut Version::default()));
     }
     let Some(name) = string(args, "file_path") else {
-        return Ok(call(setup, args, &mut None));
+        return Ok(call(setup, args, &mut Version::default()));
     };
     let Ok(path) = setup.workspace.resolve(name) else {
-        return Ok(call(setup, args, &mut None));
+        return Ok(call(setup, args, &mut Version::default()));
     };
     let kind = format!(
         "claude.file.{}",
         file_hash(path.as_os_str().as_encoded_bytes())
     );
-    let writing = matches!(ctx.tool.as_str(), "Write" | "Edit");
-    let digest = || std::fs::read(&path).ok().map(|b| file_hash(&b));
-    let before = writing.then(digest).flatten();
-    if writing
-        && let Some(hash) = &before
-        && latest(ctx, &kind)?.as_ref().and_then(Value::as_str) != Some(hash.as_str())
-    {
-        return Ok(ToolOutcome::failed(ToolFailure::new(
-            &ctx.tool,
-            "Read the current version of this file before editing or overwriting it.",
-        )));
-    }
-    // Also compare against the exact snapshot the edit was prepared from.
-    let mut guarded = setup.clone();
-    let approve = setup.approve.clone();
-    let expected = before.clone();
-    guarded.approve = Arc::new(move |action: syzygy_local_tools::Approval<'_>| {
-        if let syzygy_local_tools::Approval::Edit { path, .. } = &action
-            && std::fs::read(path).ok().map(|b| file_hash(&b)) != expected
-        {
-            return Err(std::io::Error::other("File changed. Read it again."));
-        }
-        approve.approve(action)
-    });
-    // A later writer must not get credited as if this tool had read its bytes.
-    let mut version = None;
-    let out = call(&guarded, args, &mut version);
+    let saved = if matches!(ctx.tool.as_str(), "Write" | "Edit") {
+        latest(ctx, &kind)?
+    } else {
+        None
+    };
+    // Validate the exact bytes used for the preview. The file tool compares
+    // them again under the write lock after the user grants approval.
+    let mut version = Version {
+        previous: files::Previous::Read {
+            path: &path,
+            digest: saved.as_ref().and_then(Value::as_str),
+        },
+        committed: None,
+    };
+    let out = call(setup, args, &mut version);
     if out.ok
-        && let Some(hash) = version
+        && let Some(hash) = version.committed
     {
         return Ok(remember(ctx, &kind, json!(hash), out));
     }

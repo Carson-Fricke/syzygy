@@ -16,6 +16,7 @@ mod context_usage;
 mod editor;
 mod options;
 mod panel;
+mod refresh;
 mod sidebar;
 mod transcript;
 mod turn_selector;
@@ -134,6 +135,7 @@ struct Chat {
     served_by: String,
     served: Option<ServedModel>,
     transcript: Transcript,
+    refresh: refresh::Pending,
     workflow: Option<Workflow>,
     busy: bool,
     /// A settings change is being checked.
@@ -144,11 +146,48 @@ struct Chat {
     /// The initial message, submitting tab and draft at the time of submission.
     submitted: Option<(String, Id, String)>,
     /// Actions waiting for the operator, oldest first.
-    approvals: VecDeque<(uuid::Uuid, String, mpsc::Sender<bool>)>,
+    approvals: VecDeque<worker::PendingApproval>,
     error: Option<String>,
 }
 
 impl Chat {
+    /// A delegate can be more restricted than the parent displaying its prompt.
+    fn review_approvals(&mut self) {
+        if self.approvals.is_empty() {
+            return;
+        }
+        let Some(mode) = self
+            .config
+            .as_ref()
+            .and_then(|c| c.values().ok())
+            .map(|v| v.permissions)
+        else {
+            return;
+        };
+        self.approvals.retain(|pending| {
+            if pending.owner == self.id
+                && let Some(allow) = pending.kind.decision(mode)
+            {
+                let _ = pending.answer.send(allow);
+                return false;
+            }
+            true
+        });
+    }
+
+    fn can_edit_settings(&self) -> bool {
+        !self.removed
+            && !self.stopping
+            && !self.configuring
+            && !self.agent
+            && self.workflow.is_none()
+            && if self.options.is_some() {
+                !self.busy // Wait for the worker to create the chat before editing its journal.
+            } else {
+                self.busy || self.can_configure
+            }
+    }
+
     /// Settle what an untouched draft would run. Nothing is asked over the
     /// network: a missing catalog leaves the model open until the account's
     /// list has been read.
@@ -192,11 +231,15 @@ impl Chat {
 
     /// Read a saved chat's settings.
     fn load(&mut self, chats: &Chats) -> Result<()> {
-        let saved = chats.settings(&self.id)?;
+        self.show_settings(chats.settings(&self.id)?);
+        Ok(())
+    }
+
+    fn show_settings(&mut self, saved: runtime::engine::configuration::Configuration) {
         self.served_by = saved.effective.resolved.binding.provider.clone();
         self.served = Some(providers::recorded(&saved.effective));
         self.config = Some(saved.config);
-        Ok(())
+        self.review_approvals();
     }
 
     /// What the chat runs with. While a draft's model is open, the first one
@@ -205,7 +248,9 @@ impl Chat {
         self.config.clone().unwrap_or_else(|| {
             let mut listed = runtime::responses::catalog::listed().into_iter();
             let first = listed.next().map(|served| served.id).unwrap_or_default();
-            syzygy_coding_agent::coding(first, None)
+            syzygy_app_definitions::agents::Agent::plain("chatgpt", &first)
+                .definition(None)
+                .expect("valid default chat agent")
         })
     }
 
@@ -230,61 +275,22 @@ impl Chat {
         }
     }
 
-    /// Apply what landed in the chat's log since the transcript last looked.
-    /// While no run is going, also look whether one could continue the chat.
-    fn refresh(&mut self, chats: &Chats) -> Result<()> {
-        if let Some(wf) = &mut self.workflow {
-            self.title = wf.refresh(chats, &self.id)?;
-            self.status = wf.status().into();
-            return Ok(());
-        }
-        if self.transcript.position == 0 && self.fork_at.is_some() && self.transcript.inherited == 0
-        {
-            self.transcript.inherit(chats.inherited(&self.id)?);
-            for message in chats.engine().inherited_context(&self.id)? {
-                self.transcript.usage.message(&message);
-            }
-        }
-        for event in chats.events(&self.id, self.transcript.position)? {
-            self.apply_event(&event);
-            if (self.agent || !self.busy)
-                && let runtime::engine::read::Fact::Output(output) = &event.fact
-                && let Some(turn) = self.transcript.streaming()
-            {
-                let text = match output.channel {
-                    OutputChannel::Text => &mut turn.partial,
-                    OutputChannel::Reasoning => &mut turn.thinking,
-                };
-                if output.offset == 0 {
-                    text.clear()
-                }
-                text.push_str(&output.text);
-            }
-        }
-        if !self.busy || self.agent {
-            let capabilities = chats.engine().capabilities(&self.id, 0)?;
-            self.accepts_input = capabilities.can_message;
-            self.can_configure = capabilities.can_configure;
-            self.resumable = capabilities.can_resume;
-        }
-        if self.agent {
-            self.status = chats
-                .engine()
-                .agent(&self.id)?
-                .status
-                .as_str()
-                .replace('_', " ");
-            return Ok(());
-        }
-        Ok(())
-    }
-
     fn apply_event(&mut self, event: &runtime::engine::read::Event) {
         let first = self.transcript.turns.len() == self.transcript.inherited;
         self.transcript.apply(event);
-        if let runtime::engine::read::Fact::Attributes(changes) = &event.fact
-            && let Some(title) = changes.get("title").and_then(Value::as_str)
-        {
+        self.update_title(first, Self::event_title(event));
+    }
+
+    fn event_title(event: &runtime::engine::read::Event) -> Option<&str> {
+        if let runtime::engine::read::Fact::Attributes(changes) = &event.fact {
+            changes.get("title").and_then(Value::as_str)
+        } else {
+            None
+        }
+    }
+
+    fn update_title(&mut self, first: bool, title: Option<&str>) {
+        if let Some(title) = title {
             self.renamed = true;
             self.title = title.to_owned();
         }
@@ -326,6 +332,11 @@ impl History {
 }
 
 struct Desktop {
+    markdown: view::MarkdownCache,
+    sidebar_rows: Option<sidebar::Rows>,
+    discovering: bool,
+    discover_again: bool,
+    recent: VecDeque<usize>,
     history: History,
     show_archived: bool,
     sidebar_width: Option<Pixels>,
@@ -456,6 +467,11 @@ impl Startup {
             searching: false,
             search,
             history: History::default(),
+            markdown: Default::default(),
+            sidebar_rows: Default::default(),
+            discovering: false,
+            discover_again: false,
+            recent: VecDeque::new(),
             show_archived: false,
             sidebar_width: None,
             home,

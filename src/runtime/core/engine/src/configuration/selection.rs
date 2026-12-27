@@ -224,6 +224,18 @@ fn check_model(m: &ModelConfig, s: &ModelSelections) -> Result<(), ConfigError> 
     Ok(())
 }
 impl AgentConfig {
+    /// Only the approval policy can change without replacing the running request.
+    pub fn differs_only_in_permissions(&self, next: &Self) -> bool {
+        if self.spec_hash != next.spec_hash
+            || self.selections.permissions == next.selections.permissions
+        {
+            return false;
+        }
+        let mut selections = self.selections.clone();
+        selections.permissions = next.selections.permissions;
+        selections == next.selections
+    }
+
     pub fn spec(&self) -> &AgentSpec {
         &self.spec
     }

@@ -1,10 +1,14 @@
 //! Independent ChatGPT and Codex sign-ins shared by local runtime hosts.
 
-use crate::{Access, Backend, ChatGpt, HostId, Session, account_error, codex_account::Link};
+use crate::{
+    Access, Backend, ChatGpt, HostId, Session, account_error,
+    codex_account::{Link, Services},
+};
 use reqwest::Url;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use syzygy_runtime_contracts::model::{ProviderError, ServedModel};
 use syzygy_runtime_storage::replace_projection;
@@ -14,6 +18,8 @@ type AccountResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 #[derive(Clone)]
 pub struct AccountStore {
     directory: PathBuf,
+    codex: Arc<Services>,
+    pub(super) clients: Arc<crate::pool::Clients>,
 }
 
 impl AccountStore {
@@ -46,7 +52,11 @@ impl AccountStore {
                 ));
             }
         }
-        Ok(Self { directory })
+        Ok(Self {
+            directory,
+            codex: Default::default(),
+            clients: Default::default(),
+        })
     }
 
     pub fn directory(&self) -> &Path {
@@ -97,6 +107,8 @@ impl AccountStore {
     /// Remove only Syzygy's link. Never revoke a Codex CLI sign-in.
     pub fn disconnect_codex(&self) -> io::Result<()> {
         let _guard = self.lock(Backend::Codex)?;
+        self.codex.reset();
+        self.clients.clear(Backend::Codex);
         match fs::remove_file(self.directory.join("codex.link")) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             other => other,
@@ -116,6 +128,8 @@ impl AccountStore {
     pub(crate) fn save_link(&self, link: &Link) -> AccountResult<()> {
         let data = protect(&serde_json::to_vec(link)?)?;
         replace_projection(&self.directory.join("codex.link"), &data)?;
+        self.codex.reset();
+        self.clients.clear(Backend::Codex);
         Ok(())
     }
 
@@ -129,7 +143,7 @@ impl AccountStore {
             Backend::ChatGpt => Ok(Access::registered(&self.session(client)?)?),
             Backend::Codex => {
                 let _guard = self.lock(Backend::Codex)?;
-                Ok(self.codex_link()?.access(&self.directory)?)
+                Ok(self.codex.access(&self.directory, &self.codex_link()?)?)
             }
         }
     }
@@ -193,6 +207,7 @@ impl AccountStore {
     /// Forget only the public ChatGPT grant.
     pub fn forget(&self) -> io::Result<()> {
         let _guard = self.lock(Backend::ChatGpt)?;
+        self.clients.clear(Backend::ChatGpt);
         match fs::remove_file(self.directory.join("account.grant")) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,

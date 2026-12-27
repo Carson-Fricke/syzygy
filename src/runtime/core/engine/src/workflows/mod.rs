@@ -9,8 +9,8 @@
 //! with its `launch` entry and answers the call with the run's handle; the
 //! caller awaits `pending:<run>`.
 //!
-//! The driver folds the ledger on every pass, so recovery after a restart is
-//! folding it again. It enters each frontier phase once per attempt: an
+//! The driver folds new ledger entries on each pass and reconstructs the
+//! view on restart. It enters each frontier phase once per attempt. An
 //! agent phase spawns its root agent as a child of the run; a deterministic
 //! phase records `invoked` before the extension runs it and `completed`
 //! after. An invocation without a completion is an unknown outcome that

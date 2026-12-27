@@ -20,6 +20,14 @@ use std::{
 };
 use syzygy_local_tools::Approval;
 
+pub(super) struct PendingApproval {
+    pub id: uuid::Uuid,
+    pub owner: String,
+    pub kind: syzygy_local_tools::approve::ActionKind,
+    pub preview: String,
+    pub answer: mpsc::Sender<bool>,
+}
+
 pub(super) enum Update {
     /// The new chat was saved.
     Created,
@@ -30,10 +38,7 @@ pub(super) enum Update {
     Committed(Box<Event>),
     /// Provisional output from the running model request.
     Output(OutputDelta),
-    Approval {
-        preview: String,
-        answer: mpsc::Sender<bool>,
-    },
+    Approval(PendingApproval),
     Finished(std::result::Result<Finish, String>),
 }
 
@@ -75,13 +80,16 @@ impl Request {
             move |delta| {
                 let _ = output.send_blocking(Update::Output(delta));
             },
-            move |action: Approval<'_>| {
+            move |owner, action: Approval<'_>| {
                 let (answer, reply) = mpsc::channel();
                 approvals
-                    .send_blocking(Update::Approval {
+                    .send_blocking(Update::Approval(PendingApproval {
+                        id: uuid::Uuid::new_v4(),
+                        owner: owner.to_owned(),
+                        kind: action.kind(),
                         preview: approval_preview(action),
                         answer,
-                    })
+                    }))
                     .map_err(io::Error::other)?;
                 Ok(reply.recv().unwrap_or(false))
             },

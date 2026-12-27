@@ -326,8 +326,25 @@ pub struct LocalShell {
     cancellation: Option<runtime::contracts::model::Cancellation>,
     closing: Arc<std::sync::atomic::AtomicBool>,
     launching: Arc<Mutex<usize>>,
-    live: Arc<Mutex<HashMap<String, Arc<Live>>>>,
+    sessions: Arc<Sessions>,
     stops: Arc<Mutex<HashMap<JobKey, mpsc::Sender<()>>>>,
+}
+
+/// Retain bounded output long enough to collect the final poll. Running
+/// commands are never evicted. Always lock active before accessing completed
+/// so a poll cannot miss a session while it moves between them.
+struct Sessions {
+    active: Mutex<HashMap<String, Arc<Live>>>,
+    completed: Arc<crate::idle::Idle<(String, Arc<Live>)>>,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self {
+            active: Mutex::default(),
+            completed: crate::idle::Idle::new(16, Duration::from_secs(300)),
+        }
+    }
 }
 
 /// Held through the entire foreground run or until a command has registered
@@ -445,7 +462,7 @@ impl LocalShell {
     pub fn shutdown(&self) {
         self.closing
             .store(true, std::sync::atomic::Ordering::Release);
-        for live in lock(&self.live).values() {
+        for live in lock(&self.sessions.active).values() {
             live.terminate();
         }
         for stop in lock(&self.stops).values() {
@@ -460,6 +477,7 @@ impl LocalShell {
     }
     /// Wait in the background for a session to end, then record how.
     fn watch(&self, owner: Owner, id: String, live: Arc<Live>, mut hold: Hold) {
+        let sessions = Arc::clone(&self.sessions);
         thread::spawn(move || {
             loop {
                 if lock(&live.ended).is_some() {
@@ -472,10 +490,24 @@ impl LocalShell {
                         break;
                     }
                     Ok(None) => thread::sleep(Duration::from_millis(50)),
-                    Err(_) => break,
+                    Err(_) => {
+                        lock(&live.child).stop();
+                        *lock(&live.ended) = Some(None);
+                        break;
+                    }
                 }
             }
             let code = lock(&live.ended).flatten();
+            *lock(&live.child) = SessionChild::Exited(code);
+            lock(&live.stdin).take();
+            live.unread.1.notify_all();
+            {
+                let mut active = lock(&sessions.active);
+                if active.get(&id).is_some_and(|v| Arc::ptr_eq(v, &live)) {
+                    active.remove(&id);
+                    sessions.completed.put((id.clone(), Arc::clone(&live)));
+                }
+            }
             if hold.alive() {
                 finish_job(
                     &owner,
@@ -488,7 +520,12 @@ impl LocalShell {
     }
 
     fn session(&self, owner: &Owner, id: &str) -> Option<Arc<Live>> {
-        let live = lock(&self.live).get(id).cloned()?;
+        let active = lock(&self.sessions.active);
+        let live = active.get(id).cloned().or_else(|| {
+            self.sessions
+                .completed
+                .find_map(|(key, live)| (key == id).then(|| Arc::clone(live)))
+        })?;
         owner.owns(&live).then_some(live)
     }
 
@@ -693,13 +730,24 @@ impl shell::InteractiveSessions for LocalShell {
         }
         let polled = settle(self, &live, until);
         if !polled.running {
-            lock(&self.live).retain(|id, other| id != session || !Arc::ptr_eq(other, &live));
+            let mut active = lock(&self.sessions.active);
+            if active
+                .get(session)
+                .is_some_and(|other| Arc::ptr_eq(other, &live))
+            {
+                active.remove(session);
+            } else {
+                self.sessions
+                    .completed
+                    .take(|(_, other)| Arc::ptr_eq(other, &live));
+            }
         }
         Ok(polled)
     }
 }
 
 enum SessionChild {
+    Exited(Option<i32>),
     Pipes(Child),
     Terminal {
         child: Box<dyn portable_pty::Child + Send + Sync>,
@@ -709,12 +757,14 @@ enum SessionChild {
 impl SessionChild {
     fn id(&self) -> Option<u32> {
         match self {
+            Self::Exited(_) => None,
             Self::Pipes(child) => Some(child.id()),
             Self::Terminal { child, .. } => child.process_id(),
         }
     }
     fn try_wait(&mut self) -> io::Result<Option<Option<i32>>> {
         match self {
+            Self::Exited(code) => Ok(Some(*code)),
             Self::Pipes(child) => Ok(child.try_wait()?.map(|s| s.code())),
             Self::Terminal { child, master } => {
                 let exit = child.try_wait()?;
@@ -727,6 +777,7 @@ impl SessionChild {
     }
     fn stop(&mut self) {
         match self {
+            Self::Exited(_) => {}
             Self::Pipes(child) => {
                 stop(child);
                 let _ = child.wait();
@@ -833,12 +884,12 @@ impl LocalShell {
         let id = loop {
             // Numbers, as Codex gives its sessions.
             let id = (1_000 + random_number() % 99_000).to_string();
-            let mut sessions = lock(&self.live);
+            let mut sessions = lock(&self.sessions.active);
             if self.stopped() {
                 live.terminate();
                 return Err("Session cancelled".into());
             }
-            if !sessions.contains_key(&id) {
+            if !sessions.contains_key(&id) && !self.sessions.completed.any(|(key, _)| key == &id) {
                 sessions.insert(id.clone(), Arc::clone(&live));
                 break id;
             }
@@ -852,7 +903,7 @@ impl LocalShell {
         match held {
             Ok(hold) => self.watch(owner.clone(), id.clone(), Arc::clone(&live), hold),
             Err(error) => {
-                lock(&self.live).remove(&id);
+                lock(&self.sessions.active).remove(&id);
                 let mut child = lock(&live.child);
                 child.stop();
                 return Err(text(error));

@@ -188,3 +188,124 @@ fn availability_is_bounded_until_the_next_append() {
     f.engine.send("chat", "next", "again", Value::Null).unwrap();
     assert!(f.engine.capabilities("chat", 0).unwrap().can_resume);
 }
+
+#[test]
+#[ignore = "scripted activity performance probe"]
+fn perf_probe_activity() {
+    use std::{
+        sync::{Arc, atomic::Ordering},
+        time::Instant,
+    };
+    use syzygy_runtime_contracts::{
+        MessageDirection,
+        session::{MessageContent, SessionMessage},
+    };
+    use syzygy_runtime_engine::{Append, Delivery, sources};
+    use syzygy_runtime_storage::{Log, Write};
+    let log = Arc::new(support::InterruptedLog::default());
+    let f = fixture(log.clone());
+    f.chat("source");
+    let content = Arc::new(
+        MessageContent::new("a short instruction", sources::TOOL, None, None, vec![]).unwrap(),
+    );
+    let entries: Vec<_> = (0..4000)
+        .flat_map(|i| {
+            let msg = SessionMessage::new(
+                format!("msg{i}"),
+                MessageDirection::Instruction,
+                content.clone(),
+                0,
+            )
+            .unwrap();
+            Append::delivery("source", &Delivery::new(msg, sources::TOOL))
+                .unwrap()
+                .entries
+        })
+        .collect();
+    log.append(
+        f.engine.workspace(),
+        &[Write {
+            conversation: "source",
+            after: None,
+            entries: &entries,
+        }],
+    )
+    .unwrap();
+    let cut = exchange(&f, "source", "hello", "complete");
+    f.engine
+        .fork(&f.engine.checkpoint("source", cut).unwrap(), "fork")
+        .unwrap();
+    for chat in ["source", "fork"] {
+        let mut samples = Vec::new();
+        for i in 0..11 {
+            // Append a local event so a cache of just the last answer cannot pass.
+            let msg = SessionMessage::new(
+                format!("tail{i}"),
+                MessageDirection::Instruction,
+                content.clone(),
+                0,
+            )
+            .unwrap();
+            f.engine
+                .deliver(chat, Delivery::new(msg, sources::TOOL))
+                .unwrap();
+            log.rows.store(0, Ordering::Relaxed);
+            let now = Instant::now();
+            assert_eq!(f.engine.activity(chat).unwrap(), Activity::Idle);
+            samples.push(now.elapsed());
+        }
+        let cold = samples.remove(0);
+        samples.sort();
+        println!(
+            "PERF activity {chat}, 4000 inherited or local messages, first {cold:?}, median after append {:?}, last rows {}",
+            samples[5],
+            log.rows.load(Ordering::Relaxed)
+        );
+    }
+}
+
+#[test]
+fn projected_state_tracks_external_writes_and_recreated_streams() {
+    use syzygy_runtime_storage::{Log, MemoryLog};
+    let log = std::sync::Arc::new(MemoryLog::default());
+    let reader = fixture(log.clone());
+    let writer = fixture(log.clone());
+    writer.chat("chat");
+    assert_eq!(reader.engine.activity("chat").unwrap(), Activity::Idle);
+    writer
+        .engine
+        .send("chat", "news", "hello", Value::Null)
+        .unwrap();
+    assert_eq!(reader.engine.activity("chat").unwrap(), Activity::Runnable);
+    // Replace the stream even at the same positions and with the same ids.
+    let workspace = writer.engine.workspace();
+    let old = log.revision(workspace, "chat").unwrap().unwrap();
+    log.remove(workspace, &["chat"]).unwrap();
+    writer.chat("chat");
+    writer
+        .engine
+        .send("chat", "news", "changed", Value::Null)
+        .unwrap();
+    let new = log.revision(workspace, "chat").unwrap().unwrap();
+    assert_eq!((old.position, old.id), (new.position, new.id));
+    assert_ne!(old.generation, new.generation);
+    reader.script.reply("reply", "done", &[]);
+    reader.turn("chat");
+    let requests = format!("{:?}", reader.script.requests());
+    assert!(requests.contains("changed"));
+    assert!(!requests.contains("hello"));
+}
+
+#[test]
+fn activity_folds_only_the_suffix_after_an_external_append() {
+    use std::sync::{Arc, atomic::Ordering};
+    let log = Arc::new(support::InterruptedLog::default());
+    let f = fixture(log.clone());
+    f.chat("chat");
+    exchange(&f, "chat", "one", "done");
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+    f.engine.send("chat", "two", "two", Value::Null).unwrap();
+    log.rows.store(0, Ordering::Relaxed);
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+    assert!(log.rows.load(Ordering::Relaxed) <= 2);
+}

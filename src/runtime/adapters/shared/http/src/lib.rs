@@ -1,10 +1,11 @@
-//! Synchronous provider readers with cancellable HTTP I/O. The runtime
-//! belongs to the response, so closing it also drops pending connection work.
+//! Synchronous provider readers with cancellable HTTP I/O. The reactor
+//! outlives individual requests so each client can reuse its own connections.
 
 use std::{
     future::Future,
     io::{self, Read},
     net::IpAddr,
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -43,6 +44,16 @@ pub fn endpoint(base_url: &str, path: &str, label: &str) -> Result<Url, Provider
         "http" if loopback => Ok(url),
         _ => Err(refused()),
     }
+}
+
+/// Pooled connections belong to a single adapter client. Keep credentials
+/// off redirects, and apply idle timeouts per read rather than per stream.
+pub fn client(connect_timeout: Duration, read_timeout: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(4)
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
 }
 
 /// Send the request `build` makes. Only a request known never to have
@@ -96,8 +107,24 @@ fn transport_error(error: &reqwest::Error, label: &str) -> ProviderError {
     })
 }
 
+// Keep pooled sockets driven between calls, with a fixed number of I/O
+// threads independent of how many chats or agents are reading responses.
+fn reactor() -> io::Result<&'static Runtime> {
+    static RUNTIME: OnceLock<io::Result<Runtime>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("syzygy-provider-io")
+                .enable_all()
+                .build()
+        })
+        .as_ref()
+        .map_err(|e| io::Error::new(e.kind(), e.to_string()))
+}
+
 struct Request {
-    runtime: Runtime,
+    runtime: &'static Runtime,
     cancellation: Option<Cancellation>,
 }
 
@@ -146,16 +173,13 @@ pub fn send(
     request: RequestBuilder,
     cancellation: Option<&Cancellation>,
 ) -> Result<Response, SendError> {
-    let driver = Request {
-        runtime: Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(SendError::Local)?,
-        cancellation: cancellation.cloned(),
-    };
     let (client, request) = request.build_split();
     let request = request.map_err(SendError::Transport)?;
     check_destination(request.url()).map_err(SendError::Local)?;
+    let driver = Request {
+        runtime: reactor().map_err(SendError::Local)?,
+        cancellation: cancellation.cloned(),
+    };
     let response = driver
         .wait(async { client.execute(request).await })
         .map_err(SendError::Local)?

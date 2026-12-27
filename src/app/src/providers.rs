@@ -155,19 +155,11 @@ pub(crate) fn open(
     Ok(match wire {
         WireKind::OpenAiResponses => {
             let backend = responses_backend(&spec.auth)?;
-            let settings = responses::Settings {
-                prompt_cache_key: Some(chat.into()),
-                ..match backend {
-                    Backend::Codex => responses::Settings::app_server(model),
-                    Backend::ChatGpt => responses::Settings::codex(model),
-                }
-            };
-            let client = ChatGpt::for_backend(backend)?;
-            Arc::new(ResponsesProvider::new(
-                client,
+            Arc::new(ResponsesProvider::for_chat(
                 accounts.clone(),
+                backend,
                 model,
-                settings,
+                chat,
             )?)
         }
         WireKind::AnthropicMessages => Arc::new(claude(&spec, model)?),
@@ -177,28 +169,58 @@ pub(crate) fn open(
 
 /// How long an account's model list is used before it is asked for again.
 const FRESH: Duration = Duration::from_secs(600);
-type Lists = HashMap<Account, (Instant, Vec<ServedModel>)>;
+type Lists = HashMap<Account, (Instant, Arc<ModelList>)>;
+
+struct ModelList {
+    rows: Arc<[ServedModel]>,
+    by_id: HashMap<String, usize>,
+}
+
+impl ModelList {
+    fn get(&self, id: &str) -> Option<ServedModel> {
+        self.by_id.get(id).map(|&index| self.rows[index].clone())
+    }
+}
 /// The model lists this process has read, by the account that sees them.
 static LISTS: Mutex<Option<Lists>> = Mutex::new(None);
 
 /// A Codex worker can only select models from its parent's Responses provider.
-pub(crate) fn agent_models(account: &Account) -> Vec<ServedModel> {
+pub(crate) fn agent_models(account: &Account) -> Arc<[ServedModel]> {
     match definition(&account.provider) {
         Ok((_, WireKind::OpenAiResponses)) => {
-            listed(account, Duration::MAX).unwrap_or_else(responses::catalog::listed)
+            static DEFAULTS: std::sync::LazyLock<Arc<[ServedModel]>> =
+                std::sync::LazyLock::new(|| responses::catalog::listed().into());
+            catalog(account, Duration::MAX)
+                .map(|list| list.rows.clone())
+                .unwrap_or_else(|| DEFAULTS.clone())
         }
-        _ => Vec::new(),
+        _ => Arc::default(),
     }
 }
 
 fn listed(account: &Account, newest: Duration) -> Option<Vec<ServedModel>> {
+    catalog(account, newest).map(|list| list.rows.to_vec())
+}
+fn catalog(account: &Account, newest: Duration) -> Option<Arc<ModelList>> {
     let lists = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
     let (read, models) = lists.as_ref()?.get(account)?;
     (read.elapsed() < newest).then(|| models.clone())
 }
 fn remember(account: Account, models: &[ServedModel]) {
+    let by_id = models
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, m)| (m.id.clone(), i))
+        .collect();
+    let read = (
+        Instant::now(),
+        Arc::new(ModelList {
+            rows: models.into(),
+            by_id,
+        }),
+    );
     let mut lists = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let read = (Instant::now(), models.to_vec());
     lists.get_or_insert_default().insert(account, read);
 }
 
@@ -264,10 +286,12 @@ pub(crate) fn last_listed(provider: &str, accounts: &AccountStore) -> Vec<Served
 /// What is known of a model without asking.
 #[cfg(feature = "desktop")]
 pub(crate) fn known(provider: &str, model: &str, accounts: &AccountStore) -> Option<ServedModel> {
-    let mut listed = last_listed(provider, accounts).into_iter();
+    let listed = account(provider, accounts)
+        .ok()
+        .and_then(|a| catalog(&a, Duration::MAX));
     let (_, wire) = definition(provider).ok()?;
     listed
-        .find(|served| served.id == model)
+        .and_then(|list| list.get(model))
         .or_else(|| described(wire, model))
 }
 
@@ -295,7 +319,7 @@ pub(crate) fn recorded(saved: &Resolution) -> ServedModel {
 fn served(account: &Account, model: &str) -> Result<ServedModel, ProviderError> {
     let (spec, wire) = definition(&account.provider)?;
     let find = |models: Vec<ServedModel>| models.into_iter().find(|served| served.id == model);
-    if let Some(served) = listed(account, Duration::MAX).and_then(find) {
+    if let Some(served) = catalog(account, Duration::MAX).and_then(|list| list.get(model)) {
         return Ok(served);
     }
     let unavailable = || ProviderError::invalid(format!("{model} is unavailable to this account"));
@@ -352,7 +376,10 @@ pub(crate) fn add(
     let ModelSource::Listed(rows) = &mut provider.models else {
         unreachable!("the app lists every provider's models")
     };
-    if rows.iter().any(|row| row.model == model) {
+    if registry
+        .tool_calling
+        .contains(&(id.clone(), model.to_owned()))
+    {
         return Ok(());
     }
     let (facts, row) = match recorded {

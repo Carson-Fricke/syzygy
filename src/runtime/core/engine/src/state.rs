@@ -14,11 +14,15 @@
 //!   `blocked` until new input, `needs_input` until the operator replies.
 //!   Input past the input position the status covers lifts it.
 
-use std::{collections::HashSet, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    time::SystemTime,
+};
 
 use serde_json::Value;
+use std::sync::Arc;
 use syzygy_runtime_contracts::session::ToolRequest;
-use syzygy_runtime_storage::{Entry, Query};
+use syzygy_runtime_storage::Entry;
 
 use crate::{
     CompactionCheckpoint, Engine, Error,
@@ -50,6 +54,7 @@ pub enum Activity {
     Cancelled,
 }
 
+#[derive(Clone)]
 pub(crate) struct Run {
     /// Where the `model` entry landed.
     pub position: u64,
@@ -57,20 +62,26 @@ pub(crate) struct Run {
     pub end: Option<(u64, RequestEnd)>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Awaited {
     pub awaiting: Awaiting,
     pub answered: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct State {
     /// The newest position in the conversation when it was read, and the id
     /// of the entry there.
     pub newest: u64,
+    pub kind: Option<crate::Kind>,
+    generation: u64,
     newest_id: String,
+    origin: Option<(String, u64)>,
     pub configuration_term: Option<u64>,
+    pub last_config_change: u64,
+    pub last_permission_change: u64,
     /// History for projection and compaction only. Never schedules a call or wakes a turn.
-    pub prefix: Vec<StoredMessage>,
+    pub prefix: std::sync::OnceLock<crate::projection::Prefix>,
     pub messages: Vec<StoredMessage>,
     pub claims: Vec<CallStart>,
     pub awaited: Vec<Awaited>,
@@ -87,12 +98,19 @@ pub(crate) struct State {
     pub acknowledged: u64,
     /// Every pending entry's handle that something answered.
     answered: HashSet<String>,
+    // Keep the correlations used by scheduling alongside the facts they index.
+    results: HashMap<String, HashSet<String>>,
+    terminal: HashSet<String>,
+    replies: HashMap<String, u64>,
+    last_reply: Option<usize>,
+    recovered: u64,
 }
 
 /// The entries a state is read from.
 const FOLDED: &[&str] = &[
     syzygy_runtime_storage::CONVERSATION,
     crate::configuration::CREATED,
+    crate::configuration::CHANGED,
     MESSAGE,
     CALL,
     PENDING,
@@ -124,63 +142,58 @@ pub(crate) enum Holdoff {
     NeedsInput,
 }
 
-pub(crate) fn load(engine: &Engine, conversation: &str) -> Result<State, Error> {
-    fold(engine, conversation, true)
-}
-
-// Inherited messages are context only. They never make a fork runnable.
-pub(crate) fn local(engine: &Engine, conversation: &str) -> Result<State, Error> {
-    fold(engine, conversation, false)
-}
-
-fn fold(engine: &Engine, conversation: &str, history: bool) -> Result<State, Error> {
-    let log = engine.log();
-    let here = Query::conversation(engine.workspace(), conversation);
-    let newest = log
-        .read(&here.newest_first().limit(1))?
-        .pop()
-        .ok_or_else(|| missing(conversation))?;
-    let mut state = State {
-        newest: newest.position,
-        newest_id: newest.id,
-        ..State::default()
-    };
-    for entry in log.read(&here.kinds(FOLDED))? {
-        if entry.kind == syzygy_runtime_storage::CONVERSATION {
-            if history && let Some(origin) = crate::branching::history_source(&entry)? {
-                state.prefix = engine.prefix_messages(origin)?;
+pub(crate) fn local(engine: &Engine, id: &str) -> Result<Arc<State>, Error> {
+    engine
+        .0
+        .views
+        .state
+        .read(engine, id, FOLDED, |state, entries, head| {
+            for entry in entries {
+                if entry.kind == syzygy_runtime_storage::CONVERSATION {
+                    state.kind = entry
+                        .metadata
+                        .get("kind")
+                        .and_then(|name| crate::Kind::from_name(name));
+                    state.origin = crate::branching::history_source(&entry)?;
+                } else {
+                    state.apply(&entry)?;
+                }
             }
-            continue;
-        }
-        state.apply(&entry)?;
+            state.newest = head.position;
+            state.newest_id.clone_from(&head.id);
+            state.generation = head.generation;
+            Ok(())
+        })
+}
+
+/// Only execution and compaction need the immutable context of a fork.
+pub(crate) fn load(engine: &Engine, id: &str) -> Result<Arc<State>, Error> {
+    let state = local(engine, id)?;
+    if let Some(origin) = &state.origin
+        && state.prefix.get().is_none()
+    {
+        let _ = state.prefix.set(engine.prefix_messages(origin.clone())?);
     }
     Ok(state)
 }
 
-fn missing(conversation: &str) -> Error {
-    Error::NotFound(format!("conversation {conversation:?}"))
-}
-
 impl State {
-    /// The conversation's state now, carried on from this one. Entries never
-    /// change, so only later ones are read. The newest entry is read again:
-    /// when it is another one, the conversation was removed and made again,
-    /// and whoever holds this state has lost it.
-    pub fn refresh(mut self, engine: &Engine, conversation: &str) -> Result<Self, Error> {
-        let here = Query::conversation(engine.workspace(), conversation);
-        let landed = engine.log().read(&here.after(self.newest - 1))?;
-        let known = |entry: &Entry| entry.position == self.newest && entry.id == self.newest_id;
-        if !landed.first().is_some_and(known) {
-            return Err(if engine.log().read(&here.limit(1))?.is_empty() {
-                missing(conversation)
-            } else {
-                Error::Lost
-            });
+    pub fn prefix(&self) -> &[StoredMessage] {
+        self.prefix.get().map_or(&[], |messages| messages.as_ref())
+    }
+
+    pub fn refresh(self: Arc<Self>, engine: &Engine, id: &str) -> Result<Arc<Self>, Error> {
+        let (position, generation) = (self.newest, self.generation);
+        let last = self.newest_id.clone();
+        drop(self);
+        let next = load(engine, id)?;
+        if next.generation != generation
+            || next.newest < position
+            || (next.newest == position && next.newest_id != last)
+        {
+            return Err(Error::Lost);
         }
-        for entry in &landed[1..] {
-            self.apply(entry)?;
-        }
-        Ok(self)
+        Ok(next)
     }
 
     pub(crate) fn apply(&mut self, entry: &Entry) -> Result<(), Error> {
@@ -203,12 +216,18 @@ impl State {
         }
         match fact {
             Fact::ConfigCreated(c) => self.configuration_term = Some(c.term),
+            Fact::ConfigChanged(_) if crate::configuration::permissions_only(entry) => {
+                self.last_permission_change = position;
+            }
+            Fact::ConfigChanged(_) => self.last_config_change = position,
             Fact::CallStarted(call) => self.claims.push(call),
             Fact::Awaiting(awaiting) => self.awaited.push(Awaited {
                 answered: self.answered.contains(&awaiting.handle),
                 awaiting,
             }),
-            Fact::RequestStarted(start) => {
+            Fact::RequestStarted(mut start) => {
+                // The durable audit is available separately and is never scheduled.
+                start.audit = None;
                 let runs = if start.own() {
                     &mut self.runs
                 } else {
@@ -230,7 +249,28 @@ impl State {
             Fact::Status(status) => self.statuses.push((position, status)),
             Fact::Acknowledged(through) => self.acknowledged = self.acknowledged.max(through),
             Fact::Control(control) => self.controls.push((position, control.action)),
-            fact => self.messages.extend(fact.into_message()),
+            fact => {
+                if let Some(message) = fact.into_message() {
+                    if message.outgoing() {
+                        self.replies
+                            .insert(message.id().to_owned(), message.position());
+                        self.last_reply = Some(self.messages.len());
+                    }
+                    if message.id().starts_with(RECOVERED) {
+                        self.recovered = message.position();
+                    }
+                    if let Some(link) = message.message.content().correlation() {
+                        self.results
+                            .entry(link.request_message_id.clone())
+                            .or_default()
+                            .insert(link.request_id.clone());
+                        if message.result("terminal") == Some(&Value::Bool(true)) {
+                            self.terminal.insert(link.request_message_id.clone());
+                        }
+                    }
+                    self.messages.push(message);
+                }
+            }
         }
         Ok(())
     }
@@ -259,78 +299,46 @@ impl State {
 
     /// Where the newest recovery sealed a dead turn's work.
     pub fn recovered(&self) -> u64 {
-        self.messages
-            .iter()
-            .rev()
-            .find(|message| message.id().starts_with(RECOVERED))
-            .map_or(0, StoredMessage::position)
+        self.recovered
     }
 
-    /// Replies whose tool batch is over: they came before the newest stop
-    /// or recovery, or a call in the batch ended the turn. Their results
-    /// stay in the history but wake nothing.
-    fn finished_batches(&self) -> HashSet<&str> {
+    /// Replies before a stop or recovery and terminal batches no longer wake work.
+    fn waking_after(&self, after: u64) -> impl Iterator<Item = &StoredMessage> {
         let over = self.barrier().max(self.recovered());
-        let mut finished: HashSet<&str> = self
-            .messages
-            .iter()
-            .filter(|message| message.outgoing() && message.position() < over)
-            .map(StoredMessage::id)
-            .collect();
-        let terminal = self
-            .messages
-            .iter()
-            .filter(|message| message.result("terminal") == Some(&Value::Bool(true)))
-            .filter_map(|message| message.message.content().correlation());
-        finished.extend(terminal.map(|link| link.request_message_id.as_str()));
-        finished
-    }
-
-    /// Incoming messages that make the conversation runnable once nothing
-    /// covers them.
-    fn waking(&self) -> impl Iterator<Item = &StoredMessage> {
-        let finished = self.finished_batches();
-        self.messages.iter().filter(move |message| {
+        let first = self.messages.partition_point(|m| m.position() <= after);
+        self.messages[first..].iter().filter(move |message| {
             message.incoming()
                 && message.wake
-                && message
-                    .message
-                    .content()
-                    .correlation()
-                    .is_none_or(|link| !finished.contains(link.request_message_id.as_str()))
+                && message.message.content().correlation().is_none_or(|link| {
+                    let id = &link.request_message_id;
+                    !self.terminal.contains(id)
+                        && self
+                            .replies
+                            .get(id)
+                            .is_none_or(|position| *position >= over)
+                })
         })
     }
 
     pub fn pending_input(&self) -> impl Iterator<Item = &StoredMessage> {
-        let after = self.consumed().max(self.barrier());
-        self.waking()
-            .filter(move |message| message.position() > after)
+        self.waking_after(self.consumed().max(self.barrier()))
     }
 
-    /// Whether waking input arrived after `position`: any, or the operator's.
     pub fn woken_after(&self, position: u64, operator: bool) -> bool {
-        self.waking().any(|message| {
-            message.position() > position && (!operator || message.source == sources::OPERATOR)
-        })
+        self.waking_after(position)
+            .any(|message| !operator || message.source == sources::OPERATOR)
     }
 
-    /// Every result's request, as (request message id, request id).
-    fn results(&self) -> HashSet<(&str, &str)> {
-        self.messages
-            .iter()
-            .filter_map(|message| message.message.content().correlation())
-            .map(|link| (link.request_message_id.as_str(), link.request_id.as_str()))
-            .collect()
+    fn has_result(&self, reply: &str, call: &str) -> bool {
+        self.results
+            .get(reply)
+            .is_some_and(|calls| calls.contains(call))
     }
 
     /// The newest reply and those of its requests that never started.
     pub fn unstarted(&self) -> Option<(&StoredMessage, Vec<&ToolRequest>)> {
-        let reply = self
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.outgoing())?;
-        if reply.interrupted() {
+        let reply = &self.messages[self.last_reply?];
+        if reply.interrupted() || reply.message.content().requests().is_empty() {
             return None;
         }
         // A call the host runs elsewhere is awaited, not started here.
@@ -344,14 +352,13 @@ impl State {
                     .filter_map(|awaited| awaited.awaiting.call_id.as_deref()),
             )
             .collect();
-        let results = self.results();
         let requests: Vec<_> = reply
             .message
             .content()
             .requests()
             .iter()
             .filter(|request| {
-                !started.contains(request.id()) && !results.contains(&(reply.id(), request.id()))
+                !started.contains(request.id()) && !self.has_result(reply.id(), request.id())
             })
             .collect();
         (!requests.is_empty()).then_some((reply, requests))
@@ -359,10 +366,9 @@ impl State {
 
     /// Claimed calls that no result answers.
     pub fn open_calls(&self) -> Vec<&CallStart> {
-        let results = self.results();
         self.claims
             .iter()
-            .filter(|claim| !results.contains(&(claim.reply.as_str(), claim.call_id.as_str())))
+            .filter(|claim| !self.has_result(&claim.reply, &claim.call_id))
             .collect()
     }
 
@@ -394,7 +400,9 @@ impl State {
     pub fn model_due(&self) -> bool {
         self.runs.last().is_some_and(|run| {
             run.position > self.barrier()
-                && run.end.as_ref().is_some_and(|(_, end)| end.unsuccessful())
+                && run.end.as_ref().is_some_and(|(_, end)| {
+                    end.unsuccessful() || end.reason == Some(read::Interrupt::Reconfigured)
+                })
         })
     }
 
@@ -521,51 +529,5 @@ impl Schedule {
             Self::Idle => Activity::Idle,
             Self::Cancelled => Activity::Cancelled,
         }
-    }
-}
-
-/// Only a UI read cache. The scheduler always makes its own decision.
-/// An append-only conversation cannot reuse an old cursor after deletion.
-#[derive(Default)]
-pub(crate) struct Availability(
-    std::sync::Mutex<std::collections::HashMap<String, (u64, String, Activity)>>,
-);
-
-impl Availability {
-    pub(crate) fn get(&self, engine: &Engine, chat: &str) -> Result<Activity, Error> {
-        let newest = engine
-            .log()
-            .read(
-                &Query::conversation(engine.workspace(), chat)
-                    .newest_first()
-                    .limit(1),
-            )?
-            .pop()
-            .ok_or_else(|| missing(chat))?;
-        let lock = || {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        };
-        if let Some((position, key, result)) = lock().get(chat)
-            && *position == newest.position
-            && *key == newest.id
-        {
-            return Ok(result.clone());
-        }
-        let state = local(engine, chat)?;
-        let result = state.next(engine.now()).activity();
-        // A future deadline can become runnable without a new entry.
-        if !matches!(result, Activity::Scheduled(_)) && state.newest == newest.position {
-            let mut cache = lock();
-            if cache.len() >= 512 {
-                cache.clear();
-            }
-            cache.insert(
-                chat.to_owned(),
-                (newest.position, newest.id, result.clone()),
-            );
-        }
-        Ok(result)
     }
 }

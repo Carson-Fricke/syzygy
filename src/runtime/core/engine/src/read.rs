@@ -404,8 +404,7 @@ pub struct RequestStart {
     /// What such a request was for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
-    /// What the provider sent, when it keeps an audit, which the log holds
-    /// as `request`.
+    /// Inline audit, if present. Engine::request_audit reads both inline and file-backed requests.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "request")]
     pub audit: Option<Value>,
 }
@@ -500,6 +499,8 @@ impl RequestOutcome {
 pub enum Interrupt {
     /// Newer operator input steered the conversation.
     Steered,
+    /// Settings changed mid-request. Retry the same input with the new configuration.
+    Reconfigured,
     Stopped,
     Cancelled,
     /// A recovery sealed it after its worker died.
@@ -513,6 +514,7 @@ impl Interrupt {
     fn from_name(name: &str) -> Self {
         match name {
             "steered" => Self::Steered,
+            "reconfigured" => Self::Reconfigured,
             "stopped" => Self::Stopped,
             "cancelled" => Self::Cancelled,
             "recovered" => Self::Recovered,
@@ -524,6 +526,7 @@ impl Interrupt {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Steered => "steered",
+            Self::Reconfigured => "reconfigured",
             Self::Stopped => "stopped",
             Self::Cancelled => "cancelled",
             Self::Recovered => "recovered",
@@ -809,6 +812,12 @@ pub struct Notice {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NoticeKind {
+    /// A command completed or a monitor emitted an event.
+    BackgroundTask {
+        id: String,
+        call_id: Option<String>,
+        summary: Option<String>,
+    },
     /// Request `invocation` failed, and the turn retries it after `delay`.
     Recovery {
         invocation: String,
@@ -882,6 +891,26 @@ impl Notice {
     /// Its text, as the model and the operator read it.
     pub fn text(&self) -> &str {
         self.message.message.content().text()
+    }
+}
+
+impl StoredMessage {
+    /// Transport bookkeeping, identified by the producer and structured
+    /// failure. Truncation has separate recovery instructions for the model.
+    pub(crate) fn transport_failure(&self) -> bool {
+        let failure = match self.source.as_str() {
+            sources::RUNTIME => match notice_kind(self) {
+                Some(
+                    NoticeKind::Recovery { failure, .. } | NoticeKind::Continuation { failure, .. },
+                ) => failure,
+                _ => None,
+            },
+            sources::MODEL if self.interrupted() => self.result("failure").and_then(Failure::read),
+            _ => None,
+        };
+        failure.is_some_and(|f| {
+            f.recoverable && matches!(f.kind.as_str(), failures::UNREACHABLE | failures::REJECTED)
+        })
     }
 }
 
@@ -1345,6 +1374,18 @@ fn message(message: StoredMessage) -> Fact {
         .map(str::to_owned);
     if let Some(handle) = handle {
         return Fact::Returned(Returned::read(message, handle));
+    }
+    if message.source == sources::TOOL
+        && let Some(task) = message
+            .job_wakeup()
+            .or_else(|| message.data.get("monitor_event")?.as_str())
+    {
+        let kind = NoticeKind::BackgroundTask {
+            id: task.to_owned(),
+            call_id: string(message.data.get("tool_call_id")),
+            summary: string(message.data.get("summary")),
+        };
+        return Fact::Notice(Notice { message, kind });
     }
     match message.source.as_str() {
         sources::RUNTIME | sources::CHILD => Fact::Notice(Notice::read(message)),

@@ -74,6 +74,7 @@ pub(crate) fn provider(config: &AgentConfig, now: &str) -> Result<String> {
 /// A change that is ready to save.
 pub(crate) struct Plan {
     position: u64,
+    base: Session,
     pub next: Session,
     /// Why the next message is processed with the whole conversation again.
     pub causes: Vec<Reprocess>,
@@ -120,6 +121,7 @@ pub(crate) fn plan(
     let (causes, window) = chats.review(chat, &next)?;
     Ok(Some(Plan {
         position: saved.position,
+        base: Session::of(&saved),
         next,
         causes,
         smaller_window: (window < saved.effective.facts().context_window).then_some(window),
@@ -185,7 +187,22 @@ impl Plan {
     }
 
     pub(crate) fn save(&self, chats: &Chats, chat: &str) -> Result<()> {
-        Ok(chats.change(chat, self.position, &self.next)?)
+        let mut position = self.position;
+        loop {
+            match chats.change(chat, position, &self.next) {
+                Ok(()) => return Ok(()),
+                // Output may have landed while the operator reviewed the change.
+                // Retry at the new head only while the reviewed settings still match.
+                Err(error @ runtime::engine::Error::Conflict(_)) => {
+                    let latest = chats.settings(chat)?;
+                    if latest.position <= position || Session::of(&latest) != self.base {
+                        return Err(error.into());
+                    }
+                    position = latest.position;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 }
 

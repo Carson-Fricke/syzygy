@@ -18,6 +18,7 @@ use crate::{Engine, Error};
 /// its workspace carries its key: messages and results that carry the file,
 /// and a host's own entries that hold it, such as an upload's record.
 pub const FILE_KEY: &str = "file:";
+pub(crate) const REQUEST_HASH: &str = "request_sha256";
 pub(crate) const ARTIFACTS: &str = "artifacts";
 
 impl Engine {
@@ -58,6 +59,60 @@ impl Engine {
             size: bytes.len() as u64,
             name: name.map(str::to_owned),
         })
+    }
+
+    /// Put large audits in the workspace file store. Its reference tracking
+    /// already follows deletion and forks. Keep tiny audits inline.
+    pub(crate) fn model_entry(
+        &self,
+        start: &mut crate::read::RequestStart,
+    ) -> Result<syzygy_runtime_storage::NewEntry, Error> {
+        if self.0.files.is_none() || start.audit.is_none() {
+            return Ok(crate::entries::model_start(start));
+        }
+        let bytes = serde_json::to_vec(&start.audit).map_err(|e| Error::Invalid(e.to_string()))?;
+        if bytes.len() < 4096 {
+            return Ok(crate::entries::model_start(start));
+        }
+        let file = self.store_file(&bytes, "application/json", Some("request.json"))?;
+        start.audit = None;
+        Ok(crate::entries::model_start(start)
+            .with(format!("{FILE_KEY}{}", file.sha256), "1")
+            .with(REQUEST_HASH, file.sha256))
+    }
+
+    /// Fetch the original request on demand, including older inline audits.
+    pub fn request_audit(
+        &self,
+        conversation: &str,
+        invocation: &str,
+    ) -> Result<Option<serde_json::Value>, Error> {
+        let Some(mut entry) = self
+            .log()
+            .read(
+                &Query::conversation(self.workspace(), conversation)
+                    .kinds(&[crate::kinds::MODEL])
+                    .ids(&[&crate::ids::model(invocation)]),
+            )?
+            .pop()
+        else {
+            return Ok(None);
+        };
+        let Some(hash) = entry.metadata.get(REQUEST_HASH) else {
+            return Ok(entry
+                .body
+                .as_object_mut()
+                .and_then(|body| body.remove("request")));
+        };
+        let bytes = self
+            .file(hash)?
+            .ok_or_else(|| Error::NotFound(format!("request audit {hash}")))?;
+        if &file_hash(&bytes) != hash {
+            return Err(Error::Invalid("request audit hash mismatch".into()));
+        }
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| Error::Invalid(e.to_string()))
     }
 
     /// A stored file's bytes.

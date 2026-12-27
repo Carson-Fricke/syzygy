@@ -30,7 +30,13 @@ impl Profile for Dsh {
     ) -> Vec<NativeTool> {
         granted(&self.0, c)
     }
-    fn context(&self, f: &Facts, changed: &[FactKind], _agent: &AgentConfig) -> Vec<Block> {
+    fn context(
+        &self,
+        f: &Facts,
+        changed: &[FactKind],
+        _agent: &AgentConfig,
+        _: &[PermissionMode],
+    ) -> Vec<Block> {
         if let Some(update) = permission_update(f, changed) {
             return vec![update];
         }
@@ -63,9 +69,11 @@ impl Local {
     ) -> Vec<NativeTool> {
         use Capability::Shell;
         let mut dsh = vec![];
-        let schemas: Vec<Value> = serde_json::from_str(include_str!("../dsh/tools.json"))
-            .expect("pinned DSH declarations");
-        for spec in schemas {
+        static SCHEMAS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!("../dsh/tools.json"))
+                .expect("pinned DSH declarations")
+        });
+        for spec in SCHEMAS.iter() {
             let name = spec["name"].as_str().unwrap().to_owned();
             if name == "pwsh" {
                 let command = crate::dsh::PowerShell {
@@ -75,7 +83,7 @@ impl Local {
                     shell: self.shell.clone(),
                     permissions: setup.permissions,
                 };
-                dsh.push(function(Shell, &spec, command));
+                dsh.push(function(Shell, spec, command));
                 continue;
             }
             let origin = if name == "read_image" {
@@ -90,7 +98,7 @@ impl Local {
                 .expect("DSH implementation");
             dsh.push(function(
                 shared.capability,
-                &spec,
+                spec,
                 crate::dsh::FileTool {
                     workspace: setup.workspace.clone(),
                     name,

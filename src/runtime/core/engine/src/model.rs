@@ -27,7 +27,7 @@ use syzygy_session_policy::OutputBuffer;
 
 use crate::{
     Error,
-    configuration::{PositionedBlock, Role},
+    configuration::{Configuration, ContextEvent, FactKind, PositionedBlock, Role},
     context::{self, Origin},
     entries,
     host::answer,
@@ -104,9 +104,58 @@ pub(crate) enum Streamed {
     Interrupted(Interrupt),
 }
 
+impl Configuration {
+    /// Project settings onto the inputs the model actually sees. Multiple
+    /// edits before the same input have only one effective value. The
+    /// journal and the bindings used to authorize tools stay untouched.
+    fn position_permissions(&mut self, state: &State, on_prompt: bool) {
+        let mut updates = std::collections::BTreeMap::new();
+        let mut initial = None;
+        self.events.retain(|(position, event)| {
+            let ContextEvent::Facts(change) = event else {
+                return true;
+            };
+            if change.changed != [FactKind::Permissions] {
+                return true;
+            }
+            let next = state.runs.partition_point(|run| run.position < *position);
+            if next == 0 {
+                initial = Some(change.facts.permissions);
+                return false;
+            }
+            let previous = state.runs[next - 1].position;
+            let (boundary, at) = if on_prompt {
+                let start = state.messages.partition_point(|m| m.position() <= previous);
+                let Some(prompt) = state.messages[start..]
+                    .iter()
+                    .find(|m| m.source == crate::sources::OPERATOR)
+                else {
+                    return false;
+                };
+                (prompt.position(), prompt.position())
+            } else {
+                // Keep the edit's order relative to other settings. Moving it
+                // to the request itself can reorder history on later replay.
+                (previous, *position)
+            };
+            updates.insert(boundary, (at, event.clone()));
+            false
+        });
+        if let Some(mode) = initial
+            && let Some((_, ContextEvent::Facts(first))) = self.events.first_mut()
+        {
+            first.facts.permissions = mode;
+        }
+        if !updates.is_empty() {
+            self.events.extend(updates.into_values());
+            self.events.sort_by_key(|(at, _)| *at);
+        }
+    }
+}
+
 impl Turn<'_> {
     pub(crate) fn generate(&mut self, state: &State) -> Result<Next, Error> {
-        let current = self.configuration(state)?;
+        let mut current = self.configuration(state)?;
         let engine = self.engine;
         let host = engine.host();
         let conversation = &self.conversation;
@@ -114,11 +163,18 @@ impl Turn<'_> {
             Ok(r) => r,
             Err(failure) => return self.interrupted(state, failure),
         };
-        if let Some(recorded) = &current {
+        if let Some(recorded) = &mut current {
             resources.config = recorded.config.clone();
             if let Some(change) = resources.withdrawal(recorded)? {
                 self.try_claim(&change)?;
                 return Ok(Next::Continue);
+            }
+            if let Some(profile) = resources
+                .registry
+                .harnesses
+                .get(&recorded.effective.resolved.harness.profile)
+            {
+                recorded.position_permissions(state, profile.permissions_on_prompt());
             }
         }
         let (prepared, delta) = resources.compose(current.as_ref(), state.newest)?;
@@ -219,8 +275,8 @@ impl Turn<'_> {
         added.extend(efforts.map(|(position, effort)| (position, ModelItem::Reasoning(effort))));
         added.sort_by_key(|(position, _)| *position);
         let checkpoint = state.checkpoints.last();
-        let mut history = context::assemble_view(state, checkpoint, through, origin, host, &added)?;
-        profile.prepare_history(&mut history, checkpoint);
+        let history =
+            context::assemble_view(state, checkpoint, through, origin, host, profile, &added)?;
         let mut options = model.options.clone();
         // The conversation reads any later effort where it changed.
         options.reasoning_effort = prepared.reasoning;
@@ -235,21 +291,24 @@ impl Turn<'_> {
             profile,
             added: &added,
         });
-        if let Some(next) = self.prepare(state, &model, &tools, &history, &options, summary)? {
+        let measured = context::measure(summary.as_ref().map(|_| host), &history, &options);
+        if let Some(next) =
+            self.prepare(state, &model, &tools, measured.usage, &options, summary)?
+        {
             return Ok(next);
         }
         self.journal = Some(journal);
-        let start = RequestStart {
+        let mut start = RequestStart {
             invocation: entries::ids::invocation(through + 1),
             through,
-            snapshot: context::snapshot(&history, &options),
+            snapshot: measured.snapshot,
             profile: model.profile.clone(),
             binding: binding.clone(),
             purpose: None,
             detail: None,
             audit: model.provider.audit(&history, &options),
         };
-        if !self.start_model(&start)? {
+        if !self.start_model(&mut start)? {
             return Ok(Next::Continue);
         }
         let operator = state.pending_input().filter(|message| message.steers());
@@ -343,6 +402,7 @@ impl Turn<'_> {
 
     /// Make the output that waits durable, one `output` entry per batch.
     fn flush(&mut self, invocation: &mut Invocation) -> Result<(), Error> {
+        let mut entries = vec![];
         while let Some(batch) = invocation.buffer.next_batch() {
             invocation.fragments += 1;
             let entry = entries::output(
@@ -352,12 +412,15 @@ impl Turn<'_> {
                 batch.offset,
                 &batch.text,
             );
-            self.write(&[entry], &[])?;
+            entries.push(entry);
             if !invocation.buffer.commit_batch(&batch) {
                 return Err(Error::Invalid(
                     "streamed output changed while it was stored".into(),
                 ));
             }
+        }
+        if !entries.is_empty() {
+            self.write(&entries, &[])?;
         }
         invocation.buffer.finish_flush();
         invocation.flushed = Instant::now();
@@ -433,27 +496,32 @@ impl Turn<'_> {
         reply: Option<&ModelReply>,
         interrupt: Interrupt,
     ) -> Result<Next, Error> {
-        let text = reply.map_or(invocation.text(), |reply| reply.text.as_str());
-        let stopped = !matches!(interrupt, Interrupt::Steered);
+        let mut end = RequestEnd::interrupted(&invocation.id, interrupt.into());
+        end.usage = reply.and_then(|reply| reply.usage.as_deref()).copied();
+        let next = match interrupt {
+            Interrupt::Reconfigured => {
+                // Audit the abandoned request without replaying its partial reply.
+                end.detail = invocation.partial_detail();
+                self.write(&[entries::model_end(&end)], &[])?;
+                return Ok(Next::Continue);
+            }
+            Interrupt::Steered => Next::Continue,
+            Interrupt::Stopped => Next::End(crate::Ended::Stopped),
+            Interrupt::Cancelled => Next::End(crate::Ended::Cancelled),
+        };
         let message = partial(
             &invocation.id,
             &invocation.profile,
             &invocation.binding,
-            text,
+            reply.map_or(invocation.text(), |reply| reply.text.as_str()),
             invocation.reasoning(),
             None,
-            stopped,
+            !matches!(interrupt, Interrupt::Steered),
         )?;
-        let mut end = RequestEnd::interrupted(&invocation.id, interrupt.into());
-        end.usage = reply.and_then(|reply| reply.usage.as_deref()).copied();
         end.reply = Some(message.message_id().to_owned());
         let own = [self.model_message(&message)?, entries::model_end(&end)];
         self.write(&own, &[])?;
-        Ok(match interrupt {
-            Interrupt::Steered => Next::Continue,
-            Interrupt::Stopped => Next::End(crate::Ended::Stopped),
-            Interrupt::Cancelled => Next::End(crate::Ended::Cancelled),
-        })
+        Ok(next)
     }
 
     /// Use a single bounded retry budget for the provider, including inline
@@ -487,7 +555,9 @@ impl Turn<'_> {
         // this look still wins: a failure is due only for a request that
         // started after the newest stop.
         self.observe()?;
-        if let Some(interrupt @ (Interrupt::Stopped | Interrupt::Cancelled)) = self.seen.interrupt()
+        if let Some(
+            interrupt @ (Interrupt::Stopped | Interrupt::Cancelled | Interrupt::Reconfigured),
+        ) = self.seen.interrupt()
         {
             return self.interrupt(invocation, None, interrupt);
         }

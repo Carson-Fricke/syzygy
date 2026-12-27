@@ -251,10 +251,16 @@ fn refresh_renews_only_syzygys_grant() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let token_url = format!("http://{}/token", server.server_addr());
     let worker = std::thread::spawn(move || {
-        let request = server
+        let mut request = server
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        let sent: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sent["grant_type"], "refresh_token");
+        assert_eq!(sent["refresh_token"], "old-refresh");
+        assert!(sent.get("scope").is_none());
         let grant = json!({
             "access_token": "renewed-access",
             "refresh_token": "renewed-refresh",

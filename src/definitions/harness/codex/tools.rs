@@ -167,37 +167,40 @@ pub fn call(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome, ToolError> {
 
 use syzygy_local_tools::spec;
 
-pub fn specs() -> Vec<Value> {
-    vec![
-        spec(
-            "clock__curr_time",
-            "Return the current time in UTC.",
-            json!({}),
-            &[],
-        ),
-        spec(
-            "goals__get_goal",
-            "Get the current goal, status, elapsed time and token usage for this chat.",
-            json!({}),
-            &[],
-        ),
-        spec(
-            "goals__create_goal",
-            "Create a goal only when explicitly requested. Set a token budget only when requested. An unfinished goal cannot be replaced.",
-            json!({"objective":{"type":"string"},"token_budget":{"type":"integer","minimum":1}}),
-            &["objective"],
-        ),
-        spec(
-            "goals__update_goal",
-            "Mark complete only after verification, paused only by explicit request, or blocked after three consecutive attempts without progress.",
-            json!({"status":{"type":"string","enum":["complete","blocked","paused"]}}),
-            &["status"],
-        ),
-        spec(
-            "update_plan",
-            "Update the plan. At most one step can be in progress.",
-            json!({"explanation":{"type":"string"},"plan":{"type":"array","items":{"type":"object","properties":{"step":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["step","status"],"additionalProperties":false}}}),
-            &["plan"],
-        ),
-    ]
+pub fn specs() -> &'static [Value] {
+    static SPECS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(|| {
+        vec![
+            spec(
+                "clock__curr_time",
+                "Return the current time in UTC.",
+                json!({}),
+                &[],
+            ),
+            spec(
+                "goals__get_goal",
+                "Get the current goal, status, elapsed time and token usage for this chat.",
+                json!({}),
+                &[],
+            ),
+            spec(
+                "goals__create_goal",
+                "Create a goal only when explicitly requested. Set a token budget only when requested. An unfinished goal cannot be replaced.",
+                json!({"objective":{"type":"string"},"token_budget":{"type":"integer","minimum":1}}),
+                &["objective"],
+            ),
+            spec(
+                "goals__update_goal",
+                "Mark complete only after verification, paused only by explicit request, or blocked after three consecutive attempts without progress.",
+                json!({"status":{"type":"string","enum":["complete","blocked","paused"]}}),
+                &["status"],
+            ),
+            spec(
+                "update_plan",
+                "Update the plan. At most one step can be in progress.",
+                json!({"explanation":{"type":"string"},"plan":{"type":"array","items":{"type":"object","properties":{"step":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["step","status"],"additionalProperties":false}}}),
+                &["plan"],
+            ),
+        ]
+    });
+    &SPECS
 }

@@ -1,6 +1,9 @@
 use super::*;
 
 impl Profile for Codex {
+    fn permissions_on_prompt(&self) -> bool {
+        true
+    }
     fn supports_plan_mode(&self) -> bool {
         true
     }
@@ -180,12 +183,19 @@ impl Profile for Codex {
             exposed
         })
     }
-    fn context(&self, f: &Facts, changed: &[FactKind], agent: &AgentConfig) -> Vec<Block> {
-        if let Some(update) = permission_update(f, changed) {
-            return vec![update];
-        }
+    fn context(
+        &self,
+        f: &Facts,
+        changed: &[FactKind],
+        agent: &AgentConfig,
+        prior_modes: &[PermissionMode],
+    ) -> Vec<Block> {
         let mut blocks = vec![];
-        if changed.contains(&FactKind::Permissions) {
+        let previous = prior_modes.last().copied();
+        let permissions_changed = changed.contains(&FactKind::Permissions);
+        if permissions_changed
+            && previous.is_none_or(|mode| codex::approval(mode) != codex::approval(f.permissions))
+        {
             blocks.push(block(Role::Instruction, codex::permissions(f.permissions)))
         }
         if changed.contains(&FactKind::Workspace) {
@@ -231,20 +241,29 @@ impl Profile for Codex {
                 blocks.push(block(Role::UserNote, doc))
             }
         }
-        if changed.iter().any(|c| {
+        let sandbox_changed = permissions_changed
+            && previous.is_some_and(|p| {
+                (p == PermissionMode::ReadOnly) != (f.permissions == PermissionMode::ReadOnly)
+            });
+        let environment_changed = changed.iter().any(|c| {
             matches!(
                 c,
                 FactKind::Workspace | FactKind::Shell | FactKind::Date | FactKind::Timezone
             )
-        }) {
+        });
+        if environment_changed || sandbox_changed {
             blocks.push(block(
                 Role::UserNote,
-                codex::environment_context(&codex::Environment {
-                    cwd: &f.workspace,
-                    shell: &f.shell,
-                    date: &f.date.to_string(),
-                    timezone: &f.timezone,
-                }),
+                codex::environment_context(
+                    &codex::Environment {
+                        cwd: &f.workspace,
+                        shell: &f.shell,
+                        date: &f.date.to_string(),
+                        timezone: &f.timezone,
+                    },
+                    f.permissions,
+                    environment_changed,
+                ),
             ))
         }
         blocks
@@ -257,21 +276,25 @@ impl Profile for Codex {
 impl Codex {
     pub(super) fn operator_input(codex: &mut Vec<NativeTool>, nested: &mut Vec<NativeTool>) {
         use Capability::OperatorInput;
-        let mut ask: Value =
-            serde_json::from_str(include_str!("../codex/vendor/request_user_input.json"))
-                .expect("pinned request_user_input");
+        static INPUT: std::sync::LazyLock<(Value, Value)> = std::sync::LazyLock::new(|| {
+            let mut ask: Value =
+                serde_json::from_str(include_str!("../codex/vendor/request_user_input.json"))
+                    .expect("pinned request_user_input");
+            let mut planning = ask.clone();
+            planning["name"] = "message_user__request_user_input".into();
+            ask["description"] = ask["description"]
+                .as_str()
+                .unwrap_or_default()
+                .replace(" This tool is only available in Plan mode.", "")
+                .into();
+            (ask, planning)
+        });
         let question = |ctx: &ToolContext, args: &Map<String, Value>| {
             let message = args["questions"].to_string();
             AskTool.call(ctx, json!({"message":message}).as_object().unwrap())
         };
-        let mut planning = ask.clone();
-        planning["name"] = "message_user__request_user_input".into();
-        nested.push(function(OperatorInput, &planning, question));
-        ask["description"] = ask["description"]
-            .as_str()
-            .unwrap_or_default()
-            .replace(" This tool is only available in Plan mode.", "")
-            .into();
-        codex.push(function(OperatorInput, &ask, question));
+        let (ask, planning) = &*INPUT;
+        nested.push(function(OperatorInput, planning, question));
+        codex.push(function(OperatorInput, ask, question));
     }
 }

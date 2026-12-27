@@ -13,7 +13,7 @@ use gpui_component::{
 use runtime::engine::configuration::Resolution;
 use runtime::engine::{
     StoredMessage,
-    read::{RequestEnd, RequestStart},
+    read::{Fact, RequestEnd, RequestStart},
 };
 
 #[cfg(test)]
@@ -24,7 +24,7 @@ pub(super) fn tokens(text: &str) -> usize {
     tiktoken_rs::o200k_base_singleton().count_ordinary(text)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Usage {
     model: String,
     base: [usize; 2],
@@ -36,6 +36,20 @@ pub(super) struct Usage {
 }
 
 impl Usage {
+    pub fn record(&mut self, fact: &Fact) {
+        if let Some(message) = fact.message() {
+            self.message(message);
+        }
+        match fact {
+            Fact::ConfigCreated(c) => self.resolve(&c.effective),
+            Fact::ConfigChanged(c) => self.resolve(&c.effective),
+            Fact::ConfigResolved(c) => self.resolve(c),
+            Fact::RequestStarted(start) => self.begin(start),
+            Fact::RequestEnded(end) => self.finish(end),
+            _ => {}
+        }
+    }
+
     pub fn message(&mut self, message: &StoredMessage) {
         let content = message.message.content();
         if content.correlation().is_some() {
@@ -300,19 +314,13 @@ impl Desktop {
         row()
             .id(("context", id))
             .debug_selector(|| format!("context-meter-{id}"))
-            .when(
-                !chat.busy
-                    && !chat.configuring
-                    && !chat.agent
-                    && (chat.options.is_some() || chat.can_configure),
-                |el| {
-                    el.cursor_pointer()
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.focus_tab(id, cx);
-                            this.open_panel(true, w, cx)
-                        }))
-                },
-            )
+            .when(chat.can_edit_settings(), |el| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.focus_tab(id, cx);
+                        this.open_panel(true, w, cx)
+                    }))
+            })
             .size(px(28.))
             .justify_center()
             .rounded_md()

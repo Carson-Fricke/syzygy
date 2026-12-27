@@ -10,6 +10,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// The agent a chat runs when none is named. It also stands in for an agent
 /// the catalog does not have.
 pub const DEFAULT_AGENT: &str = "primary";
+pub const DEFAULT_PERMISSIONS: PermissionMode = PermissionMode::Autonomous;
 
 /// Delegations an agent may make when it has delegates but names no budget.
 const DELEGATIONS: u64 = 16;
@@ -263,9 +264,13 @@ impl Agent {
         if let Some(text) = &self.compaction {
             spec.compaction = Setting::parameter(summaries(text)?);
         }
-        if let Some(mode) = &self.permissions {
-            spec.permissions = Setting::parameter(permission_mode(mode)?);
-        }
+        spec.permissions = Setting::parameter(
+            self.permissions
+                .as_deref()
+                .map(permission_mode)
+                .transpose()?
+                .unwrap_or(DEFAULT_PERMISSIONS),
+        );
         spec.instructions = if self.replace_prompt {
             Instructions::Own(self.instructions.clone())
         } else {

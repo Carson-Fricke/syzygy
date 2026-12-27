@@ -54,7 +54,7 @@ fn scoped_registry(
     session: &Session,
     approve: Arc<dyn Approve>,
     recorded: Option<&Resolution>,
-    cancellation: Option<runtime::contracts::model::Cancellation>,
+    run: Option<&Run>,
 ) -> Result<Registries, Error> {
     let Session {
         config,
@@ -72,13 +72,14 @@ fn scoped_registry(
     );
     Local {
         tasks: tasks(),
-        shell: Arc::new(processes().scoped(cancellation)),
+        shell: Arc::new(processes().scoped(run.map(|run| run.cancel.clone()))),
         approve,
     }
-    .register_with_mcp(
+    .register_with_sessions(
         &mut registry,
         facts,
         Some(home.accounts.directory().join("mcp.json")),
+        run.map(|run| run.mcp.clone()).unwrap_or_default(),
     )?;
     home.supply(&mut registry, config, account, facts.permissions)
         .map_err(|error| Error::Invalid(error.to_string()))?;
@@ -133,14 +134,37 @@ fn tasks() -> PathBuf {
         .join("tasks")
 }
 
+struct OpenProvider {
+    account: runtime::engine::configuration::Account,
+    model: String,
+    transport: Arc<dyn Transport>,
+}
+
+impl OpenProvider {
+    fn new(session: &Session, transport: Arc<dyn Transport>) -> Self {
+        Self {
+            account: session.account.clone(),
+            model: session.config.model().clone(),
+            transport,
+        }
+    }
+
+    fn matches(&self, session: &Session) -> bool {
+        self.account == session.account && &self.model == session.config.model()
+    }
+}
+
+type Prompt = dyn Fn(&str, Approval<'_>) -> std::io::Result<bool> + Send + Sync;
+
 /// What a chat's turns run with while this process drives it.
 #[derive(Clone)]
 pub(crate) struct Run {
     // Also owned by CLI runs, which keep the signal live until the last clone drops.
     _lifetime: Arc<Mutex<Option<Arc<()>>>>,
     cancel: runtime::contracts::model::Cancellation,
-    provider: Arc<dyn Transport>,
-    approve: Arc<dyn Approve>,
+    mcp: syzygy_local_tools::mcp::Sessions,
+    provider: Arc<Mutex<OpenProvider>>,
+    approve: Arc<Prompt>,
     output: Arc<dyn Fn(OutputDelta) + Send + Sync>,
     observe: Arc<dyn Fn(&Event) + Send + Sync>,
 }
@@ -154,7 +178,7 @@ impl Run {
         binding: &Session,
         provider: Arc<dyn Transport>,
         output: impl Fn(OutputDelta) + Send + Sync + 'static,
-        approve: impl Approve + 'static,
+        approve: impl Fn(&str, Approval<'_>) -> std::io::Result<bool> + Send + Sync + 'static,
         observe: impl Fn(&Event) + Send + Sync + 'static,
     ) -> Result<Self, Error> {
         if provider.connection() != binding.account.fingerprint {
@@ -166,9 +190,10 @@ impl Run {
         Ok(Self {
             _lifetime: Arc::new(Mutex::new(Some(lifetime))),
             cancel,
-            provider,
-            approve: Arc::new(move |a: Approval<'_>| {
-                Ok(!check.cancelled() && approve.approve(a)? && !check.cancelled())
+            mcp: Default::default(),
+            provider: Arc::new(Mutex::new(OpenProvider::new(binding, provider))),
+            approve: Arc::new(move |owner, a| {
+                Ok(!check.cancelled() && approve(owner, a)? && !check.cancelled())
             }),
             output: Arc::new(output),
             observe: Arc::new(observe),
@@ -254,13 +279,25 @@ impl Host for AppHost {
         let run = self.run(conversation)?;
         let binding = &config.effective.resolved.binding;
         let session = Session::of(config);
+        let provider = {
+            let mut opened = run.provider.lock().unwrap_or_else(PoisonError::into_inner);
+            if !opened.matches(&session) {
+                let next = session
+                    .open(&self.home.accounts, &conversation.id)
+                    .map_err(|error| error.to_string())?;
+                *opened = OpenProvider::new(&session, next);
+            }
+            opened.transport.clone()
+        };
         let recorded = Some(&config.effective);
+        let owner = conversation.id.clone();
+        let approve = run.approve.clone();
         let registry = scoped_registry(
             &self.home,
             &session,
-            run.approve.clone(),
+            Arc::new(move |action: Approval<'_>| approve(&owner, action)),
             recorded,
-            Some(run.cancel.clone()),
+            Some(run.as_ref()),
         )?;
         Ok(Resources {
             actor: "operator".into(),
@@ -272,7 +309,7 @@ impl Host for AppHost {
                 binding.clone(),
                 runtime::engine::Model {
                     profile: config.config.model().clone(),
-                    provider: run.provider.clone(),
+                    provider,
                     options: runtime::contracts::model::RequestOptions {
                         cancellation: Some(run.cancel.clone()),
                         ..Default::default()
@@ -465,6 +502,13 @@ impl Log for Observed {
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {
         self.log.read(query)
     }
+    fn revision(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> Result<Option<runtime::storage::Revision>, LogError> {
+        self.log.revision(workspace, id)
+    }
 
     fn hold(&self, key: &str) -> Result<Option<Hold>, LogError> {
         self.log.hold(key)
@@ -525,6 +569,9 @@ fn record_message(out: &mut std::fs::File, event: &Event, child: bool) -> std::i
         json!({"type":role,"agentId":event.conversation,"isSidechain":child,"message":{"role":role,"content":content}})
     )
 }
+
+#[cfg(feature = "desktop")]
+type SidebarRow = (runtime::engine::Chat, PathBuf, String);
 
 /// The app's chats in one log.
 pub(crate) struct Chats {
@@ -664,9 +711,47 @@ impl Chats {
         Ok((chats, unreadable))
     }
 
+    /// One workspace read per field, regardless of the number of saved chats.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn sidebar_rows(&self) -> Result<(Vec<SidebarRow>, usize), Error> {
+        use runtime::engine::{configuration::FACT, kinds::MESSAGE, sources::OPERATOR};
+        let chats = self.engine.chats()?;
+        let query = Query::workspace(self.engine.workspace()).per_conversation();
+        let log = self.engine.log();
+        let mut paths: HashMap<_, _> = log
+            .read(&query.kinds(&[FACT]).newest_first())?
+            .into_iter()
+            .map(Event::read)
+            .filter_map(|event| match event.fact {
+                Fact::Environment(change) => Some((event.conversation, change.facts.workspace)),
+                _ => None,
+            })
+            .collect();
+        let mut titles: HashMap<_, _> = log
+            .read(&query.kinds(&[MESSAGE]).metadata(&[("source", OPERATOR)]))?
+            .into_iter()
+            .map(Event::read)
+            .filter_map(|event| {
+                let title = event.fact.message()?.message.content().text().to_owned();
+                Some((event.conversation, title))
+            })
+            .collect();
+        let total = chats.len();
+        let rows: Vec<_> = chats
+            .into_iter()
+            .filter_map(|chat| {
+                let path = paths.remove(&chat.id)?;
+                let title = titles.remove(&chat.id).unwrap_or_default();
+                Some((chat, path, title))
+            })
+            .collect();
+        let unreadable = total - rows.len();
+        Ok((rows, unreadable))
+    }
+
     /// The chat's first message from the operator, after the harness
     /// context it opens with.
-    #[cfg(any(feature = "desktop", test))]
+    #[cfg(test)]
     pub(crate) fn opening(&self, chat: &str) -> Result<Option<String>, Error> {
         let first = Window {
             limit: Some(8),
@@ -734,11 +819,9 @@ impl Chats {
         self.engine.control(chat, Control::new(Action::Stop))?;
         self.runs.cancel(chat);
         let mut ended = false;
-        for entry in self.engine.agents(chat)? {
-            if entry.parent.as_deref() == Some(chat) {
-                self.runs.cancel(entry.id());
-                ended |= !self.engine.cancel_tree(entry.id())?.is_empty();
-            }
+        for child in self.engine.child_ids(chat)? {
+            self.runs.cancel(&child);
+            ended |= !self.engine.cancel_tree(&child)?.is_empty();
         }
         if ended {
             // Each one's end reached the chat as news to act on. Only what

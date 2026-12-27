@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use syzygy_runtime_storage::{CONVERSATION, Hold, LogError, NewEntry, Query, Write};
+use syzygy_runtime_storage::{Hold, LogError, NewEntry, Write};
 use syzygy_workflow_graph::{Outcome, Position};
 
 use super::{
@@ -295,16 +295,11 @@ impl Engine {
     /// step, or the turn loop's. An agent's completion or repair that a dead
     /// turn left undone is work too.
     pub(crate) fn schedule(&self, conversation: &str, now: u64) -> Result<Schedule, Error> {
-        let here = Query::conversation(self.workspace(), conversation);
-        let first = self.log().read(&here.limit(1))?;
-        let kind = first
-            .first()
-            .filter(|entry| entry.kind == CONVERSATION)
-            .and_then(|entry| Kind::from_name(entry.metadata.get("kind")?));
+        let state = crate::state::local(self, conversation)?;
+        let kind = state.kind;
         if kind == Some(Kind::Workflow) {
             return schedule(self, conversation);
         }
-        let state = crate::state::load(self, conversation)?;
         let mut next = state.next(now);
         if kind == Some(Kind::Agent) && next != Schedule::Cancelled {
             // A revisit replaces the original spec and its attempt binding.

@@ -130,15 +130,9 @@ fn http_client(
     user_agent: &str,
     settings: &Settings,
 ) -> Result<Client, ProviderError> {
-    // Each response runs its own runtime, so a pooled connection would be
-    // driven by a runtime no later request runs: none is kept.
-    Client::builder()
+    syzygy_provider_http::client(settings.connect_timeout, settings.idle_timeout)
         .default_headers(headers)
         .user_agent(user_agent)
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(0)
-        .connect_timeout(settings.connect_timeout)
-        .read_timeout(settings.idle_timeout)
         .build()
         .map_err(|_| ProviderError::invalid("could not build the Anthropic client"))
 }

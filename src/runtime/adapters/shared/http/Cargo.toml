@@ -8,4 +8,4 @@ rust-version.workspace = true
 bytes = "1"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 syzygy-runtime-contracts.workspace = true
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }

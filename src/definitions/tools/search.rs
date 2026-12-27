@@ -8,6 +8,8 @@
 //! [`crate::files`], `Err` is the text of an error result.
 
 use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
     fs, io,
     path::{MAIN_SEPARATOR_STR, Path, PathBuf},
     time::SystemTime,
@@ -67,18 +69,17 @@ pub fn glob(ws: &Workspace, pattern: &str, path: Option<&str>) -> Result<String,
     let mut overrides = OverrideBuilder::new(&dir);
     overrides.add(&pattern).map_err(|error| error.to_string())?;
     let overrides = overrides.build().map_err(|error| error.to_string())?;
-    let mut found: Vec<(SystemTime, PathBuf)> = WalkBuilder::new(&dir)
+    let candidates = WalkBuilder::new(&dir)
         .standard_filters(false)
         .overrides(overrides)
         .build()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-        .map(|entry| (modified(entry.path()), entry.into_path()))
-        .collect();
+        .map(|entry| (modified(entry.path()), entry.into_path()));
+    let found = first_by_order(candidates, GLOB_LIMIT + 1);
     if found.is_empty() {
         return Ok(NO_FILES.to_owned());
     }
-    found.sort();
     let mut lines: Vec<String> = found
         .iter()
         .take(GLOB_LIMIT)
@@ -194,13 +195,21 @@ pub fn grep(ws: &Workspace, options: &GrepOptions) -> Result<String, String> {
         .build();
     let count_each = searcher.multi_line_with_matcher(&matcher);
     let single = !target.is_dir();
-    let candidates = if single {
-        vec![target]
-    } else {
-        files(&target, options)?
+    // Keep one item beyond the requested page to distinguish a truncated
+    // result from an exact fit. Counts and content follow the walk's order.
+    let skip = options.offset.unwrap_or(0);
+    let limit = match options.head_limit {
+        Some(0) => usize::MAX,
+        limit => limit.unwrap_or(HEAD_LIMIT),
     };
-    let mut found = Vec::new();
-    for file in candidates {
+    let needed = skip.saturating_add(limit).saturating_add(1);
+    let mut remaining = needed;
+    let candidates: Box<dyn Iterator<Item = PathBuf>> = if single {
+        Box::new(std::iter::once(target))
+    } else {
+        Box::new(files(&target, options)?)
+    };
+    let found = candidates.filter_map(|file| {
         let mut sink = Found {
             matcher: &matcher,
             mode,
@@ -208,20 +217,22 @@ pub fn grep(ws: &Workspace, options: &GrepOptions) -> Result<String, String> {
             count_each,
             count: 0,
             lines: Vec::new(),
+            line_limit: remaining,
         };
-        if searcher.search_path(&matcher, &file, &mut sink).is_ok() && sink.count > 0 {
-            found.push((file, sink.count, sink.lines));
+        searcher.search_path(&matcher, &file, &mut sink).ok()?;
+        if sink.count == 0 && sink.lines.is_empty() {
+            return None;
         }
-    }
-    let skip = options.offset.unwrap_or(0);
+        remaining = remaining.saturating_sub(sink.lines.len());
+        Some((file, sink.count, sink.lines))
+    });
     Ok(match mode {
         OutputMode::FilesWithMatches => {
-            let mut files: Vec<(SystemTime, PathBuf)> = found
-                .into_iter()
-                .map(|(file, _, _)| (modified(&file), file))
-                .collect();
-            files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let (files, limit) = page(files, options.head_limit, skip);
+            let ordered = first_by_order(
+                found.map(|(file, _, _)| (Reverse(modified(&file)), file)),
+                needed,
+            );
+            let (files, limit) = page(ordered, limit, skip);
             if files.is_empty() {
                 return Ok(NO_FILES.to_owned());
             }
@@ -238,7 +249,7 @@ pub fn grep(ws: &Workspace, options: &GrepOptions) -> Result<String, String> {
             text
         }
         OutputMode::Count => {
-            let (counts, limit) = page(found, options.head_limit, skip);
+            let (counts, limit) = page(found.take(needed).collect(), limit, skip);
             let total: u64 = counts.iter().map(|(_, count, _)| count).sum();
             let lines: Vec<String> = counts
                 .iter()
@@ -270,16 +281,19 @@ pub fn grep(ws: &Workspace, options: &GrepOptions) -> Result<String, String> {
         OutputMode::Content => {
             let numbers = options.line_numbers.unwrap_or(true);
             let mut lines = Vec::new();
-            for (file, _, shown) in &found {
+            for (file, _, shown) in found {
                 if (before > 0 || after > 0) && !lines.is_empty() {
                     lines.push("--".to_owned());
                 }
-                let prefix = (!single).then(|| relative(ws, file));
+                let prefix = (!single).then(|| relative(ws, &file));
                 for line in shown {
                     lines.push(line.render(prefix.as_deref(), numbers));
                 }
+                if lines.len() >= needed {
+                    break;
+                }
             }
-            let (lines, limit) = page(lines, options.head_limit, skip);
+            let (lines, limit) = page(lines, limit, skip);
             let body = if lines.is_empty() {
                 NO_MATCHES.to_owned()
             } else {
@@ -347,20 +361,20 @@ struct Found<'m> {
     count: u64,
     /// The lines content mode shows.
     lines: Vec<Shown>,
+    line_limit: usize,
 }
 
 impl Found<'_> {
     /// The non-empty matches in `bytes`.
-    fn matches(&self, bytes: &[u8]) -> Vec<grep_matcher::Match> {
-        let mut matches = Vec::new();
-        // A regex matcher's search cannot fail.
+    fn matches(&self, bytes: &[u8]) -> u64 {
+        let mut count = 0;
         let _ = self.matcher.find_iter(bytes, |found| {
             if !found.is_empty() {
-                matches.push(found);
+                count += 1;
             }
             true
         });
-        matches
+        count
     }
 }
 
@@ -368,8 +382,8 @@ impl Sink for Found<'_> {
     type Error = io::Error;
 
     fn matched(&mut self, _: &Searcher, found: &SinkMatch<'_>) -> Result<bool, io::Error> {
-        self.count += if self.count_each {
-            self.matches(found.bytes()).len().max(1) as u64
+        self.count += if self.mode == OutputMode::Count && self.count_each {
+            self.matches(found.bytes()).max(1)
         } else {
             1
         };
@@ -381,9 +395,16 @@ impl Sink for Found<'_> {
         let first = found.line_number().unwrap_or(1);
         if self.only_matching {
             let bytes = found.bytes();
-            for part in self.matches(bytes) {
-                let breaks = bytes[..part.start()].iter().filter(|&&b| b == b'\n');
-                let number = first + breaks.count() as u64;
+            let (mut number, mut cursor) = (first, 0);
+            let _ = self.matcher.find_iter(bytes, |part| {
+                if part.is_empty() {
+                    return true;
+                }
+                number += bytes[cursor..part.start()]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count() as u64;
+                cursor = part.start();
                 for (index, line) in bytes[part].split_inclusive(|&b| b == b'\n').enumerate() {
                     let text = if line.len() > MAX_COLUMNS {
                         "[Omitted long matching line]".to_owned()
@@ -395,15 +416,16 @@ impl Sink for Found<'_> {
                         matched: true,
                         text,
                     });
+                    if self.lines.len() >= self.line_limit {
+                        return false;
+                    }
                 }
-            }
+                true
+            });
         } else {
             for (index, line) in found.lines().enumerate() {
                 let text = if line.len() > MAX_COLUMNS {
-                    format!(
-                        "[Omitted long line with {} matches]",
-                        self.matches(line).len()
-                    )
+                    format!("[Omitted long line with {} matches]", self.matches(line))
                 } else {
                     text(line)
                 };
@@ -412,9 +434,12 @@ impl Sink for Found<'_> {
                     matched: true,
                     text,
                 });
+                if self.lines.len() >= self.line_limit {
+                    return Ok(false);
+                }
             }
         }
-        Ok(true)
+        Ok(self.lines.len() < self.line_limit)
     }
 
     fn context(&mut self, _: &Searcher, context: &SinkContext<'_>) -> Result<bool, io::Error> {
@@ -429,12 +454,12 @@ impl Sink for Found<'_> {
             matched: false,
             text,
         });
-        Ok(true)
+        Ok(self.lines.len() < self.line_limit)
     }
 
     fn context_break(&mut self, _: &Searcher) -> Result<bool, io::Error> {
         self.lines.push(Shown::Break);
-        Ok(true)
+        Ok(self.lines.len() < self.line_limit)
     }
 }
 
@@ -464,7 +489,10 @@ fn matcher(options: &GrepOptions) -> Result<RegexMatcher, String> {
 }
 
 /// The files under `dir` that Grep searches, in path order.
-fn files(dir: &Path, options: &GrepOptions) -> Result<Vec<PathBuf>, String> {
+fn files(
+    dir: &Path,
+    options: &GrepOptions,
+) -> Result<impl Iterator<Item = PathBuf> + use<>, String> {
     let mut overrides = OverrideBuilder::new(dir);
     for glob in globs(options.glob.as_deref().unwrap_or_default()) {
         overrides.add(&glob).map_err(|error| error.to_string())?;
@@ -482,14 +510,12 @@ fn files(dir: &Path, options: &GrepOptions) -> Result<Vec<PathBuf>, String> {
         types.add_defaults().select(kind);
         walk.types(types.build().map_err(|error| error.to_string())?);
     }
-    let mut files: Vec<PathBuf> = walk
+    Ok(walk
+        .sort_by_file_path(Path::cmp)
         .build()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-        .map(ignore::DirEntry::into_path)
-        .collect();
-    files.sort();
-    Ok(files)
+        .map(ignore::DirEntry::into_path))
 }
 
 /// The globs in a Grep `glob`: whitespace separates them, and so do commas
@@ -550,13 +576,24 @@ fn directory(ws: &Workspace, path: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// `items` from `skip`, at most `limit` of them ([`HEAD_LIMIT`] when `None`,
-/// all when 0), and the limit if it left any out.
-fn page<T>(items: Vec<T>, limit: Option<usize>, skip: usize) -> (Vec<T>, Option<usize>) {
-    let limit = match limit {
-        Some(0) => usize::MAX,
-        limit => limit.unwrap_or(HEAD_LIMIT),
-    };
+/// Time ordered output needs to examine every candidate, but retain only
+/// the first page and any earlier items the caller wants skipped.
+fn first_by_order<T: Ord>(items: impl Iterator<Item = T>, needed: usize) -> Vec<T> {
+    let mut best = BinaryHeap::new();
+    for item in items {
+        if best.len() < needed {
+            best.push(item);
+        } else if let Some(mut last) = best.peek_mut()
+            && item < *last
+        {
+            *last = item;
+        }
+    }
+    best.into_sorted_vec()
+}
+
+/// The requested page and the limit if it left any entries out.
+fn page<T>(items: Vec<T>, limit: usize, skip: usize) -> (Vec<T>, Option<usize>) {
     let left = items.len().saturating_sub(skip);
     let cut = (left > limit).then_some(limit);
     (items.into_iter().skip(skip).take(limit).collect(), cut)

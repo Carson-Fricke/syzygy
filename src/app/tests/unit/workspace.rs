@@ -243,16 +243,67 @@ fn desktop_splits_share_events_but_keep_independent_drafts(cx: &mut gpui::TestAp
     });
 }
 
-#[gpui::test]
-fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestAppContext) {
-    let dir = tempdir().unwrap();
+fn work_chat(dir: &tempfile::TempDir, script: &Arc<support::Script>) -> Startup {
     let root = dir.path().canonicalize().unwrap();
     std::fs::write(root.join("main.rs"), "fn main() {}").unwrap();
     let home = support::home(&root);
     let store = support::chats_with(&home);
     let binding = support::binding(&root);
     store.create("chat", &binding).unwrap();
+    for (id, prompt) in [("first", "Read main.rs"), ("second", "Really?")] {
+        let run = support::run(&binding, script, &Arc::default(), false);
+        store
+            .drive("chat", run, Some((id.into(), prompt.into())))
+            .unwrap();
+    }
+    let options = ChatOptions {
+        workspace: root,
+        ..Default::default()
+    };
+    Startup::load(home, options, Some("chat".into()), store).unwrap()
+}
+
+#[gpui::test]
+fn a_single_work_group_opens_in_one_click_with_or_without_an_update(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
     let script = Arc::new(support::Script::default());
+    let read = r#"{"file_path":"main.rs"}"#;
+    script.reply("first-read", "", &[("c1", "Read", read)]);
+    script.reply("first-answer", "No code in main.", &[]);
+    script.reply("check", "Checking.", &[("c2", "Read", read)]);
+    script.reply("retry", "", &[("c3", "Read", read)]);
+    script.reply("second-answer", "Yes.", &[]);
+    let (_view, cx) = mount_desktop(cx, work_chat(&dir, &script));
+    cx.run_until_parked();
+    for (outer, inner, tool) in [
+        ("work-toggle-1-0", "group-toggle-1-0-0", "tool-toggle-1-0-0"),
+        ("work-toggle-1-1", "group-toggle-1-1-1", "tool-toggle-1-1-1"),
+    ] {
+        let toggle = cx.debug_bounds(outer).unwrap();
+        assert!(cx.debug_bounds(tool).is_none());
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(inner).is_none());
+        let call = cx.debug_bounds(tool).unwrap();
+        assert!(call.top() >= toggle.bottom());
+    }
+    let call = cx.debug_bounds("tool-toggle-1-1-1").unwrap();
+    assert!(cx.debug_bounds("update-1-1-1").unwrap().bottom() <= call.top());
+    assert!(cx.debug_bounds("tool-toggle-1-1-2").unwrap().top() >= call.bottom());
+    cx.simulate_click(call.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tool-details-1-1-1").is_some());
+}
+
+#[gpui::test]
+fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let script = Arc::new(support::Script::default());
+    script.reply(
+        "silent",
+        "",
+        &[("c0", "Read", r#"{"file_path":"main.rs"}"#)],
+    );
     script.reply(
         "r1",
         "Checking.",
@@ -265,24 +316,14 @@ fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestApp
     );
     script.reply("r2", "No code in main.", &[]);
     script.reply("r3", "Yes.", &[]);
-    for (id, prompt) in [("first", "Read main.rs"), ("second", "Really?")] {
-        let run = support::run(&binding, &script, &Arc::default(), false);
-        store
-            .drive("chat", run, Some((id.into(), prompt.into())))
-            .unwrap();
-    }
-    let events = store.events("chat", 0).unwrap();
+    let start = work_chat(&dir, &script);
+    let events = start.store.events("chat", 0).unwrap();
     let before_answer = events
         .iter()
         .position(
             |e| matches!(&e.fact, runtime::engine::read::Fact::Reply(reply) if reply.completes()),
         )
         .unwrap();
-    let options = ChatOptions {
-        workspace: root,
-        ..Default::default()
-    };
-    let start = Startup::load(home, options, Some("chat".into()), store).unwrap();
     let (view, cx) = mount_desktop(cx, start);
     cx.update(|w, cx| {
         view.update(cx, |d, cx| {
@@ -307,31 +348,35 @@ fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestApp
         });
     });
     cx.run_until_parked();
-    let first = cx.debug_bounds("update-1-0-1").unwrap();
-    let toggle = cx.debug_bounds("live-toggle-1-0-1").unwrap();
-    let second = cx.debug_bounds("update-1-0-3").unwrap();
-    let next = cx.debug_bounds("live-toggle-1-0-3").unwrap();
-    assert!(cx.debug_bounds("prompt-1-0").unwrap().bottom() <= first.top());
+    let first = cx.debug_bounds("update-1-0-2").unwrap();
+    let toggle = cx.debug_bounds("group-toggle-1-0-2").unwrap();
+    let second = cx.debug_bounds("update-1-0-4").unwrap();
+    let next = cx.debug_bounds("group-toggle-1-0-4").unwrap();
+    let initial = cx.debug_bounds("group-toggle-1-0-0").unwrap();
+    assert!(cx.debug_bounds("prompt-1-0").unwrap().bottom() <= initial.top());
+    assert!(initial.bottom() <= first.top());
+    assert!(cx.debug_bounds("tool-toggle-1-0-0").is_none());
+    assert!(cx.debug_bounds("tool-toggle-1-0-4").is_none());
     assert!(first.bottom() <= toggle.top() && toggle.bottom() <= second.top());
     assert!(second.bottom() <= next.top());
     assert!(next.bottom() <= cx.debug_bounds("stream-1-0").unwrap().top());
     assert_eq!(first.left(), second.left());
-    assert!(cx.debug_bounds("work-1-0-1").is_none());
+    assert!(cx.debug_bounds("work-1-0-2").is_none());
     cx.simulate_click(toggle.center(), Modifiers::default());
     cx.run_until_parked();
-    assert_eq!(cx.debug_bounds("update-1-0-1").unwrap(), first);
-    let calls = cx.debug_bounds("work-1-0-1").unwrap();
+    assert_eq!(cx.debug_bounds("update-1-0-2").unwrap(), first);
+    let calls = cx.debug_bounds("work-1-0-2").unwrap();
     assert!(calls.top() >= toggle.bottom());
-    assert!(calls.bottom() <= cx.debug_bounds("update-1-0-3").unwrap().top());
-    assert!(cx.debug_bounds("tool-toggle-1-0-1").is_some());
-    assert!(cx.debug_bounds("tool-toggle-1-0-3").is_none());
-    assert!(cx.debug_bounds("work-2-0-1").is_none());
-    let next = cx.debug_bounds("live-toggle-1-0-3").unwrap();
+    assert!(calls.bottom() <= cx.debug_bounds("update-1-0-4").unwrap().top());
+    assert!(cx.debug_bounds("tool-toggle-1-0-2").is_some());
+    assert!(cx.debug_bounds("tool-toggle-1-0-4").is_none());
+    assert!(cx.debug_bounds("work-2-0-2").is_none());
+    let next = cx.debug_bounds("group-toggle-1-0-4").unwrap();
     cx.simulate_click(next.center(), Modifiers::default());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("tool-toggle-1-0-3").unwrap().top() >= next.bottom());
-    assert_eq!(cx.debug_bounds("update-1-0-1").unwrap(), first);
-    assert_eq!(cx.debug_bounds("work-1-0-1").unwrap(), calls);
+    assert!(cx.debug_bounds("tool-toggle-1-0-4").unwrap().top() >= next.bottom());
+    assert_eq!(cx.debug_bounds("update-1-0-2").unwrap(), first);
+    assert_eq!(cx.debug_bounds("work-1-0-2").unwrap(), calls);
 
     // The saved log finishes the stream and supplies a direct second answer.
     cx.update(|_, cx| {
@@ -361,19 +406,34 @@ fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestApp
     assert!(cx.debug_bounds("copy-1-1").is_none());
     cx.simulate_click(toggle.center(), Modifiers::default());
     cx.run_until_parked();
-    let update = cx.debug_bounds("update-1-0-1").unwrap();
+    let update = cx.debug_bounds("update-1-0-2").unwrap();
     assert!(update.top() >= toggle.bottom());
-    assert!(update.bottom() <= cx.debug_bounds("work-1-0-1").unwrap().top());
-    assert!(cx.debug_bounds("work-2-0-1").is_none());
+    let group = cx.debug_bounds("group-toggle-1-0-2").unwrap();
+    let next_text = cx.debug_bounds("update-1-0-4").unwrap();
+    let next_group = cx.debug_bounds("group-toggle-1-0-4").unwrap();
+    assert!(update.bottom() <= group.top());
+    assert!(group.bottom() <= cx.debug_bounds("work-1-0-2").unwrap().top());
+    assert!(next_text.bottom() <= next_group.top());
+    // The opened groups survive the outer fold and remain independent.
+    let expanded_height = next_text.top();
+    cx.simulate_click(group.center(), Modifiers::default());
+    cx.run_until_parked();
+    let next_text = cx.debug_bounds("update-1-0-4").unwrap();
+    assert!(next_text.top() < expanded_height);
+    assert_eq!(cx.debug_bounds("update-1-0-2").unwrap(), update);
+    assert!(cx.debug_bounds("work-1-0-4").unwrap().top() >= next_text.bottom());
+    cx.simulate_click(group.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("work-2-0-2").is_none());
     assert!(cx.debug_bounds("reply-2-0").is_some());
     assert!(cx.debug_bounds("reply-1-0").unwrap().top() > reply.top());
-    let tool = cx.debug_bounds("tool-toggle-1-0-1").unwrap();
+    let tool = cx.debug_bounds("tool-toggle-1-0-2").unwrap();
     assert!(tool.size.height <= px(26.));
-    assert!(cx.debug_bounds("tool-details-1-0-1").is_none());
+    assert!(cx.debug_bounds("tool-details-1-0-2").is_none());
     cx.simulate_click(tool.center(), Modifiers::default());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("tool-details-1-0-1").is_some());
-    assert!(cx.debug_bounds("tool-details-2-0-1").is_none());
+    assert!(cx.debug_bounds("tool-details-1-0-2").is_some());
+    assert!(cx.debug_bounds("tool-details-2-0-2").is_none());
     cx.simulate_click(tool.center(), Modifiers::default());
     cx.run_until_parked();
     cx.simulate_click(toggle.center(), Modifiers::default());
@@ -840,4 +900,78 @@ fn narrow_chat_wraps_and_keeps_rename_in_view(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("prompt-1-0").unwrap().size.height < bubble.size.height);
     assert!(cx.debug_bounds("reply-1-0").unwrap().size.height < answer.size.height);
+}
+
+#[gpui::test]
+fn background_reads_ignore_stale_titles_and_reload_evicted_tabs(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats();
+    let binding = support::binding(dir.path());
+    for i in 0..12 {
+        let id = format!("chat-{i}");
+        store.create(&id, &binding).unwrap();
+        store
+            .engine()
+            .send(&id, "message", &format!("prompt-{i}"), Value::Null)
+            .unwrap();
+    }
+    let Action::Chat { mut options, .. } = Cli::parse_from(["syzygy", "chat"]).command else {
+        unreachable!()
+    };
+    options.workspace = dir.path().to_owned();
+    let start = Startup::load(home, options, Some("chat-0".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    let original = cx.update(|_, cx| view.read(cx).active);
+    for index in 0..12 {
+        if index == original {
+            continue;
+        }
+        cx.update(|w, cx| view.update(cx, |d, cx| d.select(index, w, cx)));
+        cx.run_until_parked();
+    }
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            assert_eq!(d.chats[original].transcript.position, 0);
+            assert_eq!(
+                d.chats
+                    .iter()
+                    .filter(|c| c.transcript.position != 0)
+                    .count(),
+                9
+            );
+            d.select(original, w, cx);
+            assert!(d.chats[original].loading());
+            d.rename_chat(original, "Renamed while loading").unwrap();
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let chat = &view.read(cx).chats[original];
+        assert_eq!(chat.title, "Renamed while loading");
+        assert_eq!(chat.transcript.turns[0].prompt, "prompt-0");
+        assert!(!chat.loading());
+    });
+    // A tab can be removed before its first background load returns.
+    let removed = cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            let index = d
+                .chats
+                .iter()
+                .position(|chat| chat.transcript.position == 0)
+                .unwrap();
+            d.select(index, w, cx);
+            assert!(d.chats[index].loading());
+            d.chats[index].removed = true;
+            d.remove_orphans(w, cx);
+            index
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let chat = &view.read(cx).chats[removed];
+        assert_eq!(chat.transcript.position, 0);
+        assert!(!chat.loading());
+    });
 }
