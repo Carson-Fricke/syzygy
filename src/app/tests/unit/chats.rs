@@ -402,7 +402,8 @@ fn a_chat_from_an_older_version_leaves_the_rest_readable() {
         assert_eq!((rows.len(), unreadable), (1, 1));
         let (chat, path, title) = &rows[0];
         assert_eq!(chat.id, "new");
-        assert_eq!(path, workspace.path());
+        // A runner can name its temporary folder by a short alias.
+        assert_eq!(path, &runtime::workspace::plain(workspace.path()));
         assert_eq!(title, "the opening");
     }
     assert_eq!(Value::Object(kept("old")), attributes);
