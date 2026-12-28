@@ -297,51 +297,47 @@ impl Engine {
     }
 
     pub fn configuration_at(&self, id: &str, through: u64) -> Result<Configuration, Error> {
-        self.configuration_since(id, None, through)
+        self.with_configuration_at(id, through, Clone::clone)
     }
 
-    /// The configuration at `through`, carried on from an earlier one.
-    /// Entries never change, so only those after it are read.
-    pub(crate) fn configuration_since(
+    /// Inspect a configuration without copying its accumulated context events
+    /// and job records. No projection lock is held while the reader runs.
+    pub fn with_configuration_at<T>(
         &self,
         id: &str,
-        known: Option<Configuration>,
         through: u64,
-    ) -> Result<Configuration, Error> {
-        let window = Window {
-            before: through.checked_add(1),
-            ..Default::default()
-        };
-        let newest = self.entries(
+        read: impl FnOnce(&Configuration) -> T,
+    ) -> Result<T, Error> {
+        // Settings only need the position of a request or checkpoint. Never
+        // pull its provider audit or summary into the configuration fold.
+        let query = Query::conversation(self.workspace(), id)
+            .kinds(FOLDED)
+            .omit_bodies(&[MODEL, CHECKPOINT]);
+        let saved = self.0.views.configuration.read_through(
+            self,
             id,
-            Window {
-                newest_first: true,
-                limit: Some(1),
-                ..window
+            through,
+            query,
+            |current, entries, head| {
+                let start = entries.iter().rposition(|e| e.kind == CREATED);
+                let mut entries = entries.into_iter().skip(start.unwrap_or(0));
+                if start.is_some() {
+                    *current = Some(self.created(entries.next(), entries.next())?);
+                }
+                if let Some(current) = current {
+                    for entry in entries {
+                        self.apply(current, entry)?;
+                    }
+                    current.position = through.min(head.position);
+                }
+                Ok(())
             },
         )?;
-        let entries = self.entries(
-            id,
-            Window {
-                kinds: FOLDED,
-                after: known.as_ref().map(|known| known.position),
-                ..window
-            },
-        )?;
-        let position = newest.iter().chain(entries.last()).map(|e| e.position);
-        let position = position.max().unwrap_or(0);
-        let start = entries.iter().rposition(|e| e.kind == CREATED);
-        let mut entries = entries.into_iter().skip(start.unwrap_or(0));
-        let mut current = match (start, known) {
-            (Some(_), _) => self.created(entries.next(), entries.next())?,
-            (None, Some(known)) => known,
-            (None, None) => return Err(Error::NotFound(format!("configuration for {id}"))),
-        };
-        for entry in entries {
-            self.apply(&mut current, entry)?;
-        }
-        current.position = position;
-        Ok(current)
+        saved
+            .as_ref()
+            .as_ref()
+            .map(read)
+            .ok_or_else(|| Error::NotFound(format!("configuration for {id}")))
     }
 
     /// The configuration a conversation or an agent's term starts with. Its

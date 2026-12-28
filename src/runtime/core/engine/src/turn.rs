@@ -158,8 +158,6 @@ pub(crate) struct Turn<'e> {
     scope: Option<(String, Option<String>)>,
     /// The turn goes now, until it first runs calls or a model request.
     now: bool,
-    /// The newest configuration this turn read, which the next carries on from.
-    configuration: Option<Configuration>,
     /// The tools this turn's newest model request offered, by invocation:
     /// that request's calls run with them.
     pub journal: Option<crate::configuration::Journal>,
@@ -209,7 +207,6 @@ impl Engine {
             outcome: TurnOutcome::default(),
             scope: None,
             now,
-            configuration: None,
             journal: None,
             offered: None,
         };
@@ -326,10 +323,9 @@ impl Turn<'_> {
         if state.configuration_term != Some(self.conversation.term) {
             return Ok(None);
         }
-        let known = self.configuration.take();
-        let id = &self.conversation.id;
-        self.configuration = Some(self.engine.configuration_since(id, known, state.newest)?);
-        Ok(self.configuration.clone())
+        self.engine
+            .configuration_at(&self.conversation.id, state.newest)
+            .map(Some)
     }
 
     pub(crate) fn alive(&mut self) -> Result<(), Error> {

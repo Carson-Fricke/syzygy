@@ -14,7 +14,7 @@ use super::{CompletionMode, InputKind, Lifecycle};
 use crate::{
     Agent, Append, Conversation, Delivery, Engine, Error, Kind,
     entries::{self, Meta, agent_handle, end_id, kinds::*, sources},
-    read::{ControlAction, Status},
+    read::Status,
     state::{self, Holdoff, State},
     time,
     turn::{Ended, Turn, blank, continuation_text},
@@ -44,11 +44,7 @@ pub(crate) fn lifecycle_of(state: &State) -> Lifecycle {
     if let Some(end) = ended(state) {
         return end;
     }
-    if state
-        .controls
-        .iter()
-        .any(|(_, action)| *action == ControlAction::Cancel)
-    {
+    if state.cancelled_by_operator {
         return Lifecycle::Cancelled;
     }
     if matches!(state.holdoff(), Some(Holdoff::NeedsInput)) {
@@ -369,7 +365,7 @@ impl Turn<'_> {
                                 )
                             })
                 {
-                    result["usage"] = json!({"total_tokens":total,"tool_uses":state.claims.len()});
+                    result["usage"] = json!({"total_tokens":total,"tool_uses":state.claim_count});
                 }
                 self.end_agent(&state, Lifecycle::Completed, &result)
             }

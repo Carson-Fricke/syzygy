@@ -37,6 +37,7 @@ pub(crate) type Prefix = Arc<[crate::StoredMessage]>;
 #[derive(Default)]
 pub(crate) struct Projections {
     pub state: Projection<crate::state::State>,
+    pub configuration: Projection<Option<crate::configuration::Configuration>>,
     pub workflow: Projection<crate::workflows::Ledger>,
     pub prefixes: Recent<(String, u64, u64), Prefix>,
 }
@@ -54,6 +55,25 @@ impl<T: Default + Clone> Projection<T> {
         kinds: &[&str],
         apply: impl FnOnce(&mut T, Vec<Entry>, &Revision) -> Result<(), Error>,
     ) -> Result<Arc<T>, Error> {
+        self.read_through(
+            engine,
+            id,
+            u64::MAX,
+            Query::conversation(engine.workspace(), id).kinds(kinds),
+            apply,
+        )
+    }
+
+    /// A historical read may use an earlier snapshot, but must never roll
+    /// the current view backward or expose rows past the requested position.
+    pub fn read_through(
+        &self,
+        engine: &Engine,
+        id: &str,
+        through: u64,
+        query: Query<'_>,
+        apply: impl FnOnce(&mut T, Vec<Entry>, &Revision) -> Result<(), Error>,
+    ) -> Result<Arc<T>, Error> {
         let head = engine
             .log()
             .revision(engine.workspace(), id)?
@@ -62,14 +82,24 @@ impl<T: Default + Clone> Projection<T> {
         let cached = self.0.take(&key).filter(|(old, _)| {
             old.generation == head.generation && (old.position < head.position || *old == head)
         });
+        let end = through.min(head.position);
+        let cached = if end < head.position {
+            let usable = cached
+                .as_ref()
+                .filter(|(old, _)| old.position <= end)
+                .cloned();
+            if let Some(current) = cached {
+                self.0.put(key.clone(), current);
+            }
+            usable
+        } else {
+            cached
+        };
         let (after, mut data) = cached
             .map(|(old, value)| (old.position, value))
             .unwrap_or_default();
-        if after != head.position {
-            let query = Query::conversation(engine.workspace(), id)
-                .kinds(kinds)
-                .after(after)
-                .before(head.position.saturating_add(1));
+        if after != end {
+            let query = query.after(after).before(end.saturating_add(1));
             let entries = engine.log().read(&query)?;
             // Replacement-capable stores may have deleted and recreated the
             // stream between reads. Never join different generations.
@@ -85,7 +115,9 @@ impl<T: Default + Clone> Projection<T> {
             }
             apply(Arc::make_mut(&mut data), entries, &head)?;
         }
-        self.0.put(key, (head, data.clone()));
+        if end == head.position {
+            self.0.put(key, (head, data.clone()));
+        }
         Ok(data)
     }
 }

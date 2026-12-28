@@ -44,14 +44,10 @@ impl Admission {
         if let Some(&position) = self.positions.get(id) {
             return Ok(position);
         }
-        let query = Query::conversation(engine.workspace(), id)
-            .newest_first()
-            .limit(1);
         let position = engine
             .log()
-            .read(&query)?
-            .first()
-            .map(|entry| entry.position)
+            .revision(engine.workspace(), id)?
+            .map(|head| head.position)
             .ok_or_else(|| Error::NotFound(format!("conversation {id:?}")))?;
         self.positions.insert(id.to_owned(), position);
         Ok(position)

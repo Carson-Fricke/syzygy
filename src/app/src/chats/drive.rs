@@ -13,12 +13,16 @@ impl Chats {
     ) -> Result<Finish, Error> {
         // A resumed conversation keeps its recorded environment except for
         // the date. Only journal a delta when the local day actually changes.
-        let current = self.settings(chat)?;
-        let mut facts = current.facts;
         let today = syzygy_local_tools::environment::today();
-        if current.last_request.is_some() && facts.date != today {
+        let update = self
+            .engine
+            .with_configuration_at(chat, u64::MAX, |current| {
+                (current.last_request.is_some() && current.facts.date != today)
+                    .then(|| (current.position, current.facts.clone()))
+            })?;
+        if let Some((position, mut facts)) = update {
             facts.date = today;
-            self.engine.record_facts(chat, current.position, facts)?;
+            self.engine.record_facts(chat, position, facts)?;
         }
         if let Some((id, text)) = input {
             let _open = Open::new(&self.runs, chat, run.clone());

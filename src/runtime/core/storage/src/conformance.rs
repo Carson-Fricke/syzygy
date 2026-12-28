@@ -375,6 +375,17 @@ fn queries_select_entries(log: &dyn Log) {
             .collect()
     };
     let here = Query::conversation(WORKSPACE, "queries");
+    let mut expected = log.read(&here).unwrap();
+    for row in &mut expected {
+        if row.kind == "job.started" {
+            row.body = Value::Null;
+        }
+    }
+    assert_eq!(
+        log.read(&here.omit_bodies(&["job.started"])).unwrap(),
+        expected
+    );
+    assert_eq!(log.read(&here).unwrap()[1].body, json!(1));
     let tip = log.revision(WORKSPACE, "queries").unwrap().unwrap();
     assert_eq!((tip.position, tip.id.as_str()), (6, "n2"));
     let latest = Query::everywhere()
@@ -383,6 +394,10 @@ fn queries_select_entries(log: &dyn Log) {
         .per_conversation();
     assert_eq!(ids(latest), ["j1", "j1"]);
     assert_eq!(ids(latest.newest_first()), ["j1", "j3"]);
+    assert_eq!(
+        ids(latest.newest_first().omit_bodies(&["job.started"])),
+        ["j1", "j3"]
+    );
     assert_eq!(ids(latest.newest_first().limit(1)), ["j1"]);
     assert_eq!(ids(here.kinds(&["job.started"])), ["j1", "j2", "j3"]);
     assert_eq!(

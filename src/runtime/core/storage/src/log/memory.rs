@@ -172,7 +172,21 @@ impl Log for MemoryLog {
                 !query.per_conversation || seen.insert((&entry.workspace, &entry.conversation))
             })
             .take(query.limit.unwrap_or(usize::MAX))
-            .cloned()
+            .map(|entry| {
+                if !query.omit_bodies.contains(&entry.kind.as_str()) {
+                    return entry.clone();
+                }
+                Entry {
+                    workspace: entry.workspace.clone(),
+                    conversation: entry.conversation.clone(),
+                    position: entry.position,
+                    id: entry.id.clone(),
+                    kind: entry.kind.clone(),
+                    answers: entry.answers.clone(),
+                    metadata: entry.metadata.clone(),
+                    body: serde_json::Value::Null,
+                }
+            })
             .collect())
     }
 

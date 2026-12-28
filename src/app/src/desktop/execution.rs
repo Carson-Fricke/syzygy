@@ -59,6 +59,7 @@ impl Desktop {
         let chat = &mut self.chats[index];
         if chat.loading()
             || chat.configuring
+            || chat.submitted.is_some()
             || (chat.busy && chat.options.is_some())
             || chat.removed
         {
@@ -126,13 +127,7 @@ impl Desktop {
         if prompt.is_some() {
             chat.transcript.retry = None;
         }
-        chat.submitted = prompt.as_ref().map(|(id, _)| {
-            (
-                id.clone(),
-                self.focused,
-                self.tabs[&self.focused].input.read(cx).value().to_string(),
-            )
-        });
+        let pending = prompt.clone();
         let request = Request {
             chats: Arc::clone(&self.store),
             home: self.home.clone(),
@@ -152,10 +147,12 @@ impl Desktop {
             });
         if let Err(error) = worker {
             chat.busy = false;
-            chat.submitted = None;
             chat.error = Some(error.to_string());
             cx.notify();
             return;
+        }
+        if let Some((message, prompt)) = pending {
+            self.preview_submission(index, message, prompt, window, cx);
         }
         for tab in self.tabs.values_mut().filter(|t| t.page.index == index) {
             tab.jumped_to = None;
@@ -193,6 +190,45 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn preview_submission(
+        &mut self,
+        index: usize,
+        message: String,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.focused;
+        let draft = self.tabs[&tab].input.read(cx).value().to_string();
+        let target = self.destination(tab);
+        self.clear_sent(tab, &draft, window, cx);
+        self.chats[index].submitted = Some(Submission {
+            message,
+            prompt,
+            tab,
+            draft,
+            target,
+        });
+    }
+
+    fn restore_submission(
+        &mut self,
+        index: usize,
+        sent: Submission,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.get_mut(&sent.tab)
+            && tab.input.read(cx).value().is_empty()
+        {
+            tab.draft_target = Some(sent.target);
+            tab.input
+                .update(cx, |input, cx| input.set_value(sent.draft, window, cx));
+        } else {
+            self.chats[index].unsent.push_back(sent.draft);
+        }
+    }
+
     pub(super) fn receive(
         &mut self,
         index: usize,
@@ -228,12 +264,6 @@ impl Desktop {
                         }
                     }
                 }
-                if let Some((message, _, _)) = &chat.submitted
-                    && chat.transcript.turns.iter().any(|turn| turn.id == *message)
-                {
-                    let (_, id, sent) = chat.submitted.take().unwrap();
-                    self.clear_sent(id, &sent, window, cx);
-                }
             }
             Update::Output(delta) => {
                 chat.transcript.retry = None;
@@ -260,7 +290,6 @@ impl Desktop {
                 chat.busy = false;
                 chat.stopping = false;
                 chat.approvals.clear();
-                chat.submitted = None;
                 let refreshed = if chat.options.is_none() {
                     chat.refresh(&self.store).map_err(|e| e.to_string())
                 } else {
@@ -275,6 +304,11 @@ impl Desktop {
                     (Ok(Finish::Failed(reason)), Ok(())) => Some(reason),
                 };
                 let resume = chat.error.is_none() && chat.resumable;
+                // Refresh first. An input can commit even when the provider
+                // later fails or the worker loses the acknowledgement.
+                if let Some(sent) = chat.submitted.take() {
+                    self.restore_submission(index, sent, window, cx);
+                }
                 self.discover_children(cx);
                 self.trim_transcripts();
                 // A message sent as the run ended still needs a turn.

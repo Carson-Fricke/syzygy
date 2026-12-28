@@ -15,7 +15,7 @@
 //!   Input past the input position the status covers lifts it.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     time::SystemTime,
 };
 
@@ -62,12 +62,6 @@ pub(crate) struct Run {
     pub end: Option<(u64, RequestEnd)>,
 }
 
-#[derive(Clone)]
-pub(crate) struct Awaited {
-    pub awaiting: Awaiting,
-    pub answered: bool,
-}
-
 #[derive(Default, Clone)]
 pub(crate) struct State {
     /// The newest position in the conversation when it was read, and the id
@@ -82,16 +76,26 @@ pub(crate) struct State {
     pub last_permission_change: u64,
     /// History for projection and compaction only. Never schedules a call or wakes a turn.
     pub prefix: std::sync::OnceLock<crate::projection::Prefix>,
+    pub prefix_positions: std::sync::OnceLock<Arc<HashMap<String, usize>>>,
     pub messages: Vec<StoredMessage>,
-    pub claims: Vec<CallStart>,
-    pub awaited: Vec<Awaited>,
+    pub message_index: HashMap<String, usize>,
+    pub instructions: Vec<usize>,
+    pub claim_count: usize,
+    // Scheduling and recovery should visit only unfinished work. Correlation
+    // and reuse checks still cover IDs retired from the model context.
+    open_calls: Vec<CallStart>,
+    pub awaited: Vec<Awaiting>,
+    open_runs: BTreeSet<(bool, usize)>,
+    requested: HashSet<String>,
+    started: HashSet<String>,
     pub runs: Vec<Run>,
+    pub run_index: HashMap<String, usize>,
     /// Summary and evidence requests: audited, but not the conversation's
     /// own, so they consume no input.
     pub audits: Vec<Run>,
     pub statuses: Vec<(u64, Status)>,
-    /// Each control's position and action.
-    pub controls: Vec<(u64, ControlAction)>,
+    stopped_at: u64,
+    pub cancelled_by_operator: bool,
     /// Context checkpoints, oldest first.
     pub checkpoints: Vec<CompactionCheckpoint>,
     /// The newest input position a host marked consumed.
@@ -209,9 +213,7 @@ impl State {
             return Ok(());
         };
         if let Some(handle) = fact.answers() {
-            for awaited in &mut self.awaited {
-                awaited.answered |= awaited.awaiting.handle == handle;
-            }
+            self.awaited.retain(|a| a.handle != handle);
             self.answered.insert(handle.to_owned());
         }
         match fact {
@@ -220,19 +222,33 @@ impl State {
                 self.last_permission_change = position;
             }
             Fact::ConfigChanged(_) => self.last_config_change = position,
-            Fact::CallStarted(call) => self.claims.push(call),
-            Fact::Awaiting(awaiting) => self.awaited.push(Awaited {
-                answered: self.answered.contains(&awaiting.handle),
-                awaiting,
-            }),
+            Fact::CallStarted(call) => {
+                self.claim_count += 1;
+                self.started.insert(call.call_id.clone());
+                if !self.has_result(&call.reply, &call.call_id) {
+                    self.open_calls.push(call);
+                }
+            }
+            Fact::Awaiting(awaiting) => {
+                if let Some(id) = &awaiting.call_id {
+                    self.started.insert(id.clone());
+                }
+                if !self.answered.contains(&awaiting.handle) {
+                    self.awaited.push(awaiting);
+                }
+            }
             Fact::RequestStarted(mut start) => {
                 // The durable audit is available separately and is never scheduled.
                 start.audit = None;
-                let runs = if start.own() {
+                let audit = !start.own();
+                let runs = if !audit {
+                    self.run_index
+                        .insert(start.invocation.clone(), self.runs.len());
                     &mut self.runs
                 } else {
                     &mut self.audits
                 };
+                self.open_runs.insert((audit, runs.len()));
                 runs.push(Run {
                     position,
                     start,
@@ -240,18 +256,41 @@ impl State {
                 });
             }
             Fact::RequestEnded(end) => {
-                let mut runs = self.runs.iter_mut().chain(&mut self.audits).rev();
-                if let Some(run) = runs.find(|run| run.start.invocation == end.invocation) {
-                    run.end = Some((position, end));
+                if let Some((audit, index)) = self
+                    .open_runs
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&key| self.run_at(key).start.invocation == end.invocation)
+                {
+                    self.open_runs.remove(&(audit, index));
+                    let runs = if audit {
+                        &mut self.audits
+                    } else {
+                        &mut self.runs
+                    };
+                    runs[index].end = Some((position, end));
                 }
             }
             Fact::Checkpoint(checkpoint) => self.checkpoints.push(checkpoint),
             Fact::Status(status) => self.statuses.push((position, status)),
             Fact::Acknowledged(through) => self.acknowledged = self.acknowledged.max(through),
-            Fact::Control(control) => self.controls.push((position, control.action)),
+            Fact::Control(control) => match control.action {
+                ControlAction::Stop => self.stopped_at = position,
+                ControlAction::Cancel => self.cancelled_by_operator = true,
+                _ => {}
+            },
             fact => {
                 if let Some(message) = fact.into_message() {
                     if message.outgoing() {
+                        self.requested.extend(
+                            message
+                                .message
+                                .content()
+                                .requests()
+                                .iter()
+                                .map(|call| call.id().to_owned()),
+                        );
                         self.replies
                             .insert(message.id().to_owned(), message.position());
                         self.last_reply = Some(self.messages.len());
@@ -260,6 +299,9 @@ impl State {
                         self.recovered = message.position();
                     }
                     if let Some(link) = message.message.content().correlation() {
+                        self.open_calls.retain(|call| {
+                            call.reply != link.request_message_id || call.call_id != link.request_id
+                        });
                         self.results
                             .entry(link.request_message_id.clone())
                             .or_default()
@@ -267,6 +309,13 @@ impl State {
                         if message.result("terminal") == Some(&Value::Bool(true)) {
                             self.terminal.insert(link.request_message_id.clone());
                         }
+                    }
+                    let index = self.messages.len();
+                    self.message_index.insert(message.id().to_owned(), index);
+                    if message.message.direction()
+                        == syzygy_runtime_contracts::MessageDirection::Instruction
+                    {
+                        self.instructions.push(index);
                     }
                     self.messages.push(message);
                 }
@@ -283,17 +332,11 @@ impl State {
 
     /// The newest stop. Work from before it is not resumed.
     pub fn barrier(&self) -> u64 {
-        self.controls
-            .iter()
-            .rev()
-            .find(|(_, action)| *action == ControlAction::Stop)
-            .map_or(0, |(position, _)| *position)
+        self.stopped_at
     }
 
     pub fn cancelled(&self) -> bool {
-        self.controls
-            .iter()
-            .any(|(_, action)| *action == ControlAction::Cancel)
+        self.cancelled_by_operator
             || matches!(self.statuses.last(), Some((_, Status::Ended { .. })))
     }
 
@@ -341,58 +384,44 @@ impl State {
         if reply.interrupted() || reply.message.content().requests().is_empty() {
             return None;
         }
-        // A call the host runs elsewhere is awaited, not started here.
-        let started: HashSet<&str> = self
-            .claims
-            .iter()
-            .map(|claim| claim.call_id.as_str())
-            .chain(
-                self.awaited
-                    .iter()
-                    .filter_map(|awaited| awaited.awaiting.call_id.as_deref()),
-            )
-            .collect();
         let requests: Vec<_> = reply
             .message
             .content()
             .requests()
             .iter()
             .filter(|request| {
-                !started.contains(request.id()) && !self.has_result(reply.id(), request.id())
+                !self.started.contains(request.id()) && !self.has_result(reply.id(), request.id())
             })
             .collect();
         (!requests.is_empty()).then_some((reply, requests))
     }
 
     /// Claimed calls that no result answers.
-    pub fn open_calls(&self) -> Vec<&CallStart> {
-        self.claims
-            .iter()
-            .filter(|claim| !self.has_result(&claim.reply, &claim.call_id))
-            .collect()
+    pub fn open_calls(&self) -> &[CallStart] {
+        &self.open_calls
+    }
+
+    fn run_at(&self, (audit, index): (bool, usize)) -> &Run {
+        if audit {
+            &self.audits[index]
+        } else {
+            &self.runs[index]
+        }
     }
 
     /// Model requests that never ended, summary and evidence requests
     /// included.
     pub fn open_runs(&self) -> Vec<&Run> {
-        self.runs
-            .iter()
-            .chain(&self.audits)
-            .filter(|run| run.end.is_none())
-            .collect()
+        self.open_runs.iter().map(|&key| self.run_at(key)).collect()
     }
 
     pub fn outstanding(&self) -> bool {
-        !self.open_calls().is_empty() || self.awaited.iter().any(|awaited| !awaited.answered)
+        !self.open_calls.is_empty() || !self.awaited.is_empty()
     }
 
     /// Every call id a reply in this conversation ever requested.
-    pub fn requested(&self) -> HashSet<&str> {
-        self.messages
-            .iter()
-            .flat_map(|message| message.message.content().requests())
-            .map(ToolRequest::id)
-            .collect()
+    pub fn requested(&self) -> &HashSet<String> {
+        &self.requested
     }
 
     /// An unsuccessful request stays pending under its retry or block
@@ -444,18 +473,15 @@ impl State {
         let Some((Status::Retry { attempt, .. }, covered)) = self.newest_status() else {
             return 1;
         };
-        let fresh = self
-            .messages
-            .iter()
-            .filter(|message| message.position() > covered)
-            .any(|message| {
-                let failed_result = message.message.content().correlation().is_some()
-                    && message.result("ok") != Some(&Value::Bool(true));
-                let final_reply = message.outgoing()
-                    && !message.interrupted()
-                    && message.message.content().requests().is_empty();
-                (message.incoming() && message.wake && !failed_result) || final_reply
-            });
+        let first = self.messages.partition_point(|m| m.position() <= covered);
+        let fresh = self.messages[first..].iter().any(|message| {
+            let failed_result = message.message.content().correlation().is_some()
+                && message.result("ok") != Some(&Value::Bool(true));
+            let final_reply = message.outgoing()
+                && !message.interrupted()
+                && message.message.content().requests().is_empty();
+            (message.incoming() && message.wake && !failed_result) || final_reply
+        });
         if fresh {
             return 1;
         }
@@ -463,7 +489,7 @@ impl State {
     }
 
     pub fn next(&self, now: u64) -> Schedule {
-        if !self.open_runs().is_empty() || !self.open_calls().is_empty() {
+        if !self.open_runs.is_empty() || !self.open_calls.is_empty() {
             return Schedule::Recover;
         }
         if let Some((reply, _)) = self.unstarted() {
@@ -484,11 +510,7 @@ impl State {
         if self.cancelled() {
             return Schedule::Cancelled;
         }
-        if self
-            .awaited
-            .iter()
-            .any(|a| !a.answered && a.awaiting.request_message().is_some())
-        {
+        if self.awaited.iter().any(|a| a.request_message().is_some()) {
             return Schedule::Waiting;
         }
         let pending = self.pending_input().next().is_some();

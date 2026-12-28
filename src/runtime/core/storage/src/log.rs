@@ -183,6 +183,9 @@ pub struct Query<'a> {
     pub conversation: Option<&'a str>,
     /// Any of these kinds, or every kind when empty.
     pub kinds: &'a [&'a str],
+    /// Keep matching entries of these kinds in order, with a null body.
+    /// Used when only their positions and identities matter to the reader.
+    pub omit_bodies: &'a [&'a str],
     /// Any of these ids, or every id when empty.
     pub ids: &'a [&'a str],
     /// Metadata an entry must carry: every pair.
@@ -232,6 +235,13 @@ impl<'a> Query<'a> {
 
     pub fn kinds(self, kinds: &'a [&'a str]) -> Self {
         Self { kinds, ..self }
+    }
+
+    pub fn omit_bodies(self, kinds: &'a [&'a str]) -> Self {
+        Self {
+            omit_bodies: kinds,
+            ..self
+        }
     }
 
     pub fn ids(self, ids: &'a [&'a str]) -> Self {

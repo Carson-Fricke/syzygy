@@ -107,6 +107,16 @@ fn shortcuts() -> [KeyBinding; 19] {
     ]
 }
 
+/// Displayed immediately, outside the durable transcript. Only the matching
+/// input event can confirm it, even if another writer appends first.
+struct Submission {
+    message: String,
+    prompt: String,
+    tab: Id,
+    draft: String,
+    target: Destination,
+}
+
 #[derive(Default)]
 struct Chat {
     workspace: usize,
@@ -143,8 +153,9 @@ struct Chat {
     stopping: bool,
     /// A run can continue the chat without a new message.
     resumable: bool,
-    /// The initial message, submitting tab and draft at the time of submission.
-    submitted: Option<(String, Id, String)>,
+    submitted: Option<Submission>,
+    /// Failed sends whose original composer was closed or already has new text.
+    unsent: VecDeque<String>,
     /// Actions waiting for the operator, oldest first.
     approvals: VecDeque<worker::PendingApproval>,
     error: Option<String>,
@@ -275,9 +286,9 @@ impl Chat {
     }
 
     fn apply_event(&mut self, event: &runtime::engine::read::Event) {
-        let first = self.transcript.turns.len() == self.transcript.inherited;
+        let before = self.transcript.turns.len();
         self.transcript.apply(event);
-        self.update_title(first, Self::event_title(event));
+        self.turns_added(before, Self::event_title(event));
     }
 
     fn event_title(event: &runtime::engine::read::Event) -> Option<&str> {
@@ -288,12 +299,19 @@ impl Chat {
         }
     }
 
-    fn update_title(&mut self, first: bool, title: Option<&str>) {
+    fn turns_added(&mut self, before: usize, title: Option<&str>) {
+        if let Some(sent) = &self.submitted
+            && self.transcript.turns[before..]
+                .iter()
+                .any(|turn| turn.id == sent.message)
+        {
+            self.submitted = None;
+        }
         if let Some(title) = title {
             self.renamed = true;
             self.title = title.to_owned();
         }
-        if first
+        if before <= self.transcript.inherited
             && !self.renamed
             && !self.agent
             && let Some(turn) = self.transcript.turns.get(self.transcript.inherited)

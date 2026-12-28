@@ -162,7 +162,7 @@ impl Engine {
             for message in view {
                 messages.push(historical(message, index)?);
             }
-            if state.awaited.iter().any(|a| !a.answered) {
+            if !state.awaited.is_empty() {
                 let source = crate::entries::sources::RUNTIME;
                 let note = MessageContent::new(
                     "Pending subagents belong to the source chat. Their results will only be delivered there.",

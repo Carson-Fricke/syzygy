@@ -26,6 +26,102 @@ fn mount_desktop(
 }
 
 #[gpui::test]
+fn submitted_prompt_renders_before_confirmation_and_survives_a_racing_input(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    store.create("chat", &support::binding(dir.path())).unwrap();
+    let start = Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.set_input("first".into(), w, cx);
+            d.chats[0].busy = true;
+            d.preview_submission(0, "local".into(), "first".into(), w, cx);
+            assert!(d.tabs[&d.focused].input.read(cx).value().is_empty());
+            assert!(d.chats[0].transcript.turns.is_empty());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("prompt-1-0").is_some());
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.set_input("second draft".into(), w, cx);
+            let store = d.store.clone();
+            store
+                .engine()
+                .send("chat", "other", "another writer", Value::Null)
+                .unwrap();
+            d.receive(0, Update::Changed("chat".into()), w, cx);
+            assert!(d.chats[0].submitted.is_some());
+            store
+                .engine()
+                .send("chat", "local", "first", Value::Null)
+                .unwrap();
+            let after = d.chats[0].transcript.position;
+            let event = store.events("chat", after).unwrap().pop().unwrap();
+            for _ in 0..2 {
+                d.receive(0, Update::Committed(Box::new(event.clone())), w, cx);
+            }
+            assert!(d.chats[0].submitted.is_none());
+            assert_eq!(d.chats[0].transcript.turns.len(), 2);
+            assert_eq!(d.chats[0].transcript.turns[1].prompt, "first");
+            d.receive(0, Update::Finished(Err("later failure".into())), w, cx);
+            assert!(d.chats[0].unsent.is_empty());
+            assert_eq!(
+                d.tabs[&d.focused].input.read(cx).value().as_ref(),
+                "second draft"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn failed_submission_restores_the_original_without_overwriting_follow_up_text(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    let options = ChatOptions {
+        workspace: dir.path().to_owned(),
+        ..Default::default()
+    };
+    let start = Startup::load(home, options, None, store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            let i = d.active;
+            d.set_input("unsent".into(), w, cx);
+            for newer in [false, true] {
+                d.chats[i].busy = true;
+                d.preview_submission(i, "local".into(), "unsent".into(), w, cx);
+                if newer {
+                    d.set_input("next".into(), w, cx);
+                }
+                d.receive(
+                    i,
+                    Update::Finished(Err("account unavailable".into())),
+                    w,
+                    cx,
+                );
+                assert!(d.chats[i].submitted.is_none());
+                assert!(d.chats[i].transcript.turns.is_empty());
+                assert_eq!(
+                    d.tabs[&d.focused].input.read(cx).value().as_ref(),
+                    if newer { "next" } else { "unsent" }
+                );
+                assert_eq!(d.chats[i].unsent.len(), usize::from(newer));
+            }
+            assert_eq!(d.chats[i].unsent[0], "unsent");
+        });
+    });
+}
+
+#[gpui::test]
 fn desktop_splits_share_events_but_keep_independent_drafts(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
     let home = support::home(dir.path());

@@ -68,7 +68,7 @@ impl Default for Settings {
     }
 }
 
-const COLUMNS: &str = "workspace, conversation, position, id, kind, answers, metadata::text, body";
+const HEADER: &str = "workspace, conversation, position, id, kind, answers, metadata::text";
 
 #[derive(Clone)]
 pub struct PostgresLog {
@@ -311,7 +311,7 @@ impl PostgresLog {
     ) -> Result<Vec<Row>, postgres::Error> {
         client.query(
             &format!(
-                "SELECT {COLUMNS},tip FROM (SELECT COALESCE(max(position),0) AS tip FROM {0} \
+                "SELECT {HEADER},body,tip FROM (SELECT COALESCE(max(position),0) AS tip FROM {0} \
                 WHERE workspace=$1 AND conversation=$2) head \
              LEFT JOIN {0} ON workspace=$1 AND conversation=$2 AND id=ANY($3)",
                 self.table
@@ -401,13 +401,21 @@ impl Log for PostgresLog {
 
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {
         let mut params = Params::default();
+        let body = if query.omit_bodies.is_empty() {
+            "body".to_owned()
+        } else {
+            format!(
+                "CASE WHEN kind = ANY({}) THEN 'null' ELSE body END",
+                params.bind(owned(query.omit_bodies))
+            )
+        };
         let mut sql = if query.per_conversation {
             format!(
-                "SELECT {COLUMNS} FROM (SELECT DISTINCT ON (workspace,conversation) e.* FROM {} e WHERE true",
+                "SELECT {HEADER},{body} FROM (SELECT DISTINCT ON (workspace,conversation) e.* FROM {} e WHERE true",
                 self.table
             )
         } else {
-            format!("SELECT {COLUMNS} FROM {} e WHERE true", self.table)
+            format!("SELECT {HEADER},{body} FROM {} e WHERE true", self.table)
         };
         if let Some(workspace) = query.workspace {
             sql += &format!(" AND e.workspace = {}", params.bind(workspace.to_owned()));

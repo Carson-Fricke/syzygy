@@ -29,6 +29,19 @@ impl Desktop {
         if let Some(error) = &chat.error {
             panel = panel.child(notice("chat-error", error, 0xf0aaa2));
         }
+        if !chat.unsent.is_empty() {
+            panel = panel.child(
+                Button::new("copy-unsent")
+                    .small()
+                    .label("Copy unsent message")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(text) = this.chats[index].unsent.pop_front() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
         let destination = self.destination(id);
         let target = destination.label();
         if let super::Destination::Agent(i) | super::Destination::Parent(i, _) = &destination
@@ -87,7 +100,9 @@ impl Desktop {
                     IconName::ArrowUp
                 })
                 .tooltip(if resume { "Resume" } else { "Send" })
-                .disabled(chat.loading() || stale || (!has_text && !resume))
+                .disabled(
+                    chat.loading() || chat.submitted.is_some() || stale || (!has_text && !resume),
+                )
                 .on_click(cx.listener(move |this, _, window, cx| this.send(id, window, cx)))
         }
         .primary()

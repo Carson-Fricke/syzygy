@@ -200,8 +200,9 @@ impl Chats {
         ))
     }
     pub(crate) fn binding(&self, chat: &str) -> Result<Session, Box<dyn StdError>> {
-        let config = self.settings(chat).map_err(unknown)?;
-        Ok(Session::of(&config))
+        self.engine
+            .with_configuration_at(chat, u64::MAX, Session::of)
+            .map_err(unknown)
     }
     /// Every saved chat and its settings, oldest first, and how many more
     /// there are whose settings this version cannot read. Those stay in the

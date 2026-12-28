@@ -670,7 +670,7 @@ impl Tool for AskTool {
         arguments: &Map<String, Value>,
     ) -> Result<ToolOutcome, ToolError> {
         let state = state::load(&context.engine, &context.conversation).map_err(tool_error)?;
-        if state.awaited.iter().any(|awaited| !awaited.answered) {
+        if !state.awaited.is_empty() {
             let mut failure = ToolFailure::new("pending_returns", PENDING_RETURNS);
             failure.certainty = Some(Certainty::NotStarted);
             return Ok(ToolOutcome::failed(failure));

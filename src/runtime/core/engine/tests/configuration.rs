@@ -412,6 +412,77 @@ fn forced_turn_survives_an_intervening_resolution_write() {
 }
 
 #[test]
+fn sending_and_resolving_current_settings_only_read_the_new_suffix() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let log = Arc::new(support::InterruptedLog::default());
+    let registry = Arc::new(registry());
+    let script = Arc::new(support::Script::default());
+    let engine = Engine::new(
+        log.clone(),
+        "ws",
+        Arc::new(Local {
+            registry: registry.clone(),
+            script: script.clone(),
+        }),
+        Settings::default(),
+    )
+    .unwrap();
+    engine
+        .create_configured(
+            "chat",
+            &config(),
+            facts(),
+            &Authority {
+                actor: "operator",
+                registries: &registry,
+                policy: &Policy,
+            },
+        )
+        .unwrap();
+    let initial = engine.configuration_at("chat", u64::MAX).unwrap();
+    let mut counts = vec![];
+    for n in 0..64 {
+        let id = format!("round-{n}");
+        script.reply(&id, "ok", &[]);
+        engine.configuration_at("chat", u64::MAX).unwrap();
+        log.rows.store(0, Relaxed);
+        // The two desktop preflight reads, admission, scheduling and turn.
+        for _ in 0..2 {
+            engine
+                .with_configuration_at("chat", u64::MAX, |c| c.facts.date)
+                .unwrap();
+        }
+        assert_eq!(log.rows.load(Relaxed), 0);
+        engine.send("chat", &id, "hello", Value::Null).unwrap();
+        engine.activity("chat").unwrap();
+        let accepted = log.rows.load(Relaxed);
+        engine.turn("chat").unwrap();
+        let current = engine.configuration_at("chat", u64::MAX).unwrap();
+        assert!(current.last_request.is_some());
+        if n > 0 {
+            counts.push((accepted, log.rows.load(Relaxed)));
+        }
+    }
+    assert!(counts.iter().all(|count| *count == counts[0]), "{counts:?}");
+    eprintln!(
+        "log rows returned (submission, through turn): {:?}",
+        counts[0]
+    );
+    let current = engine.configuration_at("chat", u64::MAX).unwrap();
+    assert_eq!(
+        engine.configuration_at("chat", initial.position).unwrap(),
+        initial
+    );
+    log.rows.store(0, Relaxed);
+    assert_eq!(engine.configuration_at("chat", u64::MAX).unwrap(), current);
+    assert_eq!(
+        log.rows.load(Relaxed),
+        0,
+        "a historical read evicted live settings"
+    );
+}
+
+#[test]
 fn context_changes_are_not_new_resolutions_or_persisted_renderings() {
     let r = Arc::new(registry());
     let script = Arc::new(support::Script::default());

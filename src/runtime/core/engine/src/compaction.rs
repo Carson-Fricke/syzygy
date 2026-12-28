@@ -479,12 +479,7 @@ fn plan<'s>(
 ) -> Planned<'s> {
     let order = Order::new(state);
     let previous = state.checkpoints.last();
-    let mut messages: Vec<&StoredMessage> = state
-        .prefix()
-        .iter()
-        .chain(&state.messages)
-        .filter(|message| previous.is_none_or(|checkpoint| checkpoint.keeps(message, &order)))
-        .collect();
+    let mut messages: Vec<&StoredMessage> = order.visible(previous).collect();
     messages.sort_by_key(|message| order.key(message));
     let (instructions, messages): (Vec<_>, Vec<_>) = messages
         .into_iter()
@@ -572,8 +567,10 @@ struct Requested {
 }
 
 fn requested(state: &State) -> Requested {
-    let settled: HashSet<&str> = state
-        .audits
+    // Only a later summary can settle a fresh compaction request.
+    let after = state.consumed().max(state.barrier());
+    let audits = state.audits.partition_point(|run| run.position <= after);
+    let settled: HashSet<&str> = state.audits[audits..]
         .iter()
         .filter_map(|run| {
             run.end
@@ -587,11 +584,10 @@ fn requested(state: &State) -> Requested {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let after = state.consumed().max(state.barrier());
     let mut requested = Requested::default();
-    for message in &state.messages {
+    let first = state.messages.partition_point(|m| m.position() <= after);
+    for message in &state.messages[first..] {
         let fresh = message.incoming()
-            && message.position() > after
             && message.message.content().correlation().is_some()
             && message.result("ok") == Some(&Value::Bool(true))
             && !settled.contains(message.id());

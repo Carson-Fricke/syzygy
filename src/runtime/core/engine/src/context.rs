@@ -13,7 +13,10 @@
 //! the call failed when any of them says `ok` is false. Evidence shows the
 //! parts as text.
 
-use std::{collections::HashMap, fmt::Write as _};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt::Write as _,
+};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -60,36 +63,96 @@ pub(crate) struct Origin<'a>(pub &'a syzygy_runtime_contracts::model::ProviderBi
 /// the input its request covered, everything else by position. A message's
 /// key is (its anchor, its position).
 pub(crate) struct Order<'s> {
-    requests: HashMap<&'s str, &'s Run>,
-    prefix: HashMap<&'s str, u64>,
+    state: &'s State,
 }
 
 impl<'s> Order<'s> {
     pub fn new(state: &'s State) -> Self {
-        let requests = state
-            .runs
-            .iter()
-            .map(|run| (run.start.invocation.as_str(), run))
-            .collect();
-        let prefix = state
-            .prefix()
-            .iter()
-            .enumerate()
-            .map(|(index, m)| (m.id(), index as u64 + 1))
-            .collect();
-        Self { requests, prefix }
+        Self { state }
+    }
+
+    fn prefix_positions(&self) -> &HashMap<String, usize> {
+        self.state.prefix_positions.get_or_init(|| {
+            std::sync::Arc::new(
+                self.state
+                    .prefix()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, m)| (m.id().to_owned(), index))
+                    .collect(),
+            )
+        })
+    }
+
+    /// Entries older than the checkpoint anchor cannot sort after it.
+    /// Look up exceptions directly, then check the remaining suffix in
+    /// model order to handle replies that raced with operator input.
+    pub fn visible(
+        &self,
+        checkpoint: Option<&CompactionCheckpoint>,
+    ) -> impl Iterator<Item = &'s StoredMessage> {
+        let prefix = self.state.prefix();
+        let messages = &self.state.messages;
+        let mut kept = BTreeSet::new();
+        let mut from = 0;
+        if let Some(cp) = checkpoint {
+            from = if cp.anchor == 0 {
+                prefix.len().min(cp.through as usize)
+            } else {
+                prefix.len() + messages.partition_point(|m| m.position() < cp.anchor)
+            };
+            // Inherited context has already dropped source instructions.
+            kept.extend(
+                self.state
+                    .instructions
+                    .iter()
+                    .map(|i| prefix.len() + i)
+                    .take_while(|&i| i < from),
+            );
+            for id in &cp.retained {
+                if let Some(i) = self
+                    .state
+                    .message_index
+                    .get(id)
+                    .map(|i| prefix.len() + i)
+                    .or_else(|| self.prefix_positions().get(id).copied())
+                    && i < from
+                {
+                    kept.insert(i);
+                }
+            }
+        }
+        kept.into_iter()
+            .chain(from..prefix.len() + messages.len())
+            .map(move |i| {
+                if i < prefix.len() {
+                    &prefix[i]
+                } else {
+                    &messages[i - prefix.len()]
+                }
+            })
+            .filter(move |message| checkpoint.is_none_or(|cp| cp.keeps(message, self)))
     }
 
     /// The request `message` replies to.
     fn request(&self, message: &StoredMessage) -> Option<&Run> {
         let invocation = message.result("invocation").and_then(Value::as_str);
-        let run = self.requests.get(invocation?).copied();
+        let run = self
+            .state
+            .run_index
+            .get(invocation?)
+            .map(|&i| &self.state.runs[i]);
         run.filter(|_| message.outgoing())
     }
 
     pub fn key(&self, message: &StoredMessage) -> (u64, u64) {
         if message.position() == 0 {
-            return (0, self.prefix.get(message.id()).copied().unwrap_or(0));
+            return (
+                0,
+                self.prefix_positions()
+                    .get(message.id())
+                    .map_or(0, |&i| i as u64 + 1),
+            );
         }
         let request = self.request(message);
         let anchor = request.map_or(message.position(), |run| run.start.through);
@@ -141,16 +204,13 @@ pub(crate) fn assemble_matching(
 ) -> Result<Vec<ModelItem>, Error> {
     let order = Order::new(state);
     let replay_failures = profile.replay_transport_failures();
-    let mut scope: Vec<&StoredMessage> = state
-        .prefix()
-        .iter()
-        .chain(&state.messages)
+    let mut scope: Vec<&StoredMessage> = order
+        .visible(checkpoint)
         .filter(|message| include(&order, message))
         // A job wakeup schedules a turn. The active profile renders the
         // corresponding job end exactly once, including after a switch.
         .filter(|m| m.job_wakeup().is_none())
         .filter(|m| replay_failures || !m.transport_failure())
-        .filter(|message| checkpoint.is_none_or(|checkpoint| checkpoint.keeps(message, &order)))
         .collect();
     scope.sort_by_key(|message| order.key(message));
     let mut items = Vec::new();

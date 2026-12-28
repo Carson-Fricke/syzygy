@@ -386,7 +386,10 @@ impl Desktop {
                 .items_center()
                 .justify_center()
                 .child(label(message, MUTED))
-        } else if chat.transcript.turns.is_empty() && chat.transcript.runs.is_empty() {
+        } else if chat.transcript.turns.is_empty()
+            && chat.transcript.runs.is_empty()
+            && chat.submitted.is_none()
+        {
             div()
                 .size_full()
                 .flex()

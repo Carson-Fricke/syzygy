@@ -148,13 +148,13 @@ impl Chat {
     }
 
     fn append(&mut self, feed: Feed) {
-        let first = self.transcript.turns.len() == self.transcript.inherited;
+        let before = self.transcript.turns.len();
         match feed.history {
             History::Initial(initial) => self.transcript = *initial,
             History::Suffix(events) => self.transcript.replay(events, self.agent || !self.busy),
         }
         self.transcript.usage = feed.usage;
-        self.update_title(first, feed.title.as_deref());
+        self.turns_added(before, feed.title.as_deref());
         if let Some(c) = feed.capabilities {
             self.accepts_input = c.can_message;
             self.can_configure = c.can_configure;

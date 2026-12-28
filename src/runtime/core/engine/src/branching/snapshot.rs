@@ -117,9 +117,10 @@ impl Engine {
             if !state.open_runs().is_empty()
                 || !state.open_calls().is_empty()
                 || state.unstarted().is_some()
-                || state.awaited.iter().any(|a| {
-                    !a.answered && !["agent", "workflow"].contains(&a.awaiting.kind.as_str())
-                })
+                || state
+                    .awaited
+                    .iter()
+                    .any(|a| !["agent", "workflow"].contains(&a.kind.as_str()))
             {
                 return Err(Error::Conflict("unsettled work at checkpoint".into()));
             }

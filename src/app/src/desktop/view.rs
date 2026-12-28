@@ -447,17 +447,20 @@ impl Desktop {
     ) -> Stateful<Div> {
         let tab = &self.tabs[&id];
         let chat = &self.chats[index];
-        let turn = &chat.transcript.turns[i];
+        let turn = chat.transcript.turns.get(i);
+        let text = match turn {
+            Some(turn) => &turn.prompt,
+            None => &chat.submitted.as_ref().expect("pending prompt").prompt,
+        };
         let inherited = i < chat.transcript.inherited;
         // A max-width alone lets flex measure a one-line height before it
         // shrinks the bubble. Give the text its final width during measurement.
         let cap = column * 0.84;
         let mut prompt_width = cap;
-        if turn.prompt.len() < 256 && !chat.agent && !inherited {
+        if text.len() < 256 && !chat.agent && !inherited {
             let mut run = window.text_style().to_run(0);
             run.font = font(".SystemUIFont");
-            let natural = turn
-                .prompt
+            let natural = text
                 .lines()
                 .map(|line| {
                     run.len = line.len();
@@ -504,8 +507,12 @@ impl Desktop {
             .font_family(".SystemUIFont")
             .text_size(px(15.))
             .gap_3()
-            .child(message(Part::Prompt).prompt(prompt, &turn.prompt, cx));
+            .child(message(Part::Prompt).prompt(prompt, text, cx));
 
+        let container = stack().w_full().flex_none().items_center().py_4();
+        let Some(turn) = turn else {
+            return container.id(("sending", id)).child(body);
+        };
         let reply_id = SharedString::from(format!("reply-{id}-{}-{}-{i}", chat.id, turn.id));
         let key = super::tabs::WorkKey {
             chat: index,
@@ -604,20 +611,17 @@ impl Desktop {
             });
             body = body.child(stack().gap_1().children(notes));
         }
-        stack()
+        container
             .id(reply_id)
             .on_hover(hover.listener())
-            .w_full()
-            .flex_none()
-            .items_center()
-            .py_4()
             .child(body)
     }
 
     pub(super) fn transcript(&self, id: usize, column: Pixels, cx: &mut Context<Self>) -> Div {
         let tab = &self.tabs[&id];
         let index = tab.page.index;
-        let count = self.chats[index].transcript.turns.len();
+        let chat = &self.chats[index];
+        let count = chat.transcript.turns.len() + usize::from(chat.submitted.is_some());
         let state = &tab.turns;
         let old = state.item_count();
         if count != old {
