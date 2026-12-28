@@ -26,9 +26,37 @@ impl Chats {
         }
         if let Some((id, text)) = input {
             let _open = Open::new(&self.runs, chat, run.clone());
-            self.engine.send(chat, &id, &text, Value::Null)?;
+            self.submit(chat, &id, &text)?;
         }
         self.advance(chat, &run)
+    }
+
+    /// Only operator input can request a direct launch. Check the resolved
+    /// grants here, including restrictions such as plan mode.
+    pub(crate) fn submit(&self, chat: &str, id: &str, text: &str) -> Result<(), Error> {
+        use syzygy_app_definitions::workflows;
+        if let Some(launch) = workflows::command(text) {
+            let allowed = self
+                .engine
+                .with_configuration_at(chat, u64::MAX, |current| {
+                    current
+                        .effective
+                        .resolved
+                        .application_tools
+                        .iter()
+                        .any(|t| t == workflows::LAUNCH)
+                })?;
+            if !allowed {
+                return Err(Error::Invalid(format!(
+                    "This chat cannot launch workflows. Select {} and Apply, or enable Launch workflows outside Plan mode, then resend.",
+                    launch.definition
+                )));
+            }
+            self.engine.launch_command(chat, id, text, launch)?;
+        } else {
+            self.engine.send(chat, id, text, Value::Null)?;
+        }
+        Ok(())
     }
 
     /// Launch after the child and its parent's wait have committed together.
@@ -147,7 +175,9 @@ impl Chats {
                     .and_then(Value::as_str)
                     && session.account.provider != provider
                 {
-                    session.account = crate::providers::account(provider, &self.home.accounts)
+                    session.account = self
+                        .home
+                        .account(provider)
                         .map_err(|e| Error::Invalid(format!("workflow {}: {e}", scope.run)))?;
                 }
                 session.config = config;
@@ -161,6 +191,9 @@ impl Chats {
             (parent.matches(&session) && !parent.transport.conversation_scoped())
                 .then(|| parent.transport.clone())
         };
+        #[cfg(test)]
+        let shared =
+            shared.or_else(|| self.home.transports.get(&session.account.provider).cloned());
         let provider = match shared {
             Some(transport) => transport,
             None => session

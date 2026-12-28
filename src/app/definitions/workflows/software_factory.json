@@ -1,6 +1,6 @@
 {
   "title": "Software factory",
-  "version": "1",
+  "version": "2",
   "initial": "scope",
   "input": {
     "type": "object",
@@ -23,7 +23,7 @@
       "name": "implement", "agent": "implementer", "reuse": true,
       "display": {"label": "Implement and build", "routes": {"retry": "Build failed", "built": "Build passed"}},
       "assignment": "Own all edits. Create the new interfaces, delete superseded APIs, find every breakage, migrate or remove all consumers, search for independent duplicate implementations and remove them. Preserve unrelated work. Update tests, fixtures and documentation. Compile every affected target or run the equivalent build check. Return retry with the diagnostics for a failed build, and fix it in the next attempt. If stored data conversion becomes necessary without approval, stop before it and select migration with a precise plan. Never touch live data. For built, include the changed paths, diff summary, build commands and outcomes in report and a revision string identifying the exact tested changes (HEAD plus a content digest including staged, unstaged and new source files across every affected repository). Use the repository's tools and specify the reproducible digest command. On repair address all findings and rebuild. Use blocked only for an external blocker.",
-      "routes": {"retry": ["implement"], "migration": ["consent"], "built": ["tests", "review"], "blocked": ["blocked"]}
+      "routes": {"retry": ["implement"], "migration": ["consent"], "built": ["tests", "review", "cross_review"], "blocked": ["blocked"]}
     },
     {
       "name": "tests", "agent": "tester", "display": {"label": "Verify behavior"},
@@ -31,18 +31,24 @@
       "routes": {"checked": ["decide.tests"]}
     },
     {
-      "name": "review", "agent": "reviewer", "display": {"label": "Review ownership"},
-      "assignment": "Independently inspect the resulting files against every acceptance criterion. Trace real callers, dynamic consumers, alternate implementations, compatibility shims, retired paths, migrations and missing tests. Never infer correctness from a build or feed. Do not edit files. Return route checked, the revision you inspected, boolean passed and report with findings, file locations, ownership and residual risks. Treat incomplete scope or duplicated behavior as failure.",
+      "name": "review", "agent": "reviewer", "display": {"label": "Primary architecture review"},
+      "assignment": "Independently verify the change and score its architecture as the primary reviewer.",
       "routes": {"checked": ["decide.review"]}
     },
     {
-      "name": "decide", "inputs": ["tests", "review"], "display": {"label": "Check both results"},
+      "name": "cross_review", "agent": "cross-reviewer", "display": {"label": "Cross-family architecture review"},
+      "assignment": "Independently verify the change and score its architecture as the second reviewer.",
+      "routes": {"checked": ["decide.cross_review"]}
+    },
+    {
+      "name": "decide", "inputs": ["tests", "review", "cross_review"], "display": {"label": "Check tests and both reviews"},
       "routes": {"repair": ["implement"], "pass": ["deliver"]}
     },
     {"name": "deliver", "outcome": "completed", "display": {"label": "Deliver evidence"}},
     {"name": "blocked", "outcome": "failed", "display": {"label": "Needs attention"}}
   ],
   "feeds": [
-    {"publisher": {"phase": "tests"}, "subscriber": {"phase": "review"}, "projection": "tool_activity"}
+    {"publisher": {"phase": "tests"}, "subscriber": {"phase": "review"}, "projection": "tool_activity"},
+    {"publisher": {"phase": "tests"}, "subscriber": {"phase": "cross_review"}, "projection": "tool_activity"}
   ]
 }

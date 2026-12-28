@@ -28,10 +28,10 @@ struct Claude {
 }
 impl Claude {
     fn catalog(&self, agent: &AgentConfig, mut tools: Vec<NativeTool>) -> Vec<NativeTool> {
-        let child = agent.spec().completion.is_some();
+        let delegate = agent.spec().completion == Some(CompletionMode::Text);
         let shell = tools.iter().any(|t| t.capability == Capability::Shell);
         let search = tools.iter().any(|t| t.capability == Capability::Search);
-        if child {
+        if agent.spec().completion.is_some() {
             tools.retain(|t| {
                 !matches!(
                     t.declaration.name(),
@@ -41,8 +41,8 @@ impl Claude {
         }
         for (name, cap, include) in [
             ("TaskStop", Capability::Shell, shell),
-            ("SendMessage", Capability::Search, child && search),
-            ("ListAgents", Capability::Search, child && search),
+            ("SendMessage", Capability::Search, delegate && search),
+            ("ListAgents", Capability::Search, delegate && search),
         ] {
             if include
                 && !tools.iter().any(|t| t.declaration.name() == name)

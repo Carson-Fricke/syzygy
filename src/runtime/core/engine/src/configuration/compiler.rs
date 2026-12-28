@@ -230,11 +230,16 @@ impl AgentConfig {
         let variant = &resolved.harness.variant;
         let needs = profile.needs(variant);
         let mut selected = BTreeMap::new();
-        for name in &resolved.skills {
-            selected.insert(name.clone(), skill(registry, name)?);
+        // A phase's assigned skills are part of its task. Deliver their
+        // contents even if the model never calls the profile's skill tool.
+        // The profile can still offer other workspace skills on demand.
+        if !phase {
+            for name in &resolved.skills {
+                selected.insert(name.clone(), skill(registry, name)?);
+            }
         }
         let skills = profile.skill_tool(self, &selected);
-        let lazy = skills.is_some();
+        let lazy = !phase && skills.is_some();
         let mut blocks = vec![];
         let mut add = |position, block| blocks.push(PositionedBlock { position, block });
         if let Instructions::OnHarness(_) = &self.spec.instructions

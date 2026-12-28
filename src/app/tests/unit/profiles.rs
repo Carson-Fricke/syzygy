@@ -20,14 +20,15 @@ fn without_a_catalog_a_new_chat_uses_the_first_listed_chatgpt_model() {
     let catalog = home.path().join("agents.json");
     let chat = options(&[]);
     let models = ["gpt-6.3-astra", "gpt-6-sol"].map(runtime::responses::catalog::model);
-    let (name, agent) = chat.agent(&catalog, || Ok(models.into())).unwrap();
+    let app = support::home(home.path());
+    let (name, agent) = chat.agent(&app, || Ok(models.into())).unwrap();
     assert_eq!(
         (name, agent),
         (None, Agent::plain("chatgpt", "gpt-6.3-astra"))
     );
     assert!(!catalog.exists());
 
-    let error = chat.agent(&catalog, || Ok(vec![])).unwrap_err();
+    let error = chat.agent(&app, || Ok(vec![])).unwrap_err();
     assert!(error.to_string().contains("no models"));
 }
 
@@ -141,8 +142,9 @@ fn new_chats_know_how_much_their_model_holds() {
 fn explicit_selections_and_existing_catalogs_never_trigger_model_discovery() {
     let home = tempdir().unwrap();
     let catalog = home.path().join("agents.json");
+    let app = support::home(home.path());
     let resolve = |args: &[&str]| {
-        let found = options(args).agent(&catalog, || panic!("unexpected model lookup"));
+        let found = options(args).agent(&app, || panic!("unexpected model lookup"));
         found.map(|(_, agent)| agent)
     };
     for args in [
@@ -155,6 +157,8 @@ fn explicit_selections_and_existing_catalogs_never_trigger_model_discovery() {
 
     let factory = resolve(&["--agent", "software-factory"]).unwrap();
     assert_eq!(factory.provider, "chatgpt");
+    assert_eq!(factory.harness.as_deref(), Some("codex"));
+    assert_eq!(factory.reasoning_effort.as_deref(), Some("xhigh"));
     assert!(!catalog.exists());
     assert!(
         factory
@@ -189,14 +193,16 @@ fn explicit_selections_and_existing_catalogs_never_trigger_model_discovery() {
     let factory = resolve(&["--agent", "software-factory"]).unwrap();
     assert_eq!(factory.provider, configured.provider);
     assert_eq!(factory.model, configured.model);
+    assert!(factory.reasoning_effort.is_none());
 }
 
 #[test]
 fn agent_selections_are_checked_as_a_whole_and_unknown_roles_are_rejected() {
     let home = tempdir().unwrap();
     let config = home.path().join("agents.json");
+    let app = support::home(home.path());
     let resolve = |name: &str| {
-        let found = options(&["--agent", name]).agent(&config, || panic!("unexpected lookup"));
+        let found = options(&["--agent", name]).agent(&app, || panic!("unexpected lookup"));
         found.map(|(_, agent)| agent)
     };
     let mut data = serde_json::json!({"agents":{"primary":{"provider":"chatgpt","model":"a","reasoning_effort":"medium"},"research":{"provider":"openrouter","model":"b"}}});

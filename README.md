@@ -131,8 +131,10 @@ three tools disabled.
 
 Choose **software-factory** in the agent picker or use
 `syzygy chat --agent software-factory` to give the built-in intake agent
-a change request. It scopes the work, runs implementation and repair,
-then checks behavior and ownership in parallel. See the
+a change request. For a direct run, send `/software-factory <goal>` there.
+Tests run alongside two independent architecture reviews. With the default
+ChatGPT primary, Claude Opus 5.6 reviews through Claude Subscription. Both
+reviewers must pass the revision and score it at least 9/10. See the
 [software factory guide](docs/workflows.md#software-factory) for the
 migration decision and delivery rules.
 
@@ -184,7 +186,9 @@ Click it to change the agent, model, reasoning, Fast mode or permissions.
 offers only what the model supports. A dot marks a setting that differs from
 the agent's own, and the arrow beside it returns to that.
 
-Choose **Apply** to save the changes. If a reply is streaming, **Apply and
+Choose **Apply** to save the changes. On a new draft, clicking outside
+after choosing only an agent also keeps that choice. Use **Cancel** to
+discard it. If a reply is streaming, **Apply and
 continue** interrupts it and retries the same input with the new settings.
 Completed work stays in the chat. A running tool finishes, and any remaining
 calls from the old reply are skipped. An idle chat stays idle.

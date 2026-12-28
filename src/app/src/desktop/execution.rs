@@ -68,7 +68,7 @@ impl Desktop {
         if chat.busy {
             if !text.trim().is_empty() {
                 let id = Uuid::new_v4().to_string();
-                let sent = self.store.engine().send(&chat.id, &id, &text, Value::Null);
+                let sent = self.store.submit(&chat.id, &id, &text);
                 match sent
                     .map_err(|e| e.to_string())
                     .and_then(|_| chat.refresh(&self.store).map_err(|e| e.to_string()))

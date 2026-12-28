@@ -15,6 +15,11 @@ pub const MESSAGE: &str = "message_agent";
 pub const COMPLETE: &str = "complete_phase";
 pub type Catalog = BTreeMap<String, Arc<Definition>>;
 
+/// Commands addressed to a registered workflow by the operator.
+pub fn command(text: &str) -> Option<runtime::engine::Launch> {
+    software_factory::command(text)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workflow {
@@ -153,7 +158,7 @@ impl Workflow {
         self,
         id: &str,
         agents: &BTreeMap<String, Agent>,
-        custom: Option<fn(Declarative) -> Arc<dyn Extension>>,
+        custom: Option<&dyn Fn(Declarative) -> Arc<dyn Extension>>,
     ) -> Result<Definition, String> {
         let mut d = Definition::new(id, self.version, self.initial, vec![]);
         if let Some(title) = self.title {

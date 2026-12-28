@@ -157,6 +157,39 @@ fn selector_search_previews_provider_and_agent_defaults(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
+fn factory_pick_on_a_new_chat_survives_clicking_back_into_the_composer(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    std::fs::write(
+        &home.catalog,
+        r#"{"agents":{"primary":{"provider":"chatgpt","model":"gpt-6.3-astra"}}}"#,
+    )
+    .unwrap();
+    let store = support::chats_with(&home);
+    let options = ChatOptions {
+        workspace: dir.path().into(),
+        ..Default::default()
+    };
+    let start = Startup::load(home, options, None, store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    click(cx, "agent-selector-1");
+    click(cx, "panel-agent");
+    click(cx, "agent-choice-1");
+    click(cx, "composer-1");
+    cx.update(|_, cx| {
+        let d = view.read(cx);
+        assert!(d.panel.is_none());
+        let chosen = d.chats[d.active].shown();
+        assert_eq!(crate::label(&chosen), "software-factory");
+        assert_eq!(chosen.application_tools(), ["launch_workflow"]);
+        assert_eq!(chosen.values().unwrap().reasoning, "xhigh");
+    });
+}
+
+#[gpui::test]
 fn active_chat_applies_permissions_to_its_own_waiting_approval(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
     let home = support::home(dir.path());

@@ -37,7 +37,7 @@ use settings::Edit;
 use std::{
     error::Error,
     io::{self, IsTerminal},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::Arc,
 };
@@ -203,7 +203,7 @@ impl Changes {
     fn edits(self, home: &Home) -> Result<Vec<Edit>> {
         let mut edits = vec![];
         if let Some(name) = self.agent {
-            let saved = Agents::available(&home.catalog)?;
+            let saved = Agents::available(home)?;
             let agent = saved.get(&name)?;
             edits.push(Edit::Agent(Box::new(agent.definition(Some(&name))?)));
         }
@@ -518,26 +518,29 @@ impl ChatOptions {
     /// agent, catalog or model was named.
     fn agent(
         &self,
-        catalog: &Path,
+        home: &Home,
         models: impl FnOnce() -> Result<Vec<ServedModel>>,
     ) -> Result<(Option<String>, Agent)> {
         if let Some(model) = &self.model {
             let provider = self.provider.as_deref().unwrap_or("chatgpt");
             return Ok((None, Agent::plain(provider, model)));
         }
-        if let Some(saved) = Agents::load(catalog)? {
+        if let Some(saved) = Agents::load(&home.catalog)? {
             let chosen = self.agent.as_deref().unwrap_or(DEFAULT_AGENT);
-            return Ok((Some(chosen.into()), saved.choices().get(chosen)?.clone()));
+            return Ok((
+                Some(chosen.into()),
+                saved.choices(home).get(chosen)?.clone(),
+            ));
         }
         if self.config.is_none()
             && let Some(name) = &self.agent
-            && let Ok(agent) = Agents::default().choices().get(name)
+            && let Ok(agent) = Agents::default().choices(home).get(name)
         {
             return Ok((Some(name.clone()), agent.clone()));
         }
         if self.config.is_some() || self.agent.is_some() {
             let missing = io::Error::from(io::ErrorKind::NotFound);
-            return Err(catalog::unreadable(catalog, &missing));
+            return Err(catalog::unreadable(&home.catalog, &missing));
         }
         let model = models()?
             .into_iter()
@@ -560,9 +563,8 @@ impl ChatOptions {
 
     fn binding(&self, home: &Home) -> Result<Session> {
         let workspace = self.workspace_path()?;
-        let (name, agent) = self.agent(&home.catalog, || {
-            Ok(providers::models("chatgpt", &home.accounts)?)
-        })?;
+        let (name, agent) =
+            self.agent(home, || Ok(providers::models("chatgpt", &home.accounts)?))?;
         Session::new(self.choose(name.as_deref(), &agent)?, workspace, home)
     }
 }

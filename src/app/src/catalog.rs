@@ -80,17 +80,17 @@ impl Agents {
     }
 
     /// Built-ins are selectable without creating or rewriting agents.json.
-    pub(crate) fn available(path: &Path) -> Result<AgentChoices> {
-        Ok(Self::load(path)?.unwrap_or_default().choices())
+    pub(crate) fn available(home: &Home) -> Result<AgentChoices> {
+        Ok(Self::load(&home.catalog)?.unwrap_or_default().choices(home))
     }
 
-    pub(crate) fn choices(self) -> AgentChoices {
+    pub(crate) fn choices(self, home: &Home) -> AgentChoices {
         let saved = self;
         let mut defaults = BTreeMap::new();
         if !saved.agents.contains_key(software_factory::NAME) {
             defaults.insert(
                 software_factory::NAME.into(),
-                software_factory::intake(&saved.primary()),
+                software_factory::intake(&home.factory_defaults(saved.primary())),
             );
         }
         AgentChoices { saved, defaults }
@@ -196,9 +196,27 @@ pub(crate) struct Home {
     pub catalog: PathBuf,
     pub interactive: bool,
     pub browser: Option<syzygy_local_tools::web::Browser>,
+    #[cfg(test)]
+    pub transports: BTreeMap<String, std::sync::Arc<dyn runtime::contracts::model::Transport>>,
 }
 
 impl Home {
+    pub(crate) fn account(&self, provider: &str) -> Result<Account> {
+        #[cfg(test)]
+        if let Some(transport) = self.transports.get(provider) {
+            return Ok(Account {
+                provider: provider.into(),
+                fingerprint: transport.connection().into(),
+            });
+        }
+        Ok(providers::account(provider, &self.accounts)?)
+    }
+
+    fn factory_defaults(&self, agent: Agent) -> Agent {
+        let model = providers::known(&agent.provider, &agent.model, &self.accounts);
+        software_factory::defaults(agent, model)
+    }
+
     pub(crate) fn new(accounts: AccountStore, catalog: Option<PathBuf>) -> Self {
         let catalog = catalog.unwrap_or_else(|| accounts.directory().join("agents.json"));
         Self {
@@ -206,6 +224,8 @@ impl Home {
             catalog,
             interactive: false,
             browser: None,
+            #[cfg(test)]
+            transports: BTreeMap::new(),
         }
     }
 
@@ -229,8 +249,17 @@ impl Home {
                 Ok((id, std::sync::Arc::new(definition)))
             })
             .collect::<Result<syzygy_app_definitions::workflows::Catalog>>()?;
-        let factory =
-            syzygy_app_definitions::workflows::software_factory::definition(&agents.primary())?;
+        let primary = self.factory_defaults(agents.primary());
+        let other = self.factory_defaults(software_factory::counterpart(&primary));
+        let ready = self.account(&other.provider).map(|_| ()).map_err(|err| {
+            format!(
+                "Cross-family review requires {} ({}): {err}",
+                other.model, other.provider
+            )
+        });
+        let factory = syzygy_app_definitions::workflows::software_factory::definition(
+            &primary, &other, ready,
+        )?;
         if catalog
             .insert(factory.id.clone(), std::sync::Arc::new(factory))
             .is_some()
@@ -239,9 +268,14 @@ impl Home {
         }
         Ok(catalog)
     }
-    /// The saved skills: the text of each Markdown file in `skills`, by name.
+    /// Saved skills take precedence over bundled versions of the same name.
     pub(crate) fn skills(&self) -> io::Result<BTreeMap<String, String>> {
-        runtime::workspace::project::saved_skills(&self.accounts.directory().join("skills"))
+        let mut skills =
+            runtime::workspace::project::saved_skills(&self.accounts.directory().join("skills"))?;
+        for &(name, body) in syzygy_app_definitions::skills::BUILTINS {
+            skills.entry(name.into()).or_insert_with(|| body.into());
+        }
+        Ok(skills)
     }
 
     /// Give `registry` what `config` names beyond its own model: skills, and
@@ -295,7 +329,7 @@ impl Home {
             let account = if agent.provider == account.provider {
                 account.clone()
             } else {
-                providers::account(&agent.provider, &self.accounts)
+                self.account(&agent.provider)
                     .map_err(|error| format!("agent {name}: {error}"))?
             };
             providers::add(registry, &account, &agent.model, None)?;

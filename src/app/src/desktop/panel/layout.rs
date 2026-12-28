@@ -280,7 +280,7 @@ impl Desktop {
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, w, cx| this.close_panel(w, cx)),
+                cx.listener(|this, _, w, cx| this.dismiss_panel(w, cx)),
             )
             .child(sheet)
     }

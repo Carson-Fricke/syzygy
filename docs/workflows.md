@@ -2,19 +2,41 @@
 
 ## Software factory
 
-Select **software-factory** in the desktop agent picker. Give it the goal,
-constraints and acceptance criteria in one message. The built-in agent and
-workflow work without a catalog file. A saved `primary` supplies the provider,
-model and permission ceiling. Without one the app uses its default ChatGPT
-model. A saved agent named `software-factory` takes precedence over the
-intake default. The workflow ID is reserved.
+Select **software-factory** in the desktop agent picker and choose **Apply**.
+Give it the goal, constraints and acceptance criteria in one message. You can
+discuss design first and ask intake to launch with the decisions from the
+conversation. For a self-contained assignment, use a direct command.
+
+```text
+/software-factory Fix long titles in the workspace footer. Keep the workspace name visible and add a regression test.
+```
+
+“Use the software factory workflow to …” and “Run the software factory
+workflow: …” also start a run directly. Only the supplied goal goes to the
+planner on this path. The command and run are recorded together, and the
+chat receives the result. A chat without **Launch workflows** cannot execute
+these commands. A missing grant or second account stops the launch before
+the coding model gets the request.
+
+The built-in agent and workflow work without a catalog file. A saved
+`primary` supplies the provider, model, permissions and any explicit harness
+or reasoning setting. The factory otherwise selects the model's native
+harness and **Extra high** reasoning, falling back to **High** or the
+provider default when unsupported. The default primary uses ChatGPT.
+A saved `software-factory` agent overrides intake. The workflow ID is reserved.
+
+Both accounts need to be connected. With a GPT primary the second reviewer
+uses **Claude Opus 5.6** through **Claude Subscription**. With a Claude
+primary it uses **GPT-6.3-Astra** through **ChatGPT**. The second provider
+receives the review assignment, project context and files its reviewer reads.
+The workflow checks for an account locally at launch. Actual model access
+is checked by the provider when the reviewer runs.
 
 The intake agent can inspect files, discuss a design and call
 `launch_workflow`. Only the implementation role has file-edit tools.
 The test runner can run shell commands under the workspace permission policy.
-Planning and ownership review use read-only file and search tools. The
-intake, read-only roles and migration question use the plain profile for
-portable tool access. The writer and runner use the primary profile.
+Planning and both reviewers use read-only file and search tools. The
+migration question waits for an operator reply.
 
 1. The planner specifies the target interfaces, ownership, consumers, data
    impact and acceptance checks. Most work goes directly to implementation.
@@ -25,11 +47,17 @@ portable tool access. The writer and runner use the primary profile.
    attempt's question can authorize this route. A declined run stops.
 3. The implementer replaces the interfaces, removes retired code, migrates
    consumers and rebuilds. Build failures return to the same conversation.
-4. A fresh test runner and reviewer check the resulting revision in parallel.
-   The reviewer receives tool names and statuses from the runner. Both must
-   submit a verdict and evidence. A failed check or mismatched revision sends
-   both reports to the implementer. Both checks run again after repair.
-5. The workflow returns the diff summary, revision and verification reports
+4. A fresh test runner and two independent reviewers check the same revision
+   in parallel. Both reviewers see the runner's tool names and statuses.
+   Each receives the complete `codebase-architecture-review` skill. A saved
+   version in `SYZYGY_HOME/skills` overrides the bundled rubric.
+5. Each reviewer must pass the change and score the changed scope at least
+   **9/10**. The workflow calculates each mean separately, weighting the six
+   dimensions equally. Every score requires a concrete reason. The decision
+   uses the unrounded mean. The run pane shows one decimal place. A failed
+   test, failed or low-scoring review, or mismatched revision sends all three
+   reports to the implementer. All three checks run again after repair.
+6. The workflow returns the diff summary, revision and verification reports
    to the caller. An external blocker ends the run with a failure report.
 
 The decision compares revision identifiers and verdicts supplied by the

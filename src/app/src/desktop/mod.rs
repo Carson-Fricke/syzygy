@@ -213,7 +213,7 @@ impl Chat {
                 open = models.is_empty();
                 Ok(models)
             };
-            let agent = options.agent(&home.catalog, listed);
+            let agent = options.agent(home, listed);
             let config = agent.and_then(|(name, agent)| options.choose(name.as_deref(), &agent));
             self.config = match config {
                 Ok(config) => Some(config),

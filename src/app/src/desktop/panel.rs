@@ -172,7 +172,7 @@ impl Desktop {
         self.panel = Some(Panel {
             page: if usage { Page::Usage } else { Page::Settings },
             focus,
-            agents: Agents::available(&self.home.catalog).map_err(|err| err.to_string()),
+            agents: Agents::available(&self.home).map_err(|err| err.to_string()),
             draft: chat.shown(),
             provider: chat.provider(),
             served: chat.served.clone(),
@@ -245,6 +245,22 @@ impl Desktop {
             self.edit(panel.edits, window, cx);
         }
         cx.notify();
+    }
+
+    fn dismiss_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.panel else { return };
+        let chat = &self.chats[self.active];
+        if panel.edits.is_empty() || panel.draft == chat.shown() {
+            self.close_panel(window, cx);
+        } else if chat.options.is_some() && matches!(panel.edits.as_slice(), [Edit::Agent(_)]) {
+            // A single agent pick on a new draft has no settings to confirm.
+            self.apply_panel(window, cx);
+        } else {
+            panel.page = Page::Settings;
+            panel.error =
+                Some("Choose Apply to keep your changes or Cancel to discard them.".into());
+            cx.notify();
+        }
     }
 
     pub(super) fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {

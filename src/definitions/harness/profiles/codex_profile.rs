@@ -124,8 +124,13 @@ impl Profile for Codex {
         if agent.spec().completion.is_some() {
             tools.retain(|t| !t.declaration.name().starts_with("goals__"));
         }
+        // An explicit completion must be able to wait for an answer. The
+        // async Codex tools only notify, so use the engine's blocking question.
+        if agent.spec().completion == Some(CompletionMode::Explicit) {
+            tools.retain(|t| t.capability != Capability::OperatorInput);
+        }
         if !c.contains(Capability::Plan)
-            && agent.spec().completion.is_some()
+            && agent.spec().completion == Some(CompletionMode::Text)
             && c.contains(Capability::Search)
             && !c.contains(Capability::SubAgents)
         {
@@ -229,7 +234,7 @@ impl Profile for Codex {
                         Role::Instruction,
                         include_str!("../codex/vendor/mode.md").to_owned(),
                     ));
-                } else if agent.spec().completion.is_some() {
+                } else if agent.spec().completion == Some(CompletionMode::Text) {
                     blocks.push(block(Role::Instruction, concat!(
                         "<multi_agent_role>You are a delegated agent. Use the recipient of your task as your path and report to its sender. ",
                         "You can send progress with send_message. Your final answer is returned to the parent.",

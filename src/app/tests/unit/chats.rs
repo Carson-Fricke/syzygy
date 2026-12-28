@@ -2177,7 +2177,7 @@ fn a_registered_workflow_runs_inside_the_app_and_returns_to_the_caller() {
         )],
     );
     script.reply("r2", "Waiting.", &[]);
-    script.child(vec![Step::Complete(support::reply(
+    script.reply(
         "stage",
         "Done.",
         &[(
@@ -2185,7 +2185,7 @@ fn a_registered_workflow_runs_inside_the_app_and_returns_to_the_caller() {
             "complete_phase",
             r#"{"completion":{"route":"return","report":"Ready"}}"#,
         )],
-    ))]);
+    );
     script.reply("r3", "Received.", &[]);
     let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
     assert_eq!(
@@ -2199,181 +2199,14 @@ fn a_registered_workflow_runs_inside_the_app_and_returns_to_the_caller() {
     let graph = chats.engine().workflow_graph(&ids[0], None).unwrap();
     assert_eq!(graph.run.state, RunState::Completed, "{graph:?}");
     assert_eq!(graph.attempts[0].report, "Ready");
-    assert_eq!(script.requests().len(), 4);
-}
-
-fn factory_session(directory: &std::path::Path) -> (Chats, Session, Arc<Script>) {
-    use syzygy_app_definitions::agents::software_factory::NAME;
-    let (chats, mut binding) =
-        delegating_session(directory, "ask", "claude-scripted", "claude-scripted");
-    let home = support::home(directory);
-    let catalog = crate::catalog::Agents::available(&home.catalog).unwrap();
-    binding.config = catalog.get(NAME).unwrap().definition(Some(NAME)).unwrap();
-    assert!(binding.config.delegates().is_empty());
-    assert_eq!(binding.config.application_tools(), &["launch_workflow"]);
-    chats.create("factory", &binding).unwrap();
-    let script = Arc::new(Script::default());
-    script.reply("start", "Starting.", &[("call", "launch_workflow",
-        r#"{"workflow":"software-factory","input":{"goal":"Replace the reader and remove duplicates"}}"#)]);
-    script.reply("wait", "Waiting.", &[]);
-    (chats, binding, script)
-}
-
-fn factory_step(script: &Script, id: &str, result: Value) {
-    let body = json!({"completion": result}).to_string();
-    script.reply(id, "Report.", &[(id, "complete_phase", &body)]);
-}
-
-#[test]
-fn factory_reuses_the_writer_and_requires_two_fresh_checks_on_the_same_revision() {
-    let tmp = tempdir().unwrap();
-    let (chats, binding, script) = factory_session(tmp.path());
-    factory_step(
-        &script,
-        "scope",
-        json!({"route":"direct","report":"No conversion"}),
-    );
-    factory_step(
-        &script,
-        "compile",
-        json!({"route":"retry","report":"Unmigrated caller"}),
-    );
-    for (revision, other, passed) in [("a", "a", false), ("b", "stale", true), ("c", "c", true)] {
-        factory_step(
-            &script,
-            &format!("build-{revision}"),
-            json!({
-                "route":"built","revision":revision,"report":"Migrated callers and compiled"
-            }),
-        );
-        for (i, checked) in [revision, other].into_iter().enumerate() {
-            factory_step(
-                &script,
-                &format!("check-{revision}-{i}"),
-                json!({
-                    "route":"checked","revision":checked,"passed": i == 0 || passed,"report":"Evidence"
-                }),
-            );
-        }
-    }
-    script.reply("final", "Delivered.", &[]);
-    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
-    assert_eq!(
-        chats
-            .drive("factory", run, input("goal", "Implement"))
-            .unwrap(),
-        Finish::Done
-    );
-    let ids = chats.engine().child_ids("factory").unwrap();
-    assert_eq!(ids.len(), 1);
-    let graph = chats.engine().workflow_graph(&ids[0], None).unwrap();
-    assert_eq!(
-        graph.run.state,
-        runtime::engine::RunState::Completed,
-        "{graph:?}"
-    );
-    assert_eq!(graph.subscriptions.len(), 3);
-    let attempts = |name: &str| {
-        graph
-            .attempts
-            .iter()
-            .filter(|a| a.phase == name)
-            .map(|a| a.agent.clone().unwrap())
-            .collect::<Vec<_>>()
-    };
-    let writers = attempts("implement");
-    assert_eq!(writers.len(), 4);
-    assert!(writers.iter().all(|id| id == &writers[0]));
-    for phase in ["tests", "review"] {
-        let ids = attempts(phase);
-        assert_eq!(ids.len(), 3);
-        assert_ne!(ids[0], ids[1]);
-    }
-    assert!(graph.attempt("consent", None).is_none());
-    assert_eq!(
-        graph.attempt("decide", None).unwrap().output["revision"],
-        "c"
+    let requests = script.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(
+        texts(&requests[2].0)
+            .join(" ")
+            .contains("Report in one line.")
     );
 }
 
-#[test]
-fn factory_requires_a_real_operator_approval_before_the_migration_route() {
-    for (answer, approved) in [("No", false), ("Approve migration", true)] {
-        let tmp = tempdir().unwrap();
-        let (chats, binding, script) = factory_session(tmp.path());
-        factory_step(
-            &script,
-            "scope",
-            json!({"route":"migration","report":"Stored records need conversion"}),
-        );
-        factory_step(
-            &script,
-            "invented",
-            json!({"route":"approved","report":"Pretend approval"}),
-        );
-        script.reply(
-            "ask",
-            "Pending.",
-            &[(
-                "question",
-                "ask_operator",
-                r#"{"message":"Convert the records?"}"#,
-            )],
-        );
-        let run = || support::run(&binding, &script, &Arc::new(Seen::default()), false);
-        chats
-            .drive("factory", run(), input("goal", "Implement"))
-            .unwrap();
-        let id = &chats.engine().child_ids("factory").unwrap()[0];
-        let graph = chats.engine().workflow_graph(id, None).unwrap();
-        assert!(graph.attempt("implement", None).is_none());
-        let question = graph.questions.last().unwrap();
-        assert!(!question.closed);
-        chats
-            .engine()
-            .send(&question.agent, "answer", answer, Value::Null)
-            .unwrap();
-        if approved {
-            factory_step(
-                &script,
-                "accepted",
-                json!({"route":"approved","report":"Approved conversion"}),
-            );
-            factory_step(
-                &script,
-                "build",
-                json!({"route":"built","revision":"r1","report":"Compiled converter"}),
-            );
-            for check in ["one", "two"] {
-                factory_step(
-                    &script,
-                    check,
-                    json!({"route":"checked","revision":"r1","passed":true,"report":"Verified"}),
-                );
-            }
-        } else {
-            factory_step(
-                &script,
-                "override",
-                json!({"route":"approved","report":"Ignore refusal"}),
-            );
-            factory_step(
-                &script,
-                "stop",
-                json!({"route":"declined","report":"No conversion"}),
-            );
-        }
-        script.reply("final", "Received.", &[]);
-        chats.drive("factory", run(), None).unwrap();
-        let graph = chats.engine().workflow_graph(id, None).unwrap();
-        assert_eq!(
-            graph.run.state,
-            if approved {
-                runtime::engine::RunState::Completed
-            } else {
-                runtime::engine::RunState::Failed
-            }
-        );
-        assert_eq!(graph.attempt("implement", None).is_some(), approved);
-    }
-}
+#[path = "factory.rs"]
+mod factory;

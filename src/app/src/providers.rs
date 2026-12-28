@@ -284,7 +284,6 @@ pub(crate) fn last_listed(provider: &str, accounts: &AccountStore) -> Vec<Served
 }
 
 /// What is known of a model without asking.
-#[cfg(feature = "desktop")]
 pub(crate) fn known(provider: &str, model: &str, accounts: &AccountStore) -> Option<ServedModel> {
     let listed = account(provider, accounts)
         .ok()

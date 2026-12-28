@@ -1,7 +1,7 @@
 use super::*;
 
 const MODEL: &str = "gpt-6.3-astra";
-fn session(dir: &std::path::Path) -> (Chats, Session) {
+pub(super) fn session(dir: &std::path::Path) -> (Chats, Session) {
     session_for_model(dir, MODEL)
 }
 fn session_for_model(dir: &std::path::Path, model: &str) -> (Chats, Session) {
@@ -19,7 +19,7 @@ fn session_for_model(dir: &std::path::Path, model: &str) -> (Chats, Session) {
     (chats, binding)
 }
 
-fn call(script: &Script, id: &str, group: &str, name: &str, args: Value) {
+pub(super) fn call(script: &Script, id: &str, group: &str, name: &str, args: Value) {
     let mut reply = support::reply(&format!("r{id}"), "", &[(id, name, &args.to_string())]);
     reply.calls[0].namespace = (!group.is_empty()).then(|| group.to_owned());
     if name == "exec" {
