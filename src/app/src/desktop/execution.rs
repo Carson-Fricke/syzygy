@@ -5,10 +5,12 @@ impl Desktop {
     /// the running request ends at its next boundary and the turn goes on
     /// with the new message. Without a message, resume unfinished work.
     pub(super) fn send(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(destination) = self.destination(id) else {
+            return;
+        };
         self.focus_tab(id, cx);
         let tab = &self.tabs[&id];
         let mut text = tab.input.read(cx).value().to_string();
-        let destination = self.destination(id);
         if tab
             .draft_target
             .as_ref()
@@ -24,32 +26,8 @@ impl Desktop {
                 }
                 return;
             }
-            Destination::Run(i) => {
-                if text.trim().is_empty() {
-                    return;
-                }
-                let result = self.store.engine().steer_workflow(
-                    &self.chats[i].id,
-                    runtime::engine::Steering {
-                        id: Uuid::new_v4().to_string(),
-                        text,
-                        data: Value::Null,
-                        actor: Some("operator".into()),
-                    },
-                );
-                match result {
-                    Ok(_) => {
-                        self.set_input(String::new(), window, cx);
-                        self.chats[i].error = None;
-                    }
-                    Err(e) => self.chats[i].error = Some(e.to_string()),
-                }
-                cx.notify();
-                return;
-            }
             Destination::Parent(i, name) => {
-                if text.trim().is_empty() || self.chats[i].agent || self.chats[i].workflow.is_some()
-                {
+                if text.trim().is_empty() {
                     return;
                 }
                 text = format!("Regarding {name} ({}):\n{text}", self.chats[self.active].id);
@@ -68,7 +46,7 @@ impl Desktop {
         if chat.busy {
             if !text.trim().is_empty() {
                 let id = Uuid::new_v4().to_string();
-                let sent = self.store.submit(&chat.id, &id, &text);
+                let sent = self.store.engine().send(&chat.id, &id, &text, Value::Null);
                 match sent
                     .map_err(|e| e.to_string())
                     .and_then(|_| chat.refresh(&self.store).map_err(|e| e.to_string()))
@@ -200,7 +178,9 @@ impl Desktop {
     ) {
         let tab = self.focused;
         let draft = self.tabs[&tab].input.read(cx).value().to_string();
-        let target = self.destination(tab);
+        let Some(target) = self.destination(tab) else {
+            return;
+        };
         self.clear_sent(tab, &draft, window, cx);
         self.chats[index].submitted = Some(Submission {
             message,

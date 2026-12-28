@@ -129,9 +129,10 @@ three tools disabled.
 
 ### Workflows
 
-Choose **software-factory** in the agent picker or use
-`syzygy chat --agent software-factory` to give the built-in intake agent
-a change request. For a direct run, send `/software-factory <goal>` there.
+Ask the primary agent to run any registered workflow. It gets
+`launch_workflow` by default. For a dedicated coding intake agent, choose
+**software-factory** or use `syzygy chat --agent software-factory`.
+
 Tests run alongside two independent architecture reviews. With the default
 ChatGPT primary, Claude Opus 5.6 reviews through Claude Subscription. Both
 reviewers must pass the revision and score it at least 9/10. See the
@@ -139,15 +140,16 @@ reviewers must pass the revision and score it at least 9/10. See the
 migration decision and delivery rules.
 
 Workflow runs appear inside the launching chat and in the sidebar. Choose
-**Open run** to inspect the graph in its own pane. Select a phase, route,
-or feed for details. **Agents** expands the phase groups and **Messages**
+**Open run** to inspect the graph in its own pane. Drag to pan and use the
+wheel to zoom at the pointer. **Fit** centers the whole graph. Select a
+phase, route, or feed to inspect its details below the graph. The details
+scroll independently. **Agents** expands the phase groups and **Messages**
 shows deliveries. Use **History** to inspect a previous event and **Return
 to live** to resume following the run. The inline graph stays live.
 
 **Phase history** can follow the latest attempt or pin an earlier one.
-Check the destination below the composer. Pinned and finished attempts send
-follow-ups to the parent chat. Open an outstanding question to answer the
-agent that asked it.
+Run and phase panes have no composer. Open a conversation to send a message
+or answer an agent's question.
 
 See [registering and inspecting workflows](docs/workflows.md) for the
 workflow catalog, subscriptions, and replay API.

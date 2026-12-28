@@ -2,6 +2,7 @@
 pub mod software_factory;
 
 use crate::tools::{GRANTS, Grant, application_tools, split};
+use crate::workflows::LAUNCH;
 use runtime::engine::configuration::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -150,7 +151,12 @@ pub fn builtin(
     spec.application_tools = Setting::Fixed(if readonly || name == "statusline-setup" {
         ToolSelection::default()
     } else {
-        parent.application_tools().iter().cloned().collect()
+        parent
+            .application_tools()
+            .iter()
+            .filter(|t| *t != LAUNCH)
+            .cloned()
+            .collect()
     });
     let grants = values.capabilities.iter().filter(|c| match c {
         OperatorInput | SubAgents => false,
@@ -189,8 +195,8 @@ impl Agent {
         }
     }
 
-    /// What the agent may use: its own list, or a coding agent's tools.
-    pub fn grants(&self) -> Result<Vec<Grant>> {
+    /// Explicit tools replace the defaults, including the primary chat's workflow launcher.
+    pub fn grants(&self, primary: bool) -> Result<Vec<Grant>> {
         let Some(tools) = &self.tools else {
             let defaults = syzygy_coding_agent::capabilities();
             let profile = self.profile();
@@ -203,6 +209,7 @@ impl Agent {
                         None
                     }
                     Grant::Local(cap) if defaults.contains(cap) => Some(grant),
+                    Grant::Application(LAUNCH) if primary => Some(grant),
                     Grant::Application(web::SEARCH | web::FETCH) if profile == "codex" => {
                         Some(grant)
                     }
@@ -237,7 +244,7 @@ impl Agent {
     /// The definition a chat runs. Each setting stays open to a choice in
     /// the chat, starting from the agent's own.
     pub fn definition(&self, name: Option<&str>) -> Result<AgentConfig> {
-        configured(self.spec(name)?)
+        configured(self.spec(name, name.is_none_or(|n| n == DEFAULT_AGENT))?)
     }
 
     pub(crate) fn phase(
@@ -246,7 +253,7 @@ impl Agent {
         executor: bool,
         can_message: bool,
     ) -> Result<AgentConfig> {
-        let mut spec = self.spec(Some(name))?;
+        let mut spec = self.spec(Some(name), false)?;
         spec.completion = executor.then_some(runtime::engine::CompletionMode::Explicit);
         spec.input = runtime::engine::InputKind::Conversation;
         if can_message {
@@ -261,9 +268,9 @@ impl Agent {
         configured(spec)
     }
 
-    fn spec(&self, name: Option<&str>) -> Result<AgentSpec> {
+    fn spec(&self, name: Option<&str>, primary: bool) -> Result<AgentSpec> {
         let mut spec = syzygy_coding_agent::spec(self.model.clone(), name.map(str::to_owned));
-        let grants = self.grants()?;
+        let grants = self.grants(primary)?;
         spec.application_tools = Setting::parameter(application_tools(&grants));
         let (capabilities, provider_tools) = split(&grants);
         let model = ModelConfig {
@@ -306,7 +313,7 @@ impl Agent {
         if (profile == "codex" || (profile == "claude-code" && self.tools.is_none()))
             && delegates.is_empty()
             && self.delegation_budget != Some(0)
-            && name.is_none_or(|n| n == DEFAULT_AGENT)
+            && primary
         {
             if profile == "codex" {
                 delegates.push("worker".into());
@@ -340,7 +347,7 @@ impl Agent {
         most: PermissionMode,
         interactive: bool,
     ) -> Result<AgentConfig> {
-        let mut spec = self.spec(Some(name))?;
+        let mut spec = self.spec(Some(name), false)?;
         delegate_input(&mut spec, interactive);
         spec.permissions = Setting::Fixed((*spec.permissions.initial()).min(most));
         let capabilities = spec

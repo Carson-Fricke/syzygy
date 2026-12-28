@@ -110,6 +110,12 @@ fn workers_keep_the_selected_responses_provider_and_account() {
         home.supply(&mut registry, &config, &account, PermissionMode::ReadOnly)
             .unwrap();
         let worker = &registry.delegates["worker"];
+        assert!(
+            !worker
+                .application_tools()
+                .iter()
+                .any(|t| t == "launch_workflow")
+        );
         assert_eq!(
             worker.provider_pick().unwrap(),
             ProviderPick::Named(provider.into())

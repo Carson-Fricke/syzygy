@@ -10,34 +10,6 @@ use runtime::engine::{Definition, Extension, Launch, PhaseCompletion, PhaseInput
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// Only explicit, self-contained commands bypass intake. Discussion and
-/// follow-ups that need earlier context still go to the intake agent.
-pub(super) fn command(text: &str) -> Option<Launch> {
-    let text = text.trim();
-    let lower = text.to_ascii_lowercase();
-    let goal = if let Some(rest) = lower.strip_prefix("/software-factory")
-        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-    {
-        rest.trim_start()
-    } else {
-        let request = lower.strip_prefix("please ").unwrap_or(&lower);
-        if request.ends_with('?') {
-            return None;
-        }
-        let target = ["use ", "run ", "launch ", "start "]
-            .iter()
-            .find_map(|prefix| request.strip_prefix(prefix))?;
-        let target = target.strip_prefix("the ").unwrap_or(target);
-        let rest = target
-            .strip_prefix("software factory workflow")
-            .or_else(|| target.strip_prefix("software-factory workflow"))?;
-        rest.strip_prefix(" to ")
-            .or_else(|| rest.strip_prefix(':'))?
-    };
-    let goal = text[text.len() - goal.len()..].trim();
-    Some(Launch::new(NAME, json!({"goal":goal})))
-}
-
 pub fn definition(
     primary: &Agent,
     other: &Agent,
@@ -260,8 +232,7 @@ mod tests {
         assert!(definition(&primary, &same, Ok(())).is_err());
         let claude = Agent::plain("claude-subscription", "claude-opus-5-6");
         let d = definition(&primary, &claude, Err("Missing reviewer".into())).unwrap();
-        let mut launch = command("/software-factory Fix the UI").unwrap();
-        assert_eq!(launch.input["goal"], "Fix the UI");
+        let mut launch = Launch::new(NAME, json!({"goal":"Fix the UI"}));
         assert_eq!(
             d.extension.validate_launch(&mut launch).unwrap_err(),
             "Missing reviewer"

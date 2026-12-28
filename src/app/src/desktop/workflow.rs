@@ -10,7 +10,7 @@ use super::{
     *,
 };
 use gpui_component::{Sizable, button::ButtonVariants};
-use runtime::engine::{Attempt, PhaseState, RunState, WorkflowGraph};
+use runtime::engine::{Attempt, PhaseState, WorkflowGraph};
 
 use layout::Pick;
 
@@ -35,8 +35,9 @@ pub(super) struct View {
     messages: bool,
     timeline: bool,
     error: Option<String>,
-    pan: ScrollHandle,
-    drag: Option<Point<Pixels>>,
+    bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pan: Point<Pixels>,
+    drag: Option<(Point<Pixels>, Point<Pixels>)>,
 }
 impl Workflow {
     pub(super) fn cursor(&self) -> u64 {
@@ -52,14 +53,6 @@ impl Workflow {
     }
     fn selected(&self, p: &PhaseView) -> Option<&Attempt> {
         self.graph.as_ref()?.attempt(&p.name, p.attempt)
-    }
-    fn open(&self) -> bool {
-        self.graph.as_ref().is_some_and(|g| {
-            matches!(
-                g.run.state,
-                RunState::Queued | RunState::Running | RunState::Stopped | RunState::Blocked
-            )
-        })
     }
     pub fn status(&self) -> &str {
         self.graph.as_ref().map_or("Loading", status)
@@ -131,23 +124,6 @@ fn route_name(g: &WorkflowGraph, name: &str, route: &str) -> String {
         .cloned()
         .unwrap_or_else(|| route.into())
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum Destination {
-    Chat(usize),
-    Agent(usize),
-    Run(usize),
-    Parent(usize, String),
-}
-impl Destination {
-    pub fn label(&self) -> Option<String> {
-        match self {
-            Self::Chat(_) => None,
-            Self::Agent(_) => Some("Message agent".into()),
-            Self::Run(_) => Some("Steer workflow".into()),
-            Self::Parent(_, name) => Some(format!("Ask parent about {name}")),
-        }
-    }
-}
 
 impl Desktop {
     pub(super) fn inline_runs(
@@ -193,44 +169,6 @@ impl Desktop {
             .position(|c| c.id == *agent && c.agent && !c.removed)
     }
 
-    pub(super) fn destination(&self, id: Id) -> Destination {
-        let page = &self.tabs[&id].page;
-        let i = page.index;
-        let chat = &self.chats[i];
-        let mut about = chat.title.clone();
-        if let Some(wf) = &chat.workflow {
-            if let Some(phase) = &page.phase {
-                if let Some(a) = wf.selected(phase) {
-                    about = format!("{} / {} · attempt {}", chat.title, phase.name, a.attempt);
-                    if phase.attempt.is_none()
-                        && wf.open()
-                        && a.route.is_none()
-                        && let Some(child) = self.phase_agent(id)
-                        && self.chats[child].accepts_input
-                    {
-                        return Destination::Agent(child);
-                    }
-                } else {
-                    about = format!("{} / {}", chat.title, phase.name)
-                }
-            } else if wf.open() && self.tabs[&id].graph.at.is_none() {
-                return Destination::Run(i);
-            }
-        } else if !chat.agent {
-            return Destination::Chat(i);
-        } else if chat.accepts_input {
-            return Destination::Agent(i);
-        }
-        let mut parent = i;
-        while self.chats[parent].agent || self.chats[parent].workflow.is_some() {
-            let Some(next) = self.chats[parent].parent else {
-                break;
-            };
-            parent = next;
-        }
-        Destination::Parent(parent, about)
-    }
-
     pub(super) fn workflow_pane(
         &self,
         id: Id,
@@ -243,6 +181,9 @@ impl Desktop {
         let i = page.index;
         let wf = self.chats[i].workflow.as_ref().unwrap();
         let mut body = stack().w(column).gap_3().py_4().flex_none();
+        if let Some(error) = &self.chats[i].error {
+            body = body.child(label(error.clone(), BAD));
+        }
         if let Some(phase) = &page.phase {
             let Some(graph) = wf.graph.as_ref() else {
                 return label("Loading workflow", MUTED);
@@ -309,7 +250,7 @@ impl Desktop {
                 body = body.child(label("Waiting for phase entry", MUTED))
             }
         } else {
-            body = body.child(self.run_card(i, Some((id, window)), column, cx))
+            return self.run_card(i, Some((id, window)), column, cx);
         }
         div().flex_1().min_h_0().child(
             stack()

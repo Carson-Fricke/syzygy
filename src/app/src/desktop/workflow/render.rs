@@ -1,6 +1,24 @@
 use super::layout::{AGENT, HEIGHT, Plot, WIDTH};
 use super::*;
 
+impl View {
+    fn fit(&self, plot: &Plot<'_>) -> f32 {
+        let size = self.bounds.get().size;
+        (size.width / px(plot.width))
+            .min(size.height / px(plot.height))
+            .clamp(0.02, 1.)
+    }
+
+    /// Keep the graph point under the cursor fixed as the scale changes.
+    fn zoom_by(&mut self, scale: f32, factor: f32, anchor: Point<Pixels>) {
+        let scale = self.zoom.unwrap_or(scale);
+        let next = (scale * factor).clamp(0.02, 3.);
+        self.pan = anchor - (anchor - self.pan) * (next / scale);
+        self.zoom = Some(next);
+        self.drag = None;
+    }
+}
+
 /// Line segments share a single paint pass. Interactive labels and nodes
 /// remain normal GPUI controls with the same identities in both sizes.
 fn connectors(plot: &Plot<'_>, z: f32, selection: Option<&Pick>) -> impl IntoElement {
@@ -103,10 +121,11 @@ impl Desktop {
         let messages = view.is_some_and(|v| v.messages);
         let plot = Plot::new(g, expanded, messages);
         let inline = id.is_none();
-        let available = (f32::from(column) - if inline { 68. } else { 30. }).max(140.);
-        let fit = (available / plot.width).min(if inline { 0.84 } else { 1. });
-        let fit_all = fit.min(510. / plot.height.max(1.)).max(0.02);
-        let z = view.and_then(|v| v.zoom).unwrap_or(fit.max(0.55));
+        let available = (f32::from(column) - 68.).max(140.);
+        let z = match view {
+            Some(v) => v.zoom.unwrap_or_else(|| v.fit(&plot)),
+            None => (available / plot.width).clamp(0.55, 0.84),
+        };
         let mut header = row()
             .gap_2()
             .flex_wrap()
@@ -140,31 +159,34 @@ impl Desktop {
             .iter()
             .enumerate()
             {
-                header = header.child(
-                    Button::new(("graph-control", key))
-                        .ghost()
-                        .xsmall()
-                        .label(*title)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let v = &mut this.tabs.get_mut(&id).unwrap().graph;
-                            match key {
-                                0 => v.zoom = Some((z / 1.25).max(0.35)),
-                                1 => v.zoom = Some((z * 1.25).min(2.)),
-                                2 => {
-                                    v.zoom = Some(fit_all);
-                                    v.pan.set_offset(Point::default())
-                                }
-                                3 => v.expanded = !v.expanded,
-                                4 => {
-                                    v.messages = !v.messages;
-                                    if v.messages {
-                                        v.expanded = true
-                                    }
-                                }
-                                _ => v.timeline = !v.timeline,
+                let control = Button::new(("graph-control", key))
+                    .ghost()
+                    .xsmall()
+                    .label(*title)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let v = &mut this.tabs.get_mut(&id).unwrap().graph;
+                        match key {
+                            0 => v.zoom_by(z, 0.8, Point::default()),
+                            1 => v.zoom_by(z, 1.25, Point::default()),
+                            2 => {
+                                v.zoom = None;
+                                v.pan = Point::default();
                             }
-                            cx.notify()
-                        })),
+                            3 => v.expanded = !v.expanded,
+                            4 => {
+                                v.messages = !v.messages;
+                                if v.messages {
+                                    v.expanded = true
+                                }
+                            }
+                            _ => v.timeline = !v.timeline,
+                        }
+                        cx.notify()
+                    }));
+                header = header.child(
+                    div()
+                        .debug_selector(|| format!("graph-control-{key}"))
+                        .child(control),
                 )
             }
             if let Some(parent) = self.chats.iter().position(|c| c.id == g.run.returns_to) {
@@ -193,6 +215,9 @@ impl Desktop {
             )
         }
         let mut board = div()
+            .when_some(id, |el, id| {
+                el.debug_selector(|| format!("workflow-board-{id}"))
+            })
             .relative()
             .flex_none()
             .w(px(plot.width * z))
@@ -240,6 +265,9 @@ impl Desktop {
                 tone
             };
             let mut node = stack()
+                .when_some(id, |el, id| {
+                    el.debug_selector(|| format!("graph-node-{id}-{name}"))
+                })
                 .absolute()
                 .left(px(n.x * z))
                 .top(px(n.y * z))
@@ -253,6 +281,9 @@ impl Desktop {
             node = node.child(
                 stack()
                     .id(("phase", i))
+                    .when(selected == Some(&pick), |el| {
+                        el.debug_selector(|| "selected-phase".into())
+                    })
                     .px(px(11. * z))
                     .h(px((HEIGHT - 2.) * z))
                     .justify_center()
@@ -299,48 +330,25 @@ impl Desktop {
             }
             board = board.child(node)
         }
-        let height = (plot.height * z).min(if inline { 300. } else { 510. });
-        let mut frame = div()
-            .id(("graph-scroll", index))
-            .w_full()
-            .flex_none()
-            .h(px(height))
-            .overflow_scroll()
-            .child(
-                div()
-                    .flex()
-                    .w(px((plot.width * z).max(available)))
-                    .justify_center()
-                    .child(board),
-            );
-        if let Some(id) = id {
-            frame = frame
-                .track_scroll(&self.tabs[&id].graph.pan)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                        let v = &mut this.tabs.get_mut(&id).unwrap().graph;
-                        v.drag = Some(event.position - v.pan.offset());
-                    }),
+        let frame = if let Some(id) = id {
+            self.graph_viewport(id, board, z, cx)
+        } else {
+            div()
+                .id(("graph-scroll", index))
+                .w_full()
+                .flex_none()
+                .h(px((plot.height * z).min(300.)))
+                .overflow_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .w(px((plot.width * z).max(available)))
+                        .justify_center()
+                        .child(board),
                 )
-                .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                    let v = &mut this.tabs.get_mut(&id).unwrap().graph;
-                    if !event.dragging() {
-                        v.drag = None;
-                    }
-                    if let Some(start) = v.drag {
-                        v.pan.set_offset(event.position - start);
-                        cx.notify()
-                    }
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, _| {
-                        this.tabs.get_mut(&id).unwrap().graph.drag = None;
-                    }),
-                );
-        }
+        };
         let mut card = stack()
+            .when(!inline, |el| el.size_full().min_h_0().overflow_hidden())
             .gap_2()
             .p_3()
             .bg(rgb(0x1e1e21))
@@ -348,7 +356,7 @@ impl Desktop {
             .rounded_lg()
             .border_color(rgb(LINE))
             .font_family(".SystemUIFont")
-            .child(header)
+            .child(header.flex_none())
             .child(frame);
         if g.structure.is_none() {
             card = card.child(label(
@@ -357,8 +365,107 @@ impl Desktop {
             ))
         }
         if let Some((id, window)) = pane {
-            card = card.child(self.inspector(id, g, live, window, cx))
+            card = card.child(
+                div()
+                    .id(("workflow-inspector", id))
+                    .debug_selector(|| format!("workflow-inspector-{id}"))
+                    .max_h(relative(0.38))
+                    .overflow_y_scroll()
+                    .when_some(self.chats[index].error.as_ref(), |el, error| {
+                        el.child(label(error.clone(), BAD))
+                    })
+                    .child(self.inspector(id, g, live, window, cx)),
+            );
         }
         card
+    }
+
+    fn graph_viewport(&self, id: Id, board: Div, z: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let view = &self.tabs[&id].graph;
+        let bounds = view.bounds.clone();
+        let entity = cx.entity_id();
+        let pan = view.pan;
+        div()
+            .id(("graph", id))
+            .debug_selector(|| format!("graph-{id}"))
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .cursor(if view.drag.is_some() {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .child(
+                canvas(
+                    move |rect, _, cx| {
+                        if bounds.replace(rect).size != rect.size {
+                            cx.defer(move |cx| cx.notify(entity));
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .left(pan.x)
+                    .top(pan.y)
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .child(board),
+            )
+            .on_scroll_wheel(cx.listener(move |this, e: &ScrollWheelEvent, _, cx| {
+                let v = &mut this.tabs.get_mut(&id).unwrap().graph;
+                let anchor = e.position - v.bounds.get().center();
+                let delta = e.delta.pixel_delta(px(32.)).y;
+                v.zoom_by(z, (f32::from(delta) * 0.003).exp(), anchor);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    let v = &mut this.tabs.get_mut(&id).unwrap().graph;
+                    v.drag = Some((e.position, v.pan));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                let v = &mut this.tabs.get_mut(&id).unwrap().graph;
+                if let Some((start, pan)) = v.drag {
+                    if !e.dragging() {
+                        v.drag = None;
+                    } else if (e.position - start).magnitude() > 3. || v.pan != pan {
+                        v.pan = pan + (e.position - start);
+                    }
+                    cx.notify();
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(move |this, e: &MouseUpEvent, _, cx| {
+                let v = &mut this.tabs.get_mut(&id).unwrap().graph;
+                if e.button == MouseButton::Left
+                    && let Some((_, pan)) = v.drag.take()
+                {
+                    // Releasing a drag over a node must not activate its link.
+                    if v.pan != pan {
+                        cx.stop_propagation();
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.tabs.get_mut(&id).unwrap().graph.drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
     }
 }

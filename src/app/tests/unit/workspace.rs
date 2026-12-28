@@ -295,10 +295,7 @@ fn desktop_splits_share_events_but_keep_independent_drafts(cx: &mut gpui::TestAp
                 w,
                 cx,
             );
-            assert!(matches!(
-                d.destination(d.focused),
-                Destination::Parent(0, _)
-            ));
+            assert!(d.destination(d.focused).is_none());
         })
     });
     cx.run_until_parked();
@@ -811,6 +808,107 @@ fn title_bar_two_then_three_panes_both_dividers_resize(cx: &mut gpui::TestAppCon
         );
         assert_eq!(during, after);
     }
+}
+
+#[gpui::test]
+fn workflow_panes_only_inspect_and_the_graph_pans_and_zooms(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let log = Arc::new(runtime::storage::MemoryLog::default());
+    let store = Chats::new(
+        log.clone(),
+        Arc::new(runtime::storage::MemoryFiles::default()),
+        home.clone(),
+    )
+    .unwrap();
+    store.create("chat", &support::binding(dir.path())).unwrap();
+    let runner = runtime::engine::Engine::new(
+        log,
+        store.engine().workspace(),
+        Arc::new(Review),
+        Default::default(),
+    )
+    .unwrap();
+    let run = runner
+        .launch(
+            "chat",
+            runtime::engine::Launch::new("review", serde_json::json!({})),
+        )
+        .unwrap();
+    runner.turn(&run.id).unwrap();
+    let start = Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
+    let index = start.chats.iter().position(|c| c.id == run.id).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    let id = cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            assert!(d.destination(d.focused).is_some());
+            d.select(index, w, cx);
+            assert!(d.destination(d.focused).is_none());
+            d.focused
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(id, 2);
+    assert!(cx.debug_bounds("composer-2").is_none());
+    let frame = cx.debug_bounds("graph-2").unwrap();
+    let report = cx.debug_bounds("workflow-inspector-2").unwrap();
+    assert!(frame.size.height > px(200.) && frame.bottom() <= report.top());
+    let board = "workflow-board-2";
+    let fitted = cx.debug_bounds(board).unwrap();
+    assert!(fitted.size.width > px(100.) && frame.contains(&fitted.center()));
+    let start = cx.debug_bounds("graph-node-2-done").unwrap().center();
+    let offset = point(px(60.), px(-25.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(start + offset, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(start + offset, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let moved = cx.debug_bounds(board).unwrap();
+    assert_eq!(moved.origin, fitted.origin + offset);
+    assert!(cx.debug_bounds("selected-phase").is_none());
+    let anchor = frame.center() + point(px(46.), px(-18.));
+    cx.simulate_event(ScrollWheelEvent {
+        position: anchor,
+        delta: ScrollDelta::Lines(point(0., 3.)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let zoomed = cx.debug_bounds(board).unwrap();
+    let scale = zoomed.size.width / moved.size.width;
+    assert!(scale > 1.);
+    let expected = anchor + (moved.origin - anchor) * scale;
+    assert!(
+        (zoomed.origin - expected).magnitude() < 2.,
+        "{zoomed:?} {expected:?}"
+    );
+    let fit = cx.debug_bounds("graph-control-2").unwrap().center();
+    cx.simulate_click(fit, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds(board).unwrap(), fitted);
+    cx.simulate_click(start, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("selected-phase").is_some());
+    let phase = cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.open_page(
+                tabs::Page {
+                    index,
+                    phase: Some(tabs::PhaseView {
+                        name: "verify".into(),
+                        attempt: None,
+                    }),
+                },
+                false,
+                w,
+                cx,
+            );
+            assert!(d.destination(d.focused).is_none());
+            d.focused
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(phase, 3);
+    assert!(cx.debug_bounds("composer-3").is_none());
 }
 
 struct Review;

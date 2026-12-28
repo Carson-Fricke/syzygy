@@ -83,17 +83,19 @@ fn harness_and_summary_choices_name_what_is_in_effect() {
 #[test]
 fn provider_tools_are_offered_where_the_model_has_them() {
     let agent = Agent::plain("claude", "claude-opus-5-5");
-    let values = agent.definition(None).unwrap().values().unwrap();
+    let config = agent.definition(None).unwrap();
+    let values = config.values().unwrap();
+    let apps = config.application_tools();
     let mut model = claude("claude-opus-5-5");
     model.support.provider_tools = vec![ProviderToolKind::WebSearch];
-    let grants = grants(Some(&model), &values, &[]);
+    let grants = grants(Some(&model), &values, apps);
     let search = grants.iter().position(|c| c.label == "Search web (auto)");
     let search = search.unwrap();
     assert!(!grants[search].selected);
     assert!(!labels(&grants).contains(&"Read web pages"));
     let search = grants[search].value;
-    let chosen = regranted(&values, &[], search);
-    let defaults = agent.grants().unwrap();
+    let chosen = regranted(&values, apps, search);
+    let defaults = agent.grants(true).unwrap();
     let mut with_search = defaults.clone();
     with_search.push(Grant::Application(syzygy_local_tools::web::SEARCH));
     assert_eq!(chosen, with_search);
@@ -102,7 +104,7 @@ fn provider_tools_are_offered_where_the_model_has_them() {
     assert!(hosted.is_empty());
     let shell = Grant::Local(Capability::Shell);
     let without_shell: Vec<_> = defaults.into_iter().filter(|g| *g != shell).collect();
-    assert_eq!(regranted(&values, &[], shell), without_shell);
+    assert_eq!(regranted(&values, apps, shell), without_shell);
 }
 
 #[test]

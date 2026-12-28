@@ -39,8 +39,8 @@ pub(super) struct Tab {
     pub graph: workflow::View,
     pub input: Entity<InputState>,
     pub draft_tokens: usize,
-    pub draft_target: Option<workflow::Destination>,
-    /// Workflows scroll as one document. Chat views measure only nearby turns.
+    pub draft_target: Option<Destination>,
+    /// Phase transcripts scroll as one document. Chat views measure only nearby turns.
     pub scroll: ScrollHandle,
     pub turns: ListState,
     pub selection: view::Selection,
@@ -75,7 +75,9 @@ impl Tab {
                     }
                     InputEvent::Change => {
                         let value = input.read(cx).value();
-                        let dest = this.destination(id);
+                        let Some(dest) = this.destination(id) else {
+                            return;
+                        };
                         let tab = this.tabs.get_mut(&id).unwrap();
                         tab.draft_tokens = context_usage::tokens(&value);
                         tab.confirm_close = false;
@@ -98,7 +100,9 @@ impl Tab {
             }
         }));
         let scroll = ScrollHandle::new();
-        scroll.scroll_to_bottom();
+        if page.phase.is_some() {
+            scroll.scroll_to_bottom();
+        }
         let parent = cx.weak_entity();
         let selector = cx.new(|cx| TurnSelector::new(parent, id, window, cx));
         Self {
@@ -326,9 +330,12 @@ impl Desktop {
             pane.focus_address(window, cx);
             return;
         }
-        self.tabs[&self.focused]
-            .input
-            .update(cx, |input, cx| input.focus(window, cx))
+        let tab = &self.tabs[&self.focused];
+        if self.destination(self.focused).is_none() {
+            window.focus(&tab.selection.focus);
+        } else {
+            tab.input.update(cx, |input, cx| input.focus(window, cx))
+        }
     }
     fn show_tab(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tabs.contains_key(&id) {

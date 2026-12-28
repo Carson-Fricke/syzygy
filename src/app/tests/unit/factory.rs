@@ -1,7 +1,10 @@
 //! Drive real workflow phases through both native harnesses without network calls.
 use super::*;
 use runtime::engine::RunState;
-use syzygy_app_definitions::{agents::software_factory::NAME, skills::DIMENSIONS};
+use syzygy_app_definitions::{
+    agents::{DEFAULT_AGENT, software_factory::NAME},
+    skills::DIMENSIONS,
+};
 
 struct Factory {
     chats: Chats,
@@ -11,8 +14,13 @@ struct Factory {
 }
 
 impl Factory {
-    fn new(path: &std::path::Path) -> Self {
+    fn new(path: &std::path::Path, role: &str) -> Self {
         let mut home = support::home(path);
+        fs::write(
+            &home.catalog,
+            r#"{"agents":{"primary":{"provider":"chatgpt","model":"gpt-6.3-astra"}}}"#,
+        )
+        .unwrap();
         let gpt = Arc::new(Script::serving("gpt-6.3-astra"));
         let claude = Arc::new(Script::serving("claude-opus-5-6"));
         home.transports
@@ -22,12 +30,14 @@ impl Factory {
         binding.account.provider = "chatgpt".into();
         binding.config = crate::catalog::Agents::available(&home)
             .unwrap()
-            .get(NAME)
+            .get(role)
             .unwrap()
-            .definition(Some(NAME))
+            .definition(Some(role))
             .unwrap();
-        assert!(binding.config.delegates().is_empty());
-        assert_eq!(binding.config.application_tools(), &["launch_workflow"]);
+        if role == NAME {
+            assert!(binding.config.delegates().is_empty());
+            assert_eq!(binding.config.application_tools(), &["launch_workflow"]);
+        }
         chats.create("factory", &binding).unwrap();
         Self {
             chats,
@@ -112,7 +122,7 @@ impl Factory {
 #[test]
 fn factory_reuses_the_writer_and_requires_two_fresh_reviews_of_the_tested_revision() {
     let tmp = tempdir().unwrap();
-    let f = Factory::new(tmp.path());
+    let f = Factory::new(tmp.path(), NAME);
     f.launch();
     f.step("scope", json!({"route":"direct","report":"No conversion"}));
     f.step(
@@ -183,21 +193,24 @@ fn factory_reuses_the_writer_and_requires_two_fresh_reviews_of_the_tested_revisi
 }
 
 #[test]
-fn factory_command_creates_a_single_run_before_the_model_can_answer() {
+fn primary_can_launch_the_factory_through_its_default_tools() {
     let dir = tempdir().unwrap();
-    let f = Factory::new(dir.path());
-    let request = "use the software factory workflow to fix the truncated title";
+    let f = Factory::new(dir.path(), DEFAULT_AGENT);
+    let request = "use the software factory workflow to migrate the reader";
+    f.launch();
     f.step("scope", json!({"route":"direct","report":"No conversion"}));
     f.build("r", "r", true, 9.5);
     f.gpt.reply("final", "Delivered.", &[]);
-    f.drive(input("operator-command", request));
-    f.drive(input("operator-command", request));
+    f.drive(input("request", request));
     assert_eq!(f.graph().run.state, RunState::Completed);
     let requests = f.gpt.requests();
-    let first = texts(&requests[0].0).join(" ");
-    assert!(first.contains("fix the truncated title") && first.contains("Inspect the workspace"));
-    assert!(!first.contains("You are a delegated agent."));
-    let tools = serde_json::to_string(&requests[0].1.tools).unwrap();
+    assert!(texts(&requests[0].0).iter().any(|t| t == request));
+    let offered = serde_json::to_string(&requests[0].1.tools).unwrap();
+    assert!(offered.contains("launch_workflow") && offered.contains(NAME));
+    let planner = texts(&requests[2].0).join(" ");
+    assert!(planner.contains("Migrate the reader") && planner.contains("Inspect the workspace"));
+    assert!(!planner.contains("You are a delegated agent."));
+    let tools = serde_json::to_string(&requests[2].1.tools).unwrap();
     for name in ["read_file", "search_files", "find_files", "complete_phase"] {
         assert!(tools.contains(&format!("### `{name}`")), "missing {name}");
     }
@@ -212,31 +225,40 @@ fn factory_command_creates_a_single_run_before_the_model_can_answer() {
             "unexpected {name}"
         );
     }
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 7);
 }
 
 #[test]
-fn factory_command_does_not_fall_back_to_an_ungranted_coding_agent() {
-    let dir = tempdir().unwrap();
-    let (chats, _) = codex::session(dir.path());
-    assert!(
-        chats
-            .submit(
-                "chat",
-                "input",
-                "Please run the software factory workflow: Migrate"
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("cannot launch workflows")
-    );
-    assert!(chats.engine().child_ids("chat").unwrap().is_empty());
-    for discussion in [
-        "How do I run the software factory workflow?",
-        "Do not run the software factory workflow: test",
-        "Run the software factory workflow to do what?",
-    ] {
-        assert!(syzygy_app_definitions::workflows::command(discussion).is_none());
+fn workflow_wording_is_ordinary_input_even_without_a_launcher() {
+    for enabled in [true, false] {
+        let dir = tempdir().unwrap();
+        let (chats, mut binding) = codex::session(dir.path());
+        if !enabled {
+            binding.config = binding.config.with_tools(Default::default()).unwrap();
+        }
+        chats.create("ordinary", &binding).unwrap();
+        let script = Arc::new(Script::serving("gpt-6.3-astra"));
+        for (id, message) in [
+            ("words", "Please run the software factory workflow: Migrate"),
+            ("slash", "/software-factory Migrate"),
+        ] {
+            script.reply(id, "Which repository?", &[]);
+            let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+            assert_eq!(
+                chats.drive("ordinary", run, input(id, message)).unwrap(),
+                Finish::Done
+            );
+            let requests = script.requests();
+            let (history, options) = requests.last().unwrap();
+            assert!(texts(history).iter().any(|s| s == message));
+            assert_eq!(
+                serde_json::to_string(&options.tools)
+                    .unwrap()
+                    .contains("launch_workflow"),
+                enabled
+            );
+            assert!(chats.engine().child_ids("ordinary").unwrap().is_empty());
+        }
     }
 }
 
@@ -244,7 +266,7 @@ fn factory_command_does_not_fall_back_to_an_ungranted_coding_agent() {
 fn factory_requires_a_real_operator_approval_before_the_migration_route() {
     for (answer, approved) in [("No", false), ("Approve migration", true)] {
         let tmp = tempdir().unwrap();
-        let f = Factory::new(tmp.path());
+        let f = Factory::new(tmp.path(), NAME);
         f.launch();
         f.step(
             "scope",

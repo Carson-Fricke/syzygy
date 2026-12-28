@@ -444,7 +444,7 @@ fn app_server_catalog_and_replay() {
     assert!(app.get("tools").is_none());
     let groups = &app["input"][0]["tools"];
     let exec = groups[0]["tools"][0]["description"].as_str().unwrap();
-    for name in ["search_web", "fetch_url"] {
+    for name in ["launch_workflow", "search_web", "fetch_url"] {
         assert!(exec.contains(&format!("### `{name}`")));
     }
     let expected = &fixture[0]["input"][0]["tools"];
@@ -1089,7 +1089,13 @@ fn plan_mode_removes_mutating_handlers() {
             && tools.contains("message_user__request_user_input"),
         "{tools}"
     );
-    for name in ["spawn_agent", "apply_patch", "exec_command", "write_file"] {
+    for name in [
+        "spawn_agent",
+        "apply_patch",
+        "exec_command",
+        "write_file",
+        "launch_workflow",
+    ] {
         assert!(!tools.contains(name), "{tools}");
     }
     assert!(

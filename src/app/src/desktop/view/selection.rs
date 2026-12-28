@@ -22,7 +22,7 @@ struct Block {
 struct Endpoint(Block, usize);
 
 pub(in crate::desktop) struct Selection {
-    focus: FocusHandle,
+    pub(in crate::desktop) focus: FocusHandle,
     ends: Option<(Endpoint, Endpoint)>,
     pub(in crate::desktop) dragging: bool,
 }

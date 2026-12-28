@@ -2,21 +2,19 @@
 
 ## Software factory
 
-Select **software-factory** in the desktop agent picker and choose **Apply**.
-Give it the goal, constraints and acceptance criteria in one message. You can
-discuss design first and ask intake to launch with the decisions from the
-conversation. For a self-contained assignment, use a direct command.
+The primary agent can launch workflows by default. Ask it to run the
+software factory and describe your goal, constraints and acceptance criteria.
+For a dedicated intake conversation, choose **software-factory** in the agent
+picker or start `syzygy chat --agent software-factory`.
 
-```text
-/software-factory Fix long titles in the workspace footer. Keep the workspace name visible and add a regression test.
-```
+Both agents receive your message as written. They can discuss a design,
+ask a follow-up, or call `launch_workflow` with the agreed scope. The run
+appears in the chat when the tool starts it. The outcome returns to that
+same conversation.
 
-“Use the software factory workflow to …” and “Run the software factory
-workflow: …” also start a run directly. Only the supplied goal goes to the
-planner on this path. The command and run are recorded together, and the
-chat receives the result. A chat without **Launch workflows** cannot execute
-these commands. A missing grant or second account stops the launch before
-the coding model gets the request.
+Explicit tool lists replace the defaults. Include `launch_workflow` in the
+list to allow launches. Plan mode disables application tools. Existing
+chats keep their settings until you change them.
 
 The built-in agent and workflow work without a catalog file. A saved
 `primary` supplies the provider, model, permissions and any explicit harness
@@ -69,7 +67,7 @@ data, commits, pushes and publication to the operator.
 ## Register a workflow
 
 The desktop and CLI share the workflow catalog at `SYZYGY_HOME/workflows.json`.
-Give the intake agent the `launch_workflow` tool in its saved tools list.
+To let another saved agent launch workflows, include `launch_workflow` in its tools list.
 Agents that execute phases are referenced by name from the active agent catalog.
 An executor receives the phase assignment, input values and a scoped
 `complete_phase` tool. Each completion selects one named route. Its result

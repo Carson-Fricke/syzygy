@@ -558,7 +558,7 @@ impl Desktop {
             this.change_agent(|agent| agent.permissions = id, cx);
         });
         let mut page = stack().gap_4().child(field("Permissions", modes));
-        if let Ok(config) = agent.definition(None)
+        if let Ok(config) = agent.definition(Some(&editor.name(cx)))
             && let Ok(values) = config.values()
         {
             let apps = config.application_tools().to_vec();

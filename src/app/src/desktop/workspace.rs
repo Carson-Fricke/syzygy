@@ -436,8 +436,8 @@ impl Desktop {
                 this.dock(d.id, id, placement, w, cx)
             }))
             .child(pane)
-            .when(!t.is_browser(), |el| {
-                el.child(self.composer(id, column, cx))
+            .when_some(self.destination(id), |el, destination| {
+                el.child(self.composer(id, column, destination, cx))
             })
             .when(cx.has_active_drag(), |el| {
                 el.when_some(self.drop_target.filter(|(i, _)| *i == id), |el, (_, p)| {

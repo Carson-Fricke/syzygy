@@ -58,6 +58,9 @@ fn claude_code_profile_matches_the_captured_request_through_a_tool_call() {
     binding.facts.git = false;
     binding.config = binding
         .config
+        // The restricted Claude Code capture has no Syzygy application tools.
+        .with_tools(Default::default())
+        .unwrap()
         .with_capabilities(CapabilitySet::new([
             Shell, ReadFiles, WriteFiles, Search, SubAgents,
         ]))
@@ -2152,19 +2155,16 @@ fn perf_probe_chat() {
 
 #[test]
 fn a_registered_workflow_runs_inside_the_app_and_returns_to_the_caller() {
-    use runtime::engine::{RunState, configuration::ToolSelection};
+    use runtime::engine::RunState;
     let tmp = tempdir().unwrap();
-    let (chats, mut binding) =
+    let (chats, binding) =
         delegating_session(tmp.path(), "ask", "claude-scripted", "claude-scripted");
     let home = support::home(tmp.path());
     let path = home.accounts.directory().join("workflows.json");
     fs::write(&path,json!({"sample":{"version":"1","initial":"write","title":"Sample run",
         "phases":[{"name":"write","agent":"helper","assignment":"Make a note.","routes":{"return":["done"]}},
                   {"name":"done","outcome":"completed"}]}}).to_string()).unwrap();
-    binding.config = binding
-        .config
-        .with_tools(ToolSelection::new(["launch_workflow".into()]))
-        .unwrap();
+    assert_eq!(binding.config.application_tools(), ["launch_workflow"]);
     chats.create("chat", &binding).unwrap();
     let script = Arc::new(Script::default());
     script.reply(
@@ -2201,6 +2201,11 @@ fn a_registered_workflow_runs_inside_the_app_and_returns_to_the_caller() {
     assert_eq!(graph.attempts[0].report, "Ready");
     let requests = script.requests();
     assert_eq!(requests.len(), 4);
+    assert!(
+        serde_json::to_string(&requests[0].1.tools)
+            .unwrap()
+            .contains("launch_workflow")
+    );
     assert!(
         texts(&requests[2].0)
             .join(" ")

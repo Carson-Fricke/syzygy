@@ -17,8 +17,42 @@ static WIFI: LazyLock<Arc<Image>> = LazyLock::new(|| {
     ))
 });
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Destination {
+    Chat(usize),
+    Agent(usize),
+    Parent(usize, String),
+}
+
 impl Desktop {
-    pub(super) fn composer(&self, id: usize, column: Pixels, cx: &mut Context<Self>) -> Div {
+    /// A run and its phase views are inspectors. Only conversations accept drafts.
+    pub(super) fn destination(&self, id: usize) -> Option<Destination> {
+        let tab = &self.tabs[&id];
+        let i = tab.page.index;
+        let chat = &self.chats[i];
+        if tab.is_browser() || chat.workflow.is_some() {
+            return None;
+        }
+        if !chat.agent {
+            return Some(Destination::Chat(i));
+        }
+        if chat.accepts_input {
+            return Some(Destination::Agent(i));
+        }
+        let mut parent = i;
+        while self.chats[parent].agent || self.chats[parent].workflow.is_some() {
+            parent = self.chats[parent].parent?;
+        }
+        Some(Destination::Parent(parent, chat.title.clone()))
+    }
+
+    pub(super) fn composer(
+        &self,
+        id: usize,
+        column: Pixels,
+        destination: Destination,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let tab = &self.tabs[&id];
         let index = tab.page.index;
         let chat = &self.chats[index];
@@ -42,10 +76,12 @@ impl Desktop {
                     })),
             );
         }
-        let destination = self.destination(id);
-        let target = destination.label();
-        if let super::Destination::Agent(i) | super::Destination::Parent(i, _) = &destination
-            && *i != index
+        let target = match &destination {
+            Destination::Chat(_) => None,
+            Destination::Agent(_) => Some("Message agent".into()),
+            Destination::Parent(_, name) => Some(format!("Ask parent about {name}")),
+        };
+        if let Destination::Parent(i, _) = &destination
             && let Some(error) = &self.chats[*i].error
         {
             panel = panel.child(notice("target-error", error, 0xf0aaa2));
@@ -66,7 +102,7 @@ impl Desktop {
                             .label("Use new destination")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let dest = this.destination(id);
-                                this.tabs.get_mut(&id).unwrap().draft_target = Some(dest);
+                                this.tabs.get_mut(&id).unwrap().draft_target = dest;
                                 cx.notify();
                             })),
                     ),
@@ -177,12 +213,10 @@ impl Desktop {
             .when_some(target, |el, text| {
                 el.child(label(text, MUTED).min_w_0().truncate())
             })
-            .when(!chat.agent && chat.workflow.is_none(), |el| {
+            .when(!chat.agent, |el| {
                 el.child(self.agent_picker(id, column, cx))
             })
-            .when(chat.workflow.is_none(), |el| {
-                el.child(self.context_meter(id, cx))
-            });
+            .child(self.context_meter(id, cx));
         let footer = if narrow {
             stack().gap_1().child(location).child(controls.w_full())
         } else {

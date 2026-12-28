@@ -355,7 +355,18 @@ fn app_defaults_extend_the_shared_agent_without_leaking_to_other_hosts() {
         primary.values().unwrap().capabilities,
         base.values().unwrap().capabilities
     );
-    assert_eq!(primary.application_tools(), ["search_web", "fetch_url"]);
+    assert_eq!(
+        primary.application_tools(),
+        ["launch_workflow", "search_web", "fetch_url"]
+    );
+    assert_eq!(
+        app.definition(Some("primary")).unwrap().application_tools(),
+        primary.application_tools()
+    );
+    assert_eq!(
+        app.definition(Some("custom")).unwrap().application_tools(),
+        ["search_web", "fetch_url"]
+    );
     assert!(base.application_tools().is_empty());
     app.tools = Some(vec![]);
     assert!(app.definition(None).unwrap().application_tools().is_empty());
@@ -366,7 +377,7 @@ fn app_defaults_extend_the_shared_agent_without_leaking_to_other_hosts() {
 
     app.harness = Some("claude-code".into());
     let selected = app.definition(None).unwrap();
-    assert!(selected.application_tools().is_empty());
+    assert_eq!(selected.application_tools(), ["launch_workflow"]);
     let caps = selected.values().unwrap().capabilities;
     assert!(!caps.contains(Capability::ViewImages));
     assert!(!caps.contains(Capability::OperatorInput));

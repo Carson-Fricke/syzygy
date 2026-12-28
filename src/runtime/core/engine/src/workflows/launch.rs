@@ -8,9 +8,9 @@ use super::{
     ledger::LaunchBody,
 };
 use crate::{
-    Append, Conversation, Delivery, Denial, Engine, Error, Kind,
-    agents::{ancestors, check_limits, creation, derived, fresh, incoming, lifecycle, valid_id},
-    entries::{self, kinds::LAUNCH, sources::OPERATOR},
+    Append, Conversation, Denial, Engine, Error, Kind,
+    agents::{ancestors, check_limits, creation, fresh, lifecycle, valid_id},
+    entries::{self, kinds::LAUNCH},
     read::Awaiting,
 };
 
@@ -106,45 +106,15 @@ impl Engine {
     /// `Host::workflow`; its extension checks the launch; the depth,
     /// children and budget limits apply as to a spawn.
     pub fn launch(&self, caller: &str, launch: Launch) -> Result<Launched, Error> {
-        self.launch_with_input(caller, launch, None)
-    }
-
-    /// Record an operator command and the run it starts atomically. The
-    /// command belongs in the transcript but only the result wakes the chat.
-    pub fn launch_command(
-        &self,
-        chat: &str,
-        message_id: &str,
-        text: &str,
-        mut launch: Launch,
-    ) -> Result<Launched, Error> {
-        let command = Delivery::new(incoming(message_id, text, OPERATOR)?, OPERATOR).quiet();
-        launch.id = Some(derived("run", chat, message_id));
-        self.launch_with_input(chat, launch, Some(command))
-    }
-
-    fn launch_with_input(
-        &self,
-        caller: &str,
-        launch: Launch,
-        command: Option<Delivery>,
-    ) -> Result<Launched, Error> {
         let caller = self.conversation(caller)?;
-        let mut entries = match command {
-            None => Vec::new(),
-            Some(input) if caller.kind == Kind::Chat => {
-                Append::delivery(&caller.id, &input)?.entries
-            }
-            Some(_) => return Err(Error::Invalid("Workflow commands require a chat.".into())),
-        };
         let id = launch.id.clone().unwrap_or_else(|| fresh("run"));
         valid_id(&id)?;
         let prepared = prepare_launch(self, &caller, id, launch, None)?
             .map_err(|denial| Error::Invalid(denial.message))?;
-        entries.push(entries::pending(&Awaiting {
+        let pending = entries::pending(&Awaiting {
             detail: json!({"workflow": prepared.definition, "entry": prepared.entry}),
             ..Awaiting::new(prepared.id.clone(), Kind::Workflow.as_str())
-        }));
+        });
         let writes = [
             Write {
                 conversation: &prepared.id,
@@ -154,7 +124,7 @@ impl Engine {
             Write {
                 conversation: &caller.id,
                 after: None,
-                entries: &entries,
+                entries: std::slice::from_ref(&pending),
             },
         ];
         let appended = self.log().append(self.workspace(), &writes)?;

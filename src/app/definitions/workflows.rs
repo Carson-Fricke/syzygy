@@ -15,11 +15,6 @@ pub const MESSAGE: &str = "message_agent";
 pub const COMPLETE: &str = "complete_phase";
 pub type Catalog = BTreeMap<String, Arc<Definition>>;
 
-/// Commands addressed to a registered workflow by the operator.
-pub fn command(text: &str) -> Option<runtime::engine::Launch> {
-    software_factory::command(text)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workflow {
@@ -291,7 +286,7 @@ pub fn register(registry: &mut Registries, definitions: &Catalog, config: &Agent
             LAUNCH.into(),
             tool(
                 LAUNCH,
-                "Start a registered workflow. Its result returns to this conversation.",
+                "Start a registered workflow. When asked to run one, call this tool with its ID and input. The run returns its result to this conversation.",
                 LaunchTool::parameters(&defs),
                 Arc::new(LaunchTool),
             ),
