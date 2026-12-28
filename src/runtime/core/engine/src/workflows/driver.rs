@@ -75,6 +75,7 @@ fn ensure_held(hold: &mut Hold) -> Result<(), Error> {
 
 /// What the driver does next.
 enum Step {
+    Feed(Arc<Definition>, usize),
     Ended(Ended),
     /// A bare cancel control: cancel the subtree properly.
     Cancel,
@@ -139,6 +140,11 @@ fn plan(engine: &Engine, ledger: &Ledger) -> Result<Step, Error> {
     };
     if !ledger.started {
         return ended(Ended::Idle);
+    }
+    if !ledger.stopped
+        && let Some(i) = super::feeds::due(engine, ledger)?
+    {
+        return Ok(Step::Feed(definition, i));
     }
     for child in children(engine, &ledger.id)? {
         let Some(binding) = Agent::assignment(&child).and_then(|spec| spec.workflow) else {
@@ -349,6 +355,17 @@ pub(crate) fn drive(
             Step::Ended(ended) => {
                 outcome.ended = ended;
                 return Ok(outcome);
+            }
+            Step::Feed(definition, i) => {
+                if let Err(e) =
+                    super::feeds::deliver(engine, &ledger, &definition, i, Some(&mut hold))
+                {
+                    if let Error::Invalid(reason) = e {
+                        fail(reason, &mut hold)?
+                    } else {
+                        return Err(e);
+                    }
+                }
             }
             Step::Cancel => {
                 engine.cancel_tree(&run.id)?;
@@ -611,6 +628,29 @@ fn enter_agent(
     } else {
         &children[1..]
     };
+    let member = |id: String, role: String, owner: Option<String>, term: u64| super::AgentRefView {
+        id,
+        role,
+        owner,
+        term,
+        phase: name.to_owned(),
+        attempt_id: input.attempt_id.clone(),
+    };
+    let members: Vec<_> = std::iter::once(member(
+        root.clone(),
+        agent.agent.spec().name.clone(),
+        None,
+        term,
+    ))
+    .chain(
+        helpers
+            .iter()
+            .map(|c| member(c.id.clone(), c.role.clone(), Some(root.clone()), 1)),
+    )
+    .collect();
+    let subscriptions = super::feeds::bind(engine, ledger, &members, &definition.feeds)?;
+    entered.insert("members".into(), json!(members));
+    entered.insert("subscriptions".into(), json!(subscriptions));
     let participants: Vec<&str> = helpers.iter().map(|child| child.id.as_str()).collect();
     let handle = agent_handle(&root, term);
     entered.insert("kind".into(), "agent".into());
@@ -771,10 +811,7 @@ fn refused(
     if blank(prompt) {
         return Ok(());
     }
-    let assignment = Delivery::new(
-        incoming("assignment", prompt, sources::PARENT)?,
-        sources::PARENT,
-    );
+    let assignment = Delivery::assignment(prompt)?;
     let child = match prepare_spawn(engine, run, root.to_owned(), spec, &[&assignment], false)? {
         Ok(child) => child,
         Err(_) => return Ok(()),
@@ -1055,7 +1092,7 @@ fn accept(
         if done.completion != *completion {
             return rejected("completion conflicts with the accepted attempt");
         }
-        fields.insert("route".into(), done.route.clone().into());
+        fields.insert("route".into(), json!(done.route));
         fields.insert("result".into(), done.output.clone());
         return Ok(Acceptance::Accepted(fields));
     }

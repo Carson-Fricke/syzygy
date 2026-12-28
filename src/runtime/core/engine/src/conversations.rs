@@ -51,6 +51,12 @@ pub struct Delivery {
 }
 
 impl Delivery {
+    pub fn assignment(text: &str) -> Result<Self, Error> {
+        Ok(Self::new(
+            crate::agents::incoming("assignment", text, sources::PARENT)?,
+            sources::PARENT,
+        ))
+    }
     /// A waking delivery with no host data.
     pub fn new(message: SessionMessage, source: impl Into<String>) -> Self {
         Self {

@@ -41,9 +41,10 @@ pub(super) fn prepare_launch(
         let message = format!("unknown workflow: {}", launch.definition);
         return Ok(Err(Denial::new("unknown_workflow", message)));
     };
-    if let Err(error) = definition.validate() {
-        return Ok(Err(Denial::new("invalid_workflow", error.to_string())));
-    }
+    let structure = match super::WorkflowStructure::capture(&definition) {
+        Ok(value) => value,
+        Err(error) => return Ok(Err(Denial::new("invalid_workflow", error.to_string()))),
+    };
     if launch.input.is_null() {
         launch.input = json!({});
     }
@@ -68,6 +69,7 @@ pub(super) fn prepare_launch(
         return Ok(Err(denial));
     }
     let body = LaunchBody {
+        structure: Some(structure),
         definition: definition.id.clone(),
         version: definition.version.clone(),
         input: launch.input,

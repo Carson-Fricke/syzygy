@@ -7,8 +7,8 @@ use serde_json::{Map, Value, json};
 use syzygy_runtime_storage::NewEntry;
 
 use super::{
-    AgentMessage, Binding, InputKind, Lifecycle, covered_by, derived, end_status, incoming,
-    lifecycle_of, prepare_delegate, prepare_spawn, return_append, send_message,
+    AgentMessage, Binding, InputKind, Lifecycle, covered_by, derived, end_status, lifecycle_of,
+    prepare_delegate, prepare_spawn, return_append, send_message,
 };
 use crate::{
     Agent, Append, Certainty, Conversation, Delivery, Denial, Error, Kind, Pending, Tool,
@@ -32,8 +32,7 @@ fn text_argument(arguments: &Map<String, Value>, name: &str) -> Option<String> {
 
 /// A child's first message, which starts its first turn.
 fn assignment(task: &str) -> Result<Delivery, ToolError> {
-    let message = incoming("assignment", task, sources::PARENT).map_err(tool_error)?;
-    Ok(Delivery::new(message, sources::PARENT))
+    Delivery::assignment(task).map_err(tool_error)
 }
 
 /// A helper of a phase agent serves the same attempt, though it does not
@@ -43,6 +42,44 @@ fn helper_binding(caller: &Conversation) -> Option<Binding> {
     Some(Binding {
         executor: false,
         ..binding
+    })
+}
+
+/// Record ownership in the same append as the child and wait handle.
+fn membership(
+    outcome: ToolOutcome,
+    caller: &Conversation,
+    id: &str,
+    role: &str,
+    term: u64,
+) -> ToolOutcome {
+    if let Some(member) = member_append(caller, id, role, term) {
+        outcome.with_append(member)
+    } else {
+        outcome
+    }
+}
+
+pub(super) fn member_append(
+    caller: &Conversation,
+    id: &str,
+    role: &str,
+    term: u64,
+) -> Option<Append> {
+    let b = helper_binding(caller)?;
+    let child = crate::AgentRefView {
+        id: id.to_owned(),
+        role: role.to_owned(),
+        owner: Some(caller.id.clone()),
+        phase: b.phase,
+        attempt_id: b.attempt_id,
+        term,
+    };
+    Some(Append {
+        conversation: b.run,
+        entries: vec![
+            crate::workflows::graph::Record::Member(child).entry(&format!("member:{id}:{term}")),
+        ],
     })
 }
 
@@ -189,6 +226,7 @@ impl Tool for SpawnTool {
         if !child.dropped.is_empty() {
             result.insert("dropped_tools".into(), child.dropped.into());
         }
+        let member = child.id.clone();
         let detail = json!({"role": child.role});
         // The conversation the child returns to awaits it: the caller, unless
         // the host's policy sent the result elsewhere.
@@ -211,7 +249,13 @@ impl Tool for SpawnTool {
                 entries: vec![pending],
             })
         };
-        Ok(outcome.with_result(result).with_append(child.creation))
+        Ok(membership(
+            outcome.with_result(result).with_append(child.creation),
+            &caller,
+            &member,
+            &child.role,
+            1,
+        ))
     }
 }
 
@@ -396,9 +440,13 @@ impl DelegateTool {
                 kind: Kind::Agent.as_str().into(),
                 detail: json!({"role":role,"started_ms":engine.now()}),
             };
-            return Ok(
-                ToolOutcome::pending("Message delivered.", pending).with_append(next.creation)
-            );
+            return Ok(membership(
+                ToolOutcome::pending("Message delivered.", pending).with_append(next.creation),
+                &caller,
+                &next.id,
+                &next.role,
+                child.term + 1,
+            ));
         }
         engine.deliver(id, delivery).map_err(tool_error)?;
         Ok(ToolOutcome::ok("Message delivered."))
@@ -515,13 +563,19 @@ impl DelegateTool {
             result.insert("wait_for_return".into(), true.into());
         }
         let pending = Pending {
-            handle: child.id,
+            handle: child.id.clone(),
             kind: Kind::Agent.as_str().into(),
             detail,
         };
-        Ok(ToolOutcome::pending("Agent started", pending)
-            .with_result(result)
-            .with_append(child.creation))
+        Ok(membership(
+            ToolOutcome::pending("Agent started", pending)
+                .with_result(result)
+                .with_append(child.creation),
+            &caller,
+            &child.id,
+            &child.role,
+            1,
+        ))
     }
 }
 

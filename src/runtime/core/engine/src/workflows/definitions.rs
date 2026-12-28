@@ -107,6 +107,9 @@ pub struct Definition {
     /// The JSON schema of a launch's input, for the launch tool.
     pub input: Value,
     pub extension: Arc<dyn Extension>,
+    /// Optional presentation and explicit activity edges. Captured at launch.
+    pub display: BTreeMap<String, super::PhaseDisplay>,
+    pub feeds: Vec<super::FeedRule>,
 }
 
 impl fmt::Debug for Definition {
@@ -139,6 +142,8 @@ impl Definition {
             entries: Vec::new(),
             input: json!({"type": "object"}),
             extension: Arc::new(NoExtension),
+            display: BTreeMap::new(),
+            feeds: vec![],
         }
     }
 
@@ -245,6 +250,7 @@ impl Definition {
                 )));
             }
         }
+        super::feeds::validate(self)?;
         Ok(topology)
     }
 
@@ -268,6 +274,14 @@ impl Definition {
 /// A workflow's own logic, which FCA's extension protocol plugs into. Every
 /// hook has a default; an error is text the engine reports.
 pub trait Extension: Send + Sync {
+    /// Pure named projections choose what the subscriber may see.
+    fn project_activity(
+        &self,
+        projection: &str,
+        _message: &crate::StoredMessage,
+    ) -> Result<Option<super::ProjectedActivity>, String> {
+        Err(format!("unknown activity projection {projection:?}"))
+    }
     /// Check and normalize a launch: its input, and its entry among the
     /// definition's entries.
     fn validate_launch(&self, launch: &mut Launch) -> Result<(), String> {

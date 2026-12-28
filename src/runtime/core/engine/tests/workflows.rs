@@ -434,6 +434,22 @@ fn a_phase_agents_question_reaches_its_runs_ledger() {
         .map(|phase| phase.phase.as_str())
         .collect();
     assert_eq!(active, ["draft"]);
+    let before = f.engine.workflow_graph(&run, None).unwrap();
+    assert_eq!(
+        before.state("draft"),
+        syzygy_runtime_engine::PhaseState::NeedsInput
+    );
+    f.engine
+        .send(&writer, "answer", "Server logs", Value::Null)
+        .unwrap();
+    let answered = f.restarted().workflow_graph(&run, None).unwrap();
+    assert_eq!(answered.questions[0].answer.as_deref(), Some("Server logs"));
+    let then = f
+        .engine
+        .workflow_graph(&run, Some(before.run.cursor))
+        .unwrap();
+    assert!(!then.questions[0].closed);
+    assert!(then.questions[0].answer.is_none());
 }
 
 #[test]
@@ -769,6 +785,11 @@ fn phase_participants_work_beside_the_root_agent_until_its_attempt_completes() {
         .engine
         .message_agent(&critic, None, note("Too long."))
         .unwrap();
+    let graph = f.engine.workflow_graph(&run, None).unwrap();
+    assert_eq!(graph.messages.len(), 1);
+    assert_eq!(graph.messages[0].message, id);
+    assert_eq!(graph.agents[1].owner.as_deref(), Some(writer.as_str()));
+    assert!(graph.subscriptions.is_empty());
     assert!(
         f.texts(&writer)
             .iter()
@@ -1545,4 +1566,189 @@ fn perf_probe_workflow() {
         samples[15],
         log.rows.load(std::sync::atomic::Ordering::Relaxed)
     );
+}
+
+#[test]
+fn graph_replays_partial_joins_and_deliveries_after_the_host_changes() {
+    use syzygy_runtime_engine::{FeedEndpoint, FeedRule, PhaseState};
+    let f = fixture(memory());
+    let sample = review(f.extension.clone(), "1");
+    let PhaseKind::Agent(a) = sample.phase("draft").unwrap().kind.clone() else {
+        panic!()
+    };
+    let mut def = Definition::new(
+        "parallel",
+        "1",
+        "begin",
+        vec![
+            Phase::deterministic("begin"),
+            Phase::agent("west", a.clone()),
+            Phase::agent("north", a.clone()),
+            Phase::agent("east", a),
+            Phase::terminal("end", syzygy_runtime_engine::Outcome::Completed)
+                .with_inputs(&["a", "b", "c"]),
+        ],
+    )
+    .route("begin", "revise", &["west", "north", "east"])
+    .route("west", "ok", &["end.a"])
+    .route("north", "ok", &["end.b"])
+    .route("east", "ok", &["end.c"])
+    .with_extension(f.extension.clone());
+    for (from, to) in [("west", "east"), ("west", "north"), ("north", "east")] {
+        def.feeds.push(FeedRule {
+            publisher: FeedEndpoint::root(from),
+            subscriber: FeedEndpoint::root(to),
+            projection: "tool_activity".into(),
+        })
+    }
+    f.register(def);
+    f.chat("main");
+    let run = f
+        .engine
+        .launch("main", Launch::new("parallel", json!({})))
+        .unwrap()
+        .id;
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    let before = f.engine.workflow_graph(&run, None).unwrap();
+    assert_eq!(before.run.active.len(), 3);
+    assert_eq!(before.subscriptions.len(), 3);
+    assert_eq!(before.phase_names().len(), 5);
+    let west = agent(&run, "west", 1);
+    let east = agent(&run, "east", 1);
+    let north = agent(&run, "north", 1);
+    assert_eq!(
+        complete(&f, &west, "west1", json!({"target":"ok"})).ended,
+        Ended::Completed
+    );
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    let during = f.restarted().workflow_graph(&run, None).unwrap();
+    assert_eq!(
+        during.state("end"),
+        PhaseState::Waiting {
+            received: 1,
+            required: 3
+        }
+    );
+    assert_eq!(during.run.active.len(), 2);
+    let updates = |id: &str| {
+        f.engine
+            .messages(id, Window::default())
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.source == "feed_event")
+            .count()
+    };
+    let received = updates(&east);
+    assert!(received > 0);
+    let delivery = f
+        .engine
+        .messages(&east, Window::default())
+        .unwrap()
+        .into_iter()
+        .find(|m| m.source == "feed_event")
+        .unwrap();
+    let subscription = during
+        .subscriptions
+        .iter()
+        .find(|s| s.reader.id == east && s.publisher.id == west)
+        .unwrap();
+    assert_eq!(delivery.result("feedId"), Some(&json!(subscription.id)));
+    assert_eq!(delivery.result("sourceConversationId"), Some(&json!(west)));
+    assert_eq!(
+        delivery.result("sourcePhaseAttemptId"),
+        Some(&json!(subscription.publisher.attempt_id))
+    );
+    assert!(delivery.result("eventId").is_some_and(|v| v.is_string()));
+    assert_eq!(delivery.result("payload"), Some(&serde_json::Value::Null));
+    assert_eq!(received, updates(&north));
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    assert_eq!(received, updates(&east));
+    assert!(
+        during
+            .subscriptions
+            .iter()
+            .filter(|s| s.publisher.id == west)
+            .all(|s| s.closed && s.updates.len() == received)
+    );
+    complete(&f, &north, "north1", json!({"target":"ok"}));
+    f.turn(&run);
+    assert!(updates(&east) > received);
+    complete(&f, &east, "east1", json!({"target":"ok"}));
+    assert_eq!(f.turn(&run).ended, Ended::Completed);
+    lock(&f.host.workflows).remove("parallel");
+    let reloaded = f.restarted();
+    let final_state = reloaded.workflow_graph(&run, None).unwrap();
+    assert_eq!(final_state.state("end"), PhaseState::Complete);
+    let at = reloaded
+        .workflow_graph(&run, Some(before.run.cursor))
+        .unwrap();
+    assert_eq!(at.run.active.len(), 3);
+    assert!(
+        at.subscriptions
+            .iter()
+            .all(|s| s.updates.is_empty() && !s.closed)
+    );
+    assert_eq!(
+        reloaded
+            .workflow_graph(&run, Some(during.run.cursor))
+            .unwrap()
+            .state("end"),
+        during.state("end")
+    );
+}
+
+#[test]
+fn a_live_subscription_is_attempt_scoped_when_the_publisher_is_reused() {
+    use syzygy_runtime_engine::{FeedEndpoint, FeedRule, configuration::ReusePolicy};
+    let f = fixture(memory());
+    *lock(&f.extension.critic) = true;
+    let mut d = review(f.extension.clone(), "1");
+    let PhaseKind::Agent(a) = &mut d.phases[0].kind else {
+        panic!()
+    };
+    a.reuse = ReusePolicy::Continue;
+    d = d.route("draft", "again", &["draft"]);
+    d.feeds.push(FeedRule {
+        publisher: FeedEndpoint::root("draft"),
+        subscriber: FeedEndpoint::participant("draft", "critic"),
+        projection: "tool_activity".into(),
+    });
+    f.register(d);
+    let (run, writer) = drafting(&f);
+    let critic = format!("{writer}:critic");
+    f.script.reply(
+        "reply-live",
+        "Examining.",
+        &[("echo-live", "echo", r#"{"text":"sensitive output"}"#)],
+    );
+    f.script.reply(
+        "reply-wait",
+        "Asking.",
+        &[("ask-live", "ask", r#"{"message":"Continue?"}"#)],
+    );
+    assert_eq!(f.turn(&writer).ended, Ended::NeedsInput);
+    let g = f.engine.workflow_graph(&run, None).unwrap();
+    assert_eq!(g.subscriptions.len(), 1);
+    assert!(!g.subscriptions[0].closed);
+    let feed = f.texts(&critic);
+    assert!(feed.iter().any(|(_, s)| s.contains("echo")));
+    assert!(!feed.iter().any(|(_, s)| s.contains("sensitive output")));
+    f.engine
+        .send(&writer, "input", "Proceed", Value::Null)
+        .unwrap();
+    complete(
+        &f,
+        &writer,
+        "repeat",
+        json!({"target":"again","text":"first"}),
+    );
+    assert_eq!(f.turn(&run).ended, Ended::Waiting);
+    let g = f.restarted().workflow_graph(&run, None).unwrap();
+    assert_eq!(g.subscriptions.len(), 2);
+    let (old, new) = (&g.subscriptions[0], &g.subscriptions[1]);
+    assert!(old.closed && !new.closed);
+    assert_eq!(new.publisher.term, 2);
+    assert_eq!(old.publisher.id, new.publisher.id);
+    assert_ne!(old.id, new.id);
+    assert!(new.updates.is_empty());
 }

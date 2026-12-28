@@ -519,6 +519,9 @@ impl Turn<'_> {
                     .map(|landed| landed.position)
                     .max();
                 self.newest = self.newest.max(landed.unwrap_or_default());
+                if self.conversation.kind == Kind::Agent && own.iter().any(|e| e.kind == MESSAGE) {
+                    workflows::feeds::publish(self.engine, &self.conversation)?;
+                }
                 Ok(true)
             }
             Err(LogError::Stale) => {

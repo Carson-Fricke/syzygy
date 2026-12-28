@@ -26,6 +26,10 @@
 //! derived before the newest steering is stale.
 
 mod definitions;
+pub(crate) mod feeds;
+pub(crate) mod graph;
+pub use feeds::*;
+pub use graph::*;
 mod driver;
 mod launch;
 mod ledger;
@@ -36,7 +40,7 @@ pub use definitions::{
     Accepted, Definition, Extension, Launch, Launched, Phase, PhaseCompletion, PhaseInput,
     PhaseKind, Seed,
 };
-pub use ledger::{ActivePhase, Frontier, RunState, RunView};
+pub use ledger::{ActivePhase, Attempt, Frontier, RunState, RunView};
 pub use steering::Steering;
 pub use tools::{LaunchTool, PhaseCompleteTool};
 

@@ -107,13 +107,15 @@ pub mod sources {
     pub const PARENT: &str = "parent";
     /// A message from another agent.
     pub const AGENT: &str = "agent_message";
+    pub const FEED: &str = "feed_event";
 }
 
 use kinds::*;
 
 /// Id prefixes the engine writes under. Hosts may not deliver messages with
 /// them.
-const RESERVED: [&str; 19] = [
+const RESERVED: [&str; 20] = [
+    "feed:",
     "call:",
     "effect:",
     "pending:",

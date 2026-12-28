@@ -177,7 +177,13 @@ impl Turn<'_> {
                 recorded.position_permissions(state, profile.permissions_on_prompt());
             }
         }
-        let (prepared, delta) = resources.compose(current.as_ref(), state.newest)?;
+        let (prepared, delta) = resources.compose(
+            current.as_ref(),
+            state.newest,
+            crate::Agent::assignment(conversation)
+                .and_then(|a| a.workflow)
+                .is_some_and(|b| b.executor),
+        )?;
         let typed_tools = prepared.typed_tools();
         let snapshot = prepared.snapshot;
         let resolved = &snapshot.resolved;

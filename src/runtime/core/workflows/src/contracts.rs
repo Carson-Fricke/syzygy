@@ -3,9 +3,9 @@
 use std::{collections::HashSet, fmt};
 
 use indexmap::IndexMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, Hash, PartialEq)]
 pub struct Destination {
     pub node: String,
     pub port: String,
@@ -32,7 +32,7 @@ impl fmt::Display for Destination {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Completed,
@@ -49,7 +49,7 @@ impl Outcome {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct Node {
     pub name: String,
     pub inputs: Vec<String>,

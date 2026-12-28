@@ -288,6 +288,14 @@ impl Engine {
         Ok(config)
     }
 
+    pub fn current_configuration(&self, id: &str) -> Result<Option<Configuration>, Error> {
+        let state = crate::state::local(self, id)?;
+        if state.configuration_term != Some(self.conversation(id)?.term) {
+            return Ok(None);
+        }
+        self.configuration_at(id, state.newest).map(Some)
+    }
+
     pub fn configuration_at(&self, id: &str, through: u64) -> Result<Configuration, Error> {
         self.configuration_since(id, None, through)
     }
@@ -618,6 +626,7 @@ impl Resources {
         &self,
         previous: Option<&Configuration>,
         through: u64,
+        executor: bool,
     ) -> Result<(Compilation, Option<FactChange>), ConfigError> {
         let mut events = previous.map(|c| c.events.clone()).unwrap_or_default();
         let delta = change(&self.facts, previous.map(|c| &c.facts));
@@ -627,8 +636,13 @@ impl Resources {
             events.push((at, ContextEvent::Facts(change.clone())));
         }
         let compile = |events: &[_]| {
-            self.config
-                .compile(&self.registry, self.policy.as_ref(), events, vec![], false)
+            self.config.compile(
+                &self.registry,
+                self.policy.as_ref(),
+                events,
+                vec![],
+                executor && self.registry.phase_completion.is_some(),
+            )
         };
         let mut prepared = compile(&events)?;
         self.policy
@@ -690,7 +704,9 @@ impl Configuration {
         if resources.config != self.config {
             return Err(Layer::Host.rejects("configuration changed"));
         }
-        resources.compose(Some(self), self.position).map(|(p, _)| p)
+        resources
+            .compose(Some(self), self.position, false)
+            .map(|(p, _)| p)
     }
     pub fn metadata(&self) -> &Value {
         &self.config.spec.metadata
@@ -758,7 +774,10 @@ impl Engine {
             resources.policy.as_ref(),
             &recorded.events,
             vec![],
-            false,
+            registry.phase_completion.is_some()
+                && crate::Agent::assignment(conversation)
+                    .and_then(|a| a.workflow)
+                    .is_some_and(|b| b.executor),
         )?;
         if &prepared.snapshot != snapshot {
             return Err("cannot recover original tool bindings".into());

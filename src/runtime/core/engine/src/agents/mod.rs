@@ -275,7 +275,16 @@ pub struct AgentMessage {
 
 /// An incoming message with no structured result.
 pub(crate) fn incoming(id: &str, text: &str, source: &str) -> Result<SessionMessage, Error> {
-    let content = MessageContent::new(text, source, None, None, Vec::new())?;
+    incoming_result(id, text, source, None)
+}
+
+pub(crate) fn incoming_result(
+    id: &str,
+    text: &str,
+    source: &str,
+    result: Option<serde_json::Map<String, Value>>,
+) -> Result<SessionMessage, Error> {
+    let content = MessageContent::new(text, source, None, result, Vec::new())?;
     Ok(SessionMessage::new(
         id,
         MessageDirection::Incoming,
@@ -345,18 +354,34 @@ impl Engine {
             detail: json!({"role": child.role}),
             ..Awaiting::new(handle, Kind::Agent.as_str())
         });
-        let writes = [
-            Write {
-                conversation: &child.id,
-                after: None,
-                entries: &child.creation.entries,
-            },
-            Write {
-                conversation: &child.returns_to,
-                after: None,
-                entries: std::slice::from_ref(&pending),
-            },
-        ];
+        let member = tools::member_append(
+            &caller,
+            &child.id,
+            &child.role,
+            ended.as_ref().map_or(1, |c| c.term + 1),
+        );
+        let mut pending = vec![pending];
+        let mut writes = vec![Write {
+            conversation: &child.id,
+            after: None,
+            entries: &child.creation.entries,
+        }];
+        if let Some(note) = &member {
+            if note.conversation == child.returns_to {
+                pending.extend_from_slice(&note.entries)
+            } else {
+                writes.push(Write {
+                    conversation: &note.conversation,
+                    after: None,
+                    entries: &note.entries,
+                })
+            }
+        }
+        writes.push(Write {
+            conversation: &child.returns_to,
+            after: None,
+            entries: &pending,
+        });
         let appended = self.log().append(self.workspace(), &writes)?;
         Ok(Spawned {
             new: appended.first().is_some_and(|appended| appended.new),

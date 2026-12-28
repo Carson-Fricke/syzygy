@@ -107,6 +107,19 @@ pub(crate) fn send_message(
     };
     let entry = entries::message(&message, &Value::Null, meta)?;
     loop {
+        if let Some((run, attempt_id)) = &route.scope {
+            use crate::workflows::{MessageLink, graph::Record};
+            route.admission.record(
+                run.clone(),
+                Record::Message(MessageLink {
+                    from: from.into(),
+                    to: route.to.clone(),
+                    attempt_id: attempt_id.clone(),
+                    message: id.clone(),
+                })
+                .entry(&id),
+            );
+        }
         match route
             .admission
             .append(engine, &route.to, std::slice::from_ref(&entry))
@@ -130,6 +143,7 @@ pub(crate) fn send_message(
 }
 
 struct MessageRoute {
+    scope: Option<(String, String)>,
     to: String,
     terms: (u64, u64),
     attempt: Option<String>,
@@ -214,6 +228,10 @@ fn message_route(
         return Err(invalid("the recipient has ended"));
     }
     Ok(MessageRoute {
+        scope: spec
+            .workflow
+            .as_ref()
+            .map(|b| (b.run.clone(), b.attempt_id.clone())),
         to: to.to_owned(),
         terms: (sender.term, recipient.term),
         attempt: attempt(&spec),

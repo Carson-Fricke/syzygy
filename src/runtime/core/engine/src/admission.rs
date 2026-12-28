@@ -33,9 +33,10 @@ fn missing(error: Error) -> Error {
 }
 
 /// Each conversation appears once, even for messages to or from the executor.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Admission {
     positions: BTreeMap<String, u64>,
+    receipt: Option<(String, Box<NewEntry>)>,
 }
 
 impl Admission {
@@ -64,18 +65,35 @@ impl Admission {
         })
     }
 
+    pub fn record(&mut self, run: String, record: NewEntry) {
+        self.receipt = Some((run, Box::new(record)));
+    }
     pub fn append(
         &self,
         engine: &Engine,
         id: &str,
         entries: &[NewEntry],
     ) -> Result<Delivered, LogError> {
-        let mut writes = vec![Write {
+        let mut writes = vec![];
+        if let Some((run, receipt)) = &self.receipt {
+            writes.push(Write {
+                conversation: run,
+                after: self.positions.get(run).copied(),
+                entries: std::slice::from_ref(receipt.as_ref()),
+            });
+        }
+        writes.extend(self.checks().filter(|w| {
+            w.conversation != id
+                && self
+                    .receipt
+                    .as_ref()
+                    .is_none_or(|(run, _)| run != w.conversation)
+        }));
+        writes.push(Write {
             conversation: id,
             after: self.positions.get(id).copied(),
             entries,
-        }];
-        writes.extend(self.checks().filter(|write| write.conversation != id));
+        });
         let rows = engine.log().append(engine.workspace(), &writes)?;
         // Any pending returns precede the delivered message.
         let row = rows
@@ -175,6 +193,18 @@ impl Admission {
             };
             if !allowed {
                 return Err(rejected());
+            }
+            if let Some(scope) = &spec.workflow {
+                let key = serde_json::json!([id, delivery.message.message_id()]);
+                self.record(
+                    scope.run.clone(),
+                    crate::workflows::graph::Record::Answer {
+                        agent: id.into(),
+                        attempt_id: scope.attempt_id.clone(),
+                        text: delivery.message.content().text().to_owned(),
+                    }
+                    .entry(&key.to_string()),
+                );
             }
         }
         Ok(())

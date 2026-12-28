@@ -12,7 +12,7 @@ use syzygy_runtime_storage::{Entry, Query};
 use syzygy_workflow_graph::{AcceptedCompletion, Graph, Position, Topology, replay};
 
 use super::{
-    definitions::{Accepted, Definition, Phase, PhaseInput},
+    definitions::{Accepted, Definition, PhaseInput},
     steering::Steering,
 };
 use crate::{
@@ -110,6 +110,8 @@ pub struct RunView {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct LaunchBody {
+    #[serde(default)]
+    pub structure: Option<super::WorkflowStructure>,
     pub definition: String,
     pub version: String,
     #[serde(default)]
@@ -131,8 +133,16 @@ fn starts() -> bool {
     true
 }
 
-#[derive(Clone)]
-pub(crate) struct Entered {
+#[derive(Clone, Debug)]
+pub struct Attempt {
+    pub(super) completion: Value,
+    pub inputs: BTreeMap<String, u64>,
+    pub participants: Vec<String>,
+    pub position: u64,
+    pub completed: Option<u64>,
+    pub route: Option<String>,
+    pub report: Value,
+    pub output: Value,
     pub phase: String,
     pub attempt: u64,
     pub attempt_id: String,
@@ -141,26 +151,17 @@ pub(crate) struct Entered {
     pub handle: Option<String>,
 }
 
-#[derive(Clone)]
-pub(super) struct Done {
-    pub phase: String,
-    pub attempt: u64,
-    pub route: String,
-    pub output: Value,
-    pub completion: Value,
-    pub attempt_id: String,
-}
-
 /// A run's ledger, folded.
 #[derive(Default, Clone)]
 pub(crate) struct Ledger {
     pub(super) id: String,
+    pub(super) view: super::graph::History,
     pub newest: u64,
     pub(super) launch: Option<LaunchBody>,
-    pub(super) entered: Vec<Entered>,
+    pub(super) entered: Vec<Attempt>,
     pub(super) invoked: BTreeSet<(String, u64)>,
     /// In acceptance order: the n-th is sequence n.
-    pub(super) completed: Vec<Done>,
+    pub(super) completed: Vec<usize>,
     pub(super) finished: Option<Value>,
     pub(super) ended: Option<Lifecycle>,
     pub(super) cancel: bool,
@@ -193,20 +194,28 @@ impl Ledger {
                     ledger.id = run.to_owned();
                 }
                 for entry in rows {
-                    ledger.newest = entry.position;
-                    if let Some(fact) = read::decode(entry)? {
-                        ledger.fold(fact);
-                    }
+                    ledger.apply(entry)?;
                 }
                 ledger.newest = head.position;
-                ledger.started |= ledger.launch.as_ref().is_some_and(|launch| launch.start);
                 Ok(())
             })
     }
 
+    pub(super) fn apply(&mut self, entry: &Entry) -> Result<(), Error> {
+        self.newest = entry.position;
+        let fact = read::decode(entry)?;
+        self.view.record(entry, fact.as_ref())?;
+        if let Some(fact) = fact {
+            self.fold(fact);
+        }
+        Ok(())
+    }
     fn fold(&mut self, fact: Fact) {
         match fact {
-            Fact::Launched(launch) => self.launch = serde_json::from_value(launch).ok(),
+            Fact::Launched(launch) => {
+                self.launch = serde_json::from_value(launch).ok();
+                self.started |= self.launch.as_ref().is_some_and(|l| l.start);
+            }
             Fact::Phase(PhaseEvent {
                 phase,
                 attempt,
@@ -215,11 +224,25 @@ impl Ledger {
             }) => {
                 let attempt_id = attempt_id.unwrap_or_default();
                 match step {
-                    PhaseStep::Entered { handle, agent, .. } => {
+                    PhaseStep::Entered {
+                        handle,
+                        agent,
+                        inputs,
+                        participants,
+                        ..
+                    } => {
                         if agent.is_some() {
                             self.deferred.clear();
                         }
-                        self.entered.push(Entered {
+                        self.entered.push(Attempt {
+                            completion: Value::Null,
+                            position: self.newest,
+                            inputs: serde_json::from_value(inputs).unwrap_or_default(),
+                            participants,
+                            completed: None,
+                            route: None,
+                            report: Value::Null,
+                            output: Value::Null,
                             phase,
                             attempt,
                             attempt_id,
@@ -234,15 +257,24 @@ impl Ledger {
                         route,
                         output,
                         completion,
+                        report,
                         ..
-                    } => self.completed.push(Done {
-                        phase,
-                        attempt,
-                        route,
-                        output,
-                        completion,
-                        attempt_id,
-                    }),
+                    } => {
+                        if let Some((index, a)) =
+                            self.entered.iter_mut().enumerate().rev().find(|(_, a)| {
+                                a.phase == phase
+                                    && a.attempt == attempt
+                                    && a.attempt_id == attempt_id
+                            })
+                        {
+                            a.completed = Some(self.newest);
+                            a.route = Some(route);
+                            a.report = report;
+                            a.output = output;
+                            a.completion = completion;
+                            self.completed.push(index);
+                        }
+                    }
                     PhaseStep::Asked { .. } | PhaseStep::Other { .. } => {}
                 }
             }
@@ -301,15 +333,16 @@ impl Ledger {
         self.ended.is_some() || self.cancel || self.finished.is_some()
     }
 
-    pub(super) fn completed_attempt(&self, phase: &str, attempt: u64) -> Option<&Done> {
-        self.completed
+    pub(super) fn completed_attempt(&self, phase: &str, attempt: u64) -> Option<&Attempt> {
+        self.entered
             .iter()
-            .find(|done| done.phase == phase && done.attempt == attempt)
+            .rev()
+            .find(|done| done.phase == phase && done.attempt == attempt && done.completed.is_some())
     }
 
     /// A participant or helper can outlive its phase until the driver next
     /// runs cleanup. The ledger closes the attempt as soon as it completes.
-    pub(crate) fn active_attempt(&self, binding: &Binding) -> Option<&Entered> {
+    pub(crate) fn active_attempt(&self, binding: &Binding) -> Option<&Attempt> {
         if self.id != binding.run
             || self.closed()
             || self
@@ -326,7 +359,7 @@ impl Ledger {
         })
     }
 
-    pub(super) fn entered_at(&self, phase: &str, attempt_id: &str) -> Option<&Entered> {
+    pub(super) fn entered_at(&self, phase: &str, attempt_id: &str) -> Option<&Attempt> {
         self.entered
             .iter()
             .find(|entered| entered.phase == phase && entered.attempt_id == attempt_id)
@@ -343,11 +376,12 @@ impl Ledger {
         let history: Vec<AcceptedCompletion> = self
             .completed
             .iter()
+            .map(|&i| &self.entered[i])
             .zip(1..)
             .map(|(done, sequence)| AcceptedCompletion {
                 sequence,
                 from_phase: done.phase.clone(),
-                route: done.route.clone(),
+                route: done.route.clone().expect("accepted phase has a route"),
                 attempt_id: done.attempt_id.clone(),
             })
             .collect();
@@ -365,7 +399,7 @@ impl Ledger {
         usize::try_from(sequence - 1)
             .ok()
             .and_then(|index| self.completed.get(index))
-            .map_or(Value::Null, |done| done.output.clone())
+            .map_or(Value::Null, |&i| self.entered[i].output.clone())
     }
 
     pub(crate) fn state(&self) -> RunState {
@@ -433,14 +467,14 @@ pub(super) fn phase_input(
         .history
         .iter()
         .filter_map(|&sequence| {
-            let done = ledger
+            let done = &ledger.entered[*ledger
                 .completed
-                .get(usize::try_from(sequence).ok()?.checked_sub(1)?)?;
+                .get(usize::try_from(sequence).ok()?.checked_sub(1)?)?];
             Some(Accepted {
                 sequence,
                 phase: done.phase.clone(),
                 attempt: done.attempt,
-                route: done.route.clone(),
+                route: done.route.clone().expect("accepted phase has a route"),
                 output: done.output.clone(),
             })
         })
@@ -473,14 +507,28 @@ impl Engine {
     /// A workflow run as its ledger shows it.
     pub fn run(&self, id: &str) -> Result<RunView, Error> {
         let ledger = Ledger::load(self, id)?;
-        let Some(launch) = &ledger.launch else {
-            return Err(Error::Invalid(format!(
-                "{id:?} was not launched by the engine"
-            )));
-        };
+        let structure = ledger.structure(self)?;
+        let graph = structure
+            .as_ref()
+            .and_then(|s| ledger.graph(&s.topology).ok());
+        self.summarize(&ledger, graph.as_ref(), structure.as_ref(), true)
+    }
+
+    pub(super) fn summarize(
+        &self,
+        ledger: &Ledger,
+        graph: Option<&Graph>,
+        structure: Option<&super::WorkflowStructure>,
+        live: bool,
+    ) -> Result<RunView, Error> {
+        let id = &ledger.id;
+        let launch = ledger
+            .launch
+            .as_ref()
+            .ok_or_else(|| Error::Invalid(format!("{id:?} was not launched by the engine")))?;
         let conversation = self.conversation(id)?;
-        let active = self.active(&ledger)?;
-        let frontier = self.frontier(&ledger)?;
+        let active = Self::active(ledger, graph, structure);
+        let frontier = Self::frontier(ledger, graph, structure);
         let finished = ledger
             .finished
             .as_ref()
@@ -491,7 +539,12 @@ impl Engine {
             .first()
             .map(|active| active.phase.clone())
             .or(finished)
-            .or_else(|| ledger.completed.last().map(|done| done.phase.clone()));
+            .or_else(|| {
+                ledger
+                    .completed
+                    .last()
+                    .map(|&i| ledger.entered[i].phase.clone())
+            });
         Ok(RunView {
             id: id.to_owned(),
             definition: launch.definition.clone(),
@@ -508,7 +561,7 @@ impl Engine {
                 .iter()
                 .map(|(_, message)| message.clone())
                 .collect(),
-            jobs: self.awaited_jobs(id)?,
+            jobs: if live { self.awaited_jobs(id)? } else { vec![] },
             input: launch.input.clone(),
             outcome: ledger.finished.clone(),
             cursor: ledger.newest,
@@ -516,17 +569,18 @@ impl Engine {
         })
     }
 
-    fn frontier(&self, ledger: &Ledger) -> Result<Vec<Frontier>, Error> {
+    fn frontier(
+        ledger: &Ledger,
+        graph: Option<&Graph>,
+        structure: Option<&super::WorkflowStructure>,
+    ) -> Vec<Frontier> {
+        let (Some(graph), Some(structure)) = (graph, structure) else {
+            return vec![];
+        };
         if ledger.closed() {
-            return Ok(Vec::new());
+            return vec![];
         }
-        let Ok((definition, topology)) = definition(self, ledger)? else {
-            return Ok(Vec::new());
-        };
-        let Ok(graph) = ledger.graph(&topology) else {
-            return Ok(Vec::new());
-        };
-        Ok(graph
+        graph
             .positions
             .iter()
             .map(|(name, position)| Frontier {
@@ -539,37 +593,37 @@ impl Engine {
                     .iter()
                     .map(|(port, &sequence)| (port.clone(), sequence))
                     .collect(),
-                terminal: definition.phase(name).is_some_and(Phase::ends),
+                terminal: structure.topology[name].outcome.is_some(),
             })
-            .collect())
+            .collect()
     }
 
-    fn active(&self, ledger: &Ledger) -> Result<Vec<ActivePhase>, Error> {
+    fn active(
+        ledger: &Ledger,
+        graph: Option<&Graph>,
+        structure: Option<&super::WorkflowStructure>,
+    ) -> Vec<ActivePhase> {
         if ledger.closed() {
-            return Ok(Vec::new());
+            return vec![];
         }
-        let found = definition(self, ledger)?.ok();
-        let graph = found
-            .as_ref()
-            .and_then(|(definition, topology)| Some((definition, ledger.graph(topology).ok()?)));
-        let Some((definition, graph)) = graph else {
+        let (Some(graph), Some(structure)) = (graph, structure) else {
             let open = ledger.entered.iter().filter(|entered| {
                 ledger
                     .completed_attempt(&entered.phase, entered.attempt)
                     .is_none()
             });
-            return Ok(open
+            return open
                 .map(|entered| ActivePhase {
                     phase: entered.phase.clone(),
                     attempt: entered.attempt,
                     agent: entered.agent.clone(),
                 })
-                .collect());
+                .collect();
         };
-        Ok(graph
+        graph
             .positions
             .iter()
-            .filter(|(name, _)| definition.phase(name).is_some_and(|phase| !phase.ends()))
+            .filter(|(name, _)| structure.topology[*name].outcome.is_none())
             .map(
                 |(name, position)| match ledger.entered_at(name, &position.attempt_id) {
                     Some(entered) => ActivePhase {
@@ -584,7 +638,7 @@ impl Engine {
                     },
                 },
             )
-            .collect())
+            .collect()
     }
 
     /// Handles of the jobs the run's conversations await.
