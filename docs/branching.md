@@ -31,7 +31,8 @@ Capture a durable workspace only after draining external work. The engine reject
 | --- | --- |
 | A delegated agent has already returned | Its result is history. It consumes no new budget. |
 | The launch call has returned and its agent is still working | The launch is history. A runtime note explains that the result belongs to the source. The fork can continue immediately. Only the original wakes on completion. |
-| A synchronous tool call or approval is unfinished | No cut there. Choose a previous complete turn or wait until the tool has settled and fork after the reply. |
+| A saved progress update is followed by tool calls | Fork ends at the update's text. Earlier tool results stay in history. The calls attached to that update and everything after it stay in the original chat, even if they finish before the click. |
+| The model is streaming or a tool is awaiting approval | The latest saved update remains available. Partial text, tool-only replies and unfinished calls cannot be selected as fork points. |
 | A tool changes a file later | Both desktop chats use the current workspace. The file can change even though the result is absent from the fork's transcript. |
 
 This lets a branch change direction without a late result changing its context. Durable restore separately resumes a recorded workflow in isolation once external work has settled.
@@ -111,7 +112,9 @@ The durable format captures a dedicated engine workspace, attachment bytes and o
 | Workspace | Conversation state plus an isolated workspace restored by the host | Exact snapshot identity and the isolation the host actually provides |
 | Experiment | A consistent execution boundary, isolated workspace or immutable fixture, and every required host dependency | Reproducible inputs, declared nondeterminism and explicit restrictions on effects |
 
-Start with conversational forks from chats and authorized agents at complete turn boundaries. Offer the nearest valid earlier turn when a selection would split a request, tool exchange or approval. Require the user to choose that boundary. Never silently change a requested position or downgrade an isolation requirement.
+Chats and authorized agents support forks at completed turns and at the text of a saved progress update. During an active turn, Copy and Fork appear below the latest saved update. A new tool batch without text leaves that selection in place. When a final answer arrives, the actions move to it.
+
+The engine saves each reply together with its request end. At that exact boundary, a fork through an update reads the reply as text only. Both the transcript and model history omit its tool requests and native replay data. A position inside a stream, tool exchange or approval is still invalid. Never silently change a requested position or downgrade an isolation requirement.
 
 **For a conversational fork**, reconstruct the transcript and model context at the cut using the configuration effective there. Revalidate the new chat's tools, model and permissions under the current host. Keep the agent's visible investigation when forking an agent. Drop its assignment as an active obligation, workflow binding, private instructions, completion contract and return address. Never copy credentials, approvals, pending jobs, live provider continuations or tool dispatch rights. Preserve completed tool results as history. The new chat waits for its first input.
 

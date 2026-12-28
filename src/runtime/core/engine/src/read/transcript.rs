@@ -699,7 +699,7 @@ impl TurnEnd {
     /// A model's reply and its request-end fact commit together.
     pub fn fork_position(&self) -> Option<u64> {
         match self.cause {
-            Cause::Replied => self.position.checked_add(1),
+            Cause::Replied => super::reply_boundary(self.position),
             Cause::Completed | Cause::Terminal => Some(self.position),
             _ => None,
         }

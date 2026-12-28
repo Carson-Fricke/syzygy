@@ -342,7 +342,14 @@ impl Desktop {
             )
     }
 
-    fn reply_actions(&self, id: usize, index: usize, i: usize, cx: &mut Context<Self>) -> Div {
+    fn reply_actions(
+        &self,
+        id: usize,
+        index: usize,
+        i: usize,
+        update: Option<super::transcript::SavedUpdate>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let turn = &self.chats[index].transcript.turns[i];
         let origin = if turn.source == self.chats[index].id {
             Some(index)
@@ -351,7 +358,7 @@ impl Desktop {
                 .iter()
                 .position(|c| !c.removed && c.id == turn.source)
         };
-        let target = origin.zip(turn.through);
+        let target = origin.zip(update.map(|u| u.through).or(turn.through));
         let action = |name: &'static str| {
             Button::new((name, i))
                 .xsmall()
@@ -369,10 +376,10 @@ impl Desktop {
                     .into_any_element()
             })
             .disabled(target.is_none())
-            .tooltip(if target.is_some() {
-                "Fork into a new chat"
-            } else {
-                "Fork requires a completed turn"
+            .tooltip(match (target, update) {
+                (None, _) => "No saved reply available to fork",
+                (_, Some(_)) => "Fork through this update, before the tools below",
+                _ => "Fork into a new chat",
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some((source, position)) = target {
@@ -383,7 +390,7 @@ impl Desktop {
         row()
             .gap_1()
             .child(fork)
-            .when(turn.summary.as_ref().is_some_and(|s| !s.is_empty()), |el| {
+            .when(turn.reply_text(update).is_some(), |el| {
                 el.child(
                     action("copy-reply")
                         .debug_selector(|| format!("copy-{id}-{i}"))
@@ -394,8 +401,10 @@ impl Desktop {
                         })
                         .tooltip("Copy reply as Markdown")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(text) = &this.chats[index].transcript.turns[i].summary {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            if let Some(text) =
+                                this.chats[index].transcript.turns[i].reply_text(update)
+                            {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
                             }
                         })),
                 )
@@ -479,12 +488,17 @@ impl Desktop {
             group: None,
         };
         let work = chat.transcript.turn_work(i);
+        let hover = Hover::read(reply_id.clone(), window, cx);
+        let show_work = work.visible(tab.disclosed.contains(&key));
+        let update = turn
+            .latest_update
+            .filter(|_| show_work && turn.reply_text(None).is_none());
         if !work.active
             && let Some(caption) = work.label()
         {
             body = body.child(self.work_toggle(id, key, caption, cx));
         }
-        if work.visible(tab.disclosed.contains(&key)) {
+        if show_work {
             let group_toggles = work.group_toggles();
             for group in work.groups() {
                 let start = group.start;
@@ -510,6 +524,10 @@ impl Desktop {
                         body = body.child(label(name, MUTED));
                     }
                     body = body.child(message);
+                    if update.is_some_and(|u| u.start == start) {
+                        body =
+                            body.child(hover.reveal(self.reply_actions(id, index, i, update, cx)));
+                    }
                 }
                 if !group.has_activity() {
                     continue;
@@ -532,7 +550,6 @@ impl Desktop {
                 );
             }
         }
-        let hover = Hover::read(reply_id.clone(), window, cx);
         if let Some(text) = &turn.summary {
             if let Some(ending) = turn.ending {
                 body = body.child(label(ending, MUTED));
@@ -548,7 +565,9 @@ impl Desktop {
                         .debug_selector(|| format!("reply-{id}-{i}")),
                 );
             }
-            body = body.child(hover.reveal(self.reply_actions(id, index, i, cx)));
+            if update.is_none() {
+                body = body.child(hover.reveal(self.reply_actions(id, index, i, None, cx)));
+            }
         }
         body = body.children(self.inline_runs(index, i, cx));
         if !turn.notes.is_empty() {

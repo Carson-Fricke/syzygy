@@ -284,10 +284,24 @@ impl Reply {
         self.message.message.content().text()
     }
 
+    /// A saved progress update can end a fork just before its tool requests.
+    /// Provisional output and replies consisting only of calls have no such cut.
+    pub fn update_fork_position(&self) -> Option<u64> {
+        if self.interrupted || self.calls.is_empty() || self.text().trim().is_empty() {
+            return None;
+        }
+        reply_boundary(self.message.position())
+    }
+
     /// Whether it ends its turn: a whole reply that asks for nothing.
     pub fn completes(&self) -> bool {
         !self.interrupted && self.calls.is_empty()
     }
+}
+
+// A reply and its request-end fact commit together.
+fn reply_boundary(position: u64) -> Option<u64> {
+    position.checked_add(1)
 }
 
 /// A call a reply asked for.

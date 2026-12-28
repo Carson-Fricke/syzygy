@@ -60,6 +60,98 @@ fn branching_is_a_bounded_read_and_never_schedules_inherited_work() {
 }
 
 #[test]
+fn a_live_fork_keeps_the_update_and_prior_results_but_never_dispatches_its_calls() {
+    use support::{Gate, Step, reply};
+    use syzygy_runtime_contracts::model::ModelItem;
+    use syzygy_runtime_engine::read::{Fact, Transcript};
+
+    let f = fixture(std::sync::Arc::new(
+        syzygy_runtime_storage::MemoryLog::default(),
+    ));
+    f.chat("source");
+    f.script
+        .reply("first", "", &[("before", "echo", r#"{"text":"evidence"}"#)]);
+    f.script
+        .reply("progress", "Checking **now**.", &[("after", "count", "{}")]);
+    let gate = Gate::new();
+    f.script.then(vec![
+        Step::Gate(gate.clone()),
+        Step::Complete(reply("answer", "Only in the source.", &[])),
+    ]);
+    f.engine
+        .send("source", "ask", "Check this", Value::Null)
+        .unwrap();
+    let engine = f.engine.clone();
+    let running = std::thread::spawn(move || engine.turn("source"));
+    gate.reached();
+    let live = f.engine.transcript("source").unwrap();
+    assert!(live.turns[0].end.is_none());
+    let update = live.turns[0].reply().unwrap();
+    let cut = update.update_fork_position().unwrap();
+    assert!(f.engine.capabilities("source", cut).unwrap().can_fork);
+    for invalid in [
+        live.calls[0].started.unwrap() - 1,
+        cut - 1,
+        live.calls[1].started.unwrap(),
+        live.position,
+    ] {
+        assert!(
+            f.engine.checkpoint("source", invalid).is_err(),
+            "cut {invalid}"
+        );
+    }
+    let at = f.engine.checkpoint("source", cut).unwrap();
+    f.engine.fork(&at, "branch").unwrap();
+    assert_eq!(f.engine.activity("branch").unwrap(), Activity::Idle);
+    gate.open();
+    running.join().unwrap().unwrap();
+
+    let mut inherited = Transcript::default();
+    for event in f
+        .engine
+        .inherited_events("branch")
+        .unwrap()
+        .into_iter()
+        .flatten()
+    {
+        if let Fact::Reply(reply) = &event.fact
+            && reply.text() == update.text()
+        {
+            assert!(reply.message.result("native").is_none());
+            assert!(reply.message.result("calls").is_none());
+        }
+        inherited.apply(event);
+    }
+    assert_eq!(inherited.calls.len(), 1);
+    assert_eq!(inherited.calls[0].id, "before");
+    assert_eq!(inherited.turns[0].answer().unwrap().text(), update.text());
+    assert_eq!(inherited.turns[0].end.unwrap().fork_position(), Some(cut));
+    let next = exchange(&f, "branch", "What did you see?", "Branch answer.");
+    let history = f.script.requests().pop().unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|item| matches!(item, ModelItem::Assistant { results, .. } if results.len() == 1))
+    );
+    assert!(history.iter().any(
+        |item| matches!(item, ModelItem::Assistant { reply, results, .. }
+        if reply.text == update.text() && reply.calls.is_empty() && results.is_empty())
+    ));
+    assert!(!texts_of(&history).contains(&"Only in the source.".to_owned()));
+    f.engine
+        .fork(&f.engine.checkpoint("branch", next).unwrap(), "nested")
+        .unwrap();
+    exchange(&f, "nested", "Again?", "Yes.");
+    assert_eq!(f.runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let source = f.engine.transcript("source").unwrap();
+    assert_eq!(source.calls.len(), 2);
+    assert_eq!(
+        source.turns[0].answer().unwrap().text(),
+        "Only in the source."
+    );
+}
+
+#[test]
 fn durable_state_survives_deletion_and_refuses_corruption_or_an_occupied_destination() {
     let f = fixture(std::sync::Arc::new(
         syzygy_runtime_storage::MemoryLog::default(),

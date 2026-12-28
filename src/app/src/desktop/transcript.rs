@@ -33,6 +33,7 @@ pub(super) struct Turn {
     pub prompt: String,
     pub assignment: Option<runtime::engine::Binding>,
     pub through: Option<u64>,
+    pub latest_update: Option<SavedUpdate>,
     pub work: Vec<Work>,
     pub summary: Option<String>,
     /// Why the turn ended without a completed reply.
@@ -41,6 +42,14 @@ pub(super) struct Turn {
     pub thinking: String,
     /// Settings that changed after the turn, before the next.
     pub notes: Vec<String>,
+}
+
+/// Keep the work group and its immutable fork position together as more
+/// calls arrive, including batches that have no assistant text.
+#[derive(Clone, Copy)]
+pub(super) struct SavedUpdate {
+    pub start: usize,
+    pub through: u64,
 }
 
 pub(super) enum Work {
@@ -100,6 +109,24 @@ fn tool_caption(name: String, arguments: &str) -> String {
 }
 
 impl Turn {
+    fn save_update(&mut self, text: String, through: u64) {
+        self.work.push(Work::Message("Assistant", text));
+        self.latest_update = Some(SavedUpdate {
+            start: self.work.len(),
+            through,
+        });
+    }
+
+    pub fn reply_text(&self, update: Option<SavedUpdate>) -> Option<&str> {
+        match update {
+            Some(update) => match self.work.get(update.start.checked_sub(1)?)? {
+                Work::Message(_, text) => Some(text),
+                _ => None,
+            },
+            None => self.summary.as_deref().filter(|text| !text.is_empty()),
+        }
+    }
+
     // Calls can run concurrently. A result belongs to its request, even
     // when another call started or returned in between.
     fn tool(&mut self, id: &str) -> &mut ToolActivity {
@@ -324,6 +351,7 @@ impl Transcript {
                 assignment: self.assignment.clone(),
                 id: opened.input.id().to_owned(),
                 through: None,
+                latest_update: None,
                 prompt: opened.input.message.content().text().to_owned(),
                 work: Vec::new(),
                 summary: None,
@@ -371,9 +399,8 @@ impl Transcript {
         let turn = &mut self.turns[index + self.inherited];
         if let Fact::Reply(reply) = fact {
             // Keep the reasoning and calls from a single reply together under its update.
-            if !reply.interrupted && !reply.calls.is_empty() && !reply.text().is_empty() {
-                turn.work
-                    .push(Work::Message("Assistant", reply.text().to_owned()));
+            if let Some(through) = reply.update_fork_position() {
+                turn.save_update(reply.text().to_owned(), through);
             }
             if !reply.reasoning.is_empty() {
                 turn.work.push(Work::Reasoning(reply.reasoning.clone()));
@@ -481,7 +508,11 @@ impl Transcript {
                 && turn.ending.is_none()
                 && !text.is_empty()
             {
-                turn.work.push(Work::Message("Assistant", text));
+                if let Some(through) = turn.through {
+                    turn.save_update(text, through);
+                } else {
+                    turn.work.push(Work::Message("Assistant", text));
+                }
             }
             turn.ending = None;
             turn.through = None;

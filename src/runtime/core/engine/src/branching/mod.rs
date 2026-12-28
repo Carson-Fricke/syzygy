@@ -168,7 +168,8 @@ impl Engine {
         Err(Error::Invalid("ownership tree too deep".into()))
     }
 
-    /// Pin a committed, complete turn. The handle borrows its source's lifetime.
+    /// Pin a completed turn or the text of a committed progress update.
+    /// The handle borrows its source's lifetime.
     pub fn checkpoint(&self, id: &str, through: u64) -> Result<Checkpoint, Error> {
         self.live_source(id)?;
         if self.conversation(id)?.kind == Kind::Workflow {
@@ -178,10 +179,7 @@ impl Engine {
         }
         let mut state = State::default();
         let mut boundary = None;
-        for row in self
-            .log()
-            .read(&Query::conversation(self.workspace(), id).before(through.saturating_add(1)))?
-        {
+        for row in self.branch_rows(id, through)? {
             state.apply(&row)?;
             if row.position == through {
                 boundary = Some(row.id)
@@ -229,7 +227,9 @@ impl Engine {
             || state.pending_input().next().is_some()
             || state.model_due()
         {
-            return Err(Error::Invalid("select a completed turn".into()));
+            return Err(Error::Invalid(
+                "select a completed turn or saved update".into(),
+            ));
         }
         Ok(Checkpoint {
             workspace: self.workspace().into(),

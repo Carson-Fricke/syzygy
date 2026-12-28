@@ -296,6 +296,67 @@ fn a_single_work_group_opens_in_one_click_with_or_without_an_update(cx: &mut gpu
 }
 
 #[gpui::test]
+fn latest_update_actions_precede_tools_and_fork_at_the_displayed_text(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempdir().unwrap();
+    let script = Arc::new(support::Script::default());
+    let read = r#"{"file_path":"main.rs"}"#;
+    script.reply("first", "Reading.", &[("c1", "Read", read)]);
+    script.reply("update", "Checking **again**.", &[("c2", "Read", read)]);
+    script.reply("silent", "", &[("c3", "Read", read)]);
+    script.reply("answer", "Only in the original.", &[]);
+    script.reply("next", "Yes.", &[]);
+    let start = work_chat(&dir, &script);
+    let events = start.store.events("chat", 0).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    // The user is looking at a live update. The backing log can already
+    // have advanced by the time the user clicks.
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.chats[0].transcript = Transcript::default();
+            for e in events {
+                if matches!(&e.fact, runtime::engine::read::Fact::Reply(r) if r.completes()) {
+                    break;
+                }
+                d.receive(0, Update::Committed(Box::new(e)), w, cx);
+            }
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let update = cx.debug_bounds("update-1-0-3").unwrap();
+    let tools = cx.debug_bounds("group-toggle-1-0-3").unwrap();
+    cx.simulate_mouse_move(update.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    let copy = cx.debug_bounds("copy-1-0").unwrap();
+    let fork = cx.debug_bounds("fork-1-0").unwrap();
+    for button in [copy, fork] {
+        assert!(button.top() >= update.bottom() && button.bottom() <= tools.top());
+    }
+    cx.simulate_click(copy.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some("Checking **again**.")
+        );
+    });
+    cx.simulate_click(fork.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let desktop = view.read(cx);
+        let branch = &desktop.chats[desktop.active];
+        assert_eq!(branch.parent, Some(0));
+        assert_eq!(branch.transcript.inherited, 1);
+        let turn = &branch.transcript.turns[0];
+        assert_eq!(turn.summary.as_deref(), Some("Checking **again**."));
+        assert_eq!(turn.work.len(), 2);
+        assert_eq!(turn.through, branch.fork_at);
+    });
+}
+
+#[gpui::test]
 fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
     let script = Arc::new(support::Script::default());

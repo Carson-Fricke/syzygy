@@ -1,4 +1,10 @@
-use crate::{Engine, Error, StoredMessage, context::Order, read::Event, state::State};
+use crate::{
+    Engine, Error, StoredMessage,
+    context::Order,
+    entries::kinds,
+    read::{self, Event, Fact, RequestOutcome},
+    state::State,
+};
 use std::{collections::HashSet, sync::Arc};
 use syzygy_runtime_contracts::{
     MessageDirection,
@@ -38,6 +44,35 @@ impl Engine {
         Ok((events(segments), context))
     }
 
+    /// Validate and replay the same boundary. Only a cut exactly at a committed
+    /// update gets a text-only last reply. Earlier calls keep their results.
+    /// This changes the private read buffer, never the source log.
+    pub(super) fn branch_rows(&self, id: &str, through: u64) -> Result<Vec<Entry>, Error> {
+        let mut rows = self
+            .log()
+            .read(&Query::conversation(self.workspace(), id).before(through.saturating_add(1)))?;
+        if let [.., message, end] = rows.as_mut_slice()
+            && end.position == through
+            && end.kind == kinds::MODEL_END
+            && message.kind == kinds::MESSAGE
+            && let Some(Fact::RequestEnded(request)) = read::decode(end)?
+            && request.outcome == RequestOutcome::Completed
+            && request.reply.as_ref() == Some(&message.id)
+            && let Some(Fact::Reply(reply)) = read::decode(message)?
+            && reply.invocation == request.invocation
+            && reply.update_fork_position() == Some(through)
+        {
+            // Preserve the request identity for the transcript. In particular,
+            // never replay native provider data containing the omitted calls.
+            let content = &mut message.body["message"]["content"];
+            content["requests"] = serde_json::json!([]);
+            if let Some(fields) = content["result"].as_object_mut() {
+                fields.retain(|key, _| matches!(key.as_str(), "invocation" | "profile" | "reply"));
+            }
+        }
+        Ok(rows)
+    }
+
     fn segments(&self, mut cut: (String, u64)) -> Result<Vec<Vec<Entry>>, Error> {
         let mut visited = HashSet::new();
         let mut segments = vec![];
@@ -46,9 +81,7 @@ impl Engine {
             if !visited.insert(id.clone()) {
                 return Err(Error::Invalid("cycle in fork history".into()));
             }
-            let entries = self.log().read(
-                &Query::conversation(self.workspace(), &id).before(through.saturating_add(1)),
-            )?;
+            let entries = self.branch_rows(&id, through)?;
             if entries.last().is_none_or(|row| row.position != through) {
                 return Err(Error::NotFound(format!("fork boundary {id} at {through}")));
             }
