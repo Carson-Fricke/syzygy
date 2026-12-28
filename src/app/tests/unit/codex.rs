@@ -31,6 +31,114 @@ pub(super) fn call(script: &Script, id: &str, group: &str, name: &str, args: Val
 }
 
 #[test]
+fn shell_reads_overlap_but_unknown_commands_and_sequential_awaits_are_barriers() {
+    for codex in [true, false] {
+        let dir = tempdir().unwrap();
+        let chats = support::chats_with(&support::home(dir.path()));
+        let mut binding = support::binding(dir.path());
+        let (provider, model) = if codex {
+            ("chatgpt", MODEL)
+        } else {
+            ("claude", "claude-scripted")
+        };
+        let mut agent = syzygy_app_definitions::agents::Agent::plain(provider, model);
+        agent.permissions = Some("ask".into());
+        agent.tools = Some(vec!["shell".into()]);
+        binding.config = agent.definition(Some("primary")).unwrap();
+        binding.account.provider = provider.into();
+        chats.create("chat", &binding).unwrap();
+        let script = Arc::new(Script::serving(model));
+        if codex {
+            call(
+                &script,
+                "batch",
+                "functions",
+                "exec",
+                json!(
+                    r#"
+                const run = cmd => tools.exec_command({cmd});
+                text(await Promise.allSettled(["pwd","ls","echo nope > denied","pwd"].map(run)));
+                text(await run("ls"));
+            "#
+                ),
+            );
+        } else {
+            script.reply(
+                "batch",
+                "",
+                &[
+                    ("a", "Bash", r#"{"command":"pwd"}"#),
+                    ("b", "Bash", r#"{"command":"ls"}"#),
+                    ("c", "Bash", r#"{"command":"echo nope > denied"}"#),
+                    ("d", "Bash", r#"{"command":"pwd"}"#),
+                ],
+            );
+        }
+        script.reply("done", "Done.", &[]);
+        let (tx, prompts) = mpsc::channel();
+        let run = Run::new(
+            &binding,
+            script.clone(),
+            |_| {},
+            move |_, action| {
+                let Approval::Command { command, .. } = action else {
+                    panic!("expected command")
+                };
+                let (answer, response) = mpsc::channel();
+                tx.send((command.lines().next().unwrap().to_owned(), answer))
+                    .unwrap();
+                Ok(response
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap_or(false))
+            },
+            |_| {},
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            let task = scope.spawn(|| chats.drive("chat", run, input("in", "Inspect")).unwrap());
+            let next = || {
+                prompts
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("approval")
+            };
+            // Both prompts must arrive before either command is allowed to run.
+            let mut pair = [next(), next()];
+            pair.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(pair.each_ref().map(|p| p.0.as_str()), ["ls", "pwd"]);
+            assert!(prompts.try_recv().is_err());
+            for (_, answer) in pair {
+                answer.send(true).unwrap();
+            }
+            let (command, answer) = next();
+            assert_eq!(command, "echo nope > denied");
+            assert!(prompts.try_recv().is_err());
+            answer.send(false).unwrap();
+            let (command, answer) = next();
+            assert_eq!(command, "pwd");
+            assert!(prompts.try_recv().is_err());
+            answer.send(true).unwrap();
+            if codex {
+                let (command, answer) = next();
+                assert_eq!(command, "ls");
+                answer.send(true).unwrap();
+            }
+            assert_eq!(task.join().unwrap(), Finish::Done);
+        });
+        assert!(!dir.path().join("denied").exists());
+        assert_eq!(script.requests().len(), 2);
+        if !codex {
+            let results: Vec<_> = chats
+                .events("chat", 0)
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| matches!(e.fact, Fact::CallResult(_)).then_some(e.id))
+                .collect();
+            assert_eq!(results, ["result:a", "result:b", "result:c", "result:d"]);
+        }
+    }
+}
+
+#[test]
 fn both_coding_profiles_use_the_same_search_and_mcp_handlers() {
     for codex in [true, false] {
         let dir = tempdir().unwrap();

@@ -1247,6 +1247,8 @@ fn an_answer_that_arrives_before_its_handle_is_recorded_waits_for_it() {
 
 #[test]
 fn the_iteration_limit_yields_with_work_still_ready() {
+    use syzygy_runtime_engine::{Worker, WorkerOptions};
+
     let f = fixture_with(memory(), |settings| settings.max_iterations = 2);
     f.chat("chat");
     for n in 1..=3 {
@@ -1260,12 +1262,24 @@ fn the_iteration_limit_yields_with_work_still_ready() {
     f.engine
         .send("chat", "input-1", "Loop", Value::Null)
         .unwrap();
-    let outcome = f.turn("chat");
+    let mut worker = Worker::new(f.engine.clone(), WorkerOptions::default()).unwrap();
+    let mut run_ready = || {
+        let mut ran = worker.step(Duration::ZERO).unwrap();
+        assert_eq!(ran.len(), 1);
+        ran.pop().unwrap().result.unwrap()
+    };
+    let outcome = run_ready();
     assert_eq!((outcome.ended, outcome.requests), (Ended::Yielded, 2));
     assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
-    assert!(f.texts("chat").iter().any(|(_, text)| text.starts_with(
-        "Automatically continuing this task: Execution slice finished with work remaining."
-    )));
+    assert!(
+        !f.texts("chat")
+            .iter()
+            .any(|(_, text)| text.contains("Execution slice finished"))
+    );
+    f.script
+        .then(vec![Step::Complete(reply("final", "Done.", &[]))]);
+    let next = run_ready();
+    assert_eq!((next.ended, next.requests, next.calls), (Ended::Idle, 2, 1));
 }
 
 #[test]

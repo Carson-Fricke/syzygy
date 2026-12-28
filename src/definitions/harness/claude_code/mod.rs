@@ -312,9 +312,12 @@ pub fn tools(setup: Setup) -> Result<ToolSet, Error> {
     let shell = shell(&setup);
     tools.add(
         spec("Bash", Operation::Execute),
-        move |context: &ToolContext, arguments: &Map<String, Value>| {
-            Ok(shell.call(context, arguments))
-        },
+        crate::shell::Command(
+            "command",
+            move |context: &ToolContext, arguments: &Map<String, Value>| {
+                Ok(shell.call(context, arguments))
+            },
+        ),
     )?;
     for (name, call) in [("Glob", glob as Call), ("Grep", grep as Call)] {
         let setup = setup.clone();

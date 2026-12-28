@@ -7,3 +7,4 @@ pub mod codex;
 mod delegation;
 mod dsh;
 pub mod profiles;
+mod shell;

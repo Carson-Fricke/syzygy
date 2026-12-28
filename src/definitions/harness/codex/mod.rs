@@ -186,7 +186,7 @@ fn build(setup: Setup, nested: bool) -> Result<ToolSet, Error> {
     let mut tools = ToolSet::top_level();
     tools.add(
         exec::exec_command_spec(&setup.shell, nested),
-        exec::tool(&exec, Exec::exec_command),
+        crate::shell::Command("cmd", exec::tool(&exec, Exec::exec_command)),
     )?;
     tools.add(
         exec::write_stdin_spec(nested),

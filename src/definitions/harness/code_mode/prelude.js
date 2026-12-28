@@ -36,6 +36,7 @@
       : `data:${mime || "application/octet-stream"};base64,${data}`;
   };
 
+  const pending = new Map();
   const tools = {};
   for (const { global, name, freeform } of catalog) {
     tools[global] = async input => {
@@ -44,7 +45,8 @@
       if (!freeform && json !== undefined && !json.startsWith("{")) {
         throw `tool \`${name}\` expects a JSON object for arguments`;
       }
-      return host.call(name, json ?? "{}");
+      const id = host.call(name, json ?? "{}");
+      return new Promise((resolve, reject) => pending.set(id, {resolve, reject}));
     };
   }
 
@@ -93,7 +95,14 @@
     },
   });
 
-  return id => {
+  return (id, ok, value) => {
+    if (ok !== undefined) {
+      const call = pending.get(id);
+      pending.delete(id);
+      if (ok) call.resolve(value);
+      else call.reject(value);
+      return;
+    }
     const callback = timeouts.get(id);
     timeouts.delete(id);
     callback?.();

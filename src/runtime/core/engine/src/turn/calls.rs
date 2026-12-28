@@ -30,9 +30,8 @@ enum Skip {
 }
 
 impl Turn<'_> {
-    /// Run the newest reply's unstarted calls in order. Each is claimed,
-    /// run with trusted context and answered by one result. A terminal
-    /// result, a stop or a cancel skips the rest.
+    /// Claim and settle in reply order. Only adjacent independent handlers
+    /// can execute together. A terminal result, stop or cancel skips the rest.
     pub(super) fn calls(&mut self, state: &State) -> Result<Next, Error> {
         let Some((reply, requests)) = state.unstarted() else {
             return Ok(Next::Continue);
@@ -86,64 +85,80 @@ impl Turn<'_> {
             .any(|message| message.source == sources::OPERATOR);
         let mut signature = Vec::new();
         let mut structural = true;
-        for (index, request) in requests.iter().enumerate() {
-            let claim = CallStart {
-                call_id: request.id().to_owned(),
-                tool: request.name().to_owned(),
-                reply: reply_id.clone(),
-                invocation: invocation.clone(),
-            };
-            let mut context = None;
-            if skip.is_none() {
-                context = Some(self.context(&claim)?);
+        let mut remaining = requests.as_slice();
+        while let Some(&first) = remaining.first() {
+            if let Some(reason) = skip {
+                structural = false;
+                let entry = self.skipped(&reply_id, first, reason)?;
+                self.write(&[entry], &[])?;
+                remaining = &remaining[1..];
+                continue;
+            }
+            let tools = tools.as_deref().expect("unskipped batch has tools");
+            let count = syzygy_tool_dispatch::batch_len(remaining, |r| {
+                tools::arguments(r.arguments()).is_some_and(|a| tools.independent(r.name(), &a))
+            });
+            let mut claimed = Vec::with_capacity(count);
+            let mut interrupted = None;
+            for &request in &remaining[..count] {
+                let claim = CallStart {
+                    call_id: request.id().to_owned(),
+                    tool: request.name().to_owned(),
+                    reply: reply_id.clone(),
+                    invocation: invocation.clone(),
+                };
+                let context = self.context(&claim)?;
                 if !self.claim(entries::call(&claim))? {
+                    // Finish the claimed prefix before re-reading the policy
+                    // for the unstarted suffix, or marking it skipped.
                     if self.dispatch == Dispatch::Blocked {
-                        return Ok(Next::End(Ended::Blocked));
-                    }
-                    // Nothing was claimed. Re-read policy and resume only the
-                    // unstarted calls, including after a concurrent settings edit.
-                    if self.seen.permissions_changed
+                        interrupted = Some(Next::End(Ended::Blocked));
+                    } else if self.seen.permissions_changed
                         && !self.seen.reconfigured
                         && self.stopping().is_none()
                         && matches!(self.dispatch, Dispatch::Ready(_))
                     {
-                        return Ok(Next::Continue);
-                    }
-                    skip = Some(self.stopping().unwrap_or(if self.seen.reconfigured {
-                        Skip::Reconfigured
+                        interrupted = Some(Next::Continue);
                     } else {
-                        Skip::Cancelled
-                    }));
+                        skip = Some(self.stopping().unwrap_or(if self.seen.reconfigured {
+                            Skip::Reconfigured
+                        } else {
+                            Skip::Cancelled
+                        }));
+                    }
+                    break;
                 }
+                claimed.push((request, context));
             }
-            let (None, Some(tools), Some(context)) = (skip, tools.as_deref(), context) else {
-                structural = false;
-                let entry = self.skipped(&reply_id, request, skip.unwrap_or(Skip::Cancelled))?;
-                self.write(&[entry], &[])?;
-                continue;
-            };
-            let mut execution = tools::execute(tools, request, &context);
-            self.outcome.calls += 1;
-            if let Some(message) = execution.stop.take() {
-                // The call stays claimed and open, as if this worker had
-                // stopped; the next turn seals it.
-                return Err(Error::Host(message));
+            let results = syzygy_tool_dispatch::run_independent(&claimed, |(request, context)| {
+                tools::execute(tools, request, context)
+            });
+            remaining = &remaining[claimed.len()..];
+            for ((request, _), mut execution) in claimed.into_iter().zip(results) {
+                self.outcome.calls += 1;
+                if let Some(message) = execution.stop.take() {
+                    // A lost worker's open claims are sealed on recovery.
+                    return Err(Error::Host(message));
+                }
+                match &execution.invalid {
+                    Some(violations) => {
+                        signature.push((request.name().to_owned(), violations.clone()))
+                    }
+                    None => structural = false,
+                }
+                if execution.terminal {
+                    let rest = remaining
+                        .iter()
+                        .map(|request| self.skipped(&reply_id, request, Skip::Terminal))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.settle(&reply_id, request, execution, rest)?;
+                    return Ok(Next::End(Ended::Completed));
+                }
+                self.settle(&reply_id, request, execution, Vec::new())?;
             }
-            match &execution.invalid {
-                Some(violations) => signature.push((request.name().to_owned(), violations.clone())),
-                None => structural = false,
+            if let Some(next) = interrupted {
+                return Ok(next);
             }
-            if execution.terminal {
-                // The rest are skipped in the same append, so the batch is
-                // over even if this worker dies next.
-                let rest = requests[index + 1..]
-                    .iter()
-                    .map(|request| self.skipped(&reply_id, request, Skip::Terminal))
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.settle(&reply_id, request, execution, rest)?;
-                return Ok(Next::End(Ended::Completed));
-            }
-            self.settle(&reply_id, request, execution, Vec::new())?;
         }
         match self.stopping().or(skip) {
             Some(Skip::Cancelled) => return Ok(Next::End(Ended::Cancelled)),

@@ -19,6 +19,50 @@ pub use json_recovery::{balanced_objects, first_document};
 pub use reading::{PageError, TOKENIZER, TextPage, count_tokens, text_page};
 pub use schema::{ArgumentSchema, SchemaError, Violation, render_violations};
 
+/// A serial call is a barrier on both sides. Only inspect arguments if
+/// there is another call with which the first could overlap.
+pub fn batch_len<T>(items: &[T], independent: impl Fn(&T) -> bool) -> usize {
+    if items.len() < 2 {
+        return items.len();
+    }
+    items
+        .iter()
+        .take_while(|item| independent(item))
+        .count()
+        .max(1)
+}
+
+/// Run an independent group, returning results in submission order. A lone
+/// call stays on the caller's thread, as do calls the OS can't spawn.
+pub fn run_independent<T: Sync, R: Send>(items: &[T], call: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let Some((last, rest)) = items.split_last() else {
+        return Vec::new();
+    };
+    std::thread::scope(|scope| {
+        let call = &call;
+        let workers: Vec<_> = rest
+            .iter()
+            .map(|item| {
+                std::thread::Builder::new()
+                    .name("independent tool".into())
+                    .spawn_scoped(scope, move || call(item))
+                    .map_err(|_| call(item))
+            })
+            .collect();
+        let tail = call(last);
+        workers
+            .into_iter()
+            .map(|worker| match worker {
+                Ok(handle) => handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(result) => result,
+            })
+            .chain(std::iter::once(tail))
+            .collect()
+    })
+}
+
 pub struct Catalog<T> {
     entries: IndexMap<String, T>,
     policy: Option<BTreeSet<String>>,

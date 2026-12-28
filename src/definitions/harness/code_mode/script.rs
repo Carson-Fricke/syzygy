@@ -18,7 +18,7 @@ use rquickjs::{
 };
 use runtime::{
     contracts::model::Part,
-    engine::{ToolContext, ToolSet},
+    engine::{ToolContext, ToolOutcome, ToolSet},
 };
 use serde_json::{Value, json};
 
@@ -52,6 +52,7 @@ pub struct Script {
 struct Running {
     script: Script,
     calls: Flag<u32>,
+    pending: RefCell<Vec<Call>>,
     /// Due timeouts, by when they are due and then by age.
     timeouts: RefCell<BTreeSet<(Instant, u64)>>,
     /// Set once the script has to end: by `exit`, or by a tool that ends
@@ -59,11 +60,18 @@ struct Running {
     end: RefCell<Option<End>>,
 }
 
+struct Call {
+    id: u32,
+    name: String,
+    input: Value,
+}
+
 impl Script {
     pub fn run(self, code: &str) -> End {
         let running = Rc::new(Running {
             script: self,
             calls: Flag::new(0),
+            pending: RefCell::default(),
             timeouts: RefCell::default(),
             end: RefCell::default(),
         });
@@ -138,8 +146,12 @@ impl Running {
                 }
                 PromiseState::Pending => {}
             }
-            // Nested calls answer before they return, so only a timeout can
-            // still settle anything.
+            // JS has run up to its awaits. Only calls already submitted can
+            // overlap. Return to the job queue after every batch.
+            if !self.pending.borrow().is_empty() {
+                self.dispatch(js, fire)?;
+                continue;
+            }
             let next = self.timeouts.borrow().first().copied();
             let Some(timeout @ (due, id)) = next else {
                 return Err("the script awaits a promise that nothing can settle".into());
@@ -209,11 +221,8 @@ impl Running {
             running.end.replace(Some(End::Completed));
             Err::<(), _>("exec has ended".into())
         });
-        host!("call", |running, ctx, name: String, input: String| {
-            running.call(&name, &input).and_then(|result| {
-                ctx.json_parse(result.to_string())
-                    .map_err(|error| thrown(&ctx, error))
-            })
+        host!("call", |running, _ctx, name: String, input: String| {
+            running.enqueue(name, &input)
         });
         let catalog: Vec<Value> = self
             .script
@@ -232,18 +241,11 @@ impl Running {
         js.eval::<Function<'js>, _>(PRELUDE)?.call((host, catalog))
     }
 
-    /// Call a nested tool: what it returned, or the message it failed with.
-    fn call(&self, name: &str, input: &str) -> Result<Value, String> {
-        let Script {
-            cell,
-            parent,
-            handlers,
-            tools,
-        } = &self.script;
-        if let Some(reason) = cell.stopped() {
+    fn enqueue(&self, name: String, input: &str) -> Result<u32, String> {
+        if let Some(reason) = self.script.cell.stopped() {
             return Err(reason);
         }
-        if !tools.iter().any(|t| t.name() == name) {
+        if !self.script.tools.iter().any(|t| t.name() == name) {
             return Err("unknown nested tool".into());
         }
         if self.calls.get() >= NESTED_CALLS {
@@ -251,16 +253,57 @@ impl Running {
                 "an exec script can make at most {NESTED_CALLS} tool calls"
             ));
         }
-        self.calls.set(self.calls.get() + 1);
+        let id = self.calls.get() + 1;
+        self.calls.set(id);
         let input = serde_json::from_str(input)
             .map_err(|error| format!("tool `{name}` got invalid arguments: {error}"))?;
-        let watched = cell.clone();
-        let mut outcome = syzygy_local_tools::approve::while_active(
-            move || watched.stopped().is_none(),
-            || handlers.nested(parent, self.calls.get(), name, input),
-        )
-        .map_err(|error| error.message)?;
-        cell.record(&mut outcome);
+        self.pending.borrow_mut().push(Call { id, name, input });
+        Ok(id)
+    }
+
+    fn dispatch<'js>(&self, js: &Ctx<'js>, fire: &Function<'js>) -> Result<(), String> {
+        let script = &self.script;
+        let mut queue = self.pending.borrow_mut();
+        let count = runtime::tools::batch_len(&queue, |call| {
+            call.input
+                .as_object()
+                .is_some_and(|args| script.handlers.independent(&call.name, args))
+        });
+        let calls: Vec<_> = queue.drain(..count).collect();
+        drop(queue);
+        // Only owned Rust data crosses the thread boundary. Tool effects
+        // and promise resolutions stay in request order on the JS thread.
+        let outcomes = runtime::tools::run_independent(&calls, |call| {
+            let watched = script.cell.clone();
+            syzygy_local_tools::approve::while_active(
+                move || watched.stopped().is_none(),
+                || {
+                    script
+                        .handlers
+                        .nested(&script.parent, call.id, &call.name, call.input.clone())
+                },
+            )
+        });
+        for (call, outcome) in calls.into_iter().zip(outcomes) {
+            let result = outcome
+                .map_err(|e| e.message)
+                .and_then(|outcome| self.answer(&call.name, outcome));
+            if self.halted() {
+                break;
+            }
+            let ok = result.is_ok();
+            let value = result.unwrap_or_else(Value::String);
+            let value = js
+                .json_parse(value.to_string())
+                .map_err(|e| self.reason(js, e))?;
+            fire.call::<_, ()>((call.id, ok, value))
+                .map_err(|e| self.reason(js, e))?;
+        }
+        Ok(())
+    }
+
+    fn answer(&self, name: &str, mut outcome: ToolOutcome) -> Result<Value, String> {
+        self.script.cell.record(&mut outcome);
         if outcome.terminal || outcome.pending.is_some() {
             self.end.replace(Some(End::Handed(Box::new(outcome))));
             return Err("exec has ended".into());
@@ -268,7 +311,9 @@ impl Running {
         if !outcome.ok {
             return Err(outcome.text);
         }
-        let object = tools
+        let object = self
+            .script
+            .tools
             .iter()
             .any(|tool| tool.name() == name && tool.returns != Returns::Text);
         if object {

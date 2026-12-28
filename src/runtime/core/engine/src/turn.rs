@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use syzygy_runtime_contracts::{
     OutputChannel,
     session::{SessionMessage, ToolRequest},
@@ -31,7 +31,6 @@ use crate::{
 mod calls;
 mod standing;
 
-use standing::seconds;
 pub(crate) use standing::{continuation_text, notice};
 
 const SCHEMA_LOOP: &str = "Repeated tool argument schema failures. The rejected calls did not execute; inspect the tool schema and model provider before retrying.";
@@ -75,7 +74,7 @@ pub enum Ended {
     Cancelled,
     /// A terminal tool result ended the turn.
     Completed,
-    /// The turn made its limit of model requests; more work is ready.
+    /// A model or workflow slice ended. Requeue immediately.
     Yielded,
 }
 
@@ -261,7 +260,9 @@ impl Turn<'_> {
                 Schedule::Model
                     if self.outcome.requests >= self.engine.settings().max_iterations =>
                 {
-                    self.yield_turn(&state)?
+                    // The pending input or result already makes this
+                    // conversation runnable. Scheduling adds no model input.
+                    Next::End(Ended::Yielded)
                 }
                 Schedule::Model => self.generate(&state)?,
                 Schedule::Wait(at) => Next::End(Ended::Scheduled(time(at))),
@@ -659,23 +660,6 @@ impl Turn<'_> {
                 answers: None,
             },
         )
-    }
-
-    /// Stop at the iteration limit with work still ready; a worker picks the
-    /// conversation up again after other ready work.
-    fn yield_turn(&mut self, state: &State) -> Result<Next, Error> {
-        let mut result = Map::new();
-        result.insert(
-            "continuation".into(),
-            json!({"attempt": 1, "resume_at": seconds(self.engine.now())}),
-        );
-        let entry = notice(
-            format!("notice:yield:{}", state.newest),
-            continuation_text(SLICE_FINISHED),
-            Some(result),
-        )?;
-        self.write(&[entry], &[])?;
-        Ok(Next::End(Ended::Yielded))
     }
 }
 

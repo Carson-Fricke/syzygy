@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use super::{
     AccountStore, Result, Session, approval_preview,
-    chats::{Chats, Finish, PAUSED, Run, blocked_message, retrying},
+    chats::{Chats, Finish, Run, blocked_message, retrying},
     printable,
 };
 
@@ -122,7 +122,6 @@ pub(super) fn chat_loop(
             terminal.end_line();
             let reason = match finish? {
                 Finish::Done => None,
-                Finish::Paused => return Err(PAUSED.into()),
                 Finish::Blocked(reason) => Some(blocked_message(&reason)),
                 Finish::Failed(reason) => Some(reason),
             };

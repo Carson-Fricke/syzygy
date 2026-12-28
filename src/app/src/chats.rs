@@ -49,19 +49,11 @@ use text::{reason, record_message};
 /// The log workspace that holds the app's chats.
 pub(crate) const WORKSPACE: &str = "syzygy";
 
-/// Model requests one run makes before it pauses for the operator.
-const STEP_LIMIT: usize = 32;
-
-/// What a paused run tells the operator.
-pub(crate) const PAUSED: &str = "model step limit reached; resume to continue the turn";
-
 /// How a run of a chat's turns ended.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Finish {
     /// Nothing is left to do until new input arrives.
     Done,
-    /// The run made its limit of model requests; resuming continues it.
-    Paused,
     /// A new message is needed after a rejection or a filtered response.
     Blocked(String),
     /// A model request failed in a way automatic retry cannot fix. The chat
@@ -106,11 +98,7 @@ impl Chats {
             runs: Arc::clone(&runs),
             home: home.clone(),
         });
-        let settings = Settings {
-            max_iterations: STEP_LIMIT,
-            ..Settings::default()
-        };
-        let engine = Engine::new(log, WORKSPACE, host, settings)?.with_files(files);
+        let engine = Engine::new(log, WORKSPACE, host, Settings::default())?.with_files(files);
         // Commands a stopped or crashed app left running have no one to
         // record how they end.
         LocalShell::sweep(&engine)?;

@@ -83,7 +83,11 @@ impl Local {
                     shell: self.shell.clone(),
                     permissions: setup.permissions,
                 };
-                dsh.push(function(Shell, spec, command));
+                dsh.push(function(
+                    Shell,
+                    spec,
+                    crate::shell::Command("command", command),
+                ));
                 continue;
             }
             let origin = if name == "read_image" {

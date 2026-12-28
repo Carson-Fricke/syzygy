@@ -322,6 +322,6 @@ fn rejection(failure: &Value) -> String {
     }
 }
 
-pub(super) fn seconds(millis: u64) -> f64 {
+fn seconds(millis: u64) -> f64 {
     millis as f64 / 1000.0
 }

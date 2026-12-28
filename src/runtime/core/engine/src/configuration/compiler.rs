@@ -117,6 +117,10 @@ impl From<NativeTool> for RegisteredTool {
 
 struct BoundTool(Arc<dyn Tool>);
 impl Tool for BoundTool {
+    fn independent(&self, arguments: &Map<String, Value>) -> bool {
+        self.0.independent(arguments)
+    }
+
     fn call(
         &self,
         context: &ToolContext,

@@ -247,8 +247,17 @@ streamed so far. Sending a message with Enter during a turn steers it.
 The model's reply in progress ends at its
 next boundary, and the turn goes on with the new message. A temporary provider
 failure is retried automatically, first within seconds and then after longer
-waits, and the composer shows the wait. A curved arrow resumes a turn the app
-paused or a provider failure interrupted.
+waits, and the composer shows the wait. A curved arrow resumes interrupted
+work. In the desktop and CLI, chats, agents and workflows continue automatically
+when the runtime yields with work ready. This adds no message to the model's
+history.
+
+Independent shell reads in one reply can run together. Codex scripts can
+submit reads together with `Promise.all`. Separate `await` statements keep
+their order. Syzygy recognizes simple inspection commands such as `git diff`,
+`rg`, `ls` and `Get-Content`. Commands it cannot classify, edits, interactive
+sessions and working directory changes stay ordered. Each call keeps its own
+approval checks and the model receives results in request order.
 
 ## Run the coding app
 

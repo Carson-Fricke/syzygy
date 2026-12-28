@@ -279,7 +279,6 @@ impl Desktop {
                 chat.error = match (result, refreshed) {
                     (Err(error), _) | (_, Err(error)) => Some(error),
                     (Ok(Finish::Done), Ok(())) => None,
-                    (Ok(Finish::Paused), Ok(())) => Some(PAUSED.into()),
                     (Ok(Finish::Blocked(reason)), Ok(())) => Some(blocked_message(&reason)),
                     (Ok(Finish::Failed(reason)), Ok(())) => Some(reason),
                 };

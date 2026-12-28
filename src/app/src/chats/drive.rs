@@ -35,11 +35,22 @@ impl Chats {
     /// A foreground call still blocks on its result. For background calls the
     /// parent keeps streaming and calling tools while the children work.
     fn turn(&self, chat: &str, run: &Run) -> Result<(Turned, Finish), Error> {
+        // This worker is dedicated to the conversation. Release the hold at
+        // each yield, then immediately recheck the durable state. Keep the
+        // provider and dispatcher live without joining background agents.
+        let run_ready = |current| {
+            let _open = Open::new(&self.runs, chat, current);
+            loop {
+                match self.engine.turn(chat)? {
+                    Turned::Ran(outcome) if outcome.ended == Ended::Yielded => continue,
+                    result => return Ok::<_, Error>(result),
+                }
+            }
+        };
         if self.engine.conversation(chat)?.kind == runtime::engine::Kind::Workflow
             || run.initial.config.delegates().is_empty()
         {
-            let _open = Open::new(&self.runs, chat, run.clone());
-            return Ok((self.engine.turn(chat)?, Finish::Done));
+            return Ok((run_ready(run.clone())?, Finish::Done));
         }
         let (send, launched) = mpsc::channel::<String>();
         let observe = run.observe.clone();
@@ -66,10 +77,7 @@ impl Chats {
                 }
                 join_agents(running)
             });
-            let result = {
-                let _open = Open::new(&self.runs, chat, current);
-                self.engine.turn(chat)
-            };
+            let result = run_ready(current);
             let finish = workers
                 .join()
                 .map_err(|_| Error::Invalid("agent dispatcher panicked".into()))??;
@@ -87,16 +95,14 @@ impl Chats {
                             "this chat is running in another process".into(),
                         ));
                     }
-                    (Turned::Ran(outcome), _) => match outcome.ended {
-                        Ended::Yielded => return Ok(Finish::Paused),
-                        Ended::Scheduled(_) => {
+                    (Turned::Ran(outcome), _) => {
+                        if let Ended::Scheduled(_) = outcome.ended {
                             let (reason, recoverable) = self.failure(chat)?;
                             if !recoverable {
                                 return Ok(Finish::Failed(reason));
                             }
                         }
-                        _ => {}
-                    },
+                    }
                 },
                 Activity::Scheduled(_) => self.wait(chat)?,
                 Activity::Blocked => return Ok(Finish::Blocked(self.failure(chat)?.0)),

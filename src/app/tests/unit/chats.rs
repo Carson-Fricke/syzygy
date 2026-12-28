@@ -976,14 +976,16 @@ fn a_filtered_answer_waits_for_fresh_input() {
 }
 
 #[test]
-fn the_step_limit_pauses_the_run() {
+fn ready_work_continues_across_multiple_slices_without_operator_or_model_notices() {
     let workspace = tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
     let chats = support::chats();
     let binding = support::binding(&root);
     chats.create("chat", &binding).unwrap();
     let script = Arc::new(Script::default());
-    for n in 0..STEP_LIMIT {
+    let slice = Settings::default().max_iterations;
+    let calls = slice * 2 + 1;
+    for n in 0..calls {
         let id = format!("c{n}");
         script.then(vec![Step::Complete(support::reply(
             &format!("r{n}"),
@@ -991,12 +993,49 @@ fn the_step_limit_pauses_the_run() {
             &[(&id, "Glob", r#"{"pattern":"*"}"#)],
         ))]);
     }
-    let seen = Arc::new(Seen::default());
-    let run = support::run(&binding, &script, &seen, false);
+    script.reply("last", "Done", &[]);
+    let (tx, events) = mpsc::channel();
+    let run = Run::new(
+        &binding,
+        script.clone(),
+        |_| {},
+        |_, _| Ok(false),
+        move |event| match event.fact {
+            Fact::CallResult(_) => tx.send((true, Instant::now())).unwrap(),
+            Fact::RequestStarted(_) => tx.send((false, Instant::now())).unwrap(),
+            _ => {}
+        },
+    )
+    .unwrap();
     let finish = chats.drive("chat", run, input("first", "Keep listing"));
-    assert_eq!(finish.unwrap(), Finish::Paused);
-    assert_eq!(script.requests().len(), STEP_LIMIT);
-    assert!(chats.resumable("chat").unwrap());
+    assert_eq!(finish.unwrap(), Finish::Done);
+    let requests = script.requests();
+    assert_eq!(requests.len(), calls + 1);
+    assert!(
+        !texts(&requests.last().unwrap().0)
+            .iter()
+            .any(|t| t.contains("Execution slice finished"))
+    );
+    assert!(!chats.resumable("chat").unwrap());
+    let mut times = events.try_iter();
+    assert!(!times.next().unwrap().0);
+    let mut boundaries = Vec::new();
+    let mut ordinary = Vec::new();
+    for i in 1..=calls {
+        let (result, ready) = times.next().unwrap();
+        let (call, started) = times.next().unwrap();
+        assert!(result && !call);
+        if i % slice == 0 {
+            boundaries.push(started.duration_since(ready));
+        } else {
+            ordinary.push(started.duration_since(ready));
+        }
+    }
+    ordinary.sort_unstable();
+    println!(
+        "In-memory tool result to request, ordinary median {:?}, across yields {boundaries:?}",
+        ordinary[ordinary.len() / 2]
+    );
 }
 
 #[test]
@@ -2151,6 +2190,55 @@ fn perf_probe_chat() {
         "PERF scripted desktop chat 4 tools + final, median {:?}",
         samples[3]
     );
+}
+
+#[test]
+fn a_workflow_with_more_than_one_driver_slice_runs_to_completion() {
+    let tmp = tempdir().unwrap();
+    let (chats, binding) =
+        delegating_session(tmp.path(), "ask", "claude-scripted", "claude-scripted");
+    let path = support::home(tmp.path())
+        .accounts
+        .directory()
+        .join("workflows.json");
+    let mut phases: Vec<_> = (0..40)
+        .map(|i| {
+            json!({
+                "name": format!("p{i}"), "routes":{"next":[format!("p{}",i+1)]}
+            })
+        })
+        .collect();
+    phases.push(json!({"name":"p40","outcome":"completed"}));
+    fs::write(
+        path,
+        json!({"chain":{"version":"1","initial":"p0","phases":phases}}).to_string(),
+    )
+    .unwrap();
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    script.reply(
+        "launch",
+        "",
+        &[(
+            "wf",
+            "launch_workflow",
+            r#"{"workflow":"chain","input":{}}"#,
+        )],
+    );
+    script.reply("waiting", "Waiting.", &[]);
+    script.reply("result", "Received.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("in", "Start chain"))
+            .unwrap(),
+        Finish::Done
+    );
+    let ids = chats.engine().child_ids("chat").unwrap();
+    let graph = chats.engine().workflow_graph(&ids[0], None).unwrap();
+    assert_eq!(graph.run.state, runtime::engine::RunState::Completed);
+    assert!(graph.attempt("p39", None).is_some());
+    assert_eq!(script.requests().len(), 3);
 }
 
 #[test]

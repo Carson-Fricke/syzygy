@@ -27,7 +27,7 @@ mod worker;
 use super::{
     ChatOptions, Result,
     catalog::Home,
-    chats::{Chats, Finish, PAUSED, blocked_message},
+    chats::{Chats, Finish, blocked_message},
     providers,
     settings::{self, Edit},
 };

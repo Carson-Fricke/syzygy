@@ -35,7 +35,7 @@
 //! partial one sealed as interrupted), `result:<call id>` (one per call,
 //! answering its claim when it ran) and `notice:...`: `notice:recovery:<invocation>`
 //! before an in-turn retry, `notice:status:<n>` with a `retry` or `blocked`
-//! status, `notice:yield:<position>` at the iteration limit,
+//! status, `notice:yield:<position>` in older logs,
 //! `notice:interrupted:<position>` after a recovery, `notice:usage:<position>`
 //! for context usage and `notice:evidence:<invocation>` when optional
 //! evidence selection fails. Notices to a supervisor are

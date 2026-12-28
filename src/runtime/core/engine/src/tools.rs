@@ -42,6 +42,12 @@ const NOT_AN_OBJECT: &str = "tool arguments were not a JSON object, even after t
 /// effects are unknown unless the tool only reads. An error that stops the
 /// turn ([`ToolError::stop`]) records nothing at all.
 pub trait Tool: Send + Sync {
+    /// Opt in only for independent, nonterminal calls that can safely
+    /// overlap other opted-in calls. This never grants execution permission.
+    fn independent(&self, _arguments: &Map<String, Value>) -> bool {
+        false
+    }
+
     fn call(
         &self,
         context: &ToolContext,
@@ -279,6 +285,13 @@ impl ToolSet {
         self.catalog
             .get(name)
             .is_some_and(|tool| matches!(tool.handler.definition, Advertised::Custom { .. }))
+    }
+
+    /// A scheduling hint. Dispatch still validates the schema and checks grants.
+    pub fn independent(&self, name: &str, arguments: &Map<String, Value>) -> bool {
+        self.catalog
+            .authorized(name, || true)
+            .is_ok_and(|entry| entry.handler.tool.independent(arguments))
     }
 
     /// Run a nested call under the outer request's grants and a distinct effect key.
