@@ -358,7 +358,7 @@ fn a_chat_reconstructs_its_settings_and_workspace_from_the_log() {
         chats.binding("missing").unwrap_err().to_string(),
         "unknown chat"
     );
-    assert_eq!(chats.opening("chat").unwrap(), None);
+    assert_eq!(chats.sidebar_rows().unwrap().0[0].2, "");
     assert!(!chats.resumable("chat").unwrap());
 }
 
@@ -486,10 +486,7 @@ fn a_run_streams_output_runs_tools_and_gives_the_agent_plain_text() {
     let ids = seen.ids();
     assert!(ids.starts_with(&["input".to_owned()]), "{ids:?}");
     assert!(ids.contains(&"call:c1".to_owned()) && ids.contains(&"result:c1".to_owned()));
-    assert_eq!(
-        chats.opening("chat").unwrap().as_deref(),
-        Some("What is here?")
-    );
+    assert_eq!(chats.sidebar_rows().unwrap().0[0].2, "What is here?");
     assert!(!chats.resumable("chat").unwrap());
 }
 

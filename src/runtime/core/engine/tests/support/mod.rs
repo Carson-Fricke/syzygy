@@ -28,8 +28,8 @@ use syzygy_runtime_engine::{
     WorkerOptions, kinds, read::Fact,
 };
 use syzygy_runtime_storage::{
-    Appended, Entry, Hold, Holding, Log, LogError, MemoryLog, Metadata, NewEntry, Query, Watch,
-    Write,
+    Appended, Entry, Hold, Holding, Log, LogError, MemoryLog, Metadata, NewEntry, Query, Revision,
+    Watch, Write,
 };
 
 pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -105,6 +105,10 @@ impl Log for InterruptedLog {
         let found = self.log.read(query)?;
         self.rows.fetch_add(found.len(), Ordering::SeqCst);
         Ok(found)
+    }
+
+    fn revision(&self, workspace: &str, id: &str) -> Result<Option<Revision>, LogError> {
+        self.log.revision(workspace, id)
     }
 
     fn hold(&self, key: &str) -> Result<Option<Hold>, LogError> {

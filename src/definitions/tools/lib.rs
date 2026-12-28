@@ -3,7 +3,6 @@ pub mod approve;
 pub mod diff;
 pub mod environment;
 pub mod files;
-mod idle;
 pub mod mcp;
 pub mod patch;
 pub mod process;

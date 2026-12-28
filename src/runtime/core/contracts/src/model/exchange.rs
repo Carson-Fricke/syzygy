@@ -150,14 +150,6 @@ impl Body {
 
     /// A framed transport such as a WebSocket consumes the same rendered
     /// request and account checks, but has no HTTP response reader.
-    pub fn deliver_stream(
-        self,
-        account: &Account,
-        send: impl FnOnce(String, Option<&Cancellation>, &ProviderBinding) -> Reply,
-    ) -> Result<EventStream, ProviderError> {
-        self.encoded(account)?.deliver_stream(send)
-    }
-
     pub fn deliver_json_stream(
         self,
         account: &Account,

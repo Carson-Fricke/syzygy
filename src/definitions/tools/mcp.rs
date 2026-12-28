@@ -69,16 +69,6 @@ fn declarations() -> Vec<Value> {
     specs
 }
 
-pub fn call(
-    config: Option<&Path>,
-    ws: &Workspace,
-    approve: &dyn Approve,
-    name: &str,
-    args: &Map<String, Value>,
-) -> Result<ToolOutcome, ToolError> {
-    Sessions::default().call("", config, ws, approve, name, args)
-}
-
 mod sessions;
 use sessions::Key;
 pub use sessions::Sessions;

@@ -160,7 +160,6 @@ impl Desktop {
         match self.store.engine().archive(&chat.id, !chat.archived) {
             Ok(()) => {
                 chat.archived = !chat.archived;
-                self.sidebar_rows.take();
                 if chat.archived && index == self.active {
                     let workspace = chat.workspace;
                     self.new_in(workspace, window, cx);

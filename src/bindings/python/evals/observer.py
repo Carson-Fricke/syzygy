@@ -70,6 +70,11 @@ class Observer:
                 if kind in ("request_started", "request_ended"):
                     key = (conversation, detail["invocation"])
                     if kind == "request_started":
+                        if detail.get("request") is None:
+                            # A large audit is stored beside the event.
+                            audit = engine.request_audit(*key)
+                            if audit is not None:
+                                detail["request"] = audit
                         self._starts[key] = (event["position"], detail)
                         self._started += 1
                         end = None

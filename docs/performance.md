@@ -30,23 +30,23 @@ Each cell is the median of three runs. Each run reports its own median, except f
 
 | Counter | Before | After |
 |---|---:|---:|
-| Rows returned for the last source activity read | 4,019 | 2 |
-| Rows returned for the last fork activity read | 4,023 | 2 |
-| Rows returned for the last workflow view | 71 | 9 |
+| Rows returned for the last source activity read | 4,019 | 1 |
+| Rows returned for the last fork activity read | 4,023 | 1 |
+| Rows returned for the last workflow view | 71 | 8 |
 | Bytes in event bodies with 16 large request audits | 4,214,834 | 19,980 |
 | Account service launches for 20 grants | 20 | 1 |
 | TCP connections for 100 HTTP requests | 100 | 1 |
 | MCP initializations for 16 tool calls | 16 | 1 |
 
-The activity probe appends a new event before every check and excludes the first check from the median. The workflow probe steers the run before reading it and times the final 30 of 60 reads. The row counts measure entries returned by an instrumented memory log. They do not count database pages, rows examined internally, or SQL round trips. The audit bytes moved to content-addressed storage and still count toward total storage.
+The activity probe appends a new event before every check and excludes the first check from the median. The workflow probe steers the run before reading it and times the final 30 of 60 reads. The row counts measure entries returned by an instrumented memory log. Each view also looks up the conversation's revision, which returns no entries. They do not count database pages, rows examined internally, or SQL round trips. The audit bytes moved to content-addressed storage and still count toward total storage.
 
 ## Architecture and tradeoffs
 
-1. **Transcript and tools.** Incremental transcript indexes replace repeated scans. The sidebar reads opening messages and latest workspace facts in batches. Searches stop at the requested page when the result contract allows it. Ordinary UTF-8 reads can stop at the requested window. Reads that establish a file version still observe every byte, and writes recheck that version. An account store can keep one local account service warm for 120 seconds. Each request still obtains and validates a fresh grant.
+1. **Transcript and tools.** Incremental transcript indexes replace repeated scans. The sidebar reads opening messages and latest workspace facts in batches. Searches stop at the requested page when the result contract allows it. Ordinary UTF-8 reads can stop at the requested window. Reads that establish a file version still observe every byte, and writes recheck that version. An account store can keep one local account service warm for 120 idle seconds and five minutes at most, and replaces it when the saved sign-in changes. Each request still obtains and validates a fresh grant.
 2. **Engine.** A common bounded projection reads a log revision and applies only the suffix for state and workflow ledgers. Each view and the immutable fork prefix cache retain up to 32 keys. Entries are reconstructed after eviction or restart. Lifecycle reads skip budget and configuration hydration. Readiness and Stop traverse execution children without walking independent forks. With a file store, new audits of at least 4 KiB use the existing file lifecycle. `Engine::request_audit` reads both formats. Existing inline entries remain unchanged. No schema migration is required.
 3. **Provider requests.** The adapters share HTTP I/O and reuse connections. Responses clients are scoped by backend, account, model and chat. The native path reuses the parsed request and still checks the entire acknowledged prefix. Text-only requests share serialization for digest and token estimation. Media can require a second encoding. Static tool declarations and indexed model catalogs are reused while dynamic permissions and session state stay local.
 4. **Desktop.** Tab, notification and child reads are coalesced off the UI thread. Initial window setup and ordered local worker recovery and completion still use synchronous reads. Markdown reuses stable blocks, with full parsing for global references and nonstandard fences. Visible and working transcripts stay resident, plus up to eight inactive ones. The Markdown cache holds up to 64 entries. Completed interactive shell sessions are limited to 16 for up to five minutes. No frame-rate or peak-memory measurement was made.
-5. **Storage and integrations.** PostgreSQL batches ordered locks and inserts, reuses prepared statements within each connection, and preserves position checks and reconciliation. Each run can retain eight idle MCP sessions for up to 60 seconds. Session reuse checks the conversation, workspace, server definition and authorization. Tool approval still applies to each call.
+5. **Storage and integrations.** PostgreSQL batches ordered locks and inserts, reuses prepared statements within each connection, and preserves position checks and reconciliation. Each run can retain eight idle MCP sessions for up to 60 seconds. Session reuse checks the conversation, workspace, server definition and authorization. If the server has forgotten a reused session, the call runs once in a new one. Tool approval still applies to each call.
 
 ## Repeat the measurements
 

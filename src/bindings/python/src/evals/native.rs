@@ -38,6 +38,19 @@ impl EvaluationEngine {
         }
         Ok(rows)
     }
+    /// What the provider was sent for a request. An event carries it only
+    /// while it is small, so read it here instead.
+    fn request_audit<'py>(
+        &self,
+        py: Python<'py>,
+        conversation: &str,
+        invocation: &str,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        py.detach(|| self.0.request_audit(conversation, invocation))
+            .map_err(invalid)?
+            .map(|audit| crate::json_codec::to_python(py, &audit))
+            .transpose()
+    }
     fn durable_checkpoint<'py>(
         &self,
         py: Python<'py>,

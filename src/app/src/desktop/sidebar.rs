@@ -28,7 +28,7 @@ static COMPOSE: LazyLock<Arc<Image>> = LazyLock::new(|| {
 
 // Cheap row descriptions keep offscreen menus, icons and listeners out of layout.
 pub(super) struct Rows {
-    size: (usize, usize),
+    inputs: u64,
     rows: std::rc::Rc<Vec<SidebarRow>>,
 }
 
@@ -246,7 +246,6 @@ impl Desktop {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let group = &mut this.workspaces[i];
                         group.collapsed = !group.collapsed;
-                        this.sidebar_rows.take();
                         cx.notify();
                     }))
                     .child(icon(
@@ -353,7 +352,6 @@ impl Desktop {
                         cx.stop_propagation();
                         let chat = &mut this.chats[i];
                         chat.expanded = !chat.expanded;
-                        this.sidebar_rows.take();
                         cx.notify()
                     })),
             );
@@ -505,7 +503,6 @@ impl Desktop {
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_archived = !this.show_archived;
-                            this.sidebar_rows.take();
                             cx.notify();
                         })),
                 )
@@ -513,47 +510,70 @@ impl Desktop {
         }
     }
 
+    /// Everything `build_rows` reads. Comparing it each frame means nothing
+    /// that changes a chat has to remember the sidebar.
+    fn sidebar_inputs(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        self.show_archived.hash(&mut hash);
+        self.workspaces.len().hash(&mut hash);
+        for group in &self.workspaces {
+            group.collapsed.hash(&mut hash);
+        }
+        for chat in &self.chats {
+            (chat.workspace, chat.parent, &chat.children).hash(&mut hash);
+            (chat.removed, chat.archived, chat.expanded).hash(&mut hash);
+            if chat.expanded
+                && let Some(workflow) = &chat.workflow
+            {
+                workflow.phases().hash(&mut hash);
+            }
+        }
+        hash.finish()
+    }
+
+    fn build_rows(&self) -> Vec<SidebarRow> {
+        let mut rows = Vec::new();
+        let mut roots = vec![vec![]; self.workspaces.len()];
+        tree::group_roots(&self.chats, &mut roots);
+        for (i, (group, children)) in self.workspaces.iter().zip(roots).enumerate() {
+            rows.push(SidebarRow::Workspace(i));
+            for (index, depth) in rows_for(&self.chats, children, group, self.show_archived) {
+                rows.push(SidebarRow::Chat(index, depth));
+                let chat = &self.chats[index];
+                if chat.expanded
+                    && let Some(wf) = &chat.workflow
+                {
+                    rows.extend(wf.phases().into_iter().map(|name| SidebarRow::Phase {
+                        index,
+                        depth,
+                        name: name.to_owned(),
+                    }));
+                }
+            }
+        }
+        if self.chats.iter().any(|c| c.archived && !c.removed) {
+            rows.push(SidebarRow::Archived);
+        }
+        rows
+    }
+
     pub(super) fn sidebar(&mut self, width: Pixels, cx: &mut Context<Self>) -> Div {
         if width == COLLAPSED {
             return div().w(width).h_full().flex_none().bg(rgb(SIDEBAR));
         }
-        let size = (self.workspaces.len(), self.chats.len());
-        if self.sidebar_rows.as_ref().is_some_and(|r| r.size != size) {
-            self.sidebar_rows.take();
-        }
-        let rows = self
-            .sidebar_rows
-            .get_or_insert_with(|| {
-                let mut rows = Vec::new();
-                let mut roots = vec![vec![]; self.workspaces.len()];
-                tree::group_roots(&self.chats, &mut roots);
-                for (i, (group, children)) in self.workspaces.iter().zip(roots).enumerate() {
-                    rows.push(SidebarRow::Workspace(i));
-                    for (index, depth) in rows_for(&self.chats, children, group, self.show_archived)
-                    {
-                        rows.push(SidebarRow::Chat(index, depth));
-                        let chat = &self.chats[index];
-                        if chat.expanded
-                            && let Some(wf) = &chat.workflow
-                        {
-                            rows.extend(wf.phases().into_iter().map(|name| SidebarRow::Phase {
-                                index,
-                                depth,
-                                name: name.to_owned(),
-                            }));
-                        }
-                    }
-                }
-                if self.chats.iter().any(|c| c.archived && !c.removed) {
-                    rows.push(SidebarRow::Archived);
-                }
-                Rows {
-                    size,
-                    rows: std::rc::Rc::new(rows),
-                }
-            })
-            .rows
-            .clone();
+        let inputs = self.sidebar_inputs();
+        let rows = match &self.sidebar_rows {
+            Some(built) if built.inputs == inputs => built.rows.clone(),
+            _ => {
+                let rows = std::rc::Rc::new(self.build_rows());
+                self.sidebar_rows = Some(Rows {
+                    inputs,
+                    rows: rows.clone(),
+                });
+                rows
+            }
+        };
         // Uniform list measures the first row to size all items. Constrain both
         // headers and chats so a long workspace name cannot widen the list.
         let row_width = (width - px(17.)).max(px(0.));

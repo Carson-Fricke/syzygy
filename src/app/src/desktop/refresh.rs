@@ -9,19 +9,8 @@ use runtime::engine::{
 };
 use std::collections::BTreeSet;
 
-#[derive(Default)]
-pub(super) struct Pending {
-    running: bool,
-    again: bool,
-    generation: u64,
-}
-
-impl Pending {
-    pub(super) fn invalidate(&mut self) {
-        self.generation += 1;
-        self.again = self.running;
-    }
-}
+mod pending;
+pub(super) use pending::Pending;
 
 struct Read {
     id: String,
@@ -136,7 +125,7 @@ impl Chat {
     }
 
     pub(super) fn loading(&self) -> bool {
-        self.refresh.running && self.cursor() == 0
+        self.refresh.running() && self.cursor() == 0
     }
 
     /// Also called synchronously before mounting the window, and at ordered
@@ -208,10 +197,8 @@ impl Desktop {
                 budget -= 1;
             } else {
                 chat.transcript = Transcript::default();
-                // Discard both an in-flight read and any queued refresh.
                 // Reopening the tab will request a fresh full load.
-                chat.refresh.generation += 1;
-                chat.refresh.again = false;
+                chat.refresh.discard();
                 chat.can_configure = false;
                 self.markdown.evict(i);
             }
@@ -220,7 +207,7 @@ impl Desktop {
             let chat = &self.chats[i];
             chat.busy
                 || chat.configuring
-                || (!chat.removed && (chat.refresh.running || chat.cursor() > 0))
+                || (!chat.removed && (chat.refresh.running() || chat.cursor() > 0))
         });
         self.recent.extend(
             visible
@@ -255,12 +242,9 @@ impl Desktop {
         if chat.removed || chat.busy || chat.options.is_some() {
             return;
         }
-        if chat.refresh.running {
-            chat.refresh.again = true;
+        let Some(generation) = chat.refresh.start() else {
             return;
-        }
-        chat.refresh.running = true;
-        let generation = chat.refresh.generation;
+        };
         let read = Read::new(chat);
         let cursor = read.cursor;
         let store = self.store.clone();
@@ -273,20 +257,16 @@ impl Desktop {
             let _ = this.update(cx, |this, cx| {
                 let follow = this.following();
                 let chat = &mut this.chats[index];
-                chat.refresh.running = false;
-                let again = std::mem::take(&mut chat.refresh.again);
+                let (current, again) = chat.refresh.finish(generation);
                 if chat.removed || chat.busy || chat.options.is_some() {
                     return;
                 }
-                if generation == chat.refresh.generation && cursor == chat.cursor() {
+                if current && cursor == chat.cursor() {
                     match result {
                         Ok(changes) => chat.install(changes),
                         Err(e) => chat.error = Some(e),
                     }
                     if chat.workflow.is_some() {
-                        if chat.expanded {
-                            this.sidebar_rows.take();
-                        }
                         this.refresh_phase_agents(index, cx);
                     }
                     this.follow(&follow);
@@ -332,7 +312,6 @@ impl Desktop {
                     Ok(changes) => {
                         let start = this.chats.len();
                         changes.merge(&mut this.chats);
-                        this.sidebar_rows.take();
                         let visible = this.visible_chats();
                         for i in start..this.chats.len() {
                             if this.chats[i].agent

@@ -333,3 +333,52 @@ fn reopened_chats_share_bounded_clients_only_for_the_same_binding() {
     accounts.disconnect_codex().unwrap();
     assert!(ResponsesProvider::for_chat(accounts, Backend::Codex, "gpt-5", "main").is_err());
 }
+
+#[test]
+fn a_changed_cli_sign_in_replaces_the_account_process() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let home = tempdir().unwrap();
+    let services = Services::default();
+    let link = Link {
+        scope: access().scope,
+        home: home.path().into(),
+        executable: env::current_exe().unwrap(),
+    };
+    let launches = AtomicUsize::new(0);
+    // Like the CLI, each process keeps answering for the account it loaded.
+    let launch = || {
+        let user = ["user", "user", "someone-else"][launches.fetch_add(1, Ordering::SeqCst)];
+        let account = snapshot(user, "workspace");
+        let mut output = format!(
+            "{}
+",
+            json!({"id":1,"result":{"codexHome":link.home}})
+        );
+        for i in 0..4 {
+            let first = 2 + 3 * i;
+            for message in [
+                json!({"id":first,"result":account}),
+                json!({"id":first+1,"result":{"authMethod":"chatgpt","authToken":"mock"}}),
+                json!({"id":first+2,"result":account}),
+            ] {
+                output += &format!(
+                    "{message}
+"
+                );
+            }
+        }
+        super::Server::start(None, std::io::sink(), std::io::Cursor::new(output))
+    };
+    let read = || services.using(&link, launch);
+    let sign_in = home.path().join("auth.json");
+    read().unwrap();
+    read().unwrap();
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+    std::fs::write(&sign_in, "first").unwrap();
+    read().unwrap();
+    read().unwrap();
+    assert_eq!(launches.load(Ordering::SeqCst), 2);
+    std::fs::write(&sign_in, "another account").unwrap();
+    assert!(read().is_err());
+    assert_eq!(launches.load(Ordering::SeqCst), 3);
+}

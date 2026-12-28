@@ -1,12 +1,15 @@
 //! A run owns the pool. Check out one connection per request, and only
 //! return it once its correlated response has arrived. Never automatically
-//! replay an ambiguous failure, especially for tools with side effects.
+//! replay an ambiguous failure, especially for tools with side effects. A
+//! server that no longer knows a reused session is not ambiguous: it refused
+//! the request before running it.
 use super::*;
-use crate::idle::Idle;
-use reqwest::{blocking::Client, header, redirect};
+use reqwest::{StatusCode, blocking::Client, header, redirect};
 use std::{process::Child, sync::Arc, time::Instant};
+use syzygy_provider_http::idle::Idle;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+const SESSION_ID: &str = "mcp-session-id";
 
 #[derive(Clone)]
 pub struct Sessions {
@@ -34,6 +37,16 @@ struct Session {
     transport: Transport,
 }
 
+impl Session {
+    fn open(key: Key, auth: Option<header::HeaderValue>) -> Result<Self, String> {
+        Ok(Self {
+            transport: Transport::open(&key, auth)?,
+            key,
+            protocol: Protocol::default(),
+        })
+    }
+}
+
 impl Sessions {
     pub(super) fn invoke(&self, key: Key, method: &str, params: Value) -> Result<Value, String> {
         let auth = key
@@ -54,20 +67,28 @@ impl Sessions {
         }) {
             existing = None;
         }
+        let mut reused = existing.is_some();
         let mut session = match existing {
-            Some(s) => s,
-            _ => Session {
-                transport: Transport::open(&key, auth)?,
-                key,
-                protocol: Protocol::default(),
-            },
+            Some(session) => session,
+            None => Session::open(key, auth.clone())?,
         };
         let deadline = Instant::now() + TIMEOUT;
-        let result = session.protocol.call(method, params, |request| {
-            session.transport.rpc(request, deadline)
-        })?;
-        self.idle.put(session);
-        Ok(result)
+        loop {
+            let result = session.protocol.call(method, params.clone(), |request| {
+                session.transport.rpc(request, deadline)
+            });
+            match result {
+                Ok(result) => {
+                    self.idle.put(session);
+                    return Ok(result);
+                }
+                Err(_) if reused && session.transport.forgotten() => {
+                    reused = false;
+                    session = Session::open(session.key, auth.clone())?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
@@ -110,6 +131,7 @@ impl Transport {
             client,
             url,
             headers,
+            forgotten: false,
         }))
     }
 
@@ -118,6 +140,11 @@ impl Transport {
             Self::Process(s) => matches!(s.child.try_wait(), Ok(None)),
             Self::Http(s) => s.headers.get(header::AUTHORIZATION) == auth,
         }
+    }
+
+    /// The server ended this session, as it does when it restarts.
+    fn forgotten(&self) -> bool {
+        matches!(self, Self::Http(s) if s.forgotten)
     }
 
     fn rpc(&mut self, request: Value, deadline: Instant) -> Result<Value, String> {
@@ -182,6 +209,7 @@ struct Http {
     client: Client,
     url: reqwest::Url,
     headers: header::HeaderMap,
+    forgotten: bool,
 }
 impl Http {
     fn rpc(&mut self, request: Value) -> Result<Value, String> {
@@ -193,6 +221,11 @@ impl Http {
             .json(&request)
             .send()
             .map_err(|_| "MCP transport failed")?;
+        // MCP answers 404 to a request naming a session it has ended. The
+        // client then starts another, with nothing left to delete.
+        if reply.status() == StatusCode::NOT_FOUND && self.headers.remove(SESSION_ID).is_some() {
+            self.forgotten = true;
+        }
         if !reply.status().is_success() {
             return Err(format!("MCP HTTP {}", reply.status()));
         }
@@ -200,11 +233,11 @@ impl Http {
             return Ok(Value::Null);
         };
         if id == 1
-            && let Some(session) = reply.headers().get("mcp-session-id")
+            && let Some(session) = reply.headers().get(SESSION_ID)
         {
             let mut session = session.clone();
             session.set_sensitive(true);
-            self.headers.insert("mcp-session-id", session);
+            self.headers.insert(SESSION_ID, session);
         }
         let sse = reply
             .headers()
@@ -226,7 +259,7 @@ impl Http {
 }
 impl Drop for Http {
     fn drop(&mut self) {
-        if self.headers.contains_key("mcp-session-id") {
+        if self.headers.contains_key(SESSION_ID) {
             let _ = self
                 .client
                 .delete(self.url.clone())

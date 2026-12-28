@@ -307,7 +307,6 @@ impl Desktop {
         self.focused = id;
         self.active = index;
         self.layout.select(id);
-        self.sidebar_rows.take();
         self.workspaces[self.chats[index].workspace].collapsed = false;
         if tab.page.phase.is_some() {
             self.chats[index].expanded = true;

@@ -570,7 +570,7 @@ fn record_message(out: &mut std::fs::File, event: &Event, child: bool) -> std::i
     )
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", test))]
 type SidebarRow = (runtime::engine::Chat, PathBuf, String);
 
 /// The app's chats in one log.
@@ -712,7 +712,7 @@ impl Chats {
     }
 
     /// One workspace read per field, regardless of the number of saved chats.
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", test))]
     pub(crate) fn sidebar_rows(&self) -> Result<(Vec<SidebarRow>, usize), Error> {
         use runtime::engine::{configuration::FACT, kinds::MESSAGE, sources::OPERATOR};
         let chats = self.engine.chats()?;
@@ -747,22 +747,6 @@ impl Chats {
             .collect();
         let unreadable = total - rows.len();
         Ok((rows, unreadable))
-    }
-
-    /// The chat's first message from the operator, after the harness
-    /// context it opens with.
-    #[cfg(test)]
-    pub(crate) fn opening(&self, chat: &str) -> Result<Option<String>, Error> {
-        let first = Window {
-            limit: Some(8),
-            ..Window::default()
-        };
-        Ok(self
-            .engine
-            .messages(chat, first)?
-            .into_iter()
-            .find(|message| message.source == runtime::engine::sources::OPERATOR)
-            .map(|message| message.message.content().text().to_owned()))
     }
 
     /// Every event after `position`, oldest first.

@@ -511,8 +511,11 @@ fn removal_deletes_conversations(log: &dyn Log) {
         ],
     )
     .unwrap();
+    let before = log.revision(WORKSPACE, "gone").unwrap();
+    assert!(before.is_some());
     log.remove(WORKSPACE, &["gone"]).unwrap();
     assert!(conversation(log, WORKSPACE, "gone").is_empty());
+    assert_eq!(log.revision(WORKSPACE, "gone").unwrap(), None);
     assert_eq!(conversation(log, WORKSPACE, "kept").len(), 1);
     assert!(
         matches!(
@@ -521,6 +524,17 @@ fn removal_deletes_conversations(log: &dyn Log) {
         ),
         "a removed conversation no longer exists"
     );
+    // A store may refuse the id for good. One that takes it again must not
+    // let the new conversation pass for the old one.
+    let again = [created(None), message("a", "changed")];
+    if log
+        .append(WORKSPACE, &[write("gone", None, &again)])
+        .is_ok()
+    {
+        let after = log.revision(WORKSPACE, "gone").unwrap();
+        assert!(after.is_some());
+        assert_ne!(before, after, "a replaced conversation has a new revision");
+    }
 }
 
 fn created(parent: Option<&str>) -> NewEntry {

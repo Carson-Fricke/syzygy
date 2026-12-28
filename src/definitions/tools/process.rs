@@ -27,6 +27,7 @@ use runtime::{
     storage::Hold,
 };
 use serde_json::json;
+use syzygy_provider_http::idle::Idle;
 
 use crate::shell::{self, Background};
 
@@ -335,14 +336,14 @@ pub struct LocalShell {
 /// so a poll cannot miss a session while it moves between them.
 struct Sessions {
     active: Mutex<HashMap<String, Arc<Live>>>,
-    completed: Arc<crate::idle::Idle<(String, Arc<Live>)>>,
+    completed: Arc<Idle<(String, Arc<Live>)>>,
 }
 
 impl Default for Sessions {
     fn default() -> Self {
         Self {
             active: Mutex::default(),
-            completed: crate::idle::Idle::new(16, Duration::from_secs(300)),
+            completed: Idle::new(16, Duration::from_secs(300)),
         }
     }
 }

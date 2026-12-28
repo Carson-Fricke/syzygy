@@ -94,16 +94,6 @@ impl Engine {
         Ok(segments)
     }
 
-    pub fn inherited_context(&self, id: &str) -> Result<Vec<StoredMessage>, Error> {
-        match self.conversation(id)?.relationship()? {
-            Some(super::Parent::Fork {
-                conversation,
-                through,
-            }) => Ok(self.prefix_messages((conversation, through))?.to_vec()),
-            _ => Ok(vec![]),
-        }
-    }
-
     pub(crate) fn prefix_messages(
         &self,
         origin: (String, u64),

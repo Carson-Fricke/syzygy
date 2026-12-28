@@ -40,7 +40,9 @@ Syzygy never submits agent turns to the CLI. A store and its clones share
 one local account process. Each request
 reads a fresh grant and checks the account before and after the read. The
 process shuts down after two idle minutes, on failure or unlinking, or
-when the last store handle drops. The adapter rejects changes in
+when the last store handle drops. It is replaced after five minutes, or as
+soon as `auth.json` in the Codex home changes, so a sign-out or account
+switch in the CLI takes effect here. The adapter rejects changes in
 account, workspace or required backend origin. Remove the link with
 `syzygy logout codex`. This leaves any separate Syzygy grant intact.
 

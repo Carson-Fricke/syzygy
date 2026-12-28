@@ -87,17 +87,9 @@ fn renamed(mut tool: NativeTool, name: &str) -> RegisteredTool {
 }
 impl Local {
     pub fn register(&self, r: &mut Registries, f: &Facts) -> Result<(), Error> {
-        self.register_with_mcp(r, f, None)
+        self.register_with_sessions(r, f, None, Default::default())
     }
     /// A configured host can supply the path to its own trusted server list.
-    pub fn register_with_mcp(
-        &self,
-        r: &mut Registries,
-        f: &Facts,
-        mcp: Option<PathBuf>,
-    ) -> Result<(), Error> {
-        self.register_with_sessions(r, f, mcp, Default::default())
-    }
     /// Rebuilding the run's registry need not restart approved MCP servers.
     pub fn register_with_sessions(
         &self,

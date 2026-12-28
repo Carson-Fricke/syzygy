@@ -1,12 +1,14 @@
-//! Bounded retention for resources a later call may claim once. Only idle
-//! values are held here; expiration can never interrupt an in-flight call.
+//! Bounded retention for connections, sessions and other resources a later
+//! call may claim. Expired values are dropped on time, without another call.
+//! A caller that is using a value has taken it or holds its own handle, so
+//! expiration never interrupts an in-flight call.
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
-pub(crate) struct Idle<T> {
+pub struct Idle<T> {
     state: Mutex<State<T>>,
     ttl: Duration,
     capacity: usize,
@@ -52,6 +54,19 @@ impl<T: Send + 'static> Idle<T> {
             .iter()
             .rposition(|(expiry, value)| *expiry > Instant::now() && matches(value))?;
         state.items.remove(index).map(|(_, value)| value)
+    }
+
+    pub fn discard(&self, matches: impl Fn(&T) -> bool) {
+        let discarded: VecDeque<_> = {
+            let mut state = self.lock();
+            let (gone, kept) = std::mem::take(&mut state.items)
+                .into_iter()
+                .partition(|(_, value)| matches(value));
+            state.items = kept;
+            gone
+        };
+        // As for an eviction, close these with the queue unlocked.
+        drop(discarded);
     }
 
     pub fn put(self: &Arc<Self>, value: T) {
@@ -105,6 +120,8 @@ mod tests {
         assert!(!pool.any(|v| *v == 0));
         assert_eq!(pool.take(|v| *v == 2), Some(2));
         assert!(pool.take(|v| *v == 2).is_none());
+        pool.discard(|v| *v == 1);
+        assert!(!pool.any(|_| true));
         let pool = Idle::new(1, Duration::from_millis(20));
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         pool.put(tx);

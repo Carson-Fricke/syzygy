@@ -225,3 +225,76 @@ fn perf_probe_mcp_sessions() {
         start.elapsed()
     );
 }
+
+#[test]
+fn a_restarted_server_gets_a_new_session_and_runs_each_call_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let path = dir.path().join("mcp.json");
+    let url = format!("http://{}/mcp", server.server_addr());
+    std::fs::write(&path, json!({"sample":{"url":url}}).to_string()).unwrap();
+    // The first session ends after one call. The last call finds no server
+    // that will keep a session, which must not be retried without end.
+    let handle = std::thread::spawn(move || {
+        let (mut started, mut ran, mut live) = (0, 0, String::new());
+        while let Some(mut req) = server.recv_timeout(Duration::from_secs(5)).unwrap() {
+            assert_ne!(req.method(), &tiny_http::Method::Delete);
+            let named = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("mcp-session-id"));
+            let named = named.map(|h| h.value.to_string());
+            let v: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            if v["method"] == "initialize" {
+                assert_eq!(named, None);
+                started += 1;
+                live = format!("s{started}");
+            } else if named.as_ref() != Some(&live) {
+                req.respond(Response::empty(404)).unwrap();
+                if started == 3 {
+                    return (started, ran);
+                }
+                continue;
+            }
+            let result = match v["method"].as_str().unwrap() {
+                "initialize" => {
+                    json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}})
+                }
+                "notifications/initialized" => {
+                    req.respond(Response::empty(202)).unwrap();
+                    if started == 3 {
+                        live.clear();
+                    }
+                    continue;
+                }
+                _ => {
+                    ran += 1;
+                    live.clear();
+                    json!({"content":[{"type":"text","text":"ok"}]})
+                }
+            };
+            let body = json!({"jsonrpc":"2.0","id":v["id"],"result":result}).to_string();
+            let session = Header::from_bytes("mcp-session-id", format!("s{started}")).unwrap();
+            req.respond(Response::from_string(body).with_header(session))
+                .unwrap();
+        }
+        panic!("the last call was never refused");
+    });
+    let sessions = Sessions::default();
+    let args = json!({"server":"sample","name":"echo","arguments":{}});
+    let call = || {
+        sessions.call(
+            "chat",
+            Some(&path),
+            &workspace,
+            &|_: Approval<'_>| Ok(true),
+            "call_mcp_tool",
+            args.as_object().unwrap(),
+        )
+    };
+    assert!(call().unwrap().text.contains("ok"));
+    assert!(call().unwrap().text.contains("ok"));
+    assert!(call().unwrap_err().message.contains("404"));
+    assert_eq!(handle.join().unwrap(), (3, 2));
+}

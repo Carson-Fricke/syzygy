@@ -26,7 +26,7 @@ use syzygy_runtime_engine::{
     ToolContext, ToolOutcome, ToolSet, ToolSpec, TurnOutcome, Turned, Window,
 };
 use syzygy_runtime_storage::{
-    Appended, Entry, Hold, Log, LogError, Metadata, NewEntry, Query, Watch, Write,
+    Appended, Entry, Hold, Log, LogError, Metadata, NewEntry, Query, Revision, Watch, Write,
 };
 
 /// A scripted model. Its replies go straight to the engine's own checks.
@@ -186,6 +186,10 @@ impl Log for LoseAck {
 
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {
         self.inner.read(query)
+    }
+
+    fn revision(&self, workspace: &str, id: &str) -> Result<Option<Revision>, LogError> {
+        self.inner.revision(workspace, id)
     }
 
     fn hold(&self, key: &str) -> Result<Option<Hold>, LogError> {

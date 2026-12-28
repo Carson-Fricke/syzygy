@@ -223,6 +223,7 @@ impl Read for Reader {
 }
 
 pub mod exchange;
+pub mod idle;
 
 fn is_loopback(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();

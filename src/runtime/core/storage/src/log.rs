@@ -369,6 +369,7 @@ pub struct Revision {
     pub position: u64,
     pub id: String,
 }
+
 pub trait Log: Send + Sync {
     /// Append every write as one unit. Each write's entries land in order at
     /// its conversation's next positions. Creating a conversation requires a
@@ -393,17 +394,10 @@ pub trait Log: Send + Sync {
 
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError>;
 
-    /// Stores with immutable conversation IDs may use this fallback.
-    fn revision(&self, workspace: &str, id: &str) -> Result<Option<Revision>, LogError> {
-        Ok(self
-            .read(&Query::conversation(workspace, id).newest_first().limit(1))?
-            .pop()
-            .map(|e| Revision {
-                generation: 0,
-                position: e.position,
-                id: e.id,
-            }))
-    }
+    /// Where a conversation stands, or `None` when it does not exist. Readers
+    /// keep folded state by this value, so a log that wraps another must
+    /// forward it. A default would hide a replaced conversation from them.
+    fn revision(&self, workspace: &str, id: &str) -> Result<Option<Revision>, LogError>;
 
     /// Hold `key` until the result is dropped, or until this process or its
     /// connection to the store dies. `None` while someone else holds it.

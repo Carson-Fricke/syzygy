@@ -1,16 +1,37 @@
 //! Each account store and its clones share at most one local stdio process.
 //! Reuse only the protocol session. Every caller receives a newly checked grant.
+//!
+//! The process can answer from the sign-in it loaded when it started, so it is
+//! replaced when the CLI's saved sign-in changes, and after `LIFETIME` however
+//! busy it is, which covers a sign-in kept in the system keyring.
 use super::{Access, Error, Link, PROTOCOL, Protocol, launch};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Child,
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 
+const LIFETIME: Duration = Duration::from_secs(300);
+
 #[derive(Default)]
-pub(crate) struct Services(Mutex<Option<(Link, Server)>>);
+pub(crate) struct Services(Mutex<Option<Service>>);
+
+struct Service {
+    link: Link,
+    server: Server,
+    started: Instant,
+    sign_in: SignIn,
+}
+
+/// The saved sign-in's modification time and size. Its contents are never read.
+type SignIn = Option<(SystemTime, u64)>;
+
+fn sign_in(link: &Link) -> SignIn {
+    let saved = std::fs::metadata(link.home.join("auth.json")).ok()?;
+    Some((saved.modified().ok()?, saved.len()))
+}
 
 impl Services {
     pub(crate) fn reset(&self) {
@@ -30,17 +51,28 @@ impl Services {
         launch: impl FnOnce() -> Result<Server, Error>,
     ) -> Result<Access, Error> {
         let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Read before a launch, so a change during it replaces the process.
+        let sign_in = sign_in(link);
         let pending = cached
             .as_ref()
-            .filter(|(key, _)| key == link)
-            .and_then(|(_, server)| server.request());
+            .filter(|service| {
+                service.link == *link
+                    && service.sign_in == sign_in
+                    && service.started.elapsed() < LIFETIME
+            })
+            .and_then(|service| service.server.request());
         let result = match pending {
             Some(pending) => Server::receive(pending),
             None => {
                 cached.take();
                 let server = launch()?;
                 let result = server.read();
-                *cached = Some((link.clone(), server));
+                *cached = Some(Service {
+                    link: link.clone(),
+                    server,
+                    started: Instant::now(),
+                    sign_in,
+                });
                 result
             }
         };

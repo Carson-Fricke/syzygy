@@ -430,7 +430,9 @@ impl Turn<'_> {
         if !matches!(claimed, Ok(true))
             && let Some(hash) = entry.metadata.get(crate::files::REQUEST_HASH)
         {
-            self.engine.forget_files([hash.as_str()])?;
+            // The claim decides what happens next. Failing to tidy up an
+            // unused audit must not replace that answer.
+            let _ = self.engine.forget_files([hash.as_str()]);
         }
         if !claimed? {
             return Ok(false);

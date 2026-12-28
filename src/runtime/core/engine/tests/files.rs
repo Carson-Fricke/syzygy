@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 use support::{PIXEL, fixture};
 use syzygy_runtime_contracts::model::{FileRef, ModelItem, Part, Uploaded};
 use syzygy_runtime_engine::{Ended, Error, FILE_KEY};
-use syzygy_runtime_storage::{FileStore, Log, MemoryFiles, MemoryLog, NewEntry, Write, file_hash};
+use syzygy_runtime_storage::{
+    FileStore, Log, LogError, MemoryFiles, MemoryLog, NewEntry, Upload, Write, file_hash,
+};
 
 fn memory() -> Arc<dyn Log> {
     Arc::new(MemoryLog::default())
@@ -318,4 +320,59 @@ fn wire_audits_are_lazy_readable_and_collected() {
     assert!(f.engine.file(&hash).unwrap().is_some());
     f.engine.delete("chat").unwrap();
     assert!(f.engine.file(&hash).unwrap().is_none());
+}
+
+/// Files that can be stored and read but not removed.
+struct Stuck(MemoryFiles);
+
+impl FileStore for Stuck {
+    fn put(&self, workspace: &str, sha256: &str, bytes: &[u8]) -> Result<(), LogError> {
+        self.0.put(workspace, sha256, bytes)
+    }
+    fn get(&self, workspace: &str, sha256: &str) -> Result<Option<Vec<u8>>, LogError> {
+        self.0.get(workspace, sha256)
+    }
+    fn record_upload(
+        &self,
+        workspace: &str,
+        sha256: &str,
+        account: &str,
+        upload: &Upload,
+    ) -> Result<(), LogError> {
+        self.0.record_upload(workspace, sha256, account, upload)
+    }
+    fn upload(
+        &self,
+        workspace: &str,
+        sha256: &str,
+        account: &str,
+    ) -> Result<Option<Upload>, LogError> {
+        self.0.upload(workspace, sha256, account)
+    }
+    fn remove(&self, _: &str, _: &[&str]) -> Result<(), LogError> {
+        Err(LogError::Invalid("the files cannot be removed".into()))
+    }
+}
+
+#[test]
+fn a_superseded_request_continues_when_its_audit_cannot_be_removed() {
+    let log = Arc::new(support::InterruptedLog::default());
+    let mut f = fixture(log.clone());
+    f.engine = f
+        .engine
+        .clone()
+        .with_files(Arc::new(Stuck(MemoryFiles::default())));
+    f.chat("chat");
+    *f.script.wire_audit.lock().unwrap() = Some(json!({"history":"a".repeat(8192)}));
+    f.engine.send("chat", "one", "first", Value::Null).unwrap();
+    // Another message lands between the request's snapshot and its claim.
+    let engine = f.engine.clone();
+    log.before_append(syzygy_runtime_engine::kinds::MODEL, None, move || {
+        engine.send("chat", "two", "second", Value::Null).unwrap();
+    });
+    f.script.reply("reply", "done", &[]);
+    f.turn("chat");
+    let requests = f.script.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(format!("{requests:?}").contains("second"));
 }
