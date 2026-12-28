@@ -31,7 +31,9 @@ impl Chats {
     /// A foreground call still blocks on its result. For background calls the
     /// parent keeps streaming and calling tools while the children work.
     fn turn(&self, chat: &str, run: &Run) -> Result<(Turned, Finish), Error> {
-        if self.settings(chat)?.config.delegates().is_empty() {
+        if self.engine.conversation(chat)?.kind == runtime::engine::Kind::Workflow
+            || run.initial.config.delegates().is_empty()
+        {
             let _open = Open::new(&self.runs, chat, run.clone());
             return Ok((self.engine.turn(chat)?, Finish::Done));
         }
@@ -117,7 +119,39 @@ impl Chats {
 
     /// Interrupted tasks come back through the same path as new ones.
     fn delegate(&self, agent: &str, run: &Run) -> Result<Finish, Error> {
-        let session = Session::of(&self.settings(agent)?);
+        let child = self.engine.conversation(agent)?;
+        if child.kind == runtime::engine::Kind::Workflow {
+            return self.advance(agent, run);
+        }
+        let session = if let Some(spec) = runtime::engine::Agent::assignment(&child)
+            && let Some(scope) = &spec.workflow
+        {
+            if let Some(config) = self.engine.current_configuration(agent)? {
+                Session::of(&config)
+            } else {
+                let mut session = run.initial.clone();
+                let mut config = spec.config;
+                let permissions = config.values()?.permissions.min(session.facts.permissions);
+                if config.values()?.permissions != permissions {
+                    config = config.with_permissions(permissions)?;
+                }
+                session.facts.permissions = permissions;
+                if let Some(provider) = config
+                    .spec()
+                    .metadata
+                    .get("workflow_provider")
+                    .and_then(Value::as_str)
+                    && session.account.provider != provider
+                {
+                    session.account = crate::providers::account(provider, &self.home.accounts)
+                        .map_err(|e| Error::Invalid(format!("workflow {}: {e}", scope.run)))?;
+                }
+                session.config = config;
+                session
+            }
+        } else {
+            Session::of(&self.settings(agent)?)
+        };
         let shared = {
             let parent = run.provider.lock().unwrap_or_else(PoisonError::into_inner);
             (parent.matches(&session) && !parent.transport.conversation_scoped())
@@ -130,6 +164,7 @@ impl Chats {
                 .map_err(|error| Error::Invalid(error.to_string()))?,
         };
         let mut quiet = Run {
+            initial: session.clone(),
             provider: Arc::new(Mutex::new(OpenProvider::new(&session, provider))),
             output: Arc::new(|_| {}),
             ..run.clone()

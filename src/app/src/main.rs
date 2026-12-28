@@ -141,7 +141,7 @@ struct ChatOptions {
     /// Trusted agent catalog (defaults to agents.json in SYZYGY_HOME).
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Agent description in that catalog (defaults to primary).
+    /// Saved or built-in agent such as software-factory (defaults to primary).
     #[arg(long)]
     agent: Option<String>,
     #[arg(short, long, default_value = ".")]
@@ -203,9 +203,8 @@ impl Changes {
     fn edits(self, home: &Home) -> Result<Vec<Edit>> {
         let mut edits = vec![];
         if let Some(name) = self.agent {
-            let saved = Agents::load(&home.catalog)?.unwrap_or_default();
-            let agent = saved.agents.get(&name);
-            let agent = agent.ok_or_else(|| format!("the agent {name} is not saved"))?;
+            let saved = Agents::available(&home.catalog)?;
+            let agent = saved.get(&name)?;
             edits.push(Edit::Agent(Box::new(agent.definition(Some(&name))?)));
         }
         let fields = RESETS
@@ -528,7 +527,13 @@ impl ChatOptions {
         }
         if let Some(saved) = Agents::load(catalog)? {
             let chosen = self.agent.as_deref().unwrap_or(DEFAULT_AGENT);
-            return Ok((Some(chosen.into()), saved.get(chosen)?.clone()));
+            return Ok((Some(chosen.into()), saved.choices().get(chosen)?.clone()));
+        }
+        if self.config.is_none()
+            && let Some(name) = &self.agent
+            && let Ok(agent) = Agents::default().choices().get(name)
+        {
+            return Ok((Some(name.clone()), agent.clone()));
         }
         if self.config.is_some() || self.agent.is_some() {
             let missing = io::Error::from(io::ErrorKind::NotFound);

@@ -120,7 +120,7 @@ impl Record {
 pub(super) struct History {
     pub agents: Vec<AgentRefView>,
     pub subscriptions: Vec<Subscription>,
-    questions: Vec<Question>,
+    pub(super) questions: Vec<Question>,
     messages: Vec<MessageLink>,
     events: Vec<Milestone>,
 }

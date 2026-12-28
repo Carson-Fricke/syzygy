@@ -1,196 +1,136 @@
-//! One read model per workflow. Cards, tabs and phase history consume the
-//! same ledger, including when the executing host is a different process.
+//! Both the inline card and run tab consume the engine's versioned graph.
+mod inspector;
+mod layout;
+mod render;
 use super::{
     layout::Id,
-    motion::{Button, HoverExt},
+    motion::Button,
     tabs::{Page, PhaseView},
-    view::{LINE, MUTED, TEXT, icon, label, row, stack},
+    view::{LINE, MUTED, TEXT, label, row, stack},
     *,
 };
-use gpui_component::{IconName, Sizable, button::ButtonVariants};
-use runtime::engine::{
-    RunState, RunView,
-    read::{Event, Fact, PhaseEvent, PhaseStep},
-};
+use gpui_component::{Sizable, button::ButtonVariants};
+use runtime::engine::{Attempt, PhaseState, RunState, WorkflowGraph};
+
+use layout::Pick;
+
+const LIVE: u32 = 0xb6a8ff;
+const DONE: u32 = 0x80d1ae;
+const FEED: u32 = 0x78bfff;
+const WAIT: u32 = 0xe9bc79;
+const BAD: u32 = 0xfa888c;
+const TILE: u32 = 0x26262a;
 
 #[derive(Default)]
 pub(super) struct Workflow {
-    view: Option<RunView>,
-    attempts: Vec<Attempt>,
-    steering: Vec<String>,
-    cursor: u64,
+    graph: Option<WorkflowGraph>,
 }
-pub(super) struct Attempt {
-    name: String,
-    number: u64,
-    agent: Option<String>,
-    from: Option<String>,
-    route: Option<String>,
-    question: Option<String>,
-    notes: Vec<String>,
+#[derive(Default)]
+pub(super) struct View {
+    at: Option<u64>,
+    snapshot: Option<WorkflowGraph>,
+    pick: Option<Pick>,
+    zoom: Option<f32>,
+    expanded: bool,
+    messages: bool,
+    timeline: bool,
+    error: Option<String>,
+    pan: ScrollHandle,
+    drag: Option<Point<Pixels>>,
 }
-pub(super) struct Changes {
-    view: RunView,
-    events: Vec<Event>,
-}
-
-impl Changes {
-    pub(super) fn read(store: &Chats, id: &str, cursor: u64) -> Result<Self> {
-        let view = store.engine().run(id)?;
-        let events = store
-            .engine()
-            .run_events(id, Some(cursor), None)?
-            .into_iter()
-            .map(Event::read)
-            .collect();
-        Ok(Self { view, events })
-    }
-}
-
 impl Workflow {
     pub(super) fn cursor(&self) -> u64 {
-        self.cursor
+        self.graph.as_ref().map_or(0, |g| g.run.cursor)
     }
-
-    pub(super) fn update(&mut self, Changes { view, events }: Changes) -> String {
-        for entry in events {
-            self.cursor = entry.position;
-            match entry.fact {
-                Fact::Phase(event) => self.apply(event),
-                Fact::Control(control)
-                    if control.action == runtime::engine::read::ControlAction::Steer =>
-                {
-                    if let Some(text) = control.detail["text"].as_str() {
-                        self.steering.push(text.to_owned())
-                    }
-                }
-                _ => {}
-            }
-        }
-        let name = view.definition.clone();
-        self.view = Some(view);
-        name
+    pub(super) fn update(&mut self, g: WorkflowGraph) -> String {
+        let title = g
+            .structure
+            .as_ref()
+            .map_or_else(|| g.run.definition.clone(), |s| s.title.clone());
+        self.graph = Some(g);
+        title
     }
-    fn apply(&mut self, event: PhaseEvent) {
-        let PhaseEvent {
-            phase: name,
-            attempt: number,
-            step,
-            ..
-        } = event;
-        let index = self
-            .attempts
-            .iter()
-            .position(|a| a.name == name && a.number == number)
-            .unwrap_or_else(|| {
-                self.attempts.push(Attempt {
-                    name,
-                    number,
-                    agent: None,
-                    from: None,
-                    route: None,
-                    question: None,
-                    notes: vec![],
-                });
-                self.attempts.len() - 1
-            });
-        let attempt = &mut self.attempts[index];
-        match step {
-            PhaseStep::Entered {
-                agent,
-                kind,
-                source,
-                ..
-            } => {
-                attempt.agent = agent;
-                attempt.from = source;
-                attempt.notes.push(format!("Started {kind} phase"));
-            }
-            PhaseStep::Invoked => attempt.notes.push("Execution started".into()),
-            PhaseStep::Asked { question, .. } => {
-                attempt.question = Some(question.clone());
-                attempt.notes.push(question)
-            }
-            PhaseStep::Completed {
-                route,
-                output,
-                report,
-                ..
-            } => {
-                attempt.notes.push(format!("Completed · {route}"));
-                attempt.route = Some(route);
-                attempt.question = None;
-                for data in [report, output] {
-                    if !data.is_null() {
-                        let text = data.as_str().map(str::to_owned).unwrap_or_else(|| {
-                            serde_json::to_string_pretty(&data).unwrap_or_default()
-                        });
-                        if !attempt.notes.contains(&text) {
-                            attempt.notes.push(text)
-                        }
-                    }
-                }
-            }
-            PhaseStep::Other { name } => attempt.notes.push(name),
-        }
-    }
-    fn selected(&self, phase: &PhaseView) -> Option<&Attempt> {
-        self.attempts
-            .iter()
-            .rev()
-            .find(|a| a.name == phase.name && phase.attempt.is_none_or(|n| n == a.number))
+    fn selected(&self, p: &PhaseView) -> Option<&Attempt> {
+        self.graph.as_ref()?.attempt(&p.name, p.attempt)
     }
     fn open(&self) -> bool {
-        self.view.as_ref().is_some_and(|v| {
+        self.graph.as_ref().is_some_and(|g| {
             matches!(
-                v.state,
+                g.run.state,
                 RunState::Queued | RunState::Running | RunState::Stopped | RunState::Blocked
             )
         })
     }
     pub fn status(&self) -> &str {
-        self.view.as_ref().map_or("Loading", |v| v.state.as_str())
+        self.graph.as_ref().map_or("Loading", status)
     }
     pub fn phases(&self) -> Vec<&str> {
-        let mut names = vec![];
-        for name in self.attempts.iter().map(|a| a.name.as_str()).chain(
-            self.view
-                .iter()
-                .flat_map(|v| v.active.iter().map(|a| a.phase.as_str())),
-        ) {
-            if !names.contains(&name) {
-                names.push(name)
-            }
-        }
-        names
+        self.graph
+            .as_ref()
+            .map(WorkflowGraph::phase_names)
+            .unwrap_or_default()
     }
     pub fn phase_status(&self, name: &str) -> (u32, String) {
-        let Some(a) = self.attempts.iter().rev().find(|a| a.name == name) else {
-            return (MUTED, "Queued".into());
-        };
-        if a.question.is_some() {
-            (0xe9bc79, "Needs input".into())
-        } else if a.route.is_some() {
-            (
-                0x80d1ae,
-                if a.number == 1 {
-                    "Complete".into()
-                } else {
-                    format!("Complete ×{}", a.number)
-                },
-            )
-        } else if self
-            .view
+        self.graph
             .as_ref()
-            .is_some_and(|v| !matches!(v.state, RunState::Running | RunState::Queued))
-        {
-            (0xe9bc79, self.status().to_owned())
-        } else {
-            (0xb6a8ff, format!("Attempt {}", a.number))
-        }
+            .map_or((MUTED, "Loading".into()), |g| phase_status(g, name))
     }
 }
-
+fn status(g: &WorkflowGraph) -> &'static str {
+    if g.questions.iter().any(|q| !q.closed) {
+        "Needs input"
+    } else {
+        g.run.state.as_str()
+    }
+}
+fn phase_status(g: &WorkflowGraph, name: &str) -> (u32, String) {
+    use PhaseState::*;
+    let (tone, text) = match g.state(name) {
+        Pending => (MUTED, "Pending"),
+        Ready => (LIVE, "Ready"),
+        Running => (LIVE, "Running"),
+        NeedsInput => (WAIT, "Needs input"),
+        Blocked => (BAD, "Blocked"),
+        Stopped => (WAIT, "Stopped"),
+        Complete => (DONE, "Complete"),
+        Skipped => (MUTED, "Skipped"),
+        Failed => (BAD, "Failed"),
+        Cancelled => (MUTED, "Cancelled"),
+        Waiting { received, required } => return (WAIT, format!("{received}/{required} inputs")),
+    };
+    let n = g
+        .run
+        .active
+        .iter()
+        .find(|a| a.phase == name)
+        .map(|a| a.attempt)
+        .or_else(|| g.attempt(name, None).map(|a| a.attempt))
+        .unwrap_or(0);
+    (
+        tone,
+        if n > 1 {
+            format!("{text} · #{n}")
+        } else {
+            text.into()
+        },
+    )
+}
+fn phase_name(g: &WorkflowGraph, name: &str) -> String {
+    g.structure
+        .as_ref()
+        .and_then(|s| s.display.get(name))
+        .map(|p| p.label.clone())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| name.into())
+}
+fn route_name(g: &WorkflowGraph, name: &str, route: &str) -> String {
+    g.structure
+        .as_ref()
+        .and_then(|s| s.display.get(name))
+        .and_then(|p| p.routes.get(route))
+        .cloned()
+        .unwrap_or_else(|| route.into())
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Destination {
     Chat(usize),
@@ -214,6 +154,7 @@ impl Desktop {
         &self,
         index: usize,
         turn: usize,
+        column: Pixels,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         self.chats[index]
@@ -231,7 +172,7 @@ impl Desktop {
                 Some(
                     div()
                         .id(("inline-run", j))
-                        .child(self.run_card(j, true, cx))
+                        .child(self.run_card(j, None, column, cx))
                         .into_any_element(),
                 )
             })
@@ -260,7 +201,7 @@ impl Desktop {
         if let Some(wf) = &chat.workflow {
             if let Some(phase) = &page.phase {
                 if let Some(a) = wf.selected(phase) {
-                    about = format!("{} / {} · attempt {}", chat.title, phase.name, a.number);
+                    about = format!("{} / {} · attempt {}", chat.title, phase.name, a.attempt);
                     if phase.attempt.is_none()
                         && wf.open()
                         && a.route.is_none()
@@ -272,7 +213,7 @@ impl Desktop {
                 } else {
                     about = format!("{} / {}", chat.title, phase.name)
                 }
-            } else if wf.open() {
+            } else if wf.open() && self.tabs[&id].graph.at.is_none() {
                 return Destination::Run(i);
             }
         } else if !chat.agent {
@@ -290,144 +231,6 @@ impl Desktop {
         Destination::Parent(parent, about)
     }
 
-    pub(super) fn run_card(&self, index: usize, inline: bool, cx: &mut Context<Self>) -> Div {
-        let run = &self.chats[index];
-        let wf = run.workflow.as_ref().unwrap();
-        let mut header = row()
-            .gap_2()
-            .child(run.symbol(true, false))
-            .child(label(run.title.clone(), TEXT).flex_1().truncate())
-            .child(label(wf.status().to_owned(), MUTED));
-        if inline {
-            header = header.child(
-                Button::new(("open-run", index))
-                    .ghost()
-                    .xsmall()
-                    .label("Open run")
-                    .icon(IconName::ExternalLink)
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.open_page(index.into(), w.modifiers().shift, w, cx)
-                    })),
-            );
-        }
-        let mut graph = row().gap_1().flex_wrap().py_2();
-        let names = wf.phases();
-        let mut transitions = vec![];
-        for (i, &name) in names.iter().enumerate() {
-            let page = Page {
-                index,
-                phase: Some(PhaseView {
-                    name: name.into(),
-                    attempt: None,
-                }),
-            };
-            let (tone, status) = wf.phase_status(name);
-            // Only join phases when the engine actually recorded the transition.
-            let mut adjacent = false;
-            for from in wf
-                .attempts
-                .iter()
-                .filter(|a| a.name == name)
-                .filter_map(|a| a.from.as_deref())
-            {
-                if i > 0 && names[i - 1] == from {
-                    adjacent = true
-                } else if !transitions.contains(&(from, name)) {
-                    transitions.push((from, name));
-                }
-            }
-            if adjacent {
-                graph = graph.child(icon(IconName::ArrowRight, 13.).text_color(rgb(MUTED)))
-            }
-            graph = graph.child(
-                stack()
-                    .id(("phase", i))
-                    .gap_1()
-                    .items_center()
-                    .min_w(px(85.))
-                    .py_2()
-                    .px_3()
-                    .border_1()
-                    .rounded_md()
-                    .bg(rgb(if tone == 0xb6a8ff { 0x302d3e } else { 0x26262a }))
-                    .cursor_pointer()
-                    .hover_edge(if tone == 0x80d1ae { LINE } else { tone }, tone)
-                    .child(label(name.to_owned(), TEXT).text_size(px(13.)))
-                    .child(label(status, tone))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.open_page(page.clone(), w.modifiers().shift, w, cx)
-                    })),
-            );
-        }
-        let mut card = stack()
-            .gap_3()
-            .p_3()
-            .bg(rgb(0x1e1e21))
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(LINE))
-            .font_family(".SystemUIFont")
-            .child(header)
-            .child(graph);
-        for (from, to) in transitions {
-            card = card.child(
-                row()
-                    .gap_2()
-                    .child(icon(IconName::Redo2, 14.).text_color(rgb(MUTED)))
-                    .child(label(format!("{from} → {to}"), MUTED)),
-            );
-        }
-        if !inline {
-            for message in &wf.steering {
-                card = card.child(label(format!("Steering · {message}"), MUTED))
-            }
-            if let Some(view) = &wf.view {
-                card = card.child(label(
-                    format!("{} · {} · revision {}", view.id, view.version, view.epoch),
-                    MUTED,
-                ));
-            }
-            for (i, a) in wf.attempts.iter().enumerate() {
-                let page = Page {
-                    index,
-                    phase: Some(PhaseView {
-                        name: a.name.clone(),
-                        attempt: Some(a.number),
-                    }),
-                };
-                let from = a.from.as_ref().map_or(String::new(), |s| format!("{s} → "));
-                let status = a
-                    .route
-                    .clone()
-                    .or_else(|| a.question.clone())
-                    .unwrap_or_else(|| wf.status().into());
-                card = card.child(
-                    row()
-                        .id(("attempt", i))
-                        .gap_2()
-                        .py_2()
-                        .cursor_pointer()
-                        .border_t_1()
-                        .border_color(rgb(LINE))
-                        .child(label(format!("{from}{} · {}", a.name, a.number), TEXT).flex_1())
-                        .child(label(status, MUTED).truncate())
-                        .child(icon(IconName::ChevronRight, 14.))
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.open_page(page.clone(), w.modifiers().shift, w, cx)
-                        })),
-                );
-            }
-            if let Some(data) = wf.view.as_ref().and_then(|v| v.outcome.as_ref()) {
-                card = card.child(
-                    div()
-                        .text_size(px(13.))
-                        .child(serde_json::to_string_pretty(data).unwrap_or_default()),
-                )
-            }
-        }
-        card
-    }
-
     pub(super) fn workflow_pane(
         &self,
         id: Id,
@@ -441,6 +244,9 @@ impl Desktop {
         let wf = self.chats[i].workflow.as_ref().unwrap();
         let mut body = stack().w(column).gap_3().py_4().flex_none();
         if let Some(phase) = &page.phase {
+            let Some(graph) = wf.graph.as_ref() else {
+                return label("Loading workflow", MUTED);
+            };
             let mut attempts = row().gap_1().flex_wrap().child(
                 Button::new("owner")
                     .ghost()
@@ -449,10 +255,11 @@ impl Desktop {
                     .on_click(cx.listener(move |this, _, w, cx| this.select(i, w, cx))),
             );
             for pick in std::iter::once(None).chain(
-                wf.attempts
+                graph
+                    .attempts
                     .iter()
-                    .filter(|a| a.name == phase.name)
-                    .map(|a| Some(a.number)),
+                    .filter(|a| a.phase == phase.name)
+                    .map(|a| Some(a.attempt)),
             ) {
                 let text = pick.map_or_else(|| "Latest".into(), |n| format!("Attempt {n}"));
                 attempts = attempts.child(
@@ -475,11 +282,9 @@ impl Desktop {
             body = body.child(attempts);
             if let Some(a) = wf.selected(phase) {
                 body = body.child(
-                    label(format!("{} · attempt {}", a.name, a.number), TEXT).text_size(px(18.)),
+                    label(format!("{} · attempt {}", a.phase, a.attempt), TEXT).text_size(px(18.)),
                 );
-                for line in &a.notes {
-                    body = body.child(div().child(line.clone()))
-                }
+                body = body.child(self.attempt_detail(id, graph, a, window, cx));
                 if let Some(j) = self.phase_agent(id) {
                     body = body.child(
                         Button::new("phase-agent")
@@ -492,7 +297,9 @@ impl Desktop {
                     // An executor can be reused. Only show turns from this assignment.
                     for (k, turn) in self.chats[j].transcript.turns.iter().enumerate() {
                         if turn.assignment.as_ref().is_some_and(|b| {
-                            b.run == self.chats[i].id && b.phase == a.name && b.attempt == a.number
+                            b.run == self.chats[i].id
+                                && b.phase == a.phase
+                                && b.attempt == a.attempt
                         }) {
                             body = body.child(self.turn(id, j, k, column, window, cx))
                         }
@@ -502,7 +309,7 @@ impl Desktop {
                 body = body.child(label("Waiting for phase entry", MUTED))
             }
         } else {
-            body = body.child(self.run_card(i, false, cx))
+            body = body.child(self.run_card(i, Some((id, window)), column, cx))
         }
         div().flex_1().min_h_0().child(
             stack()

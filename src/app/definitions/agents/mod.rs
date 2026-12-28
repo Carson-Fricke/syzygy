@@ -1,4 +1,6 @@
 //! Chat defaults, built-in delegates and settings for saved app agents.
+pub mod software_factory;
+
 use crate::tools::{GRANTS, Grant, application_tools, split};
 use runtime::engine::configuration::*;
 use serde::{Deserialize, Serialize};
@@ -236,6 +238,27 @@ impl Agent {
     /// the chat, starting from the agent's own.
     pub fn definition(&self, name: Option<&str>) -> Result<AgentConfig> {
         configured(self.spec(name)?)
+    }
+
+    pub(crate) fn phase(
+        &self,
+        name: &str,
+        executor: bool,
+        can_message: bool,
+    ) -> Result<AgentConfig> {
+        let mut spec = self.spec(Some(name))?;
+        spec.completion = executor.then_some(runtime::engine::CompletionMode::Explicit);
+        spec.input = runtime::engine::InputKind::Conversation;
+        if can_message {
+            let mut tools = spec.application_tools.initial().as_ref().clone();
+            tools.push(crate::workflows::MESSAGE.into());
+            spec.application_tools = Setting::parameter(ToolSelection::new(tools));
+        }
+        if !spec.metadata.is_object() {
+            spec.metadata = serde_json::json!({});
+        }
+        spec.metadata["workflow_provider"] = self.provider.clone().into();
+        configured(spec)
     }
 
     fn spec(&self, name: Option<&str>) -> Result<AgentSpec> {

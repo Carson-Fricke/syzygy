@@ -152,6 +152,31 @@ pub(super) fn label(text: impl Into<SharedString>, color: u32) -> Div {
 }
 
 impl Desktop {
+    pub(super) fn workflow_report(
+        &self,
+        id: usize,
+        attempt: &runtime::engine::Attempt,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tab = &self.tabs[&id];
+        let message = Message {
+            pane: id,
+            turn: attempt.position as usize,
+            part: Part::Answer,
+            selection: &tab.selection,
+        };
+        self.markdown.reply(
+            tab.page.index,
+            message,
+            &attempt.attempt_id,
+            text,
+            window,
+            cx,
+        )
+    }
+
     pub(super) fn jump_to(&mut self, id: usize, index: usize, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(&id) else {
             return;
@@ -569,7 +594,7 @@ impl Desktop {
                 body = body.child(hover.reveal(self.reply_actions(id, index, i, None, cx)));
             }
         }
-        body = body.children(self.inline_runs(index, i, cx));
+        body = body.children(self.inline_runs(index, i, column, cx));
         if !turn.notes.is_empty() {
             let notes = turn.notes.iter().map(|note| {
                 row()
@@ -605,7 +630,7 @@ impl Desktop {
         }
         let mut area = div().relative().overflow_hidden().min_h_0().flex_1();
         if count == 0 {
-            return area.children(self.inline_runs(index, 0, cx));
+            return area.children(self.inline_runs(index, 0, column, cx));
         }
         let turns = list(
             state.clone(),

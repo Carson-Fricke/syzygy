@@ -1,6 +1,7 @@
 //! Defaults and host policy shared by the Syzygy terminal and desktop.
 pub mod agents;
 pub mod tools;
+pub mod workflows;
 
 use runtime::engine::configuration::{AgentConfig, HostPolicy, Resolved};
 

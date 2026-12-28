@@ -36,6 +36,7 @@ pub(super) struct Tab {
     #[cfg(windows)]
     pub browser: Option<browser::Pane>,
     pub page: Page,
+    pub graph: workflow::View,
     pub input: Entity<InputState>,
     pub draft_tokens: usize,
     pub draft_target: Option<workflow::Destination>,
@@ -104,6 +105,7 @@ impl Tab {
             #[cfg(windows)]
             browser: None,
             page,
+            graph: Default::default(),
             input,
             strip: ScrollHandle::new(),
             draft_tokens: 0,

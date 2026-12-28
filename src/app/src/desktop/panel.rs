@@ -75,7 +75,7 @@ impl Page {
 pub(super) struct Panel {
     page: Page,
     focus: FocusHandle,
-    agents: Result<Agents, String>,
+    agents: Result<crate::catalog::AgentChoices, String>,
     draft: AgentConfig,
     provider: String,
     served: Option<ServedModel>,
@@ -172,9 +172,7 @@ impl Desktop {
         self.panel = Some(Panel {
             page: if usage { Page::Usage } else { Page::Settings },
             focus,
-            agents: Agents::load(&self.home.catalog)
-                .map(Option::unwrap_or_default)
-                .map_err(|err| err.to_string()),
+            agents: Agents::available(&self.home.catalog).map_err(|err| err.to_string()),
             draft: chat.shown(),
             provider: chat.provider(),
             served: chat.served.clone(),

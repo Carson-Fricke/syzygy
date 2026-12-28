@@ -39,7 +39,7 @@ struct Feed {
 
 enum Changes {
     Chat(Box<Feed>),
-    Workflow(Box<workflow::Changes>),
+    Workflow(Box<runtime::engine::WorkflowGraph>),
     Status(String),
 }
 
@@ -60,11 +60,9 @@ impl Read {
     fn fetch(self, store: &Chats, status_only: bool, settings: bool) -> Result<Changes> {
         let id = &self.id;
         if self.workflow {
-            return Ok(Changes::Workflow(Box::new(workflow::Changes::read(
-                store,
-                id,
-                self.cursor,
-            )?)));
+            return Ok(Changes::Workflow(Box::new(
+                store.engine().workflow_graph(id, None)?,
+            )));
         }
         let status = self
             .agent

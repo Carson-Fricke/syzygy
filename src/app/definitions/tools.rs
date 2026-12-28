@@ -9,7 +9,12 @@ pub enum Grant {
     Hosted(ProviderToolKind),
     Application(&'static str),
 }
-pub const GRANTS: [(Grant, &str, &str); 12] = [
+pub const GRANTS: [(Grant, &str, &str); 13] = [
+    (
+        Grant::Application(crate::workflows::LAUNCH),
+        crate::workflows::LAUNCH,
+        "Launch workflows",
+    ),
     (
         Grant::Local(Capability::Plan),
         "plan-mode",

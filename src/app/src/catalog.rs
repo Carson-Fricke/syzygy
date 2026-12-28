@@ -7,7 +7,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-use syzygy_app_definitions::agents::{Agent, DEFAULT_AGENT, builtin};
+use syzygy_app_definitions::agents::{Agent, DEFAULT_AGENT, builtin, software_factory};
 
 use crate::{Result, providers};
 
@@ -38,6 +38,29 @@ pub(crate) struct Agents {
     pub agents: BTreeMap<String, Agent>,
 }
 
+/// Generated defaults are selectable, but only disk-backed agents are editable.
+pub(crate) struct AgentChoices {
+    saved: Agents,
+    defaults: BTreeMap<String, Agent>,
+}
+
+impl AgentChoices {
+    pub(crate) fn get(&self, name: &str) -> Result<&Agent> {
+        self.defaults
+            .get(name)
+            .map_or_else(|| self.saved.get(name), Ok)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&String, &Agent, bool)> {
+        self.saved
+            .agents
+            .iter()
+            .map(|(n, a)| (n, a, true))
+            .chain(self.defaults.iter().map(|(n, a)| (n, a, false)))
+    }
+}
+
 impl Agents {
     fn parse(encoded: &str) -> Result<Self> {
         let invalid = |e: serde_json::Error| format!("invalid agent catalog: {e}");
@@ -54,6 +77,34 @@ impl Agents {
         }
         let mut agents = self.agents.iter();
         agents.try_for_each(|(name, agent)| check_agent(agent, name, &self.agents))
+    }
+
+    /// Built-ins are selectable without creating or rewriting agents.json.
+    pub(crate) fn available(path: &Path) -> Result<AgentChoices> {
+        Ok(Self::load(path)?.unwrap_or_default().choices())
+    }
+
+    pub(crate) fn choices(self) -> AgentChoices {
+        let saved = self;
+        let mut defaults = BTreeMap::new();
+        if !saved.agents.contains_key(software_factory::NAME) {
+            defaults.insert(
+                software_factory::NAME.into(),
+                software_factory::intake(&saved.primary()),
+            );
+        }
+        AgentChoices { saved, defaults }
+    }
+
+    pub(crate) fn primary(&self) -> Agent {
+        self.agents.get(DEFAULT_AGENT).cloned().unwrap_or_else(|| {
+            let first = runtime::responses::catalog::listed()
+                .into_iter()
+                .next()
+                .map(|served| served.id)
+                .unwrap_or_default();
+            Agent::plain("chatgpt", &first)
+        })
     }
 
     /// The agents in `path`, or `None` when there is no such file.
@@ -158,6 +209,36 @@ impl Home {
         }
     }
 
+    pub(crate) fn workflows(&self) -> Result<syzygy_app_definitions::workflows::Catalog> {
+        use syzygy_app_definitions::workflows::Workflow;
+        let path = self.accounts.directory().join("workflows.json");
+        let data = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => "{}".to_owned(),
+            Err(e) => return Err(e.into()),
+        };
+        let specs: BTreeMap<String, Workflow> =
+            serde_json::from_str(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+        let agents = Agents::load(&self.catalog)?.unwrap_or_default();
+        let mut catalog = specs
+            .into_iter()
+            .map(|(id, w)| {
+                let definition = w
+                    .compile(&id, &agents.agents)
+                    .map_err(|e| format!("workflow {id}: {e}"))?;
+                Ok((id, std::sync::Arc::new(definition)))
+            })
+            .collect::<Result<syzygy_app_definitions::workflows::Catalog>>()?;
+        let factory =
+            syzygy_app_definitions::workflows::software_factory::definition(&agents.primary())?;
+        if catalog
+            .insert(factory.id.clone(), std::sync::Arc::new(factory))
+            .is_some()
+        {
+            return Err(format!("{} is a built-in workflow", software_factory::NAME).into());
+        }
+        Ok(catalog)
+    }
     /// The saved skills: the text of each Markdown file in `skills`, by name.
     pub(crate) fn skills(&self) -> io::Result<BTreeMap<String, String>> {
         runtime::workspace::project::saved_skills(&self.accounts.directory().join("skills"))

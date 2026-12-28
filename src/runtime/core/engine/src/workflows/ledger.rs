@@ -496,6 +496,18 @@ pub(super) fn phase_input(
             .collect(),
         source: position.source.clone(),
         history,
+        operator_answer: ledger
+            .entered_at(phase, &position.attempt_id)
+            .and_then(|attempt| attempt.agent.as_deref())
+            .and_then(|id| {
+                ledger
+                    .view
+                    .questions
+                    .iter()
+                    .rev()
+                    .find(|q| q.attempt_id == position.attempt_id && q.agent == id)
+            })
+            .and_then(|q| q.answer.clone()),
         state: Value::Null,
         agent: None,
     };

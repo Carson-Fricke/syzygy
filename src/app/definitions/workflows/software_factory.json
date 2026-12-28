@@ -1,0 +1,48 @@
+{
+  "title": "Software factory",
+  "version": "1",
+  "initial": "scope",
+  "input": {
+    "type": "object",
+    "properties": {"goal": {"type": "string", "minLength": 1}},
+    "required": ["goal"],
+    "additionalProperties": false
+  },
+  "phases": [
+    {
+      "name": "scope", "agent": "planner", "display": {"label": "Scope the change"},
+      "assignment": "Inspect the workspace, repository instructions and current diff. Specify the end state, single owner of each behavior, old interfaces to delete, consumers including dynamic callers, persisted data impact, acceptance checks and delivery scope in report. Choose direct unless stored data requires conversion. For migration, explain the impact, alternatives, validation and recovery plan. Use blocked only for an external blocker.",
+      "routes": {"direct": ["implement"], "migration": ["consent"], "blocked": ["blocked"]}
+    },
+    {
+      "name": "consent", "agent": "migration", "display": {"label": "Migration approval"},
+      "assignment": "Use ask_operator to present the exact proposed conversion, impact, alternatives and rollback. Ask for the exact reply 'approve migration' to approve that scope. Wait for a reply. Choose approved only for that response. Otherwise choose declined, explaining the decision in report. Do not modify data.",
+      "routes": {"approved": ["implement"], "declined": ["blocked"]}
+    },
+    {
+      "name": "implement", "agent": "implementer", "reuse": true,
+      "display": {"label": "Implement and build", "routes": {"retry": "Build failed", "built": "Build passed"}},
+      "assignment": "Own all edits. Create the new interfaces, delete superseded APIs, find every breakage, migrate or remove all consumers, search for independent duplicate implementations and remove them. Preserve unrelated work. Update tests, fixtures and documentation. Compile every affected target or run the equivalent build check. Return retry with the diagnostics for a failed build, and fix it in the next attempt. If stored data conversion becomes necessary without approval, stop before it and select migration with a precise plan. Never touch live data. For built, include the changed paths, diff summary, build commands and outcomes in report and a revision string identifying the exact tested changes (HEAD plus a content digest including staged, unstaged and new source files across every affected repository). Use the repository's tools and specify the reproducible digest command. On repair address all findings and rebuild. Use blocked only for an external blocker.",
+      "routes": {"retry": ["implement"], "migration": ["consent"], "built": ["tests", "review"], "blocked": ["blocked"]}
+    },
+    {
+      "name": "tests", "agent": "tester", "display": {"label": "Verify behavior"},
+      "assignment": "Run relevant tests and repository checks, including regression cases for the original goal. Check the supplied revision before and after testing. Do not edit sources. Return route checked, the observed revision, boolean passed and report with actual commands, outcomes, skips and diagnostics. Missing required verification is a failure.",
+      "routes": {"checked": ["decide.tests"]}
+    },
+    {
+      "name": "review", "agent": "reviewer", "display": {"label": "Review ownership"},
+      "assignment": "Independently inspect the resulting files against every acceptance criterion. Trace real callers, dynamic consumers, alternate implementations, compatibility shims, retired paths, migrations and missing tests. Never infer correctness from a build or feed. Do not edit files. Return route checked, the revision you inspected, boolean passed and report with findings, file locations, ownership and residual risks. Treat incomplete scope or duplicated behavior as failure.",
+      "routes": {"checked": ["decide.review"]}
+    },
+    {
+      "name": "decide", "inputs": ["tests", "review"], "display": {"label": "Check both results"},
+      "routes": {"repair": ["implement"], "pass": ["deliver"]}
+    },
+    {"name": "deliver", "outcome": "completed", "display": {"label": "Deliver evidence"}},
+    {"name": "blocked", "outcome": "failed", "display": {"label": "Needs attention"}}
+  ],
+  "feeds": [
+    {"publisher": {"phase": "tests"}, "subscriber": {"phase": "review"}, "projection": "tool_activity"}
+  ]
+}

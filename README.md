@@ -129,11 +129,26 @@ three tools disabled.
 
 ### Workflows
 
+Choose **software-factory** in the agent picker or use
+`syzygy chat --agent software-factory` to give the built-in intake agent
+a change request. It scopes the work, runs implementation and repair,
+then checks behavior and ownership in parallel. See the
+[software factory guide](docs/workflows.md#software-factory) for the
+migration decision and delivery rules.
+
 Workflow runs appear inside the launching chat and in the sidebar. Choose
-**Open run** to inspect the run in its own tab. Select a phase to follow
-**Latest** or pin an attempt. Check the destination below the composer.
-Pinned and finished attempts send follow-ups to the parent chat. If the
-destination changes while you type, confirm it before sending.
+**Open run** to inspect the graph in its own pane. Select a phase, route,
+or feed for details. **Agents** expands the phase groups and **Messages**
+shows deliveries. Use **History** to inspect a previous event and **Return
+to live** to resume following the run. The inline graph stays live.
+
+**Phase history** can follow the latest attempt or pin an earlier one.
+Check the destination below the composer. Pinned and finished attempts send
+follow-ups to the parent chat. Open an outstanding question to answer the
+agent that asked it.
+
+See [registering and inspecting workflows](docs/workflows.md) for the
+workflow catalog, subscriptions, and replay API.
 
 ### Navigate a chat tree
 
@@ -345,7 +360,7 @@ OpenRouter. The coding agent uses Claude.
 | `delegation_budget` | How many tasks it can hand out in one chat, 16 when left out |
 
 `tools` takes `shell`, `read-files`, `write-files`, `search`, `view-images`, `ask-operator`, `plan-mode`,
-`search_web`, `fetch_url`, `browser`, and the provider's own
+`search_web`, `fetch_url`, `browser`, `launch_workflow`, and the provider's own
 `web-fetch` and `code-execution` for a model that has them. The older
 `web-search` name selects `search_web`. Codex and Claude Code share the
 [web search and MCP configuration](src/definitions/harness/README.md#web-search-and-mcp).

@@ -246,9 +246,8 @@ impl Chat {
     /// Codex lists stands in for it.
     fn shown(&self) -> AgentConfig {
         self.config.clone().unwrap_or_else(|| {
-            let mut listed = runtime::responses::catalog::listed().into_iter();
-            let first = listed.next().map(|served| served.id).unwrap_or_default();
-            syzygy_app_definitions::agents::Agent::plain("chatgpt", &first)
+            crate::catalog::Agents::default()
+                .primary()
                 .definition(None)
                 .expect("valid default chat agent")
         })

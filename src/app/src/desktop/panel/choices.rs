@@ -193,7 +193,7 @@ impl Desktop {
         };
         let now = panel.draft.spec().metadata["label"].as_str();
         let mut list = stack().gap_1().pb_3();
-        for (i, (name, agent)) in saved.agents.iter().enumerate() {
+        for (i, (name, agent, editable)) in saved.entries().enumerate() {
             let (chosen, edited) = (name.clone(), name.clone());
             let agent = agent.clone();
             let detail = format!("{} · {}", agent.model, providers::label(&agent.provider));
@@ -213,6 +213,10 @@ impl Desktop {
                     .map_err(|e| e.to_string());
                 this.pick(config, w, cx)
             }));
+            if !editable {
+                list = list.child(entry);
+                continue;
+            }
             list = list.child(
                 row().gap_1().child(entry).child(
                     Button::new(("agent-edit", i))
@@ -225,9 +229,6 @@ impl Desktop {
                         })),
                 ),
             );
-        }
-        if saved.agents.is_empty() {
-            list = list.child(label("No saved agents yet.", MUTED).py_2().px_2());
         }
         list.child(
             row().child(

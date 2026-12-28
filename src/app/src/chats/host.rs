@@ -46,6 +46,17 @@ fn scoped_registry(
         account,
     } = session;
     let mut registry = Registries::default();
+    let workflows = if config
+        .application_tools()
+        .iter()
+        .any(|t| t == syzygy_app_definitions::workflows::LAUNCH)
+    {
+        home.workflows()
+            .map_err(|e| Error::Invalid(e.to_string()))?
+    } else {
+        Default::default()
+    };
+    syzygy_app_definitions::workflows::register(&mut registry, &workflows, config);
     providers::add(&mut registry, account, config.model(), recorded)?;
     let browser = home.browser;
     syzygy_local_tools::web::register(
@@ -107,6 +118,7 @@ type Prompt = dyn Fn(&str, Approval<'_>) -> std::io::Result<bool> + Send + Sync;
 /// What a chat's turns run with while this process drives it.
 #[derive(Clone)]
 pub(crate) struct Run {
+    pub(super) initial: Session,
     // Also owned by CLI runs, which keep the signal live until the last clone drops.
     pub(super) _lifetime: Arc<Mutex<Option<Arc<()>>>>,
     pub(super) cancel: runtime::contracts::model::Cancellation,
@@ -136,6 +148,7 @@ impl Run {
         let cancel = runtime::contracts::model::Cancellation::new(&lifetime);
         let check = cancel.clone();
         Ok(Self {
+            initial: binding.clone(),
             _lifetime: Arc::new(Mutex::new(Some(lifetime))),
             cancel,
             mcp: Default::default(),
@@ -218,15 +231,18 @@ impl AppHost {
 }
 
 impl Host for AppHost {
+    fn workflow(&self, id: &str) -> Result<Option<Arc<runtime::engine::Definition>>, HostError> {
+        Ok(self.home.workflows().map_err(|e| e.to_string())?.remove(id))
+    }
     fn resources(
         &self,
         conversation: &Conversation,
         config: Option<&Configuration>,
     ) -> Result<Resources, HostError> {
-        let config = config.ok_or("missing configured chat")?;
         let run = self.run(conversation)?;
-        let binding = &config.effective.resolved.binding;
-        let session = Session::of(config);
+        let session = config
+            .map(Session::of)
+            .unwrap_or_else(|| run.initial.clone());
         let provider = {
             let mut opened = run.provider.lock().unwrap_or_else(PoisonError::into_inner);
             if !opened.matches(&session) {
@@ -237,26 +253,36 @@ impl Host for AppHost {
             }
             opened.transport.clone()
         };
-        let recorded = Some(&config.effective);
+        let recorded = config.map(|c| &c.effective);
         let owner = conversation.id.clone();
         let approve = run.approve.clone();
-        let registry = scoped_registry(
+        let mut registry = scoped_registry(
             &self.home,
             &session,
             Arc::new(move |action: Approval<'_>| approve(&owner, action)),
             recorded,
             Some(run.as_ref()),
         )?;
+        if let Some(agent) = runtime::engine::Agent::assignment(conversation) {
+            syzygy_app_definitions::workflows::register_messages(
+                &mut registry,
+                &agent.message_targets,
+            )
+        }
+        let binding = match recorded {
+            Some(resolution) => resolution.resolved.binding.clone(),
+            None => session.config.resolve(&registry, &Operator)?.binding,
+        };
         Ok(Resources {
             actor: "operator".into(),
             registry: Arc::new(registry),
             policy: Arc::new(Operator),
-            config: config.config.clone(),
-            facts: config.facts.clone(),
+            config: session.config.clone(),
+            facts: session.facts.clone(),
             providers: [(
                 binding.clone(),
                 runtime::engine::Model {
-                    profile: config.config.model().clone(),
+                    profile: session.config.model().clone(),
                     provider,
                     options: runtime::contracts::model::RequestOptions {
                         cancellation: Some(run.cancel.clone()),

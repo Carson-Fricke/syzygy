@@ -182,7 +182,7 @@ fn desktop_splits_share_events_but_keep_independent_drafts(cx: &mut gpui::TestAp
             assert_eq!(d.chats[index].parent, Some(0));
             assert_eq!(
                 d.chats[index].workflow.as_ref().unwrap().phases(),
-                ["verify"]
+                ["verify", "done"]
             );
             d.preset(1, w, cx);
             d.select(0, w, cx);

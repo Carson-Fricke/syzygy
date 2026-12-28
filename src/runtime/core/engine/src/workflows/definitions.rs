@@ -418,6 +418,9 @@ pub struct PhaseInput {
     pub source: Option<String>,
     /// The accepted completions that led here, oldest first.
     pub history: Vec<Accepted>,
+    /// Last operator response to a question from this executor on this attempt.
+    /// Unsolicited steering and answers to other agents do not qualify.
+    pub operator_answer: Option<String>,
     /// What the extension's `state` folded.
     pub state: Value,
     /// The root agent the attempt binds, for an agent phase being entered

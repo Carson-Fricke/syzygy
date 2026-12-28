@@ -153,6 +153,15 @@ fn explicit_selections_and_existing_catalogs_never_trigger_model_discovery() {
         assert!(error.to_string().contains("could not read agent catalog"));
     }
 
+    let factory = resolve(&["--agent", "software-factory"]).unwrap();
+    assert_eq!(factory.provider, "chatgpt");
+    assert!(!catalog.exists());
+    assert!(
+        factory
+            .tools
+            .unwrap()
+            .contains(&"launch_workflow".to_owned())
+    );
     fs::create_dir(&catalog).unwrap();
     let error = resolve(&[]).unwrap_err();
     assert!(error.to_string().contains("could not read agent catalog"));
@@ -177,6 +186,9 @@ fn explicit_selections_and_existing_catalogs_never_trigger_model_discovery() {
     .unwrap();
     let configured = resolve(&[]).unwrap();
     assert_eq!(configured, Agent::plain("openrouter", "vendor/model"));
+    let factory = resolve(&["--agent", "software-factory"]).unwrap();
+    assert_eq!(factory.provider, configured.provider);
+    assert_eq!(factory.model, configured.model);
 }
 
 #[test]
