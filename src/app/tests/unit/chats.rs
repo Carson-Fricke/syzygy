@@ -4,6 +4,7 @@ use runtime::{
     contracts::{
         ToolCorrelation,
         model::{ModelItem, Part, ProviderError, ToolOutput, ToolResult},
+        session::{MessageContent, SessionMessage},
     },
     engine::{Action, Control, configuration::PermissionMode},
 };
@@ -14,6 +15,7 @@ use std::{
     sync::Arc,
     thread,
 };
+use syzygy_local_tools::Approval;
 use tempfile::tempdir;
 
 #[path = "codex.rs"]
@@ -1025,7 +1027,7 @@ fn the_agent_reads_a_tool_result_as_what_the_tool_reported() {
     );
     assert_eq!(
         tool_output(&unknown),
-        format!("cut off{}", crate::chats::UNKNOWN_OUTCOME)
+        format!("cut off{}", text::UNKNOWN_OUTCOME)
     );
     let operator = MessageContent::new("Hello", "operator", None, None, Vec::new()).unwrap();
     let message = SessionMessage::new(

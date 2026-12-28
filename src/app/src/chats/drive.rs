@@ -235,3 +235,18 @@ impl Chats {
         Ok(())
     }
 }
+
+fn join_agents(
+    running: Vec<thread::ScopedJoinHandle<'_, Result<Finish, Error>>>,
+) -> Result<Finish, Error> {
+    let mut result = Ok(Finish::Done);
+    for worker in running {
+        let finish = worker
+            .join()
+            .unwrap_or_else(|_| Err(Error::Invalid("an agent's turn panicked".into())));
+        if matches!(result, Ok(Finish::Done)) || finish.is_err() {
+            result = finish;
+        }
+    }
+    result
+}
