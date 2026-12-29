@@ -756,9 +756,11 @@ impl Engine {
         resources.policy.check_actor(&resources.actor)?;
         let mut registry = (*resources.registry).clone();
         let binding = &snapshot.resolved.binding;
-        registry
-            .models
-            .insert(snapshot.catalog.model.clone(), snapshot.catalog.clone());
+        registry.register_model(
+            &binding.provider,
+            &binding.account,
+            snapshot.catalog.clone(),
+        );
         registry
             .accounts
             .retain(|a| a.provider == binding.provider && a.fingerprint == binding.account);

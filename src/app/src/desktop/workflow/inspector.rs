@@ -47,6 +47,8 @@ impl Desktop {
         let tab = self.tabs.get_mut(&id).unwrap();
         let run = self.chats[tab.page.index].id.clone();
         tab.graph.at = at;
+        tab.graph.timeline = false;
+        tab.graph.pick = None;
         tab.graph.snapshot = None;
         tab.graph.error = None;
         cx.notify();
@@ -98,64 +100,87 @@ impl Desktop {
             }))
     }
     fn conversation_link(&self, who: &str, title: String, cx: &mut Context<Self>) -> Div {
-        let Some(i) = self.chats.iter().position(|c| c.id == who && !c.removed) else {
-            return label(title, MUTED);
-        };
-        row().child(
-            Button::new(SharedString::from(format!("conversation-{who}-{title}")))
-                .ghost()
-                .small()
-                .label(title)
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.open_page(i.into(), w.modifiers().shift, w, cx)
-                })),
-        )
+        row()
+            .debug_selector(|| format!("workflow-chat-{title}"))
+            .child(
+                Button::new(SharedString::from(format!("conversation-{who}-{title}")))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Bot)
+                    .tooltip("Open chat · Shift-click to open beside")
+                    .label(title)
+                    .on_click(cx.listener(Self::conversation_click(who))),
+            )
     }
     pub(super) fn inspector(
         &self,
         id: Id,
         g: &WorkflowGraph,
         live: &WorkflowGraph,
+        counts: PhaseCounts,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let tab = &self.tabs[&id];
         let v = &tab.graph;
-        let mut body = stack().gap_2().border_t_1().border_color(rgb(LINE)).pt_2();
-        let pos = v.at.unwrap_or(live.run.cursor);
-        let history = &live.history;
-        let mut nav = row().gap_2().flex_wrap();
-        if let Some(prev) = history.iter().rev().find(|e| e.position < pos) {
-            nav = nav.child(self.history_button(id, Some(prev.position), "‹ Previous".into(), cx))
-        }
-        if let Some(current) = history.iter().rev().find(|e| e.position <= pos) {
-            nav = nav.child(label(
-                format!(
-                    "{} · {}",
-                    if v.at.is_none() { "Live" } else { "History" },
-                    current.label
-                ),
-                MUTED,
-            ))
-        }
-        if let Some(next) = history.iter().find(|e| e.position > pos) {
-            nav = nav.child(self.history_button(id, Some(next.position), "Next ›".into(), cx))
-        }
-        body = body.child(nav);
+        let mut body = stack()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(0x38383f))
+            .bg(rgb(0x252529))
+            .px_3()
+            .py_2();
+        let close = Button::new("close-inspector")
+            .ghost()
+            .small()
+            .icon(IconName::Close)
+            .tooltip("Back to overview")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let graph = &mut this.tabs.get_mut(&id).unwrap().graph;
+                graph.timeline = false;
+                graph.pick = None;
+                cx.notify()
+            }));
         if v.timeline {
-            let mut list = stack()
-                .id("workflow-history")
-                .max_h(px(172.))
-                .overflow_y_scroll();
-            for e in history.iter().rev() {
-                list = list.child(row().child(self.history_button(
-                    id,
-                    Some(e.position),
-                    format!("{} · {}", e.position, e.label),
-                    cx,
-                )))
+            body = body.child(
+                row()
+                    .justify_between()
+                    .child(label("Run history", TEXT).font_weight(FontWeight::SEMIBOLD))
+                    .child(close),
+            );
+            for e in live.history.iter().rev() {
+                body = body.child(
+                    row()
+                        .gap_2()
+                        .child(label(format!("#{}", e.position), MUTED).w(px(42.)))
+                        .child(
+                            div()
+                                .debug_selector(|| format!("workflow-history-{}", e.position))
+                                .child(
+                                    self.history_button(id, Some(e.position), e.label.clone(), cx)
+                                        .selected(v.at == Some(e.position)),
+                                ),
+                        ),
+                );
             }
-            body = body.child(list);
+            return body;
+        }
+        if let Some(position) = v.at {
+            let event = live.history.iter().rev().find(|e| e.position <= position);
+            body = body.child(
+                row()
+                    .gap_2()
+                    .child(
+                        label(format!("History  ·  #{position}"), WAIT)
+                            .when(v.snapshot.is_some(), |l| {
+                                l.debug_selector(|| format!("workflow-snapshot-{position}"))
+                            }),
+                    )
+                    .when_some(event, |r, e| {
+                        r.child(label(e.label.clone(), TEXT).truncate())
+                    }),
+            );
         }
         if let Some(e) = &v.error {
             return body.child(label(e.clone(), BAD));
@@ -168,6 +193,9 @@ impl Desktop {
         }
         for q in g.questions.iter().filter(|q| !q.closed) {
             body = body.child(label(q.question.clone(), WAIT));
+            if let Some(reason) = &q.reason {
+                body = body.child(label(reason.clone(), MUTED));
+            }
             if v.at.is_none() {
                 body = body.child(self.conversation_link(
                     &q.agent,
@@ -176,23 +204,81 @@ impl Desktop {
                 ))
             }
         }
-        let fallback = g
-            .run
-            .active
-            .first()
-            .map(|a| Pick::Phase(a.phase.clone()))
-            .or_else(|| g.attempts.last().map(|a| Pick::Phase(a.phase.clone())));
-        let Some(pick) = v.pick.as_ref().or(fallback.as_ref()) else {
+        let Some(pick) = &v.pick else {
+            let mut overview = row()
+                .gap_3()
+                .flex_wrap()
+                .debug_selector(|| "workflow-overview".into())
+                .child(label("Run overview", TEXT).font_weight(FontWeight::SEMIBOLD));
+            for (category, (count, tone, glyph)) in counts {
+                overview = overview.child(
+                    row()
+                        .gap_1()
+                        .debug_selector(|| format!("workflow-count-{category}-{count}"))
+                        .child(icon(glyph, 14.).text_color(rgb(tone)))
+                        .child(label(format!("{count} {}", category.to_lowercase()), tone)),
+                );
+            }
+            body = body.child(overview);
+            for active in &g.run.active {
+                let name = &active.phase;
+                body = body.child(
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(phase_status(g, name).badge(1.))
+                        .child(self.jump(id, Pick::Phase(name.clone()), phase_name(g, name), cx))
+                        .when_some(active.agent.as_ref(), |r, who| {
+                            r.child(div().flex_1()).child(self.conversation_link(
+                                who,
+                                "Open chat ↗".into(),
+                                cx,
+                            ))
+                        }),
+                );
+            }
+            if g.run.active.is_empty()
+                && let Some(last) = g
+                    .run
+                    .outcome
+                    .as_ref()
+                    .and_then(|o| o.get("phase")?.as_str())
+                    .or_else(|| g.attempts.last().map(|a| a.phase.as_str()))
+            {
+                body = body.child(
+                    row()
+                        .gap_2()
+                        .child(label("Last phase", MUTED))
+                        .child(self.jump(id, Pick::Phase(last.into()), phase_name(g, last), cx)),
+                );
+            }
             return body;
         };
+        let section = match pick {
+            Pick::Phase(name) => phase_name(g, name),
+            Pick::Route(..) => "Route".into(),
+            Pick::Agent(..) => "Agent".into(),
+            Pick::Planned(..) | Pick::Feed(..) => "Feed".into(),
+            Pick::Message(..) => "Message".into(),
+        };
+        let mut heading = row().gap_3().flex_wrap().child(
+            label(section, TEXT)
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD),
+        );
+        if let Pick::Phase(name) = pick {
+            heading = heading.child(phase_status(g, name).badge(1.));
+        }
+        body = body.child(row().justify_between().child(heading).child(close));
         match pick {
             Pick::Phase(name) => {
-                let (tone, state) = phase_status(g, name);
-                body = body.child(
-                    label(format!("{}   ·   {state}", phase_name(g, name)), tone)
-                        .text_size(px(15.)),
-                );
-                let attempt = g.attempt(name, None);
+                let attempt = current_attempt(g, name);
+                let field = |title| {
+                    row()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(label(title, MUTED).w(px(60.)))
+                };
                 if let Some(s) = &g.structure
                     && let Some(node) = s.topology.get(name)
                 {
@@ -202,64 +288,96 @@ impl Desktop {
                     {
                         body = body.child(label(d.description.clone(), TEXT))
                     }
-                    let pending = g.execution.as_ref().and_then(|x| x.pending.get(name));
-                    let ready = g.execution.as_ref().and_then(|x| x.positions.get(name));
-                    let mut ports = row().gap_2().flex_wrap();
-                    for port in &node.inputs {
-                        let seen = if let Some(pending) = pending {
-                            pending.arrived.contains(port)
-                        } else {
-                            ready.is_some_and(|a| a.inputs.contains_key(port))
-                                || attempt.is_some_and(|a| a.inputs.contains_key(port))
-                        };
-                        let title = display.and_then(|d| d.ports.get(port)).unwrap_or(port);
-                        ports = ports.child(label(
-                            format!("{} {title}", if seen { "✓" } else { "○" }),
-                            if seen { DONE } else { MUTED },
-                        ));
+                    if node.inputs.len() > 1 || node.inputs.iter().any(|p| p != "input") {
+                        let mut ports = field("Inputs");
+                        for port in &node.inputs {
+                            let seen = received(g, name, port);
+                            let title = display.and_then(|d| d.ports.get(port)).unwrap_or(port);
+                            let tone = if seen { DONE } else { MUTED };
+                            ports = ports.child(
+                                row()
+                                    .gap_1()
+                                    .pr_2()
+                                    .child(
+                                        icon(
+                                            if seen {
+                                                IconName::CircleCheck
+                                            } else {
+                                                IconName::Dash
+                                            },
+                                            13.,
+                                        )
+                                        .text_color(rgb(tone)),
+                                    )
+                                    .child(label(title.clone(), tone)),
+                            );
+                        }
+                        body = body.child(ports);
                     }
-                    body = body.child(ports);
-                    let mut routes = row().gap_1().flex_wrap();
-                    for route in node.routes.keys() {
-                        routes = routes.child(self.jump(
-                            id,
-                            Pick::Route(name.clone(), route.clone()),
-                            route_name(g, name, route),
-                            cx,
-                        ))
+                    if !node.routes.is_empty() {
+                        let mut routes = field("Routes");
+                        for route in node.routes.keys() {
+                            let taken = attempt.and_then(|a| a.route.as_ref()) == Some(route);
+                            routes = routes.child(
+                                row()
+                                    .rounded_md()
+                                    .bg(rgb(if taken { 0x1c4338 } else { 0x313137 }))
+                                    .child(
+                                        self.jump(
+                                            id,
+                                            Pick::Route(name.clone(), route.clone()),
+                                            route_name(g, name, route),
+                                            cx,
+                                        )
+                                        .icon(if taken {
+                                            IconName::Check
+                                        } else {
+                                            IconName::ArrowRight
+                                        }),
+                                    ),
+                            );
+                        }
+                        body = body.child(routes)
                     }
-                    body = body.child(routes)
                 }
                 if let Some(a) = attempt {
-                    let mut actions = row().gap_1().flex_wrap();
+                    let mut actions = field(if a.agent.is_some() {
+                        "Agents"
+                    } else {
+                        "Details"
+                    });
                     for m in g.agents.iter().filter(|m| m.attempt_id == a.attempt_id) {
-                        actions = actions.child(self.jump(
-                            id,
-                            Pick::Agent(m.id.clone(), m.attempt_id.clone()),
-                            m.role.clone(),
-                            cx,
-                        ));
+                        actions = actions.child(
+                            row()
+                                .child(self.conversation_link(&m.id, format!("{} ↗", m.role), cx))
+                                .child(
+                                    self.jump(
+                                        id,
+                                        Pick::Agent(m.id.clone(), m.attempt_id.clone()),
+                                        String::new(),
+                                        cx,
+                                    )
+                                    .icon(IconName::Info)
+                                    .tooltip("Agent details"),
+                                ),
+                        );
                     }
-                    let page = Page {
-                        index: tab.page.index,
-                        phase: Some(PhaseView {
-                            name: name.clone(),
-                            attempt: v.at.map(|_| a.attempt),
-                        }),
-                    };
-                    body = body
-                        .child(
-                            actions.child(
-                                Button::new("open-phase")
-                                    .ghost()
-                                    .small()
-                                    .label("Phase history ↗")
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        this.open_page(page.clone(), w.modifiers().shift, w, cx)
-                                    })),
-                            ),
-                        )
-                        .child(self.attempt_detail(id, g, a, window, cx));
+                    let page = attempt_page(tab.page.index, a);
+                    body = body.child(
+                        actions.child(div().flex_1()).child(
+                            Button::new("open-phase")
+                                .small()
+                                .icon(IconName::BookOpen)
+                                .label(if a.agent.is_some() {
+                                    "View attempt"
+                                } else {
+                                    "View result"
+                                })
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.open_page(page.clone(), w.modifiers().shift, w, cx)
+                                })),
+                        ),
+                    );
                 } else if let Some(outcome) = &g.run.outcome
                     && outcome.get("phase").and_then(Value::as_str) == Some(name)
                 {
@@ -267,10 +385,13 @@ impl Desktop {
                 }
             }
             Pick::Route(name, route) => {
-                body = body.child(label(
-                    format!("{}  →  {}", phase_name(g, name), route_name(g, name, route)),
-                    TEXT,
-                ));
+                body = body.child(
+                    label(
+                        format!("{}  →  {}", phase_name(g, name), route_name(g, name, route)),
+                        TEXT,
+                    )
+                    .debug_selector(|| format!("inspecting-route-{name}-{route}")),
+                );
                 if let Some(targets) = g
                     .structure
                     .as_ref()
@@ -299,7 +420,7 @@ impl Desktop {
                     traversals = traversals.child(self.history_button(
                         id,
                         a.completed,
-                        format!("Attempt #{}", a.attempt),
+                        attempt_label(a.attempt),
                         cx,
                     ))
                 }
@@ -386,10 +507,9 @@ impl Desktop {
                 ));
                 let mut links = row().gap_1().flex_wrap();
                 for (kind, m) in [("Publisher", &s.publisher), ("Subscriber", &s.reader)] {
-                    links = links.child(self.jump(
-                        id,
-                        Pick::Agent(m.id.clone(), m.attempt_id.clone()),
-                        format!("{kind} · {}", m.role),
+                    links = links.child(self.conversation_link(
+                        &m.id,
+                        format!("{kind} · {} ↗", m.role),
                         cx,
                     ))
                 }

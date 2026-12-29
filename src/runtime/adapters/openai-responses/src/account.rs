@@ -6,7 +6,7 @@ use crate::{
 };
 use reqwest::Url;
 use std::{
-    env, fs, io,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -24,34 +24,12 @@ pub struct AccountStore {
 
 impl AccountStore {
     pub fn default_location() -> io::Result<Self> {
-        let home = env::var_os("SYZYGY_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::home_dir().map(|p| p.join(".syzygy")))
-            .ok_or_else(|| io::Error::other("set SYZYGY_HOME to a private directory"))?;
-        Self::at(home)
+        Self::at(syzygy_local_home::directory()?)
     }
 
     pub fn at(directory: impl Into<PathBuf>) -> io::Result<Self> {
         let directory = directory.into();
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&directory)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if fs::metadata(&directory)?.permissions().mode() & 0o077 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Syzygy data directory must be private (mode 0700)",
-                ));
-            }
-        }
+        syzygy_local_home::ensure_private(&directory)?;
         Ok(Self {
             directory,
             codex: Default::default(),
@@ -98,7 +76,7 @@ impl AccountStore {
         match fs::read(self.directory.join("codex.link")) {
             Ok(bytes) => Ok(serde_json::from_slice(&unprotect(&bytes)?)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Err("Connect Codex with `syzygy login codex` first".into())
+                Err("Codex account is not connected".into())
             }
             Err(e) => Err(e.into()),
         }
@@ -175,7 +153,7 @@ impl AccountStore {
     pub fn session(&self, client: &ChatGpt) -> AccountResult<Session> {
         client.require_registered()?;
         let _guard = self.lock(Backend::ChatGpt)?;
-        let mut session = self.stored()?.ok_or("Sign in with `syzygy login` first")?;
+        let mut session = self.stored()?.ok_or("ChatGPT account is not connected")?;
         if session.needs_refresh() {
             crate::auth::stage(client, &mut session)?;
             // Save the rotation before the separate verification-key request.
@@ -198,7 +176,7 @@ impl AccountStore {
         match backend {
             Backend::ChatGpt => Ok(self
                 .stored()?
-                .ok_or("Sign in with `syzygy login` first")?
+                .ok_or("ChatGPT account is not connected")?
                 .replay_scope()),
             Backend::Codex => Ok(self.codex_link()?.scope),
         }

@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 use syzygy_provider_projection::{Kind, Media, ToolNames, kind, media, token_usage};
 use syzygy_runtime_contracts::model::{
-    ErrorKind, FileRef, Files, ModelItem, ModelReply, OutputFormat, Part, ProviderError,
-    ReplayScope, RequestOptions, Tool, ToolCall, ToolChoice, ToolInput, ToolResult, settled_calls,
+    Discovery, ErrorKind, FileRef, Files, ModelItem, ModelReply, OutputFormat, Part, Presentation,
+    ProviderError, ReplayScope, RequestOptions, Tool, ToolCall, ToolChoice, ToolInput, ToolResult,
+    settled_calls,
 };
 
 use crate::{DEFAULT_MAX_TOKENS, PROVIDER, Settings};
@@ -23,8 +24,7 @@ pub(crate) struct Catalog {
     connection: String,
     naming: ToolNames,
     names: HashMap<String, (String, String)>,
-    /// The Claude Code profile requests the clear-thinking policy.
-    claude_code: bool,
+    presentation: Presentation,
 }
 
 /// The exact request body for a response to `history`, and the catalogue
@@ -53,11 +53,13 @@ pub(crate) fn prepare(
         connection: connection.into(),
         naming: settings.tool_names,
         names: HashMap::new(),
-        claude_code: options.context_management,
+        presentation: options.presentation.clone(),
     };
     let mut tools = catalog.advertise(options)?;
-    if catalog.claude_code && catalog.names.contains_key("ToolSearch") {
-        catalog.defer(&mut tools, history)?;
+    if let Some(discovery) = &options.presentation.discovery
+        && catalog.names.contains_key(&discovery.search)
+    {
+        catalog.defer(&mut tools, history, discovery)?;
     }
     use syzygy_runtime_contracts::model::ProviderTool;
     for ability in &options.provider_tools {
@@ -92,7 +94,7 @@ pub(crate) fn prepare(
     let mut transcript = Transcript::default();
     for item in history {
         match item {
-            ModelItem::Developer(text) if catalog.claude_code => transcript.note(text),
+            ModelItem::Developer(text) if catalog.presentation.turn_notes => transcript.note(text),
             ModelItem::Developer(text) if transcript.messages.is_empty() => system.push(text),
             ModelItem::Developer(text) => {
                 transcript.text(&format!("<system-reminder>\n{text}\n</system-reminder>"))
@@ -109,7 +111,7 @@ pub(crate) fn prepare(
             }
         }
     }
-    let messages = transcript.finish(catalog.claude_code, options.summarizing)?;
+    let messages = transcript.finish(catalog.presentation.cache_last_turn, options.summarizing)?;
     let mut system: Vec<Value> = system
         .into_iter()
         .filter(|text| !text.trim().is_empty())
@@ -133,10 +135,10 @@ pub(crate) fn prepare(
         "max_tokens": options.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
         "stream": true,
     });
-    if catalog.claude_code {
-        if options.max_output_tokens.is_none() {
-            body["max_tokens"] = json!(128000);
-        }
+    if catalog.presentation.use_model_defaults && options.max_output_tokens.is_none() {
+        body["max_tokens"] = json!(crate::catalog::model(model).output_limit);
+    }
+    if options.context_management {
         body["context_management"] =
             json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]});
     }
@@ -163,7 +165,7 @@ pub(crate) fn prepare(
     // Subscription requests do not advertise the display-updates and
     // block-binding betas. Hosted tools also use this transport, even
     // though their isolated requests have no Claude Code context.
-    if catalog.claude_code || billing {
+    if catalog.presentation.omit_thinking || billing {
         body["thinking"] = json!({"type":"adaptive","display":"omitted"});
     } else {
         body["thinking"] = json!({"type":"adaptive","display":"updates",
@@ -173,8 +175,10 @@ pub(crate) fn prepare(
     let mut output = Map::new();
     if let Some(effort) = &options.reasoning_effort {
         output.insert("effort".into(), effort.as_str().into());
-    } else if catalog.claude_code {
-        output.insert("effort".into(), "medium".into());
+    } else if catalog.presentation.use_model_defaults
+        && let Some(effort) = crate::catalog::model(model).default_reasoning
+    {
+        output.insert("effort".into(), effort.into());
     }
     match &options.output_format {
         None | Some(OutputFormat::Text) => {}
@@ -302,10 +306,14 @@ fn same_call(stored: &ToolCall, native: &ToolCall) -> bool {
         && input(stored).is_some_and(|stored| Some(stored) == input(native))
 }
 
-/// Only a successful ToolSearch can add deferred references to the catalog.
-fn references<'a>(call: &ToolCall, result: &'a ToolResult) -> Option<Vec<&'a Value>> {
+/// References may only be produced by the registered discovery tool.
+fn references<'a>(
+    call: &ToolCall,
+    result: &'a ToolResult,
+    discovery: &Discovery,
+) -> Option<Vec<&'a str>> {
     if call.namespace.is_some()
-        || call.name != "ToolSearch"
+        || call.name != discovery.search
         || result.output.error
         || result.output.parts.is_empty()
     {
@@ -316,10 +324,10 @@ fn references<'a>(call: &ToolCall, result: &'a ToolResult) -> Option<Vec<&'a Val
         .parts
         .iter()
         .map(|part| match part {
-            Part::Json { value }
-                if value["type"] == "tool_reference" && value["tool_name"].is_string() =>
-            {
-                Some(value)
+            Part::ToolReference { name } => Some(name.as_str()),
+            // Read references in transcripts from versions predating structured parts.
+            Part::Json { value } if value["type"] == "tool_reference" => {
+                value["tool_name"].as_str()
             }
             _ => None,
         })
@@ -333,16 +341,21 @@ fn tool_result(
     call: &ToolCall,
     result: &ToolResult,
     sources: &Sources<'_>,
-    claude_code: bool,
+    presentation: &Presentation,
 ) -> Result<Value, ProviderError> {
     let mut block = json!({"type":"tool_result","tool_use_id":call.call_id});
     // Claude Code returns a string for a native tool's single text result.
     // External tools, media and mixed results use ordered content blocks.
-    if claude_code && let Some(items) = references(call, result) {
-        block["content"] = json!(items);
-    } else if claude_code
+    if let Some(discovery) = &presentation.discovery
+        && let Some(items) = references(call, result, discovery)
+    {
+        block["content"] = items
+            .into_iter()
+            .map(|name| json!({"type":"tool_reference","tool_name":name}))
+            .collect();
+    } else if presentation.compact_text
         && call.namespace.is_none()
-        && (!matches!(call.name.as_str(), "Agent" | "SendMessage") || result.output.error)
+        && (!presentation.block_results.contains(&call.name) || result.output.error)
         && let [Part::Text { text }] = result.output.parts.as_slice()
         && !text.trim().is_empty()
     {
@@ -379,9 +392,11 @@ impl Sources<'_> {
         for part in parts {
             match part {
                 Part::Text { text } if text.trim().is_empty() => {}
-                Part::Text { text } => blocks.push(json!({"type":"text","text":text})),
-                Part::Json { value } => {
-                    blocks.push(json!({"type":"text","text":value.to_string()}))
+                Part::Text { text } | Part::TaskPayload { text } => {
+                    blocks.push(json!({"type":"text","text":text}))
+                }
+                Part::Json { .. } | Part::ToolReference { .. } => {
+                    blocks.push(json!({"type":"text","text":part.to_text()}))
                 }
                 Part::File(file) => match self.stored(file) {
                     Some(block) => blocks.push(block),
@@ -442,47 +457,42 @@ fn inline(media: Media) -> Value {
 
 impl Catalog {
     /// Local control tools have handlers from the start. Their schemas
-    /// enter the prompt only after a successful ToolSearch in this history.
+    /// enter the prompt only after successful discovery in this history.
     fn defer(
         &mut self,
         tools: &mut Vec<Value>,
         history: &[ModelItem],
+        discovery: &Discovery,
     ) -> Result<(), ProviderError> {
-        const CONTROLS: [&str; 10] = [
-            "CronCreate",
-            "CronDelete",
-            "CronList",
-            "EnterWorktree",
-            "ExitWorktree",
-            "Monitor",
-            "SendMessage",
-            "TaskStop",
-            "WebFetch",
-            "WebSearch",
-        ];
-        if !CONTROLS.iter().any(|name| self.names.contains_key(*name)) {
+        if !discovery
+            .deferred
+            .iter()
+            .any(|name| self.names.contains_key(name))
+        {
             return Ok(());
+        }
+        if discovery
+            .placeholder
+            .as_ref()
+            .is_some_and(|p| self.names.contains_key(&p.name))
+        {
+            return Err(invalid(
+                "discovery placeholder conflicts with a registered tool",
+            ));
         }
         let mut loaded = std::collections::HashSet::new();
         for item in history {
             if let ModelItem::Assistant { reply, results } = item {
                 for (call, result) in settled_calls(reply, results)? {
-                    if let Some(items) = references(call, result) {
-                        for item in items {
-                            loaded.insert(
-                                item["tool_name"]
-                                    .as_str()
-                                    .expect("validated reference")
-                                    .to_owned(),
-                            );
-                        }
+                    if let Some(items) = references(call, result, discovery) {
+                        loaded.extend(items);
                     }
                 }
             }
         }
         tools.retain_mut(|declaration| {
             let name = declaration["name"].as_str().unwrap_or_default();
-            if !CONTROLS.contains(&name) {
+            if !discovery.deferred.iter().any(|n| n == name) {
                 return true;
             }
             if loaded.contains(name) {
@@ -493,16 +503,26 @@ impl Catalog {
                 false
             }
         });
-        let index = tools
-            .iter()
-            .position(|t| t["name"] == "Write")
-            .unwrap_or(tools.len());
-        tools.insert(index,json!({"name":"DeferredToolPlaceholder","description":"Reserved placeholder that keeps deferred tool loading active; never call this tool.","input_schema":{"type":"object","properties":{}},"defer_loading":true}));
+        if let Some(placeholder) = &discovery.placeholder {
+            let index = tools
+                .iter()
+                .position(|t| t["name"] == placeholder.before)
+                .unwrap_or(tools.len());
+            tools.insert(
+                index,
+                json!({
+                    "name":placeholder.name,
+                    "description":placeholder.description,
+                    "input_schema":{"type":"object","properties":{}},
+                    "defer_loading":true
+                }),
+            );
+        }
         Ok(())
     }
     fn wire_name(&self, namespace: &str, name: &str) -> String {
         self.naming
-            .prefixed(if self.claude_code { "mcp__" } else { "" }, namespace, name)
+            .prefixed(&self.presentation.namespace_prefix, namespace, name)
     }
     fn scope(&self) -> ReplayScope<'_> {
         ReplayScope {
@@ -547,12 +567,12 @@ impl Catalog {
                 if !function.description.is_empty() {
                     descriptor["description"] = function.description.as_str().into();
                 }
-                descriptor["input_schema"] = function.parameters.clone();
+                descriptor["input_schema"] = crate::schema::input(&wire, &function.parameters)?;
                 tools.push(descriptor);
             }
             // The compiler groups handlers by capability. Claude Code lists
             // its local tools by name in the cached prefix instead.
-            if self.claude_code && namespace.top_level() {
+            if self.presentation.sorted_tools && namespace.top_level() {
                 tools[start..].sort_unstable_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
             }
         }
@@ -584,7 +604,7 @@ impl Catalog {
             transcript.assistant(content);
         }
         for (call, result) in settled_calls(reply, results)? {
-            transcript.user(tool_result(call, result, sources, self.claude_code)?);
+            transcript.user(tool_result(call, result, sources, &self.presentation)?);
         }
         Ok(())
     }
@@ -604,7 +624,9 @@ impl Catalog {
                     .ok()
                     .filter(Value::is_object)
                     .ok_or_else(|| invalid("a tool call's arguments must be a JSON object"))?,
-                ToolInput::Custom { input } => json!({ "input": input }),
+                ToolInput::Custom { input } => {
+                    Value::Object(syzygy_runtime_contracts::model::freeform_object(input))
+                }
             };
             // A call to a tool the model was not offered keeps its name.
             let name = match &call.namespace {

@@ -291,37 +291,45 @@ impl Desktop {
         self.trim_transcripts();
     }
 
+    pub(super) fn read_children(
+        &self,
+        cx: &Context<Self>,
+    ) -> Task<std::result::Result<sidebar::Changes, String>> {
+        let store = self.store.clone();
+        let known = sidebar::known(&self.chats);
+        cx.background_executor()
+            .spawn(async move { sidebar::Changes::read(&store, known).map_err(|e| e.to_string()) })
+    }
+
+    pub(super) fn merge_children(&mut self, changes: sidebar::Changes, cx: &mut Context<Self>) {
+        let start = self.chats.len();
+        changes.merge(&mut self.chats);
+        let visible = self.visible_chats();
+        for i in start..self.chats.len() {
+            if self.chats[i].agent
+                && (visible.contains(&i)
+                    || self.chats[i].parent.is_some_and(|p| visible.contains(&p)))
+            {
+                self.request_refresh(i, false, cx);
+            }
+        }
+        self.trim_transcripts();
+        cx.notify();
+    }
+
     pub(super) fn discover_children(&mut self, cx: &mut Context<Self>) {
         if self.discovering {
             self.discover_again = true;
             return;
         }
         self.discovering = true;
-        let store = self.store.clone();
-        let known = sidebar::known(&self.chats);
-        let task = cx
-            .background_executor()
-            .spawn(async move { sidebar::Changes::read(&store, known).map_err(|e| e.to_string()) });
+        let task = self.read_children(cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.discovering = false;
                 match result {
-                    Ok(changes) => {
-                        let start = this.chats.len();
-                        changes.merge(&mut this.chats);
-                        let visible = this.visible_chats();
-                        for i in start..this.chats.len() {
-                            if this.chats[i].agent
-                                && (visible.contains(&i)
-                                    || this.chats[i].parent.is_some_and(|p| visible.contains(&p)))
-                            {
-                                this.request_refresh(i, false, cx);
-                            }
-                        }
-                        this.trim_transcripts();
-                        cx.notify();
-                    }
+                    Ok(changes) => this.merge_children(changes, cx),
                     Err(e) => eprintln!("Refreshing sidebar: {e}"),
                 }
                 if std::mem::take(&mut this.discover_again) {

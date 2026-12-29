@@ -5,12 +5,12 @@ impl Profile for Codex {
         true
     }
     fn supports_plan_mode(&self) -> bool {
-        true
+        crate::catalog::ProfileKind::Codex.supports_plan_mode()
     }
     fn prepare_history(
         &self,
         history: &mut Vec<runtime::contracts::model::ModelItem>,
-        checkpoint: Option<&runtime::engine::CompactionCheckpoint>,
+        checkpoint: Option<(usize, &runtime::engine::CompactionCheckpoint)>,
     ) {
         use runtime::contracts::model::{ModelItem, Part};
 
@@ -21,11 +21,8 @@ impl Profile for Codex {
         while let Some(item) = history.get(at) {
             match item {
                 ModelItem::Developer(_) | ModelItem::Reasoning(_) => at += 1,
-                ModelItem::Assistant { reply, results }
-                    if results.is_empty()
-                        && reply.replay.is_null()
-                        && checkpoint
-                            .is_some_and(|c| reply.id == format!("checkpoint:{}", c.n)) =>
+                ModelItem::Assistant { reply, .. }
+                    if checkpoint.is_some_and(|(index, _)| at == index) =>
                 {
                     handoff = Some(ModelItem::user(format!(
                         "{}{}",
@@ -61,8 +58,11 @@ impl Profile for Codex {
         policy.instructions = include_str!("../codex/vendor/summary.md").into();
         Some(policy)
     }
-    fn inline_summary(&self) -> bool {
-        true
+    fn summary_options(&self) -> SummaryOptions {
+        SummaryOptions {
+            inline: true,
+            export_transcript: false,
+        }
     }
     fn skill_tool(
         &self,
@@ -84,11 +84,10 @@ impl Profile for Codex {
     fn variant(&self, m: &ModelFacts) -> String {
         codex::models::variant(&m.model).into()
     }
-    fn needs(&self, _: &Variant) -> WireNeeds {
-        WireNeeds {
-            freeform_tools: true,
-            ..Default::default()
-        }
+    fn needs(&self, variant: &Variant) -> WireNeeds {
+        let mut needs = WireNeeds::default();
+        needs.presentation.script_execution = codex::models::code_mode(variant);
+        needs
     }
     fn prompt(&self, v: &Variant) -> Option<Block> {
         Some(block(Role::BasePrompt, codex::models::instructions(v)))
@@ -117,7 +116,16 @@ impl Profile for Codex {
                 _ => Capability::SubAgents,
             };
             if (mode || capability == Capability::SubAgents) && c.contains(capability) {
-                tools.push(function(capability, spec, codex::collaboration::invoke))
+                tools.push(function(
+                    capability,
+                    if matches!(name.as_str(), "list_agents" | "list_agent_models") {
+                        Operation::Read
+                    } else {
+                        Operation::Interact
+                    },
+                    spec,
+                    codex::collaboration::invoke,
+                ))
             }
         }
         let Some(agent) = agent else { return tools };
@@ -136,6 +144,7 @@ impl Profile for Codex {
         {
             tools.push(function(
                 Capability::Search,
+                Operation::Interact,
                 &codex::collaboration::DIRECT["send_message"],
                 codex::collaboration::invoke,
             ));
@@ -299,7 +308,12 @@ impl Codex {
             AskTool.call(ctx, json!({"message":message}).as_object().unwrap())
         };
         let (ask, planning) = &*INPUT;
-        nested.push(function(OperatorInput, planning, question));
-        codex.push(function(OperatorInput, ask, question));
+        nested.push(function(
+            OperatorInput,
+            Operation::Interact,
+            planning,
+            question,
+        ));
+        codex.push(function(OperatorInput, Operation::Interact, ask, question));
     }
 }

@@ -46,11 +46,7 @@ fn scoped_registry(
         account,
     } = session;
     let mut registry = Registries::default();
-    let workflows = if config
-        .application_tools()
-        .iter()
-        .any(|t| t == syzygy_app_definitions::workflows::LAUNCH)
-    {
+    let workflows = if syzygy_app_definitions::workflows::can_launch(config) {
         home.workflows()
             .map_err(|e| Error::Invalid(e.to_string()))?
     } else {
@@ -67,13 +63,17 @@ fn scoped_registry(
     );
     Local {
         tasks: tasks(),
-        shell: Arc::new(processes().scoped(run.map(|run| run.cancel.clone()))),
+        shell: Arc::new(
+            processes()
+                .scoped(run.map(|run| run.cancel.clone()))
+                .with_session_host(home.session_host.clone()),
+        ),
         approve,
     }
     .register_with_sessions(
         &mut registry,
         facts,
-        Some(home.accounts.directory().join("mcp.json")),
+        Some(home.directory.join("mcp.json")),
         run.map(|run| run.mcp.clone()).unwrap_or_default(),
     )?;
     home.supply(&mut registry, config, account, facts.permissions)

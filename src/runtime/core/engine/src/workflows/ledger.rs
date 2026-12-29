@@ -489,6 +489,7 @@ pub(super) fn phase_input(
         attempt_id: position.attempt_id.clone(),
         epoch: ledger.epoch,
         launch: launch.input.clone(),
+        launch_data: launch.data.clone(),
         inputs: position
             .inputs
             .iter()

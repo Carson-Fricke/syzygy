@@ -13,6 +13,7 @@ mod http;
 mod media;
 mod names;
 mod reasoning;
+pub mod schema;
 mod sse;
 mod usage;
 

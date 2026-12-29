@@ -7,6 +7,53 @@ use std::collections::HashSet;
 use syzygy_runtime_storage::{CONVERSATION, Query};
 
 impl Engine {
+    /// Whether this run still belongs to a live execution tree with work to
+    /// recover. A stop can be durable before its child cancellations land.
+    pub fn workflow_resumable(&self, id: &str) -> Result<bool, Error> {
+        let mut child = self.conversation(id)?;
+        if child.kind != crate::Kind::Workflow {
+            return Ok(false);
+        }
+        // A run waiting only for a question, job or other external input
+        // needs no worker until that input lands.
+        if self.activity(id)? == Activity::Waiting && self.ready_agents(id)?.is_empty() {
+            return Ok(false);
+        }
+        for _ in 0..256 {
+            if child.kind == crate::Kind::Workflow
+                && self.run(&child.id)?.state != crate::RunState::Running
+            {
+                return Ok(false);
+            }
+            let Some(owner) = &child.parent else {
+                return Ok(
+                    child.kind == crate::Kind::Chat && self.capabilities(&child.id, 0)?.can_resume
+                );
+            };
+            let parent = crate::state::local(self, owner)?;
+            if parent.cancelled() {
+                return Ok(false);
+            }
+            if parent.barrier() > 0 {
+                let handle = crate::entries::agent_handle(&child.id, child.term);
+                let pending = crate::entries::pending_id(&handle);
+                if self
+                    .log()
+                    .read(
+                        &Query::conversation(self.workspace(), owner)
+                            .ids(&[&pending])
+                            .after(parent.barrier()),
+                    )?
+                    .is_empty()
+                {
+                    return Ok(false);
+                }
+            }
+            child = self.conversation(owner)?;
+        }
+        Err(Error::Invalid("ownership tree too deep".into()))
+    }
+
     /// All engine nodes in workspace creation order. Consumers can collapse
     /// workflow nodes without interpreting storage records.
     pub fn hierarchy(&self) -> Result<Vec<(String, Created)>, Error> {

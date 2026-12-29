@@ -129,8 +129,8 @@ impl Host for Local {
         let c = c.unwrap();
         let providers = self
             .registry
-            .models
-            .keys()
+            .model_ids()
+            .into_iter()
             .flat_map(|m| self.registry.candidates(m))
             .map(|(binding, _)| {
                 (
@@ -180,20 +180,23 @@ fn registry() -> Registries {
     let mut rows = vec![];
     for name in ["a", "b"] {
         r.harnesses.register(Arc::new(TestProfile(name))).unwrap();
-        r.models.insert(
-            name.into(),
-            ModelFacts {
-                model: name.into(),
-                family: Family::Other("test".into()),
-                default_harness: name.into(),
-                context_window: 128_000,
-                max_context_window: Some(400_000),
-                output_limit: 128,
-                reasoning: vec!["high".into(), "low".into()],
-                default_reasoning: None,
-                default_fast: false,
-            },
-        );
+        for fingerprint in ["z", "x"] {
+            r.register_model(
+                "test",
+                fingerprint,
+                ModelFacts {
+                    model: name.into(),
+                    family: Family::Other("test".into()),
+                    default_harness: name.into(),
+                    context_window: 128_000,
+                    max_context_window: Some(400_000),
+                    output_limit: 128,
+                    reasoning: vec!["high".into(), "low".into()],
+                    default_reasoning: None,
+                    default_fast: false,
+                },
+            );
+        }
         rows.push(ProviderModel {
             model: name.into(),
             id: name.into(),
@@ -720,6 +723,10 @@ fn model_binding_uses_the_catalog_id_and_rejects_mislabeled_rows() {
     let mut r = registry();
     let mut provider = r.providers.remove("test").unwrap();
     provider.id = "deployment".into();
+    r.models = std::mem::take(&mut r.models)
+        .into_iter()
+        .map(|((_, a, m), f)| ((provider.id.clone(), a, m), f))
+        .collect();
     for account in &mut r.accounts {
         account.provider = provider.id.clone();
     }
@@ -1024,4 +1031,42 @@ fn unused_settings_leave_saved_definitions_unchanged() {
     assert!(resolved.get("fast").is_none() && resolved.get("context_window").is_none());
     let support = serde_json::to_value(Support::default()).unwrap();
     assert!(support.get("fast").is_none() && support.get("incremental").is_none());
+}
+
+#[test]
+fn one_model_can_have_distinct_defaults_and_limits_on_two_connections() {
+    let mut r = registry();
+    let mut second = r.providers["test"].clone();
+    second.id = "other".into();
+    let mut facts = r.models[&("test".into(), "x".into(), "a".into())].clone();
+    facts.context_window = 42_000;
+    facts.default_reasoning = Some("low".into());
+    r.register_model("other", "new", facts);
+    r.accounts.push(Account {
+        provider: "other".into(),
+        fingerprint: "new".into(),
+    });
+    r.providers.insert("other".into(), second);
+    r.tool_calling.insert(("other".into(), "a".into()));
+    for (name, window) in [("test", 128_000), ("other", 42_000)] {
+        let config = config()
+            .with_provider(ProviderPick::Named(name.into()))
+            .unwrap();
+        let resolution = config.resolve(&r, &Policy).unwrap();
+        assert_eq!(r.facts(&resolution).unwrap().context_window, window);
+    }
+}
+
+#[test]
+fn family_names_round_trip_old_and_new_catalogs() {
+    for legacy in [
+        serde_json::json!("Claude"),
+        serde_json::json!("Gpt"),
+        serde_json::json!("DeepSeek"),
+        serde_json::json!({"Other":"custom"}),
+        serde_json::json!("new-family"),
+    ] {
+        let decoded: Family = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+    }
 }

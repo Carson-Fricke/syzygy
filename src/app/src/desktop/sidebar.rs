@@ -2,13 +2,15 @@
 use super::motion::{self, Button, Hover, HoverExt};
 use super::{
     Desktop,
-    view::{ACTIVE_CHAT, HOVER, MUTED, SIDEBAR, TEXT, icon, label, row, stack},
+    view::{ACTIVE_CHAT, HOVER, MUTED, SIDEBAR, TEXT, fading_label, icon, label, row, stack},
+    workflow,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
     IconName, Sizable,
     button::ButtonVariants,
     menu::{DropdownMenu, PopupMenuItem},
+    tooltip::Tooltip,
 };
 use std::sync::{Arc, LazyLock};
 mod tree;
@@ -40,10 +42,31 @@ enum SidebarRow {
         depth: usize,
         name: String,
     },
+    Attempt {
+        index: usize,
+        depth: usize,
+        ordinal: usize,
+        child: Option<usize>,
+    },
     Archived,
 }
 
 const ROW_HEIGHT: Pixels = px(32.);
+
+fn workflow_row(key: String, depth: usize, width: Pixels, selected: bool) -> motion::HoverDiv {
+    let indent = (8. + 14. * depth as f32).min(f32::from(width - px(110.)).max(0.));
+    row()
+        .id(SharedString::from(key))
+        .pl(px(indent))
+        .w(width)
+        .h(ROW_HEIGHT)
+        .flex_none()
+        .rounded_md()
+        .cursor_pointer()
+        .transition(move |el, t| el.bg(chat_background(selected, t)))
+        .gap_1()
+        .pr_2()
+}
 
 // Keep the grip clear of the native window resize border.
 const COLLAPSED: Pixels = px(12.);
@@ -101,47 +124,8 @@ fn chevron(open: bool) -> IconName {
     }
 }
 
-// The unwrapped line keeps its natural width. Its parent clips it at the
-// moving edge. Fitting titles stay opaque, even while the controls appear.
-fn sidebar_name(text: String, background: Hsla, trailing: Pixels) -> Div {
-    let line = row()
-        .mr(trailing)
-        .relative()
-        .flex_none()
-        .whitespace_nowrap()
-        .text_size(px(13.5))
-        .line_height(px(20.))
-        .child(text)
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |line, _, window, _| {
-                    let clip = window.content_mask().bounds;
-                    let overflow = line.right() - clip.right();
-                    if overflow <= px(0.) || clip.size.width <= px(0.) {
-                        return;
-                    }
-                    let width = px(24.).min(clip.size.width * 0.6).min(overflow * 3.);
-                    let fade = Bounds::new(
-                        point(clip.right() - width, line.top()),
-                        size(width, line.size.height),
-                    );
-                    window.paint_quad(fill(
-                        fade,
-                        linear_gradient(
-                            90.,
-                            linear_color_stop(background.opacity(0.), 0.),
-                            linear_color_stop(background, 1.),
-                        ),
-                    ));
-                },
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        );
-    row().flex_initial().min_w_0().overflow_hidden().child(line)
+fn title(text: String) -> Div {
+    row().text_size(px(13.5)).line_height(px(20.)).child(text)
 }
 
 fn chat_background(active: bool, t: f32) -> Hsla {
@@ -257,7 +241,7 @@ impl Desktop {
                         17.,
                     ))
                     .child(
-                        sidebar_name(group.name(), rgb(SIDEBAR).into(), px(0.))
+                        fading_label(title(group.name()), rgb(SIDEBAR).into(), px(0.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .debug_selector(|| format!("workspace-title-{i}")),
                     )
@@ -290,6 +274,25 @@ impl Desktop {
                     ),
             )
             .on_hover(hover.listener())
+    }
+
+    fn child_toggle(&self, i: usize, cx: &mut Context<Self>) -> Button {
+        let chat = &self.chats[i];
+        Button::new(("children", i))
+            .xsmall()
+            .ghost()
+            .icon(chevron(chat.expanded))
+            .tooltip(if chat.expanded {
+                "Hide children"
+            } else {
+                "Show children"
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let chat = &mut this.chats[i];
+                chat.expanded = !chat.expanded;
+                cx.notify()
+            }))
     }
 
     fn chat_row(
@@ -338,23 +341,7 @@ impl Desktop {
             )
         }
         if has_children {
-            line = line.child(
-                Button::new(("children", i))
-                    .xsmall()
-                    .ghost()
-                    .icon(chevron(chat.expanded))
-                    .tooltip(if chat.expanded {
-                        "Hide children"
-                    } else {
-                        "Show children"
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        let chat = &mut this.chats[i];
-                        chat.expanded = !chat.expanded;
-                        cx.notify()
-                    })),
-            );
+            line = line.child(self.child_toggle(i, cx));
         } else {
             line = line.child(div().w(px(22.)).flex_none())
         }
@@ -368,8 +355,8 @@ impl Desktop {
             .min_w(slot)
             .pr(reserved)
             .child(
-                sidebar_name(
-                    chat.title.clone(),
+                fading_label(
+                    title(chat.title.clone()),
                     Hsla::from(rgb(SIDEBAR)).blend(background),
                     slot - reserved,
                 )
@@ -447,48 +434,122 @@ impl Desktop {
                 .into_any_element(),
             SidebarRow::Phase { index, depth, name } => {
                 let index = *index;
-                let page = super::tabs::Page {
-                    index,
-                    phase: Some(super::tabs::PhaseView {
-                        name: name.to_owned(),
-                        attempt: None,
-                    }),
-                };
-                let Some(wf) = &self.chats[index].workflow else {
+                let Some(g) = self.chats[index]
+                    .workflow
+                    .as_ref()
+                    .and_then(|wf| wf.graph.as_ref())
+                else {
                     return div().into_any_element();
                 };
-                let (tone, state) = wf.phase_status(name);
-                let active = self.active == index
-                    && self.tabs[&self.focused]
-                        .page
-                        .phase
-                        .as_ref()
-                        .is_some_and(|p| p.name == *name);
-
-                row()
-                    .id(SharedString::from(format!("phase-{index}-{name}")))
-                    .pl(px(25. + 16. * (depth + 1) as f32))
-                    .h(ROW_HEIGHT)
-                    .rounded_md()
-                    .flex_none()
-                    .cursor_pointer()
-                    .transition(move |el, t| el.bg(chat_background(active, t)))
-                    .gap_2()
-                    .pr_2()
+                let state = workflow::phase_status(g, name);
+                let title = workflow::phase_name(g, name);
+                let tip = format!("{title} · {}", state.text);
+                let name = name.clone();
+                let tab = &self.tabs[&self.focused];
+                let selected = tab.page.index == index
+                    && tab.page.phase.is_none()
+                    && tab.graph.inspecting(&name);
+                workflow_row(format!("phase-{index}-{name}"), *depth, width, selected)
+                    .debug_selector(|| format!("sidebar-phase-{index}-{name}"))
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .child(
-                        div()
-                            .size(px(8.))
-                            .flex_none()
-                            .rounded_full()
-                            .border_2()
-                            .border_color(rgb(tone)),
+                        icon(state.glyph, 14.)
+                            .text_color(rgb(state.tone))
+                            .flex_none(),
                     )
-                    .child(label(name.to_owned(), 0xc7c7ce).flex_1().truncate())
-                    .child(label(state, tone).text_size(px(10.)).truncate())
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.open_page(page.clone(), w.modifiers().shift, w, cx)
-                    }))
+                    .child(
+                        label(title, if state.tone == MUTED { MUTED } else { TEXT })
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .when(width >= px(205.), |r| {
+                        r.child(
+                            label(state.text, state.tone)
+                                .ml_1()
+                                .text_size(px(10.))
+                                .flex_none(),
+                        )
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.show_phase(index, &name, w, cx)),
+                    )
                     .into_any_element()
+            }
+            SidebarRow::Attempt {
+                index,
+                depth,
+                ordinal,
+                child,
+            } => {
+                let index = *index;
+                let Some(g) = self.chats[index]
+                    .workflow
+                    .as_ref()
+                    .and_then(|wf| wf.graph.as_ref())
+                else {
+                    return div().into_any_element();
+                };
+                let a = &g.attempts[*ordinal];
+                let page = workflow::attempt_page(index, a);
+                let selected = self.tabs[&self.focused].page == page || *child == Some(self.active);
+                let role = g
+                    .structure
+                    .as_ref()
+                    .and_then(|s| s.actors.get(&a.phase))
+                    .map(String::as_str)
+                    .unwrap_or(if a.agent.is_some() { "Agent" } else { "Result" });
+                let tone = if selected {
+                    ACTIVE_CHAT
+                } else if a.completed.is_some() {
+                    MUTED
+                } else {
+                    workflow::phase_status(g, &a.phase).tone
+                };
+                let branch = child.filter(|&i| !self.chats[i].children.is_empty());
+                workflow_row(
+                    format!("attempt-{index}-{ordinal}"),
+                    *depth,
+                    width,
+                    selected,
+                )
+                .debug_selector(|| format!("sidebar-attempt-{index}-{}-{}", a.phase, a.attempt))
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h_full()
+                        .flex_none()
+                        .bg(rgb(0x414147))
+                        .mr_1(),
+                )
+                .when_some(branch, |r, i| r.child(self.child_toggle(i, cx)))
+                .child(
+                    icon(
+                        if a.agent.is_some() {
+                            IconName::Bot
+                        } else {
+                            IconName::BookOpen
+                        },
+                        14.,
+                    )
+                    .text_color(rgb(tone))
+                    .flex_none(),
+                )
+                .child(
+                    label(role.to_owned(), if selected { TEXT } else { 0xc7c7ce })
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .child(
+                    label(workflow::attempt_label(a.attempt), tone)
+                        .flex_none()
+                        .text_size(px(11.)),
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.open_page(page.clone(), w.modifiers().shift, w, cx)
+                }))
+                .into_any_element()
             }
             SidebarRow::Archived => row()
                 .h(ROW_HEIGHT)
@@ -526,7 +587,7 @@ impl Desktop {
             if chat.expanded
                 && let Some(workflow) = &chat.workflow
             {
-                workflow.phases().hash(&mut hash);
+                workflow.cursor().hash(&mut hash);
             }
         }
         hash.finish()
@@ -538,19 +599,7 @@ impl Desktop {
         tree::group_roots(&self.chats, &mut roots);
         for (i, (group, children)) in self.workspaces.iter().zip(roots).enumerate() {
             rows.push(SidebarRow::Workspace(i));
-            for (index, depth) in rows_for(&self.chats, children, group, self.show_archived) {
-                rows.push(SidebarRow::Chat(index, depth));
-                let chat = &self.chats[index];
-                if chat.expanded
-                    && let Some(wf) = &chat.workflow
-                {
-                    rows.extend(wf.phases().into_iter().map(|name| SidebarRow::Phase {
-                        index,
-                        depth,
-                        name: name.to_owned(),
-                    }));
-                }
-            }
+            rows.extend(rows_for(&self.chats, children, group, self.show_archived));
         }
         if self.chats.iter().any(|c| c.archived && !c.removed) {
             rows.push(SidebarRow::Archived);

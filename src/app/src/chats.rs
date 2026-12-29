@@ -181,7 +181,7 @@ impl Chats {
         };
         let causes = self.engine.reprocessing(chat, &next.config, &authority)?;
         let resolved = next.config.resolve(&registry, &Operator)?;
-        let model = &registry.models[&resolved.model];
+        let model = registry.facts(&resolved)?;
         Ok((
             causes,
             resolved.context_window.unwrap_or(model.context_window),

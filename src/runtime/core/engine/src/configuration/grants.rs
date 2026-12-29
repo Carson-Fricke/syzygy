@@ -89,8 +89,9 @@ impl Resources {
             if let Some(s) = summary {
                 summaries.insert(key.clone(), s);
             }
-            registry.models.insert(
-                key.clone(),
+            registry.register_model(
+                &binding.provider,
+                &binding.account,
                 ModelFacts {
                     model: key,
                     family: Family::Other(provider.clone()),

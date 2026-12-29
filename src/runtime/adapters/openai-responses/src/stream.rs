@@ -103,7 +103,7 @@ impl ResponseStream {
         if let Some(id) = self.response_id.take() {
             fields.insert("id".into(), id.into());
         }
-        if let Error::Provider { event, code } = &error {
+        if let Error::Provider { event, code, .. } = &error {
             fields.insert("event".into(), event.as_str().into());
             if let Some(code) = code {
                 fields.insert("code".into(), code.as_str().into());
@@ -194,10 +194,10 @@ impl ResponseStream {
                     .or_else(|| error_code(&response["error"]["code"]))
                     .or_else(|| error_code(&event["error"]["code"]))
                     .or_else(|| error_code(&event["code"]));
+                let retry_after = syzygy_provider_projection::retry_after(
+                    event["headers"]["retry-after"].as_str(),
+                );
                 if let Some(status) = event["status"].as_u64().filter(|s| (400..600).contains(s)) {
-                    let retry_after = syzygy_provider_projection::retry_after(
-                        event["headers"]["retry-after"].as_str(),
-                    );
                     return Err(Error::Http {
                         status: status as u16,
                         code,
@@ -209,6 +209,7 @@ impl ResponseStream {
                 return Err(Error::Provider {
                     event: kind.to_owned(),
                     code,
+                    retry_after,
                 });
             }
             _ => None,

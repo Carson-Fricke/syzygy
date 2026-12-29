@@ -1,13 +1,5 @@
-//! Reading, writing and editing files as Claude Code's Read, Write and Edit
-//! tools do, down to the text each sends back as its result.
-//!
-//! Each function takes a path as the model named it, absolute or relative
-//! to the workspace, and returns the tool's result: `Ok` with what Claude
-//! Code sends back, `Err` with the text it sends as an error result
-//! (`is_error`). Where Claude Code refuses an input before running the
-//! tool, the message is wrapped in `<tool_use_error>` tags, as it sends it.
-//! Every change is put to the host through [`Approve`] before it is written.
-
+//! Workspace file operations, bounded line windows and checked changes.
+//! The caller renders results. Every write passes through approval.
 use std::{
     fmt::Write as _,
     fs, io,
@@ -36,11 +28,7 @@ const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 /// What [`read`] found in a file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Read {
-    /// A text file's lines, each as its number (from 1), a tab and the
-    /// line, joined by line breaks; or, when the lines asked for hold no
-    /// text, a system reminder that the file is empty or shorter than the
-    /// offset.
-    Text(String),
+    Text(TextPage),
     /// An image file, which Claude Code sends as an image block.
     Image {
         media_type: &'static str,
@@ -53,11 +41,30 @@ pub enum Read {
     },
 }
 
+/// A text window preserves line boundaries, including blank lines.
+/// A known total of zero indicates an empty file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TextPage {
+    pub first: usize,
+    pub lines: Vec<String>,
+    pub total: Option<usize>,
+}
+impl TextPage {
+    pub fn numbered(&self, separator: &str) -> String {
+        let mut text = String::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            write!(text, "{}{separator}{line}", self.first + i).unwrap();
+        }
+        text
+    }
+}
+
 /// A file [`write`] or [`edit`] changed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Written {
-    /// The result text for the model.
-    pub text: String,
     /// The file, inside the workspace.
     pub path: PathBuf,
     /// The file's text before the change; `None` when the change created
@@ -113,7 +120,7 @@ fn read_inner(
         .take(SNIFFED as u64)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let image = image_type(&path, &bytes);
+    let image = named_image_type(&path, &bytes);
     let pdf = extension(&path).as_deref() == Some("pdf");
     let wide = bytes.starts_with(&UTF16_BOM);
     if image.is_none() && !pdf && !wide && bytes.contains(&0) {
@@ -217,14 +224,6 @@ pub fn write_checked(
     let path = resolve(ws, file_path)?;
     let original = previous.contents(&path)?;
     let before = original.as_deref().map(text_of);
-    let text = match before {
-        None => format!(
-            "File created successfully at: {file_path} (file state is current in your context — no need to Read it back)"
-        ),
-        Some(_) => format!(
-            "The file {file_path} has been updated successfully. (file state is current in your context — no need to Read it back)"
-        ),
-    };
     let change = Change {
         file_path,
         path,
@@ -232,7 +231,7 @@ pub fn write_checked(
         after: content.to_owned(),
         bytes: content.as_bytes().to_vec(),
     };
-    change.save(ws, approve, text, original.as_deref())
+    change.save(ws, approve, original.as_deref())
 }
 
 /// Claude Code's Edit: the file at `file_path` with `old_string` replaced
@@ -261,6 +260,7 @@ pub fn edit(
         approve,
         Previous::Unchecked,
     )
+    .map_err(FileIssue::message)
 }
 
 pub fn edit_checked(
@@ -271,7 +271,7 @@ pub fn edit_checked(
     replace_all: bool,
     approve: &dyn Approve,
     previous: Previous<'_>,
-) -> Result<Edited, String> {
+) -> Result<Edited, FileIssue> {
     if old_string == new_string {
         return Err(refused(
             "No changes to make: old_string and new_string are exactly the same.",
@@ -280,7 +280,7 @@ pub fn edit_checked(
     let path = resolve(ws, file_path)?;
     let old = old_string.replace("\r\n", "\n");
     let new = new_string.replace("\r\n", "\n");
-    let updated = format!("The file {file_path} has been updated successfully.");
+
     let Some(bytes) = previous.contents(&path)? else {
         if !old.is_empty() {
             return Err(refused(&missing(ws)));
@@ -292,7 +292,7 @@ pub fn edit_checked(
             bytes: new.as_bytes().to_vec(),
             after: new,
         };
-        return change.save(ws, approve, updated, None);
+        return change.save(ws, approve, None).map_err(Into::into);
     };
     let stored = Stored::decode(&bytes).ok_or_else(|| {
         format!("{file_path} is not UTF-8 or UTF-16 text, so Edit cannot change it.")
@@ -323,13 +323,6 @@ pub fn edit_checked(
     } else {
         changed
     };
-    let text = if replace_all {
-        format!(
-            "The file {file_path} has been updated. All occurrences were successfully replaced."
-        )
-    } else {
-        updated
-    };
     let change = Change {
         file_path,
         path,
@@ -337,7 +330,7 @@ pub fn edit_checked(
         before: Some(stored.text),
         after,
     };
-    change.save(ws, approve, text, Some(&bytes))
+    change.save(ws, approve, Some(&bytes)).map_err(Into::into)
 }
 
 /// A change to one file, ready to put to the host and write.
@@ -353,12 +346,11 @@ struct Change<'a> {
 
 impl Change<'_> {
     /// Asks the host to approve the change, then writes it, creating any
-    /// missing directories; `text` is the result for the model.
+    /// missing directories.
     fn save(
         self,
         ws: &Workspace,
         approve: &dyn Approve,
-        text: String,
         original: Option<&[u8]>,
     ) -> Result<Written, String> {
         let approval = Approval::Edit {
@@ -394,7 +386,6 @@ impl Change<'_> {
         }
         fs::write(&self.path, &self.bytes).map_err(|error| error.to_string())?;
         Ok(Written {
-            text,
             path: self.path,
             before: self.before,
             after: self.after,
@@ -504,13 +495,17 @@ fn numbered(
     mut input: impl BufRead,
     offset: Option<usize>,
     limit: Option<usize>,
-) -> io::Result<String> {
-    if input.fill_buf()?.is_empty() {
-        return Ok("<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>".to_owned());
-    }
+) -> io::Result<TextPage> {
     let first = offset.unwrap_or(1).max(1);
+    if input.fill_buf()?.is_empty() {
+        return Ok(TextPage {
+            first,
+            lines: vec![],
+            total: Some(0),
+        });
+    }
     let limit = limit.filter(|n| *n > 0).unwrap_or(LINE_LIMIT);
-    let mut output = String::new();
+    let mut lines = Vec::new();
     let mut line = Vec::new();
     let mut number = 1;
     let mut has_text = false;
@@ -520,12 +515,8 @@ fn numbered(
         let more = read_line(&mut input, &mut line, selected)?;
         if selected {
             let text = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line));
-            if number > first {
-                output.push('\n');
-            }
             has_text |= number > first || !text.is_empty();
-            write!(output, "{number}\t").unwrap();
-            output.extend(text.chars().take(LINE_CHARS));
+            lines.push(text.chars().take(LINE_CHARS).collect());
             if has_text && number - first + 1 == limit {
                 break;
             }
@@ -536,12 +527,14 @@ fn numbered(
         number += 1;
     }
     if !has_text {
-        return Ok(format!(
-            "<system-reminder>Warning: the file exists but is shorter than the provided offset ({}). The file has {number} lines.</system-reminder>",
-            offset.unwrap_or(1)
-        ));
+        lines.clear();
     }
-    Ok(output)
+    let total = (lines.len() < limit).then_some(number);
+    Ok(TextPage {
+        first,
+        lines,
+        total,
+    })
 }
 
 /// Consume one logical line. Retain at most four bytes per returned
@@ -566,7 +559,7 @@ fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>, selected: bool) -> io
 
 /// The media type of an image file, judged by its extension and then by
 /// its first bytes; `None` for a file that is not an image.
-fn image_type(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+fn named_image_type(path: &Path, bytes: &[u8]) -> Option<&'static str> {
     let named = match extension(path)?.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -574,18 +567,53 @@ fn image_type(path: &Path, bytes: &[u8]) -> Option<&'static str> {
         "webp" => "image/webp",
         _ => return None,
     };
-    let sniffed = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "image/jpeg"
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "image/gif"
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else {
-        named
-    };
-    Some(sniffed)
+    image_type(bytes).or(Some(named))
+}
+
+/// The image's media type, from its leading bytes.
+pub fn image_type(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Read an image within the workspace, regardless of its file extension.
+pub fn read_image(workspace: &Workspace, path: &str) -> Result<(&'static str, Vec<u8>), String> {
+    let resolved = workspace
+        .resolve(path)
+        .map_err(|error| format!("unable to locate image at `{path}`: {error}"))?;
+    let resolved = runtime::workspace::plain(&resolved);
+    let bytes = std::fs::read(&resolved).map_err(|error| {
+        format!(
+            "unable to locate image at `{}`: {error}",
+            resolved.display()
+        )
+    })?;
+    let media_type = image_type(&bytes).ok_or_else(|| {
+        format!(
+            "unable to process image at `{}`: unsupported image format",
+            resolved.display()
+        )
+    })?;
+    Ok((media_type, bytes))
 }
 
 /// `path`'s extension in lower case.
@@ -641,10 +669,25 @@ pub(crate) fn cwd_note(ws: &Workspace) -> String {
     )
 }
 
-/// `message` as Claude Code sends an input it refuses before running a
-/// tool.
-pub(crate) fn refused(message: &str) -> String {
-    format!("<tool_use_error>{message}</tool_use_error>")
+#[derive(Debug)]
+pub enum FileIssue {
+    Refused(String),
+    Failure(String),
+}
+impl From<String> for FileIssue {
+    fn from(s: String) -> Self {
+        Self::Failure(s)
+    }
+}
+impl FileIssue {
+    pub fn message(self) -> String {
+        match self {
+            Self::Refused(s) | Self::Failure(s) => s,
+        }
+    }
+}
+pub(crate) fn refused(message: &str) -> FileIssue {
+    FileIssue::Refused(message.to_owned())
 }
 
 /// The path the model named, inside the workspace, or the error result

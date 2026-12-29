@@ -374,7 +374,38 @@ fn failed_or_interrupted_stream_never_returns_a_completion() {
     )
     .unwrap();
     let delta = json!({"type": "response.output_text.delta", "delta": "partial"});
+    for event in [
+        json!({"type":"error","code":"server_is_overloaded"}),
+        json!({"type":"error","error":{"code":"server_is_overloaded"}}),
+        json!({"type":"response.failed","response":{"error":{"code":"server_is_overloaded"}}}),
+    ] {
+        let bytes = sse(&[event]);
+        let (_, result) = drain(crate::stream::decode(bytes.as_bytes(), &request.0));
+        let error = result.unwrap_err();
+        assert!(error.is_transient());
+        assert_eq!(error.status, None);
+        assert_eq!(error.evidence["code"], "server_is_overloaded");
+    }
+    let bytes = sse(&[json!({"type":"error","code":"server_is_overloaded",
+        "headers":{"retry-after":"12"}})]);
+    let (_, result) = drain(crate::stream::decode(bytes.as_bytes(), &request.0));
+    assert_eq!(
+        result.unwrap_err().kind,
+        ErrorKind::Transient {
+            retry_after: Some(std::time::Duration::from_secs(12))
+        }
+    );
     for (event, code, kind) in [
+        (
+            "response.failed",
+            "server_error",
+            ErrorKind::Transient { retry_after: None },
+        ),
+        (
+            "response.failed",
+            "rate_limit_exceeded",
+            ErrorKind::Transient { retry_after: None },
+        ),
         (
             "response.failed",
             "subscription_sharing_usage_limit_exceeded",
@@ -503,6 +534,7 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
     let completion = completion.unwrap();
     // A failed result with data reads as text; one with an image as items.
     let labeled = ToolOutput {
+        preserve_parts: false,
         parts: vec![
             Part::Text {
                 text: "Not labeled.".into(),
@@ -514,6 +546,7 @@ fn parallel_function_and_custom_results_replay_in_provider_call_order() {
         error: true,
     };
     let found = ToolOutput {
+        preserve_parts: false,
         parts: vec![
             Part::Text {
                 text: "found".into(),
@@ -893,4 +926,45 @@ fn expired_websocket_cursors_are_retryable_but_invalid_requests_are_not() {
         });
         assert_eq!(error.is_transient(), expected);
     }
+}
+
+#[test]
+fn familiar_names_do_not_select_script_mode_and_hosted_collisions_are_rejected() {
+    let history = [ModelItem::user("test")];
+    let mut options = RequestOptions {
+        tools: vec![ToolNamespace {
+            name: String::new(),
+            description: String::new(),
+            tools: vec![Tool::Custom {
+                name: "exec".into(),
+                description: "ordinary".into(),
+                format: None,
+            }],
+        }],
+        ..Default::default()
+    };
+    let render = |options: &RequestOptions| {
+        crate::wire::render(
+            "gpt-5.5",
+            "scope",
+            &history,
+            options,
+            &crate::Settings::app_server("gpt-5.5"),
+        )
+    };
+    let (_, body) = render(&options).unwrap();
+    assert_eq!(body["tools"][0]["name"], "exec");
+    assert!(body["reasoning"].get("context").is_none());
+    options.tools[0].tools.push(Tool::Custom {
+        name: "web_search".into(),
+        description: "local".into(),
+        format: None,
+    });
+    options
+        .provider_tools
+        .push(syzygy_runtime_contracts::model::ProviderTool::WebSearch {
+            allowed_domains: vec![],
+            blocked_domains: vec![],
+        });
+    assert!(render(&options).is_err());
 }

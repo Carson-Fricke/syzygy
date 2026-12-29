@@ -279,7 +279,7 @@ impl Meter {
 impl Desktop {
     pub(super) fn usage_meter(&self, id: usize) -> Meter {
         let tab = &self.tabs[&id];
-        let chat = &self.chats[tab.page.index];
+        let chat = &self.chats[self.pane_index(id)];
         let usage = &chat.transcript.usage;
         let counts = usage.breakdown(tab.draft_tokens);
         let measured = usage.measured.map(|(_, n)| n);
@@ -309,7 +309,7 @@ impl Desktop {
         id: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let chat = &self.chats[self.tabs[&id].page.index];
+        let chat = &self.chats[self.pane_index(id)];
         let meter = self.usage_meter(id);
         row()
             .id(("context", id))

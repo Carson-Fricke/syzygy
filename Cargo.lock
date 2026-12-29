@@ -7108,6 +7108,7 @@ dependencies = [
  "syzygy-app-definitions",
  "syzygy-coding-agent",
  "syzygy-harness",
+ "syzygy-local-home",
  "syzygy-local-tools",
  "syzygy-plain",
  "tempfile",
@@ -7126,6 +7127,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "syzygy-local-home",
  "syzygy-provider-http",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
@@ -7146,6 +7148,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "syzygy-local-home",
  "syzygy-provider-http",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
@@ -7225,6 +7228,10 @@ dependencies = [
  "syzygy-plain",
  "tempfile",
 ]
+
+[[package]]
+name = "syzygy-local-home"
+version = "0.1.0"
 
 [[package]]
 name = "syzygy-local-tools"
@@ -7366,6 +7373,7 @@ dependencies = [
  "jsonschema",
  "regex",
  "serde_json",
+ "syzygy-runtime-contracts",
  "tiktoken-rs",
 ]
 

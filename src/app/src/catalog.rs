@@ -192,9 +192,11 @@ pub(crate) fn unreadable(path: &Path, error: &io::Error) -> Box<dyn std::error::
 /// What the operator keeps on this computer: accounts, agents and skills.
 #[derive(Clone)]
 pub(crate) struct Home {
+    pub directory: PathBuf,
     pub accounts: AccountStore,
     pub catalog: PathBuf,
     pub interactive: bool,
+    pub session_host: Option<std::sync::Arc<dyn syzygy_local_tools::shell::InteractiveSessions>>,
     pub browser: Option<syzygy_local_tools::web::Browser>,
     #[cfg(test)]
     pub transports: BTreeMap<String, std::sync::Arc<dyn runtime::contracts::model::Transport>>,
@@ -217,12 +219,23 @@ impl Home {
         software_factory::defaults(agent, model)
     }
 
-    pub(crate) fn new(accounts: AccountStore, catalog: Option<PathBuf>) -> Self {
-        let catalog = catalog.unwrap_or_else(|| accounts.directory().join("agents.json"));
+    pub(crate) fn open(catalog: Option<PathBuf>) -> io::Result<Self> {
+        let directory = syzygy_local_home::directory()?;
+        let accounts = AccountStore::at(&directory)?;
+        Ok(Self::new(directory, accounts, catalog))
+    }
+    pub(crate) fn new(
+        directory: PathBuf,
+        accounts: AccountStore,
+        catalog: Option<PathBuf>,
+    ) -> Self {
+        let catalog = catalog.unwrap_or_else(|| directory.join("agents.json"));
         Self {
+            directory,
             accounts,
             catalog,
             interactive: false,
+            session_host: None,
             browser: None,
             #[cfg(test)]
             transports: BTreeMap::new(),
@@ -231,7 +244,7 @@ impl Home {
 
     pub(crate) fn workflows(&self) -> Result<syzygy_app_definitions::workflows::Catalog> {
         use syzygy_app_definitions::workflows::Workflow;
-        let path = self.accounts.directory().join("workflows.json");
+        let path = self.directory.join("workflows.json");
         let data = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::NotFound => "{}".to_owned(),
@@ -270,8 +283,7 @@ impl Home {
     }
     /// Saved skills take precedence over bundled versions of the same name.
     pub(crate) fn skills(&self) -> io::Result<BTreeMap<String, String>> {
-        let mut skills =
-            runtime::workspace::project::saved_skills(&self.accounts.directory().join("skills"))?;
+        let mut skills = runtime::workspace::project::saved_skills(&self.directory.join("skills"))?;
         for &(name, body) in syzygy_app_definitions::skills::BUILTINS {
             skills.entry(name.into()).or_insert_with(|| body.into());
         }
@@ -296,12 +308,27 @@ impl Home {
             return Ok(());
         }
         let saved = Agents::load(&self.catalog)?.unwrap_or_default();
-        let add_claude_models = |registry: &mut Registries, account: &Account| -> Result<()> {
-            for (_, model) in syzygy_harness::claude_code::delegation::MODELS {
-                providers::add(registry, account, model, None)?;
-            }
-            Ok(())
-        };
+        let supply_models =
+            |registry: &mut Registries, account: &Account, delegate: &AgentConfig| -> Result<()> {
+                use syzygy_harness::catalog::{DelegateModels, selected};
+                let harness = selected(&delegate.values()?.harness, delegate.model());
+                match harness.delegate_models() {
+                    DelegateModels::Listed => {
+                        for model in providers::agent_models(account).iter() {
+                            providers::add(registry, account, &model.id, None)?;
+                        }
+                    }
+                    DelegateModels::Pinned(models) => {
+                        for (_, model) in models {
+                            if providers::available_locally(account, model) {
+                                providers::add(registry, account, model, None)?;
+                            }
+                        }
+                    }
+                    DelegateModels::Inherit => {}
+                }
+                Ok(())
+            };
         while let Some(name) = wanted.pop() {
             if registry.delegates.contains_key(&name) {
                 continue;
@@ -314,13 +341,7 @@ impl Home {
                 .is_some_and(|names| names.iter().any(|n| n == &name))
             {
                 let delegate = builtin(config, &name, most, self.interactive)?;
-                if name == "worker" {
-                    for model in providers::agent_models(account).iter() {
-                        providers::add(registry, account, &model.id, None)?;
-                    }
-                } else {
-                    add_claude_models(registry, account)?;
-                }
+                supply_models(registry, account, &delegate)?;
                 registry.delegates.insert(name, delegate);
                 continue;
             }
@@ -333,10 +354,8 @@ impl Home {
                     .map_err(|error| format!("agent {name}: {error}"))?
             };
             providers::add(registry, &account, &agent.model, None)?;
-            if agent.provider == "claude" {
-                add_claude_models(registry, &account)?;
-            }
             let delegate = agent.delegate(&name, most, self.interactive)?;
+            supply_models(registry, &account, &delegate)?;
             wanted.extend_from_slice(delegate.delegates());
             registry.delegates.insert(name, delegate);
         }

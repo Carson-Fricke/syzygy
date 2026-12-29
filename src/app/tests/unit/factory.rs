@@ -6,9 +6,14 @@ use syzygy_app_definitions::{
     skills::DIMENSIONS,
 };
 
+fn plan(route: &str) -> Value {
+    json!({"route":route, "report":"Review the reader", "ownership":{"read":"src/reader.rs"}})
+}
+
 struct Factory {
     chats: Chats,
     binding: Session,
+    parent: Arc<Script>,
     gpt: Arc<Script>,
     claude: Arc<Script>,
 }
@@ -21,7 +26,11 @@ impl Factory {
             r#"{"agents":{"primary":{"provider":"chatgpt","model":"gpt-6.3-astra"}}}"#,
         )
         .unwrap();
+        // A workflow starts while the parent is still streaming. Give each
+        // its own response queue, independent of which model is called first.
+        let parent = Script::serving("gpt-6.3-astra").scoped();
         let gpt = Arc::new(Script::serving("gpt-6.3-astra"));
+        home.transports.insert("chatgpt".into(), gpt.clone());
         let claude = Arc::new(Script::serving("claude-opus-5-6"));
         home.transports
             .insert("claude-subscription".into(), claude.clone());
@@ -42,13 +51,19 @@ impl Factory {
         Self {
             chats,
             binding,
+            parent: Arc::new(parent),
             gpt,
             claude,
         }
     }
 
     fn drive(&self, prompt: Option<(String, String)>) {
-        let run = support::run(&self.binding, &self.gpt, &Arc::new(Seen::default()), false);
+        let run = support::run(
+            &self.binding,
+            &self.parent,
+            &Arc::new(Seen::default()),
+            false,
+        );
         assert_eq!(
             self.chats.drive("factory", run, prompt).unwrap(),
             Finish::Done
@@ -61,9 +76,9 @@ impl Factory {
         self.chats.engine().workflow_graph(&ids[0], None).unwrap()
     }
 
-    fn launch(&self) {
+    fn launch_call(&self) {
         codex::call(
-            &self.gpt,
+            &self.parent,
             "launch",
             "functions",
             "exec",
@@ -71,7 +86,11 @@ impl Factory {
                 r#"text(await tools.launch_workflow({workflow:"software-factory",input:{goal:"Migrate the reader"}}))"#
             ),
         );
-        self.gpt.reply("wait", "Waiting.", &[]);
+    }
+
+    fn launch(&self) {
+        self.launch_call();
+        self.parent.reply("wait", "Waiting.", &[]);
     }
 
     fn step(&self, id: &str, result: Value) {
@@ -82,14 +101,14 @@ impl Factory {
         codex::call(&self.gpt, id, "functions", "exec", json!(code));
     }
 
-    fn build(&self, revision: &str, other: &str, passed: bool, score: f64) {
+    fn build(&self, revision: &str, other: &str, conforms: bool, score: f64) {
         self.step(
             &format!("build-{revision}"),
             json!({
                 "route":"built","revision":revision,"report":"Migrated callers and compiled"
             }),
         );
-        let assessment = |rev: &str, pass: bool, n: f64| {
+        let assessment = |rev: &str, ownership: bool, n: f64| {
             let architecture: Value = DIMENSIONS
                 .iter()
                 .map(|key| {
@@ -99,7 +118,8 @@ impl Factory {
                     )
                 })
                 .collect();
-            json!({"route":"checked","revision":rev,"passed":pass,"report":"Verified",
+            json!({"route":"checked","revision":rev,"passed":true,"report":"Verified",
+                "conformance":{"passed":ownership,"evidence":{"read":"Inspected src/reader.rs and its callers"}},
                 "architecture":architecture,"score":10})
         };
         // The test runner and first reviewer can start in either order.
@@ -109,7 +129,7 @@ impl Factory {
                 assessment(revision, true, 9.0),
             );
         }
-        let body = json!({"completion":assessment(other, passed, score)});
+        let body = json!({"completion":assessment(other, conforms, score)});
         let id = format!("claude-{revision}");
         self.claude.reply(
             &id,
@@ -120,11 +140,44 @@ impl Factory {
 }
 
 #[test]
+fn workflow_starts_before_the_launchers_next_reply_finishes() {
+    let dir = tempdir().unwrap();
+    let f = Factory::new(dir.path(), NAME);
+    f.launch_call();
+    // The parent's post-launch reply cannot finish until a phase is
+    // actually requesting its first model response.
+    let gate = support::Gate::new();
+    f.parent.then(vec![
+        Step::Gate(gate.clone()),
+        Step::Complete(support::reply("wait", "Waiting.", &[])),
+    ]);
+    f.step("scope", plan("direct"));
+    f.build("r", "r", true, 9.5);
+    f.parent.reply("final", "Delivered.", &[]);
+    let mut run = support::run(&f.binding, &f.parent, &Arc::new(Seen::default()), false);
+    run.observe = Arc::new(move |e| {
+        if e.conversation != "factory"
+            && matches!(e.fact, runtime::engine::read::Fact::RequestStarted(_))
+        {
+            gate.open();
+        }
+    });
+    assert_eq!(
+        f.chats
+            .drive("factory", run, input("request", "Implement"))
+            .unwrap(),
+        Finish::Done
+    );
+    assert_eq!(f.graph().run.state, RunState::Completed);
+    assert_eq!(f.graph().attempt("scope", None).unwrap().attempt, 1);
+}
+
+#[test]
 fn factory_reuses_the_writer_and_requires_two_fresh_reviews_of_the_tested_revision() {
     let tmp = tempdir().unwrap();
     let f = Factory::new(tmp.path(), NAME);
     f.launch();
-    f.step("scope", json!({"route":"direct","report":"No conversion"}));
+    f.step("scope", plan("direct"));
     f.step(
         "compile",
         json!({"route":"retry","report":"Unmigrated caller"}),
@@ -133,11 +186,15 @@ fn factory_reuses_the_writer_and_requires_two_fresh_reviews_of_the_tested_revisi
     f.build("b", "stale", true, 10.);
     f.build("c", "c", true, 8.9);
     f.build("d", "d", true, 9.);
-    f.gpt.reply("final", "Delivered.", &[]);
+    f.parent.reply("final", "Delivered.", &[]);
     f.drive(input("goal", "Implement"));
     let graph = f.graph();
     assert_eq!(graph.run.state, RunState::Completed, "{graph:?}");
     assert_eq!(graph.subscriptions.len(), 8);
+    let failed = &graph.attempt("decide", Some(1)).unwrap().output;
+    assert_eq!(failed["checks"]["cross_review"]["score"], 10.0);
+    assert_eq!(failed["checks"]["cross_review"]["passed"], false);
+    assert_eq!(failed["route"], "repair");
     let attempts = |name: &str| {
         graph
             .attempts
@@ -198,19 +255,20 @@ fn primary_can_launch_the_factory_through_its_default_tools() {
     let f = Factory::new(dir.path(), DEFAULT_AGENT);
     let request = "use the software factory workflow to migrate the reader";
     f.launch();
-    f.step("scope", json!({"route":"direct","report":"No conversion"}));
+    f.step("scope", plan("direct"));
     f.build("r", "r", true, 9.5);
-    f.gpt.reply("final", "Delivered.", &[]);
+    f.parent.reply("final", "Delivered.", &[]);
     f.drive(input("request", request));
     assert_eq!(f.graph().run.state, RunState::Completed);
-    let requests = f.gpt.requests();
+    let requests = f.parent.requests();
     assert!(texts(&requests[0].0).iter().any(|t| t == request));
     let offered = serde_json::to_string(&requests[0].1.tools).unwrap();
     assert!(offered.contains("launch_workflow") && offered.contains(NAME));
-    let planner = texts(&requests[2].0).join(" ");
+    let phases = f.gpt.requests();
+    let planner = texts(&phases[0].0).join(" ");
     assert!(planner.contains("Migrate the reader") && planner.contains("Inspect the workspace"));
     assert!(!planner.contains("You are a delegated agent."));
-    let tools = serde_json::to_string(&requests[2].1.tools).unwrap();
+    let tools = serde_json::to_string(&phases[0].1.tools).unwrap();
     for name in ["read_file", "search_files", "find_files", "complete_phase"] {
         assert!(tools.contains(&format!("### `{name}`")), "missing {name}");
     }
@@ -225,7 +283,8 @@ fn primary_can_launch_the_factory_through_its_default_tools() {
             "unexpected {name}"
         );
     }
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(phases.len(), 4);
 }
 
 #[test]
@@ -263,15 +322,116 @@ fn workflow_wording_is_ordinary_input_even_without_a_launcher() {
 }
 
 #[test]
+fn factory_recovers_the_interrupted_attempt_and_retries_a_transient_provider_failure() {
+    let dir = tempdir().unwrap();
+    let map = dir.path().join("ONTOLOGY.md");
+    fs::write(&map, "original reader boundary").unwrap();
+    let mut f = Factory::new(dir.path(), NAME);
+    f.launch();
+    f.step("scope", plan("direct"));
+    f.step("compile", json!({"route":"retry","report":"Fix caller"}));
+    codex::call(
+        &f.gpt,
+        "remember",
+        "functions",
+        "exec",
+        json!(r#"store("key", "survived restart")"#),
+    );
+    f.gpt.then(vec![Step::Text("Interrupted"), Step::Panic]);
+    let run = support::run(&f.binding, &f.parent, &Arc::default(), false);
+    assert!(
+        f.chats
+            .drive("factory", run, input("goal", "Implement"))
+            .is_err()
+    );
+    let graph = f.graph();
+    let attempt = graph.attempt("implement", None).unwrap();
+    assert_eq!(attempt.attempt, 2);
+    let name = &graph.run.id;
+    fs::write(&map, "revised reader boundary").unwrap();
+    // Rebuild the host and its runtime projections over the saved events.
+    f.chats = Chats::new(
+        f.chats.engine().log().clone(),
+        Arc::new(runtime::storage::MemoryFiles::default()),
+        f.chats.home.clone(),
+    )
+    .unwrap();
+    assert!(f.chats.engine().workflow_resumable(name).unwrap());
+    f.gpt.then(vec![Step::Refuse(ProviderError::transient(
+        "server_is_overloaded",
+    ))]);
+    codex::call(
+        &f.gpt,
+        "restore",
+        "functions",
+        "exec",
+        json!(r#"text(load("key"))"#),
+    );
+    f.build("r", "r", true, 9.5);
+    f.parent.reply("final", "Delivered.", &[]);
+    f.drive(None);
+    let done = f.graph();
+    assert_eq!(done.run.id, *name);
+    assert_eq!(done.run.state, RunState::Completed);
+    let change = &done.attempt("implement", None).unwrap().output["ontology"];
+    assert_eq!(change["before"], "original reader boundary");
+    assert_eq!(change["changed"], true);
+    for requests in [f.gpt.requests(), f.claude.requests()] {
+        assert!(requests.iter().any(|(items, _)| {
+            let prompt = texts(items).join(" ");
+            prompt.contains("original reader boundary")
+                && prompt.contains("revised reader boundary")
+                && prompt.contains("src/reader.rs")
+                && prompt.contains("Interface segregation")
+        }));
+    }
+    assert_eq!(
+        done.attempt("implement", None).unwrap().attempt_id,
+        attempt.attempt_id
+    );
+    assert!(!f.chats.engine().workflow_resumable(name).unwrap());
+    let events = f
+        .chats
+        .engine()
+        .messages(attempt.agent.as_deref().unwrap(), Window::default())
+        .unwrap();
+    assert!(events.iter().any(|m| {
+        m.result("parts")
+            .is_some_and(|p| p.to_string().contains("survived restart"))
+    }));
+}
+
+#[test]
+fn startup_excludes_stopped_cancelled_and_queued_runs() {
+    for action in ["queued", "stop", "cancel", "parent"] {
+        let dir = tempdir().unwrap();
+        let f = Factory::new(dir.path(), NAME);
+        let engine = f.chats.engine();
+        let mut launch = runtime::engine::Launch::new(NAME, json!({"goal":"Fix a caller"}));
+        launch.start = action != "queued";
+        let id = engine.launch("factory", launch).unwrap().id;
+        if action != "queued" {
+            engine.turn(&id).unwrap();
+            assert!(engine.workflow_resumable(&id).unwrap());
+            match action {
+                "stop" => engine.stop_workflow(&id).unwrap(),
+                "parent" => engine
+                    .control("factory", Control::new(Action::Stop))
+                    .unwrap(),
+                _ => f.chats.stop("factory").unwrap(),
+            }
+        }
+        assert!(!engine.workflow_resumable(&id).unwrap(), "{action}");
+    }
+}
+
+#[test]
 fn factory_requires_a_real_operator_approval_before_the_migration_route() {
     for (answer, approved) in [("No", false), ("Approve migration", true)] {
         let tmp = tempdir().unwrap();
         let f = Factory::new(tmp.path(), NAME);
         f.launch();
-        f.step(
-            "scope",
-            json!({"route":"migration","report":"Stored records need conversion"}),
-        );
+        f.step("scope", plan("migration"));
         f.step(
             "invented",
             json!({"route":"approved","report":"Pretend approval"}),
@@ -288,6 +448,7 @@ fn factory_requires_a_real_operator_approval_before_the_migration_route() {
         assert!(graph.attempt("implement", None).is_none());
         let question = graph.questions.last().unwrap();
         assert!(!question.closed);
+        assert!(!f.chats.engine().workflow_resumable(&graph.run.id).unwrap());
         f.chats
             .engine()
             .send(&question.agent, "answer", answer, Value::Null)
@@ -305,7 +466,7 @@ fn factory_requires_a_real_operator_approval_before_the_migration_route() {
             );
             f.step("stop", json!({"route":"declined","report":"No conversion"}));
         }
-        f.gpt.reply("final", "Received.", &[]);
+        f.parent.reply("final", "Received.", &[]);
         f.drive(None);
         let graph = f.graph();
         assert_eq!(

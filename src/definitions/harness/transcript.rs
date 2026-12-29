@@ -1,0 +1,109 @@
+//! Model-facing task reports and the compatible JSONL transcript export.
+use runtime::{
+    contracts::session::{MessageContent, SessionMessage},
+    engine::{
+        read::{Event, Fact},
+        sources,
+    },
+};
+use serde_json::Value;
+/// How the agent reads an incoming message: operator input and runtime
+/// notices as their text, and a tool result as what the tool reported.
+pub fn render(message: &SessionMessage) -> String {
+    let content = message.content();
+    // New results identify the renderer. Legacy results used the calling tool.
+    let report = content.result().and_then(|fields| {
+        if content.source() != sources::CHILD {
+            return None;
+        }
+        let format = fields
+            .get("report_format")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                if fields.contains_key("agent_route") {
+                    return Some("codex");
+                }
+                match fields.get("tool")?.as_str()? {
+                    "Agent" | "SendMessage" => Some("claude-code"),
+                    "spawn_agent" | "followup_task" => Some("codex"),
+                    _ => None,
+                }
+            })?;
+        match format {
+            "codex" => crate::codex::report(content),
+            "claude-code" => crate::claude_code::delegation::report(content),
+            _ => None,
+        }
+    });
+    if let Some(report) = report {
+        return report;
+    }
+    if content.correlation().is_some() {
+        tool_output(content)
+    } else {
+        content.text().to_owned()
+    }
+}
+
+/// What a tool reported, as the harness's own tools send it: its whole
+/// output, or its failure's message, with a warning when the failure may
+/// have left effects behind.
+pub fn tool_output(content: &MessageContent) -> String {
+    let field = |key: &str| content.result().and_then(|result| result.get(key));
+    if field("ok") == Some(&Value::Bool(true)) {
+        let text = field("text").and_then(Value::as_str);
+        return text.unwrap_or(content.text()).to_owned();
+    }
+    let failure = field("failure");
+    let detail = |key: &str| failure.and_then(|failure| failure.get(key));
+    let message = detail("message").and_then(Value::as_str);
+    let mut error = message.unwrap_or(content.text()).to_owned();
+    if detail("certainty").is_some_and(|certainty| certainty == "unknown_outcome") {
+        error.push_str(UNKNOWN_OUTCOME);
+    }
+    error
+}
+
+/// The warning after a failure whose effects are unknown.
+pub const UNKNOWN_OUTCOME: &str =
+    "\n(The call may have taken effect before it failed: check before trying it again.)";
+
+// Export only visible conversation content. Provider replay, account settings,
+// configuration events and private reasoning stay in the durable store.
+pub fn record_message(out: &mut std::fs::File, event: &Event, child: bool) -> std::io::Result<()> {
+    use serde_json::json;
+    use std::io::Write;
+    let (role, content) = match &event.fact {
+        Fact::Input(input) => ("user", json!(render(&input.message))),
+        Fact::Reply(reply) => {
+            let mut blocks = Vec::new();
+            if !reply.text().is_empty() {
+                blocks.push(json!({"type":"text","text":reply.text()}));
+            }
+            for call in &reply.calls {
+                let input = serde_json::from_str::<Value>(&call.arguments)
+                    .unwrap_or_else(|_| json!(call.arguments));
+                blocks.push(json!({"type":"tool_use","id":call.id,"name":call.name,"input":input}));
+            }
+            ("assistant", Value::Array(blocks))
+        }
+        Fact::CallResult(r) => (
+            "user",
+            json!([{"type":"tool_result","tool_use_id":r.call_id,"is_error":!r.ok,"content":render(&r.message.message)}]),
+        ),
+        _ => return Ok(()),
+    };
+    writeln!(
+        out,
+        "{}",
+        json!({"type":role,"agentId":event.conversation,"isSidechain":child,"message":{"role":role,"content":content}})
+    )
+}
+
+// Older task deliveries carried only the model-facing envelope. Read the
+// summary only after the engine has identified a trusted task notification.
+pub fn task_summary(text: &str) -> Option<&str> {
+    let (_, task) = text.split_once("<task-notification>")?;
+    let (_, summary) = task.split_once("<summary>")?;
+    Some(summary.split_once("</summary>")?.0)
+}

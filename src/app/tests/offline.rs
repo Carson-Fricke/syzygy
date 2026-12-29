@@ -28,6 +28,133 @@ use uuid::Uuid;
 /// The log workspace the app keeps its chats in.
 const WORKSPACE: &str = "syzygy";
 
+#[path = "../src/sessions.rs"]
+#[allow(dead_code)]
+mod sessions;
+
+#[test]
+fn desktop_shell_keeps_stdin_and_exit_output_across_hosts() {
+    use runtime::{
+        engine::{Action, Control, JobState},
+        storage::Query,
+    };
+    use std::time::{Duration, Instant};
+    use syzygy_local_tools::shell::{self, InteractiveSessions, Owner};
+    let schema = Schema::new();
+    let tmp = tempdir().unwrap();
+    let client = || {
+        sessions::Sessions::new(
+            &schema.url,
+            env::var_os("SYZYGY_TEST_SESSION_APP")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_syzygy").into())
+                .into(),
+        )
+    };
+    let owner = || Owner {
+        engine: schema.engine(reply("", Value::Null, "unused", "{}"), stopping("unused")),
+        conversation: "chat".into(),
+    };
+    owner()
+        .engine
+        .create_chat("chat", Default::default(), Map::new())
+        .unwrap();
+    let argv = if cfg!(windows) {
+        vec![
+            "pwsh",
+            "-NoProfile",
+            "-Command",
+            "$s=[Console]::ReadLine(); Write-Output ('received '+$s); exit 17",
+        ]
+    } else {
+        vec!["sh", "-c", "read line; echo received $line; exit 17"]
+    };
+    let command = shell::Command {
+        argv: argv.into_iter().map(String::from).collect(),
+        cwd: tmp.path().into(),
+        permissions: PermissionMode::Autonomous,
+        limit: shell::Limit {
+            duration: Duration::from_millis(40),
+            bytes: 4096,
+        },
+    };
+    let (session, first) = client().open(&command, &owner()).unwrap();
+    let id = session.unwrap();
+    assert!(first.running);
+    let mut other = owner();
+    other.conversation = "other".into();
+    assert!(
+        client()
+            .poll(&other, &id, "wrong\n", Duration::ZERO)
+            .is_err()
+    );
+    assert!(
+        syzygy_local_tools::process::LocalShell::sweep(&owner().engine)
+            .unwrap()
+            .is_empty()
+    );
+    let result = client()
+        .poll(&owner(), &id, "value\n", Duration::from_secs(10))
+        .unwrap();
+    assert!(!result.running);
+    assert_eq!(result.code, Some(17));
+    assert_eq!(result.output.trim(), "received value");
+    assert_eq!(
+        client().poll(&owner(), &id, "", Duration::ZERO).unwrap(),
+        result
+    );
+
+    // Stop must still reach a command while another client is in a long poll.
+    let controller = owner();
+    let engine = &controller.engine;
+    let id = client().open(&command, &controller).unwrap().0.unwrap();
+    let job = syzygy_local_tools::process::session_job_id("chat", &id);
+    let (session, reader) = (client(), owner());
+    let poll = std::thread::spawn(move || session.poll(&reader, &id, "", Duration::from_secs(30)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while engine
+        .log()
+        .read(
+            &Query::conversation(WORKSPACE, "chat")
+                .kinds(&["shell.poll"])
+                .metadata(&[("session", &job)]),
+        )
+        .unwrap()
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "poll did not reach the session");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    engine.control("chat", Control::new(Action::Stop)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while engine.job(&job).unwrap().unwrap().state == JobState::Running || !poll.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "stop was blocked by the long poll"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!poll.join().unwrap().is_ok_and(|p| p.running));
+
+    let mut done = command;
+    done.argv.pop();
+    done.argv.push(if cfg!(windows) {
+        "Start-Sleep -Milliseconds 150; Write-Output final; exit 101".into()
+    } else {
+        "sleep 0.15; echo final; exit 101".into()
+    });
+    let (id, _) = client().open(&done, &owner()).unwrap();
+    let id = id.unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let result = client().poll(&owner(), &id, "", Duration::ZERO).unwrap();
+    assert_eq!(result.code, Some(101));
+    assert_eq!(result.output.trim(), "final");
+    assert!(
+        client()
+            .poll(&owner(), &id, "late", Duration::ZERO)
+            .is_err()
+    );
+}
+
 /// The test database from `SYZYGY_TEST_DATABASE_URL`, or from the `.env` file
 /// that `scripts/postgres.ps1` writes at the repository root.
 fn database_url() -> String {
@@ -164,8 +291,9 @@ fn registry(binding: &ProviderBinding, tools: &ToolSet) -> Registries {
     r.harnesses
         .register(Arc::new(syzygy_plain::Plain::default()))
         .unwrap();
-    r.models.insert(
-        binding.model_id.clone(),
+    r.register_model(
+        &binding.provider,
+        &binding.account,
         syzygy_harness::catalog::model_facts(&ServedModel {
             id: binding.model_id.clone(),
             name: binding.model_id.clone(),
@@ -287,7 +415,11 @@ fn plain_host_grants_preserve_the_profile_and_model_summary() {
     )
     .unwrap();
     let registry = resources.registry;
-    let facts = &registry.models[&key];
+    let facts = &registry.models[&(
+        binding.provider.clone(),
+        binding.account.clone(),
+        key.clone(),
+    )];
     assert_eq!(facts.default_harness, "plain");
     assert_eq!(registry.plain, facts.default_harness);
     assert_eq!(

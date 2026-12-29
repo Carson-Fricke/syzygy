@@ -3,28 +3,10 @@
 
 use std::time::SystemTime;
 
-use runtime::{
-    contracts::session::{MessageContent, SessionMessage},
-    engine::read::{Event, Fact, Failure, Notice, NoticeKind},
-};
-use serde_json::Value;
-
-/// How the agent reads an incoming message: operator input and runtime
-/// notices as their text, and a tool result as what the tool reported.
-pub(crate) fn render(message: &SessionMessage) -> String {
-    let content = message.content();
-    if let Some(report) = syzygy_harness::codex::report(content)
-        .or_else(|| syzygy_harness::claude_code::delegation::report(content))
-    {
-        return report;
-    }
-    if content.correlation().is_some() {
-        tool_output(content)
-    } else {
-        content.text().to_owned()
-    }
-}
-
+use runtime::engine::read::{Failure, Notice, NoticeKind};
+#[cfg(test)]
+pub(crate) use syzygy_harness::transcript::UNKNOWN_OUTCOME;
+pub(crate) use syzygy_harness::transcript::{record_message, render, tool_output};
 /// Code mode stores the script header and emitted parts separately. Display
 /// both without adding a second copy of the parts to model replay.
 pub(crate) fn display_result(message: &runtime::engine::StoredMessage) -> String {
@@ -33,29 +15,6 @@ pub(crate) fn display_result(message: &runtime::engine::StoredMessage) -> String
     output.parts.extend(message.parts());
     output.to_text()
 }
-
-/// What a tool reported, as the harness's own tools send it: its whole
-/// output, or its failure's message, with a warning when the failure may
-/// have left effects behind.
-pub(super) fn tool_output(content: &MessageContent) -> String {
-    let field = |key: &str| content.result().and_then(|result| result.get(key));
-    if field("ok") == Some(&Value::Bool(true)) {
-        let text = field("text").and_then(Value::as_str);
-        return text.unwrap_or(content.text()).to_owned();
-    }
-    let failure = field("failure");
-    let detail = |key: &str| failure.and_then(|failure| failure.get(key));
-    let message = detail("message").and_then(Value::as_str);
-    let mut error = message.unwrap_or(content.text()).to_owned();
-    if detail("certainty").is_some_and(|certainty| certainty == "unknown_outcome") {
-        error.push_str(UNKNOWN_OUTCOME);
-    }
-    error
-}
-
-/// The warning after a failure whose effects are unknown.
-pub(super) const UNKNOWN_OUTCOME: &str =
-    "\n(The call may have taken effect before it failed: check before trying it again.)";
 
 /// An automatic retry a runtime notice announces.
 pub(crate) struct Retry {
@@ -97,40 +56,4 @@ pub(crate) fn retrying(notice: &Notice) -> Option<Retry> {
         }
         _ => None,
     }
-}
-
-// Export only visible conversation content. Provider replay, account settings,
-// configuration events and private reasoning stay in the durable store.
-pub(super) fn record_message(
-    out: &mut std::fs::File,
-    event: &Event,
-    child: bool,
-) -> std::io::Result<()> {
-    use serde_json::json;
-    use std::io::Write;
-    let (role, content) = match &event.fact {
-        Fact::Input(input) => ("user", json!(render(&input.message))),
-        Fact::Reply(reply) => {
-            let mut blocks = Vec::new();
-            if !reply.text().is_empty() {
-                blocks.push(json!({"type":"text","text":reply.text()}));
-            }
-            for call in &reply.calls {
-                let input = serde_json::from_str::<Value>(&call.arguments)
-                    .unwrap_or_else(|_| json!(call.arguments));
-                blocks.push(json!({"type":"tool_use","id":call.id,"name":call.name,"input":input}));
-            }
-            ("assistant", Value::Array(blocks))
-        }
-        Fact::CallResult(r) => (
-            "user",
-            json!([{"type":"tool_result","tool_use_id":r.call_id,"is_error":!r.ok,"content":render(&r.message.message)}]),
-        ),
-        _ => return Ok(()),
-    };
-    writeln!(
-        out,
-        "{}",
-        json!({"type":role,"agentId":event.conversation,"isSidechain":child,"message":{"role":role,"content":content}})
-    )
 }

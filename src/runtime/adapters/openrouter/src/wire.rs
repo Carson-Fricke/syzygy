@@ -109,20 +109,10 @@ pub(crate) fn prepare(
         }
         return Ok((catalog, body.to_string()));
     }
-    if let Some(effort) = &options.reasoning_effort {
-        body["reasoning"] = json!({"effort":effort});
-    }
-    // Without `require_parameters`, OpenRouter may route to an upstream that
-    // silently ignores the reasoning effort.
-    let mut routing = Map::new();
-    if let Some(upstream) = &settings.upstream {
-        routing.insert("only".into(), json!([upstream]));
-        routing.insert("allow_fallbacks".into(), false.into());
-    }
-    if options.reasoning_effort.is_some() || settings.upstream.is_some() {
-        routing.insert("require_parameters".into(), true.into());
-        body["provider"] = routing.into();
-    }
+    body.as_object_mut().unwrap().extend(routing_parameters(
+        options.reasoning_effort.as_deref(),
+        settings.upstream.as_deref(),
+    ));
     Ok((catalog, body.to_string()))
 }
 
@@ -130,7 +120,15 @@ pub(crate) fn prepare(
 /// order: text and structured data as text, an image as an image URL and a
 /// PDF as a file, each inline, and a text document as its text.
 fn content(parts: &[Part], files: Option<&Files>) -> Result<Value, ProviderError> {
-    let text = |part: &Part| matches!(part, Part::Text { .. } | Part::Json { .. });
+    let text = |part: &Part| {
+        matches!(
+            part,
+            Part::Text { .. }
+                | Part::TaskPayload { .. }
+                | Part::Json { .. }
+                | Part::ToolReference { .. }
+        )
+    };
     if parts.iter().all(text) {
         let texts: Vec<String> = parts.iter().map(Part::to_text).collect();
         return Ok(texts.join("\n").into());
@@ -138,8 +136,12 @@ fn content(parts: &[Part], files: Option<&Files>) -> Result<Value, ProviderError
     let mut content = Vec::new();
     for part in parts {
         content.push(match (part, media(part, files)?) {
-            (Part::Text { text }, _) => json!({"type":"text","text":text}),
-            (Part::Json { value }, _) => json!({"type":"text","text":value.to_string()}),
+            (Part::Text { text } | Part::TaskPayload { text }, _) => {
+                json!({"type":"text","text":text})
+            }
+            (Part::Json { .. } | Part::ToolReference { .. }, _) => {
+                json!({"type":"text","text":part.to_text()})
+            }
             (_, Some(Media::Image { media_type, data })) => json!({"type":"image_url",
                 "image_url":{"url":Media::data_url(&media_type, &data)}}),
             (_, Some(Media::Pdf { data, name })) => json!({"type":"file","file":{
@@ -255,7 +257,10 @@ impl Catalog {
             // free-form tool takes when offered as a function.
             let arguments = match &call.input {
                 ToolInput::Function { arguments } => arguments.clone(),
-                ToolInput::Custom { input } => json!({ "input": input }).to_string(),
+                ToolInput::Custom { input } => {
+                    Value::Object(syzygy_runtime_contracts::model::freeform_object(input))
+                        .to_string()
+                }
             };
             // A call the model made to a tool it was not offered keeps the
             // name the model used.
@@ -268,7 +273,15 @@ impl Catalog {
             // A tool message takes text alone: data is its JSON text, and a
             // failed call says so in its own text. Its images and documents
             // follow the tool messages in a user message.
-            let text = |part: &Part| matches!(part, Part::Text { .. } | Part::Json { .. });
+            let text = |part: &Part| {
+                matches!(
+                    part,
+                    Part::Text { .. }
+                        | Part::TaskPayload { .. }
+                        | Part::Json { .. }
+                        | Part::ToolReference { .. }
+                )
+            };
             let content: Vec<String> = result
                 .output
                 .parts
@@ -418,4 +431,24 @@ impl Catalog {
             replay: self.evidence(body),
         })
     }
+}
+
+/// Options shared by the native request and the host's parameter preview.
+pub fn routing_parameters(effort: Option<&str>, upstream: Option<&str>) -> Map<String, Value> {
+    let mut body = Map::new();
+    if let Some(effort) = effort {
+        body.insert("reasoning".into(), json!({"effort":effort}));
+    }
+    // Without `require_parameters`, OpenRouter may route to an upstream that
+    // silently ignores the reasoning effort.
+    let mut routing = Map::new();
+    if let Some(upstream) = upstream {
+        routing.insert("only".into(), json!([upstream]));
+        routing.insert("allow_fallbacks".into(), false.into());
+    }
+    if effort.is_some() || upstream.is_some() {
+        routing.insert("require_parameters".into(), true.into());
+        body.insert("provider".into(), routing.into());
+    }
+    body
 }

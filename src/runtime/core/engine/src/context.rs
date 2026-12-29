@@ -214,6 +214,7 @@ pub(crate) fn assemble_matching(
         .collect();
     scope.sort_by_key(|message| order.key(message));
     let mut items = Vec::new();
+    let mut handoff = None;
     if let Some(checkpoint) = checkpoint {
         scope.retain(|message| {
             let instruction = message.message.direction() == MessageDirection::Instruction;
@@ -224,6 +225,7 @@ pub(crate) fn assemble_matching(
             }
             !instruction
         });
+        handoff = Some((items.len(), checkpoint));
         items.push(ModelItem::Assistant {
             reply: ModelReply {
                 id: format!("checkpoint:{}", checkpoint.n),
@@ -255,7 +257,7 @@ pub(crate) fn assemble_matching(
         });
     }
     items.extend(added.map(|(_, item)| item.clone()));
-    profile.prepare_history(&mut items, checkpoint);
+    profile.prepare_history(&mut items, handoff);
     Ok(items)
 }
 
@@ -333,13 +335,28 @@ fn ordinary(message: &StoredMessage, origin: Origin<'_>, host: &dyn Host) -> Mod
             } && let (Some(author), Some(recipient)) =
                 (route["author"].as_str(), route["recipient"].as_str())
             {
+                // Old histories combined the header and payload in one string.
+                // New deliveries store the header on the route and the body as message text.
+                if let [Part::Text { text }] = output.parts.as_slice() {
+                    let task = route["header"]
+                        .as_str()
+                        .map(|header| (header, text.as_str()))
+                        .or_else(|| {
+                            text.split_at_checked(route["payload_start"].as_u64()?.try_into().ok()?)
+                        });
+                    if let Some((header, body)) = task {
+                        output.parts = vec![
+                            Part::Text {
+                                text: header.into(),
+                            },
+                            Part::TaskPayload { text: body.into() },
+                        ];
+                    }
+                }
                 ModelItem::Agent {
                     author: author.into(),
                     recipient: recipient.into(),
                     parts: output.parts,
-                    payload_start: route["payload_start"]
-                        .as_u64()
-                        .and_then(|v| v.try_into().ok()),
                 }
             } else {
                 ModelItem::User(output.parts)
@@ -484,6 +501,7 @@ fn output(
 fn shown(output: &mut ToolOutput, message: &StoredMessage, rendered: String) {
     let parts = &mut output.parts;
     let keep = message.result("preserve_parts") == Some(&Value::Bool(true));
+    output.preserve_parts |= keep;
     for part in std::iter::once(Part::Text { text: rendered }).chain(message.parts()) {
         match (parts.last_mut(), part) {
             (_, Part::Text { text }) if text.is_empty() => {}

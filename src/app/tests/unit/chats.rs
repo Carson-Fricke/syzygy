@@ -2242,19 +2242,73 @@ fn a_workflow_with_more_than_one_driver_slice_runs_to_completion() {
 }
 
 #[test]
+fn claude_can_offer_the_review_skill_alongside_workflow_launch() {
+    use syzygy_app_definitions::{agents::Agent, skills::ARCHITECTURE};
+    let tmp = tempdir().unwrap();
+    let chats = support::chats_with(&support::home(tmp.path()));
+    let mut agent = Agent::plain("claude", "claude-opus-5-6");
+    agent.skills.push(ARCHITECTURE.into());
+    let binding = Session {
+        config: agent.definition(Some("primary")).unwrap(),
+        ..support::binding(tmp.path())
+    };
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::serving("claude-opus-5-6"));
+    script.reply(
+        "r1",
+        "Reviewing.",
+        &[("load", "Skill", &json!({"skill": ARCHITECTURE}).to_string())],
+    );
+    script.reply("r2", "Done.", &[]);
+    let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("in", "Review architecture"))
+            .unwrap(),
+        Finish::Done
+    );
+    let requests = bodies(&script, &binding);
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("# Codebase architecture review")
+    );
+    for body in requests {
+        let tools = body["tools"].as_array().unwrap();
+        for name in ["Skill", "launch_workflow"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let schema = &tool["input_schema"];
+            assert_eq!(schema["type"], "object", "{name}");
+            for keyword in ["oneOf", "anyOf", "allOf"] {
+                assert!(schema.get(keyword).is_none(), "{name} has a root {keyword}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_registered_workflow_runs_inside_the_app_and_returns_to_the_caller() {
     use runtime::engine::RunState;
     let tmp = tempdir().unwrap();
-    let (chats, binding) =
+    let (mut chats, binding) =
         delegating_session(tmp.path(), "ask", "claude-scripted", "claude-scripted");
     let home = support::home(tmp.path());
-    let path = home.accounts.directory().join("workflows.json");
+    let path = home.directory.join("workflows.json");
     fs::write(&path,json!({"sample":{"version":"1","initial":"write","title":"Sample run",
         "phases":[{"name":"write","agent":"helper","assignment":"Make a note.","routes":{"return":["done"]}},
                   {"name":"done","outcome":"completed"}]}}).to_string()).unwrap();
     assert_eq!(binding.config.application_tools(), ["launch_workflow"]);
     chats.create("chat", &binding).unwrap();
-    let script = Arc::new(Script::default());
+    let stage = Arc::new(Script::default());
+    chats
+        .home
+        .transports
+        .insert(binding.account.provider.clone(), stage.clone());
+    let script = Arc::new(Script::default().scoped());
     script.reply(
         "r1",
         "Starting.",
@@ -2265,7 +2319,7 @@ fn a_registered_workflow_runs_inside_the_app_and_returns_to_the_caller() {
         )],
     );
     script.reply("r2", "Waiting.", &[]);
-    script.reply(
+    stage.reply(
         "stage",
         "Done.",
         &[(
@@ -2288,14 +2342,15 @@ fn a_registered_workflow_runs_inside_the_app_and_returns_to_the_caller() {
     assert_eq!(graph.run.state, RunState::Completed, "{graph:?}");
     assert_eq!(graph.attempts[0].report, "Ready");
     let requests = script.requests();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(stage.requests().len(), 1);
     assert!(
         serde_json::to_string(&requests[0].1.tools)
             .unwrap()
             .contains("launch_workflow")
     );
     assert!(
-        texts(&requests[2].0)
+        texts(&stage.requests()[0].0)
             .join(" ")
             .contains("Report in one line.")
     );

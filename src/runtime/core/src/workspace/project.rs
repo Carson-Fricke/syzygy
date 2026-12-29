@@ -7,14 +7,47 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub fn file(ws: &Workspace, path: &Path) -> Option<(PathBuf, String)> {
-    let path = ws.resolve(path.to_str()?).ok()?;
-    let meta = path.metadata().ok()?;
-    if !meta.is_file() || meta.len() > 1_048_576 {
-        return None;
+/// The nearest checkout, including worktrees with a .git file. In a
+/// non-Git workspace the selected directory is the discovery boundary.
+pub fn repository(ws: &Workspace) -> &Path {
+    ws.root()
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(ws.root())
+}
+
+/// Read the repository's single ownership document. A present but unusable
+/// document must be distinguishable from a project without an ontology.
+pub fn ontology(ws: &Workspace) -> io::Result<Option<(PathBuf, String)>> {
+    let root = Workspace::new(repository(ws))?;
+    let path = Path::new("ONTOLOGY.md");
+    match root.root().join(path).symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+        Ok(_) => document(&root, path, 32 * 1024).map(Some),
     }
-    let text = fs::read_to_string(&path).ok()?;
-    (!text.trim().is_empty()).then_some((plain(&path), text))
+}
+
+fn document(ws: &Workspace, path: &Path, limit: u64) -> io::Result<(PathBuf, String)> {
+    let path = ws.resolve(
+        path.to_str()
+            .ok_or_else(|| io::Error::other("invalid document path"))?,
+    )?;
+    let meta = path.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(io::Error::other(format!(
+            "expected a file of at most {limit} bytes"
+        )));
+    }
+    let text = fs::read_to_string(&path)?;
+    if text.trim().is_empty() {
+        return Err(io::Error::other("empty document"));
+    }
+    Ok((plain(&path), text))
+}
+
+pub fn file(ws: &Workspace, path: &Path) -> Option<(PathBuf, String)> {
+    document(ws, path, 1_048_576).ok()
 }
 
 /// Rules and skills use the same YAML front matter. Keep the body's
@@ -108,6 +141,27 @@ pub fn saved_skills(directory: &Path) -> io::Result<BTreeMap<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ontology_respects_checkout_boundaries_and_never_returns_a_partial_map() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let sub = repo.join("src");
+        fs::create_dir(&sub).unwrap();
+        let ws = Workspace::new(&sub).unwrap();
+        fs::write(repo.join("ONTOLOGY.md"), "outside").unwrap();
+        assert!(ontology(&ws).unwrap().is_none());
+        fs::write(repo.join(".git"), "gitdir: elsewhere").unwrap();
+        assert_eq!(ontology(&ws).unwrap().unwrap().1, "outside");
+        fs::create_dir(sub.join(".git")).unwrap();
+        assert!(ontology(&ws).unwrap().is_none());
+        for bad in [vec![255], vec![b' '], vec![b'x'; 32769]] {
+            fs::write(sub.join("ONTOLOGY.md"), bad).unwrap();
+            assert!(ontology(&ws).is_err());
+        }
+        fs::write(sub.join("ONTOLOGY.md"), "inner").unwrap();
+        assert_eq!(ontology(&ws).unwrap().unwrap().1, "inner");
+    }
 
     #[test]
     fn skill_discovery_preserves_text_and_disabled_overrides_within_the_root() {

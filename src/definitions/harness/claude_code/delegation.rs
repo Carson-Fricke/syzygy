@@ -4,7 +4,6 @@ use runtime::{
     contracts::session::MessageContent,
     engine::{
         Certainty, DelegateTool, Delegation, ToolContext, ToolError, ToolFailure, ToolOutcome,
-        sources,
     },
 };
 use serde_json::{Map, Value};
@@ -111,6 +110,9 @@ pub(crate) fn launch(
         );
         outcome.text.clone_from(&failure.message);
     }
+    if let Some(p) = &mut outcome.pending {
+        p.detail["report_format"] = "claude-code".into();
+    }
     if !wait {
         receipt(&mut outcome, tasks)?;
     }
@@ -202,12 +204,12 @@ pub fn stop(
     }
     let id = match recipient(ctx, name, false) {
         Ok(id) => id,
-        Err(e) if e.message.starts_with("No active child") => {
+        Err(crate::delegation::RecipientError::Missing) => {
             return Ok(super::deferred::failure(format!(
                 "No task found with ID: {name}"
             )));
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     };
     if ctx
         .engine
@@ -245,7 +247,7 @@ pub fn send(
     }
     let id = match recipient(ctx, name, true) {
         Ok(id) => id,
-        Err(e) if e.message.starts_with("No active child") => {
+        Err(crate::delegation::RecipientError::Missing) => {
             let message = Value::String(format!(
                 "No agent named '{name}' is reachable.\nUse ListAgents to see everyone you can message."
             ));
@@ -253,10 +255,11 @@ pub fn send(
                 r#"{{"success":false,"message":{message}}}"#
             )));
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     };
     let mut outcome = DelegateTool::steer(ctx, &id, text)?;
     if let Some(pending) = &mut outcome.pending {
+        pending.detail["report_format"] = "claude-code".into();
         pending.detail["description"] = args.get("summary").cloned().unwrap_or(Value::Null);
     }
     receipt(&mut outcome, tasks)?;
@@ -285,14 +288,8 @@ fn string_cursor(args: &Map<String, Value>) -> Result<usize, ToolError> {
 }
 
 /// Render only reports recorded by the engine for this profile's Agent tool.
-pub fn report(content: &MessageContent) -> Option<String> {
-    if content.source() != sources::CHILD {
-        return None;
-    }
+pub(crate) fn report(content: &MessageContent) -> Option<String> {
     let fields = content.result()?;
-    if !matches!(fields.get("tool")?.as_str()?, "Agent" | "SendMessage") {
-        return None;
-    }
     let get = |key: &str| fields.get(key).and_then(Value::as_str);
     let id = get("subAgentId")?;
     let call = get("call_id")?;

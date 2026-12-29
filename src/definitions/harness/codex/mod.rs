@@ -8,7 +8,8 @@
 //! for the sources and Apache License 2.0 notices.
 
 pub(crate) mod collaboration;
-pub use collaboration::{MAX_WORKERS, report};
+pub use collaboration::MAX_WORKERS;
+pub(crate) use collaboration::report;
 mod edit;
 mod exec;
 pub mod models;
@@ -17,12 +18,9 @@ pub(crate) mod tools;
 
 use std::{path::Path, sync::Arc};
 
-use base64::Engine as _;
 use runtime::{
     contracts::model::Part,
-    engine::{
-        Error, ToolContext, ToolFailure, ToolOutcome, ToolSet, ToolSpec, configuration::Declaration,
-    },
+    engine::{Error, ToolContext, ToolOutcome, ToolSet, ToolSpec, configuration::Declaration},
     tools::Operation,
 };
 use serde_json::{Map, Value, json};
@@ -32,7 +30,7 @@ pub(crate) use exec::truncate_middle;
 pub use exec::{Exec, approx_token_count, truncate};
 
 use crate::code_mode::{Nested, Returns};
-use runtime::workspace::{Workspace, plain};
+use runtime::workspace::Workspace;
 use syzygy_local_tools::{Approve, process::Interpreter};
 
 /// App Server reference. The base model catalog retains its independent source pin.
@@ -259,60 +257,11 @@ fn view_image_spec() -> ToolSpec {
     }
 }
 
-/// The image's media type, from its leading bytes.
-pub(crate) fn image_type(bytes: &[u8]) -> Option<&'static str> {
-    match bytes {
-        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
-        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
-        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
-        [
-            b'R',
-            b'I',
-            b'F',
-            b'F',
-            _,
-            _,
-            _,
-            _,
-            b'W',
-            b'E',
-            b'B',
-            b'P',
-            ..,
-        ] => Some("image/webp"),
-        _ => None,
-    }
-}
-
 /// `view_image`: the image at `path` for the model to see, as it is on disk.
 pub fn view_image(workspace: &Workspace, arguments: &Map<String, Value>) -> ToolOutcome {
     let path = arguments
         .get("path")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let failed = |message: String| ToolOutcome::failed(ToolFailure::new("view_image", message));
-    let resolved = match workspace.resolve(path) {
-        Ok(resolved) => resolved,
-        Err(error) => return failed(format!("unable to locate image at `{path}`: {error}")),
-    };
-    let resolved = plain(&resolved);
-    let bytes = match std::fs::read(&resolved) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return failed(format!(
-                "unable to locate image at `{}`: {error}",
-                resolved.display()
-            ));
-        }
-    };
-    let Some(media_type) = image_type(&bytes) else {
-        return failed(format!(
-            "unable to process image at `{}`: unsupported image format",
-            resolved.display()
-        ));
-    };
-    ToolOutcome::ok("").with_part(Part::Image {
-        media_type: media_type.into(),
-        data: base64::engine::general_purpose::STANDARD.encode(bytes),
-    })
+    crate::files::view_image(workspace, path, "view_image")
 }

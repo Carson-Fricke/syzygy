@@ -169,11 +169,19 @@ impl TurnSelector {
             && let Some(parent) = self.desktop.upgrade()
         {
             let desktop = parent.read(cx);
-            let chat = &desktop.chats[desktop.tabs[&self.tab].page.index];
+            let view = desktop.chat_view(self.tab);
+            let Some(turn) = desktop.chats[view.index]
+                .transcript
+                .turns
+                .get(view.turns)
+                .and_then(|turns| turns.get(index))
+            else {
+                return row;
+            };
             let available = window.viewport_size().width
                 - self.scroll.0.borrow().base_handle.bounds().left()
                 - px(56.);
-            let card = preview_card(&chat.transcript.turns[index], chat.busy)
+            let card = preview_card(turn, desktop.chats[view.index].busy)
                 .debug_selector(|| format!("turn-preview-{}-{index}", self.tab))
                 .w(available.clamp(px(120.), px(380.)))
                 .opacity(preview.opacity);
@@ -203,12 +211,11 @@ impl Render for TurnSelector {
         let Some(tab) = desktop.tabs.get(&self.tab) else {
             return div();
         };
-        let count = desktop.chats[desktop.tabs[&self.tab].page.index]
-            .transcript
-            .turns
-            .len();
+        let view = desktop.chat_view(self.tab);
+        let count = view.turns.len();
         let current = tab
             .jumped_to
+            .and_then(|i| i.checked_sub(view.turns.start))
             .unwrap_or_else(|| {
                 tab.turns
                     .logical_scroll_top()

@@ -15,7 +15,7 @@ use crate::{Error, PROVIDER};
 pub struct Settings {
     pub parallel_tool_calls: bool,
     /// Encode declarations in an App Server additional_tools input item.
-    pub additional_tools: bool,
+    pub protocol: Protocol,
     pub reasoning_summary: Option<String>,
     pub prompt_cache_key: Option<String>,
     /// Return reasoning in the encrypted form a later request can replay,
@@ -25,10 +25,17 @@ pub struct Settings {
     pub verbosity: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Protocol {
+    #[default]
+    Standard,
+    AppServer,
+}
+
 impl Settings {
     pub fn app_server(model: &str) -> Self {
         Self {
-            additional_tools: true,
+            protocol: Protocol::AppServer,
             ..Self::codex(model)
         }
     }
@@ -53,29 +60,24 @@ fn scope(binding: &ProviderBinding) -> ReplayScope<'_> {
     }
 }
 
-fn code_mode(options: &RequestOptions) -> bool {
-    options.tools.iter().any(|group| {
-        group.name == "functions"
-            && group
-                .tools
-                .iter()
-                .any(|tool| matches!(tool, Tool::Custom { name, .. } if name == "exec"))
-    })
-}
-
-// Native responses may omit the namespace, even with the functions group
-// advertised. Keep the distinction for unrelated top-level tools named wait.
-fn cell_call(call: &ToolCall, options: &RequestOptions) -> bool {
-    matches!(call.name.as_str(), "exec" | "wait")
-        && match call.namespace.as_deref() {
-            Some(group) => group == "functions",
-            // A settled custom exec remains a cell when permissions change
-            // and its declaration disappears from the current offer.
-            None => {
-                code_mode(options)
-                    || (call.name == "exec" && matches!(call.input, ToolInput::Custom { .. }))
-            }
+/// Encode declarations explicitly. Changes to the audit representation cannot change the wire.
+fn declaration(tool: &Tool) -> Value {
+    match tool {
+        Tool::Function(f) => {
+            json!({"type":"function","name":f.name,"description":f.description,"parameters":f.parameters,"strict":f.strict})
         }
+        Tool::Custom {
+            name,
+            description,
+            format,
+        } => {
+            let mut d = json!({"type":"custom","name":name,"description":description});
+            if let Some(format) = format {
+                d["format"] = format.clone();
+            }
+            d
+        }
+    }
 }
 
 /// Build the exact wire body from settled history without credentials or requests.
@@ -122,19 +124,14 @@ pub(crate) fn render(
                 author,
                 recipient,
                 parts,
-                payload_start,
-            } if settings.additional_tools => {
-                let mut blocks = content(parts, options.files.as_ref())?;
-                if let Some(offset) = payload_start {
-                    let [Part::Text { text }] = parts.as_slice() else {
-                        return Err(Error::Invalid("Invalid task delivery"));
-                    };
-                    let (header, payload) = text
-                        .split_at_checked(*offset)
-                        .ok_or(Error::Invalid("Invalid task payload boundary"))?;
-                    blocks[0]["text"] = json!(header);
-                    blocks.push(json!({"type":"encrypted_content","encrypted_content":payload}));
-                }
+            } if settings.protocol == Protocol::AppServer => {
+                let blocks = if let [header, Part::TaskPayload { text }] = parts.as_slice() {
+                    let mut blocks = content(std::slice::from_ref(header), options.files.as_ref())?;
+                    blocks.push(json!({"type":"encrypted_content","encrypted_content":text}));
+                    blocks
+                } else {
+                    content(parts, options.files.as_ref())?
+                };
                 input.push(json!({"type":"agent_message","author":author,"recipient":recipient,"content":blocks}));
             }
             ModelItem::User(parts) | ModelItem::Agent { parts, .. } => input.push(json!({
@@ -142,29 +139,22 @@ pub(crate) fn render(
                 "content": content(parts, options.files.as_ref())?,
             })),
             ModelItem::Assistant { reply, results } => {
+                let pairs = settled_calls(reply, results)
+                    .map_err(|_| Error::Invalid("incomplete tool results in replay"))?;
                 if reply.replay.is_null() {
                     if !reply.text.is_empty() {
                         input.push(json!({"role":"assistant","content":reply.text}));
                     }
-                    for call in &reply.calls {
-                        if let ToolInput::Custom { input: source } = &call.input
-                            && cell_call(call, options)
-                        {
-                            let mut item = json!({
-                                "type":"custom_tool_call", "call_id":call.call_id,
-                                "name":call.name, "input":source, "status":"completed"
-                            });
-                            if let Some(group) = &call.namespace {
-                                item["namespace"] = json!(group);
+                    for (call, _) in &pairs {
+                        let mut item = match &call.input {
+                            ToolInput::Function { arguments } => {
+                                json!({"type":"function_call","call_id":call.call_id,"name":call.name,"arguments":arguments})
                             }
-                            input.push(item);
-                            continue;
-                        }
-                        let arguments = match &call.input {
-                            ToolInput::Function { arguments } => arguments.clone(),
-                            ToolInput::Custom { input } => json!({"input":input}).to_string(),
+                            ToolInput::Custom { input } => json!({
+                                "type":"custom_tool_call", "call_id":call.call_id,
+                                "name":call.name, "input":input, "status":"completed"
+                            }),
                         };
-                        let mut item = json!({"type":"function_call","call_id":call.call_id,"name":call.name,"arguments":arguments});
                         if let Some(group) = &call.namespace {
                             item["namespace"] = json!(group);
                         }
@@ -173,29 +163,18 @@ pub(crate) fn render(
                 } else {
                     input.extend(native_output(&binding, reply)?.iter().cloned());
                 }
-                let pairs = settled_calls(reply, results)
-                    .map_err(|_| Error::Invalid("incomplete tool results in replay"))?;
                 for (call, result) in pairs {
                     let kind = match call.input {
                         ToolInput::Function { .. } => "function_call_output",
-                        ToolInput::Custom { .. }
-                            if reply.replay.is_null() && !cell_call(call, options) =>
-                        {
-                            "function_call_output"
-                        }
                         ToolInput::Custom { .. } => "custom_tool_call_output",
                     };
-                    let output = tool_output(
-                        &result.output,
-                        options.files.as_ref(),
-                        cell_call(call, options),
-                    )?;
+                    let output = tool_output(&result.output, options.files.as_ref())?;
                     input.push(json!({"type":kind, "call_id":call.call_id, "output":output}));
                 }
             }
         }
     }
-    Ok((binding, encode(model, input, options, settings, effort)))
+    Ok((binding, encode(model, input, options, settings, effort)?))
 }
 
 /// The retained output items of a reply produced for this model and account.
@@ -248,9 +227,17 @@ pub(crate) fn reply(
 
 /// A script result keeps one part per emitted item. Other text-only results
 /// are one string. Mixed content retains its input order.
-fn tool_output(output: &ToolOutput, files: Option<&Files>, ordered: bool) -> Result<Value, Error> {
-    let text = |part: &Part| matches!(part, Part::Text { .. } | Part::Json { .. });
-    if !ordered && output.parts.iter().all(text) {
+fn tool_output(output: &ToolOutput, files: Option<&Files>) -> Result<Value, Error> {
+    let text = |part: &Part| {
+        matches!(
+            part,
+            Part::Text { .. }
+                | Part::TaskPayload { .. }
+                | Part::Json { .. }
+                | Part::ToolReference { .. }
+        )
+    };
+    if !output.preserve_parts && output.parts.iter().all(text) {
         return Ok(output.to_text().into());
     }
     content(&output.parts, files).map(Value::Array)
@@ -264,8 +251,12 @@ fn content(parts: &[Part], files: Option<&Files>) -> Result<Vec<Value>, Error> {
     for part in parts {
         let media = media(part, files).map_err(|error| Error::Transport(error.to_string()))?;
         content.push(match (part, media) {
-            (Part::Text { text }, _) => json!({"type":"input_text","text":text}),
-            (Part::Json { value }, _) => json!({"type":"input_text","text":value.to_string()}),
+            (Part::Text { text } | Part::TaskPayload { text }, _) => {
+                json!({"type":"input_text","text":text})
+            }
+            (Part::Json { .. } | Part::ToolReference { .. }, _) => {
+                json!({"type":"input_text","text":part.to_text()})
+            }
             (_, Some(Media::Image { media_type, data })) => json!({"type":"input_image",
                 "image_url":Media::data_url(&media_type, &data)}),
             (_, Some(Media::Pdf { data, name })) => json!({"type":"input_file",
@@ -294,18 +285,18 @@ fn encode(
     options: &RequestOptions,
     settings: &Settings,
     effort: Option<&str>,
-) -> Value {
+) -> Result<Value, Error> {
     // Top-level tools go by their own names; others in their namespace.
     let mut tools = Vec::new();
     for namespace in &options.tools {
         if namespace.top_level() {
-            tools.extend(namespace.tools.iter().map(|tool| json!(tool)));
+            tools.extend(namespace.tools.iter().map(declaration));
         } else {
             tools.push(json!({
                 "type": "namespace",
                 "name": namespace.name,
                 "description": namespace.description,
-                "tools": namespace.tools,
+                "tools": namespace.tools.iter().map(declaration).collect::<Vec<_>>(),
             }));
         }
     }
@@ -315,7 +306,12 @@ fn encode(
             blocked_domains,
         } = tool
         {
-            let mut search = if settings.additional_tools {
+            if tools.iter().any(|declaration| {
+                declaration["name"] == "web_search" || declaration["type"] == "web_search"
+            }) {
+                return Err(Error::Invalid("duplicate Responses tool web_search"));
+            }
+            let mut search = if settings.protocol == Protocol::AppServer {
                 json!({"type":"web_search","external_web_access":true,"search_content_types":["text","image"]})
             } else {
                 json!({"type":"web_search"})
@@ -329,7 +325,7 @@ fn encode(
             tools.push(search);
         }
     }
-    let code_mode = code_mode(options);
+    let code_mode = options.presentation.script_execution;
     let mut request = json!({
         "model": model,
         "input": null,
@@ -343,7 +339,7 @@ fn encode(
     // arrays would visit every item and copy each nested string again.
     request["input"] = Value::Array(input);
     request["tools"] = Value::Array(tools);
-    if code_mode && settings.additional_tools {
+    if code_mode && settings.protocol == Protocol::AppServer {
         let tools = request.as_object_mut().unwrap().remove("tools").unwrap();
         request["input"].as_array_mut().unwrap().insert(
             0,
@@ -372,7 +368,7 @@ fn encode(
     if let Some(key) = &settings.prompt_cache_key {
         request["prompt_cache_key"] = json!(key);
     }
-    request
+    Ok(request)
 }
 
 /// The Responses `text.format` control for an output format.

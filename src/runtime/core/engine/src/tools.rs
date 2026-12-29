@@ -42,6 +42,13 @@ const NOT_AN_OBJECT: &str = "tool arguments were not a JSON object, even after t
 /// effects are unknown unless the tool only reads. An error that stops the
 /// turn ([`ToolError::stop`]) records nothing at all.
 pub trait Tool: Send + Sync {
+    /// Bind agent-specific parameters before validation and advertisement.
+    fn specialize(
+        &self,
+        _declaration: &mut crate::configuration::Declaration,
+        _agent: &crate::configuration::AgentConfig,
+    ) {
+    }
     /// Opt in only for independent, nonterminal calls that can safely
     /// overlap other opted-in calls. This never grants execution permission.
     fn independent(&self, _arguments: &Map<String, Value>) -> bool {
@@ -134,16 +141,7 @@ struct Handler {
     tool: Arc<dyn Tool>,
 }
 
-/// The arguments schema a free-form tool's handler is checked against: the
-/// model's text as `input`.
-fn freeform_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {"input": {"type": "string"}},
-        "required": ["input"],
-        "additionalProperties": false,
-    })
-}
+pub use syzygy_runtime_contracts::model::freeform_schema;
 
 /// The tools one conversation may call, grouped by host or profile,
 /// or at the top level, where each tool goes by its own name.
@@ -705,7 +703,7 @@ fn freeform_arguments(raw: &str) -> Map<String, Value> {
     {
         return object;
     }
-    Map::from_iter([("input".to_owned(), Value::String(raw.to_owned()))])
+    syzygy_runtime_contracts::model::freeform_object(raw)
 }
 
 /// Run one call: recover its arguments, check them, run the handler and

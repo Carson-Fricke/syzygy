@@ -26,6 +26,7 @@
 //!   `*** Environment ID: ` is parsed but not used.
 
 mod apply;
+mod execute;
 mod file_update;
 mod local_fs;
 mod output;
@@ -40,7 +41,8 @@ use std::{
 };
 
 pub use apply::{commit, plan};
-pub use output::{DECLINED, applied, exec_output, not_applied, refused, summary};
+pub use execute::{ApplyError, effects, execute};
+pub use output::{DECLINED, applied, exec_output, not_applied, refused, summary, summary_with};
 pub use parser::{Hunk, ParseError, Patch, UpdateFileChunk, parse};
 pub use streaming::StreamingParser;
 

@@ -23,7 +23,10 @@ pub use results::{
     ChangeKind, CommandRun, FileChange, FileRef, Part, PlanStep, PlanUpdate, StepStatus,
     ToolEffect, ToolOutput,
 };
-pub use tools::{FunctionTool, Tool, ToolNamespace, valid_tool_name, validate_tools};
+pub use tools::{
+    FunctionTool, Tool, ToolNamespace, freeform_object, freeform_schema, valid_tool_name,
+    validate_tools,
+};
 pub use usage::{ProviderOutcome, TokenUsage};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -69,8 +72,6 @@ pub enum ModelItem {
         author: String,
         recipient: String,
         parts: Vec<Part>,
-        /// Byte boundary between the header and an opaque, provider-issued task payload.
-        payload_start: Option<usize>,
     },
     /// The reasoning effort from here on. The request keeps the effort it
     /// began with, so everything before this stays as it was sent.
@@ -182,6 +183,7 @@ impl ProviderTool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum WireKind {
+    Other(String),
     AnthropicMessages,
     OpenAiResponses,
     ChatCompletions(Dialect),
@@ -227,14 +229,17 @@ pub struct ProviderModel {
 pub struct Support {
     pub tool_choice: bool,
     pub max_output_tokens: bool,
+    /// JSON Schema constrained replies.
     pub json_output: bool,
+    #[serde(default)]
+    pub json_object: bool,
     pub reasoning: Vec<String>,
     pub provider_tools: Vec<ProviderToolKind>,
     pub freeform_tools: bool,
     pub provider_typed_tools: Vec<String>,
     pub media: Vec<MediaKind>,
-    pub prompt: Placement,        // an instructions field or the first message
-    pub context_management: bool, // Claude Code's clear-thinking setting
+    pub prompt: Placement, // an instructions field or the first message
+    pub context_management: bool,
     /// A faster service tier for the same model.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fast: bool,
@@ -275,6 +280,7 @@ impl Support {
             tool_choice: false,
             max_output_tokens: false,
             json_output: false,
+            json_object: false,
             reasoning: Vec::new(),
             provider_tools: Vec::new(),
             freeform_tools: false,
@@ -291,4 +297,33 @@ impl Default for Support {
     fn default() -> Self {
         Self::basic()
     }
+}
+
+/// Presentation choices made by the harness, independent of transport capabilities.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Presentation {
+    pub script_execution: bool,
+    pub turn_notes: bool,
+    pub cache_last_turn: bool,
+    pub omit_thinking: bool,
+    pub sorted_tools: bool,
+    pub namespace_prefix: String,
+    pub compact_text: bool,
+    pub block_results: Vec<String>,
+    pub discovery: Option<Discovery>,
+    pub use_model_defaults: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Discovery {
+    pub search: String,
+    pub deferred: Vec<String>,
+    pub placeholder: Option<DiscoveryPlaceholder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryPlaceholder {
+    pub name: String,
+    pub description: String,
+    pub before: String,
 }

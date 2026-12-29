@@ -1,7 +1,7 @@
 //! The single render, send and read boundary. Only the transport owns credentials.
 use super::{
-    Account, Cancellation, Dialect, FrameStream, ModelItem, ProviderBinding, ProviderError,
-    ProviderModel, RequestOptions, Support, WireKind, checked_stream,
+    Account, Cancellation, FrameStream, ModelItem, ProviderBinding, ProviderError, ProviderModel,
+    RequestOptions, Support, WireKind, checked_stream,
 };
 use std::io::Read;
 
@@ -193,7 +193,7 @@ pub trait Transport: Send + Sync {
     }
     fn connection(&self) -> &str;
     fn wire(&self) -> WireKind {
-        WireKind::ChatCompletions(Dialect::Plain)
+        WireKind::Other("session".into())
     }
     fn support(&self) -> Support;
     /// Sessions can be opaque. A transport fixed to a model must match the admitted row.

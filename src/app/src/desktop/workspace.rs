@@ -192,9 +192,10 @@ impl Desktop {
             return "Discard draft?".into();
         }
         if let Some(p) = &t.page.phase {
-            return p
-                .attempt
-                .map_or_else(|| p.name.clone(), |n| format!("{} · {n}", p.name));
+            return p.attempt.map_or_else(
+                || p.name.clone(),
+                |n| format!("{} · {}", p.name, super::workflow::attempt_label(n)),
+            );
         }
         self.chats[t.page.index].title.clone()
     }
@@ -305,7 +306,8 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = &self.tabs[&id];
-        let chat = &self.chats[t.page.index];
+        let view = self.chat_view(id);
+        let chat = &self.chats[view.index];
         let column = view::column_width(width);
         let mut strip = row()
             .id(("tabs", tabs[0]))
@@ -373,7 +375,7 @@ impl Desktop {
         } else if chat.workflow.is_some() {
             let pane = self.workflow_pane(id, column, window, cx);
             self.selectable_pane(pane, id, cx)
-        } else if chat.loading() || (chat.transcript.turns.is_empty() && chat.agent) {
+        } else if chat.loading() || (view.turns.is_empty() && chat.agent) {
             // An evicted chat can still have a draft. Do not offer starter
             // prompts that replace it while its transcript is loading.
             let message = if chat.loading() {
@@ -396,7 +398,7 @@ impl Desktop {
                 .flex_col()
                 .child(self.welcome(id, column, cx))
         } else {
-            let pane = self.transcript(id, column, cx);
+            let pane = self.transcript(id, &view, column, cx);
             self.selectable_pane(pane, id, cx)
         };
         let body = stack()
@@ -435,9 +437,13 @@ impl Desktop {
                     .map_or(Placement::InGroup, |(_, p)| p);
                 this.dock(d.id, id, placement, w, cx)
             }))
+            .when(
+                !t.is_browser() && t.page.phase.is_some() && chat.agent,
+                |el| el.child(self.workflow_pane(id, column, window, cx)),
+            )
             .child(pane)
-            .when_some(self.destination(id), |el, destination| {
-                el.child(self.composer(id, column, destination, cx))
+            .when(!t.is_browser() && chat.workflow.is_none(), |el| {
+                el.child(self.composer(id, column, &view, cx))
             })
             .when(cx.has_active_drag(), |el| {
                 el.when_some(self.drop_target.filter(|(i, _)| *i == id), |el, (_, p)| {

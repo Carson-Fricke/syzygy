@@ -4,9 +4,9 @@ use crate::{
     skills::{ARCHITECTURE, DIMENSIONS},
     workflows::LAUNCH,
 };
-use runtime::{contracts::model::ServedModel, engine::configuration::Family};
+use runtime::contracts::model::ServedModel;
 use std::collections::BTreeMap;
-use syzygy_harness::catalog::family;
+use syzygy_harness::catalog::{claude_family, family};
 
 pub const NAME: &str = "software-factory";
 
@@ -26,9 +26,10 @@ pub fn defaults(mut agent: Agent, model: Option<ServedModel>) -> Agent {
 }
 
 pub fn counterpart(primary: &Agent) -> Agent {
-    match family(&primary.model).0 {
-        Family::Claude => Agent::plain("chatgpt", "gpt-6.3-astra"),
-        _ => Agent::plain("claude-subscription", "claude-opus-5-6"),
+    if family(&primary.model).0 == claude_family() {
+        Agent::plain("chatgpt", "gpt-6.3-astra")
+    } else {
+        Agent::plain("claude-subscription", "claude-opus-5-6")
     }
 }
 
@@ -80,7 +81,13 @@ fn reviewer(base: &Agent) -> Agent {
          migrations and missing tests. Never infer correctness from a build or a feed. Do not edit. \
          Return route checked, the revision inspected, boolean passed, and report with findings, \
          file locations, ownership, coverage limits and residual risks. Fail incomplete scope, \
-         duplicate behavior or insufficient evidence. Include an architecture object with keys {}. \
+         duplicate behavior or insufficient evidence. Independently verify every planned owner \
+         against the actual diff, including unplanned behavior. Compare any ontology change with \
+         the supplied baseline and the original request. Return conformance with boolean passed \
+         and an evidence object keyed by every exact scope ownership key, each value a nonempty \
+         explanation citing the actual owner and implementation paths. Include additional findings \
+         in report. Fail conformance for violations or insufficient evidence even with high scores. \
+         Include an architecture object with keys {}. \
          Each value must be an object with numeric score from 0 to 10 and a concrete reason. \
          The workflow computes the mean. If evidence is insufficient, fail and explain the gap \
          instead of inventing scores.",

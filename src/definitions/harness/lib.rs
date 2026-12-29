@@ -6,5 +6,7 @@ mod code_mode;
 pub mod codex;
 mod delegation;
 mod dsh;
+mod files;
 pub mod profiles;
 mod shell;
+pub mod transcript;

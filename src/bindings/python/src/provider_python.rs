@@ -36,6 +36,7 @@ const PYTHON_SUPPORT: Support = {
     support.tool_choice = true;
     support.max_output_tokens = true;
     support.json_output = true;
+    support.json_object = true;
     support
 };
 

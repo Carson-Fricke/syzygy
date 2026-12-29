@@ -325,19 +325,27 @@ impl DelegateTool {
         let role = offer.delegates.first().ok_or("missing delegate")?;
         let resources = Self::admitted(ctx, &caller, &saved, role)?;
         let config = &resources.registry.delegates[role];
-        Ok(resources
-            .registry
-            .models
-            .values()
-            .filter(|facts| Self::select(config, &resources, facts.model.clone()).is_ok())
-            .cloned()
+        let registry = &resources.registry;
+        Ok(registry
+            .model_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let (_, resolved) = Self::select(config, &resources, id.clone()).ok()?;
+                registry.facts(&resolved).ok().cloned()
+            })
             .collect())
     }
     fn select(
         delegate: &crate::configuration::AgentConfig,
         resources: &crate::configuration::Resources,
         model: String,
-    ) -> Result<crate::configuration::AgentConfig, ToolError> {
+    ) -> Result<
+        (
+            crate::configuration::AgentConfig,
+            crate::configuration::Resolved,
+        ),
+        ToolError,
+    > {
         let resolve = |config: &crate::configuration::AgentConfig| {
             config
                 .resolve(&resources.registry, resources.policy.as_ref())
@@ -352,7 +360,7 @@ impl DelegateTool {
         {
             return Err("model override changed the delegate's authority".into());
         }
-        Ok(delegate)
+        Ok((delegate, target))
     }
     /// A parent's correction stays agent input. Term and assignment checks
     /// keep it with the task the caller originally delegated.
@@ -466,6 +474,15 @@ impl DelegateTool {
 }
 
 impl Tool for DelegateTool {
+    fn specialize(
+        &self,
+        declaration: &mut crate::configuration::Declaration,
+        agent: &crate::configuration::AgentConfig,
+    ) {
+        if let crate::configuration::Declaration::Function { schema, .. } = declaration {
+            schema["properties"]["role"]["enum"] = json!(agent.delegates());
+        }
+    }
     fn call(
         &self,
         context: &ToolContext,
@@ -505,7 +522,7 @@ impl DelegateTool {
         let resources = Self::admitted(context, &caller, &saved, &role)?;
         let mut delegate = resources.registry.delegates[&role].clone();
         if let Some(model) = choices.model {
-            delegate = Self::select(&delegate, &resources, model)?;
+            delegate = Self::select(&delegate, &resources, model)?.0;
         }
         if let Some(effort) = choices.reasoning {
             delegate = delegate.with_reasoning(effort).map_err(|e| e.to_string())?;

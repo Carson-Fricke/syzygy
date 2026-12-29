@@ -38,6 +38,10 @@ migration question waits for an operator reply.
 
 1. The planner specifies the target interfaces, ownership, consumers, data
    impact and acceptance checks. Most work goes directly to implementation.
+   The factory saves the launch repository's original `ONTOLOGY.md` in the
+   run. The planner maps each behavior to one owner path in `ownership`.
+   With no map, it must explain how it inferred the boundaries. For changes
+   spanning repositories, inspect each additional repository's own rules.
 2. If the planner or implementer identifies a required data conversion,
    open the migration question in the run. After reviewing the proposed
    scope, reply **approve migration** on the requesting agent to proceed.
@@ -49,6 +53,12 @@ migration question waits for an operator reply.
    in parallel. Both reviewers see the runner's tool names and statuses.
    Each receives the complete `codebase-architecture-review` skill. A saved
    version in `SYZYGY_HOME/skills` overrides the bundled rubric.
+   On a changed or removed ontology the factory supplies the original map.
+   Both reviewers check the request against that original and inspect the
+   actual diff for unplanned behavior. Each returns `conformance.passed` and
+   a `conformance.evidence` entry for every key from the ownership plan.
+   Missing evidence is returned for correction. A negative verdict sends
+   the implementation back for repair even with perfect scores.
 5. Each reviewer must pass the change and score the changed scope at least
    **9/10**. The workflow calculates each mean separately, weighting the six
    dimensions equally. Every score requires a concrete reason. The decision

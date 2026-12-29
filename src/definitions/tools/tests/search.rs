@@ -115,12 +115,12 @@ fn glob_refuses_a_path_that_is_not_a_directory() {
     file(dir.path(), "a.txt", "", 0);
     assert_eq!(
         search::glob(&ws, "*", Some("a.txt")),
-        Err("<tool_use_error>Path is not a directory: a.txt</tool_use_error>".into())
+        Err("Path is not a directory: a.txt".into())
     );
     assert_eq!(
         search::glob(&ws, "*", Some("nowhere")),
         Err(format!(
-            "<tool_use_error>Directory does not exist: nowhere. Note: your current working directory is {}.</tool_use_error>",
+            "Directory does not exist: nowhere. Note: your current working directory is {}.",
             root_of(&ws)
         ))
     );
@@ -429,7 +429,7 @@ fn grep_reports_bad_input() {
     assert_eq!(
         search::grep(&ws, &options("x", Some("missing"))),
         Err(format!(
-            "<tool_use_error>Path does not exist: missing. Note: your current working directory is {}.</tool_use_error>",
+            "Path does not exist: missing. Note: your current working directory is {}.",
             root_of(&ws)
         ))
     );
@@ -499,6 +499,6 @@ fn perf_probe_local_tools() {
     });
     sample("read-10", &|| {
         let read = files::read(&ws, name, Some(20), Some(10)).unwrap();
-        assert!(matches!(black_box(read), Read::Text(s) if s.lines().count() == 10));
+        assert!(matches!(black_box(read), Read::Text(s) if s.lines.len() == 10));
     });
 }

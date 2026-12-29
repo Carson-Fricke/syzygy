@@ -56,6 +56,7 @@ pub struct RequestOptions {
     pub typed_tools: std::collections::BTreeMap<String, String>,
     /// Request the provider's clear-thinking policy with every turn retained.
     pub context_management: bool,
+    pub presentation: super::Presentation,
     /// The last user message requests a checkpoint of the preceding history.
     pub summarizing: bool,
     /// Local lifetime only. Never included in a request body or audit.
@@ -118,10 +119,12 @@ impl super::Support {
             Some("this provider cannot restrict which tools the model calls")
         } else if options.max_output_tokens.is_some() && !self.max_output_tokens {
             Some("this provider cannot limit the reply's length")
-        } else if matches!(
-            options.output_format,
-            Some(OutputFormat::JsonObject | OutputFormat::JsonSchema { .. })
-        ) && !self.json_output
+        } else if matches!(options.output_format, Some(OutputFormat::JsonObject))
+            && !self.json_object
+        {
+            Some("this provider cannot return an arbitrary JSON object")
+        } else if matches!(options.output_format, Some(OutputFormat::JsonSchema { .. }))
+            && !self.json_output
         {
             Some("this provider cannot hold the reply to a JSON format")
         } else if options.fast && !self.fast {
@@ -146,6 +149,8 @@ pub enum ErrorKind {
     Rejected,
     /// The provider withheld the generation. Partial text is display-only.
     Filtered,
+    /// A completed generation contained neither text nor calls.
+    Empty,
     /// A generation limit cut off the reply. Its calls must never run.
     Truncated,
     /// The request, the replayed history or the response broke the contract.
@@ -246,7 +251,7 @@ impl ProviderError {
     pub fn is_transient(&self) -> bool {
         matches!(
             self.kind,
-            ErrorKind::Transient { .. } | ErrorKind::Truncated
+            ErrorKind::Transient { .. } | ErrorKind::Truncated | ErrorKind::Empty
         )
     }
 
@@ -381,7 +386,8 @@ fn check_reply(reply: &ModelReply, previous: &HashSet<String>) -> Result<(), Pro
             .chars()
             .all(|c| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
     {
-        return Err(ProviderError::transient(
+        return Err(ProviderError::new(
+            ErrorKind::Empty,
             "the provider returned no answer or tool calls",
         ));
     }

@@ -1,6 +1,6 @@
 //! Pure resolution and composition. The engine journals the snapshot before use.
 use super::*;
-use crate::{Operation, ToolContext, ToolError, ToolOutcome, ToolSet, ToolSpec};
+use crate::{ToolContext, ToolError, ToolOutcome, ToolSet, ToolSpec};
 use serde_json::{Map, json};
 use syzygy_runtime_contracts::model::ModelItem;
 
@@ -14,7 +14,6 @@ pub struct Resolution {
     pub resolved: Resolved,
     pub catalog: ModelFacts,
     pub provider_model: ProviderModel,
-    pub needs: WireNeeds,
     pub delegates: Vec<AgentRef>,
     pub delegation_budget: u64,
     pub delegate_versions: BTreeMap<AgentRef, String>,
@@ -37,6 +36,8 @@ fn digest(value: &impl Serialize) -> String {
 
 /// Rendered material is local to this compilation, never a configuration record.
 pub struct Compilation {
+    /// Per-request rendering choices do not participate in authorization or recovery.
+    pub needs: WireNeeds,
     pub blocks: Vec<PositionedBlock>,
     pub tools: Vec<Declaration>,
     pub snapshot: Resolution,
@@ -101,12 +102,7 @@ impl Facts {
 }
 impl From<NativeTool> for RegisteredTool {
     fn from(t: NativeTool) -> Self {
-        let operation = match t.capability {
-            Capability::Shell => Operation::Execute,
-            Capability::ReadFiles | Capability::Search | Capability::ViewImages => Operation::Read,
-            Capability::WriteFiles | Capability::Plan => Operation::Write,
-            Capability::SubAgents | Capability::OperatorInput => Operation::Interact,
-        };
+        let operation = t.operation;
         Self {
             declaration: t.declaration,
             handler: t.handler,
@@ -144,7 +140,7 @@ impl RegisteredTool {
             d = Declaration::Function {
                 name: name.clone(),
                 description: description.clone(),
-                schema: json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false}),
+                schema: crate::tools::freeform_schema(),
                 strict: true,
             };
         }
@@ -273,9 +269,11 @@ impl AgentConfig {
         let prompt_bytes = blocks.iter().map(|b| b.block.text.len()).sum();
         let mut add = |position, block| blocks.push(PositionedBlock { position, block });
         // A model with a known default is asked for it by name.
-        let catalog = registry.models[&resolved.model].clone();
-        let mut reasoning = resolved.reasoning.clone();
-        reasoning = reasoning.or(catalog.default_reasoning.clone());
+        let catalog = registry.facts(&resolved)?.clone();
+        let mut reasoning = resolved
+            .reasoning
+            .clone()
+            .or_else(|| catalog.default_reasoning.clone());
         let mut efforts = vec![];
         let mut prior_modes = Vec::new();
         for (position, event) in events {
@@ -324,12 +322,7 @@ impl AgentConfig {
                 .filter(|f| !f.is_empty())
                 .ok_or_else(|| Layer::Host.rejects(format!("missing {cap:?} handlers")))?;
             for mut tool in family {
-                if cap == Capability::SubAgents
-                    && let Declaration::Function { schema, .. } = &mut tool.declaration
-                    && let Some(field) = schema.pointer_mut("/properties/role")
-                {
-                    field["enum"] = json!(self.delegates());
-                }
+                tool.handler.specialize(&mut tool.declaration, self);
                 tools.push(tool.install(support, &mut handlers)?)
             }
         }
@@ -371,7 +364,6 @@ impl AgentConfig {
             catalog,
             resolved,
             provider_model,
-            needs,
             delegates: self.delegates().to_owned(),
             delegation_budget: self.delegation_budget(),
             delegate_versions: self
@@ -389,6 +381,7 @@ impl AgentConfig {
             declaration_bytes: serde_json::to_vec(&tools).expect("tool declarations").len(),
         };
         Ok(Compilation {
+            needs,
             blocks,
             tools,
             snapshot,
@@ -566,14 +559,6 @@ impl AgentConfig {
                 );
             }
             tools.push(tool.clone().install(support, handlers)?)
-        }
-        for ability in &resolved.provider_tools {
-            let Some(name) = registry.provider_tool_name.map(|name| name(ability)) else {
-                continue;
-            };
-            if tools.iter().any(|tool| tool.name() == name) {
-                return Err(Layer::Host.rejects(format!("duplicate provider tool {name}")));
-            }
         }
         Ok(())
     }

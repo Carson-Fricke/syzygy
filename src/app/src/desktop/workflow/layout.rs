@@ -1,14 +1,16 @@
-//! Geometry only. Rank the forward edges of a DFS, route back edges and
-//! long jumps around the outside. Agent links never affect phase ranks.
-use super::{DONE, FEED, LIVE, MUTED, WAIT, WorkflowGraph, route_name};
+//! One layout for inline, live and historical workflow graphs.
+mod layers;
+mod routes;
+use super::{DONE, FEED, LIVE, MUTED, WAIT, WorkflowGraph, current_attempt, received, route_name};
 use runtime::engine::AgentRefView;
 use std::collections::{BTreeMap, BTreeSet};
-pub(super) const WIDTH: f32 = 166.;
-pub(super) const HEIGHT: f32 = 54.;
-pub(super) const AGENT: f32 = 28.;
-const GAP: f32 = 98.;
-type Point = (f32, f32);
-#[derive(Clone, PartialEq, Eq, Debug)]
+
+pub(super) const WIDTH: f32 = 186.;
+pub(super) const HEIGHT: f32 = 64.;
+pub(super) const AGENT: f32 = 25.;
+const GAP: f32 = 82.;
+pub(super) type Point = (f32, f32);
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum Pick {
     Phase(String),
     Route(String, String),
@@ -21,8 +23,17 @@ pub(super) struct Node<'a> {
     pub x: f32,
     pub y: f32,
     pub h: f32,
+    /// Bottom of the tallest card in this layer, including expanded agents.
+    floor: f32,
     pub members: Vec<&'a AgentRefView>,
 }
+
+impl Node<'_> {
+    fn center(&self) -> Point {
+        (self.x + WIDTH / 2., self.y + HEIGHT / 2.)
+    }
+}
+
 pub(super) struct Edge {
     pub points: Vec<Point>,
     pub color: u32,
@@ -30,181 +41,122 @@ pub(super) struct Edge {
     pub pick: Pick,
     pub tag: Point,
     pub dashed: bool,
+    pub curve: bool,
+    pub arrow: bool,
+}
+impl Edge {
+    fn new(pick: Pick, color: u32, label: String, mut points: Vec<Point>) -> Self {
+        points.dedup();
+        let first = points[0];
+        let last = *points.last().unwrap();
+        let tag = ((first.0 + last.0) / 2., (first.1 + last.1) / 2.);
+        let dashed = matches!(pick, Pick::Feed(_) | Pick::Planned(_) | Pick::Message(_));
+        Self {
+            points,
+            pick,
+            color,
+            label,
+            tag,
+            dashed,
+            curve: false,
+            arrow: true,
+        }
+    }
+    // A short open diagonal can use a Bézier. Keep parallel trunks
+    // orthogonal, and collapse aligned endpoints to a single stroke.
+    fn direct(pick: Pick, color: u32, label: String, a: Point, b: Point, horizontal: bool) -> Self {
+        if a.0 == b.0 || a.1 == b.1 {
+            return Self::new(pick, color, label, vec![a, b]);
+        }
+        let mid = ((a.0 + b.0) / 2., (a.1 + b.1) / 2.);
+        let control = |(x, y)| if horizontal { (mid.0, y) } else { (x, mid.1) };
+        let mut edge = Self::new(pick, color, label, vec![a, control(a), control(b), b]);
+        edge.curve = (a.0 - b.0).abs() <= WIDTH;
+        edge
+    }
+    pub fn label_width(&self) -> f32 {
+        self.label
+            .chars()
+            .map(|c| if c.is_ascii() { 6.5 } else { 11. })
+            .sum::<f32>()
+            .clamp(16., 132.)
+            + 10.
+    }
+}
+pub(super) struct Junction {
+    pub at: Point,
+    pub stem: Edge,
+    pub members: BTreeSet<Pick>,
 }
 pub(super) struct Plot<'a> {
     pub width: f32,
     pub height: f32,
     pub nodes: BTreeMap<&'a str, Node<'a>>,
     pub edges: Vec<Edge>,
-}
-fn layers<'a>(g: &'a WorkflowGraph, names: &[&'a str]) -> BTreeMap<&'a str, usize> {
-    let mut levels: BTreeMap<_, _> = names.iter().map(|&name| (name, 0)).collect();
-    let Some(s) = &g.structure else { return levels };
-    let mut visited = BTreeSet::new();
-    let mut order = vec![];
-    for &start in std::iter::once(&g.entry.as_str()).chain(names) {
-        let mut stack = vec![(start, false)];
-        while let Some((name, exiting)) = stack.pop() {
-            if exiting {
-                order.push(name);
-                continue;
-            }
-            if !visited.insert(name) {
-                continue;
-            }
-            stack.push((name, true));
-            for target in s.topology[name].routes.values().flatten().rev() {
-                stack.push((&target.node, false))
-            }
-        }
-    }
-    let mut fixed = BTreeSet::new();
-    for name in order.into_iter().rev() {
-        fixed.insert(name);
-        let next = levels[name] + 1;
-        for dest in s.topology[name].routes.values().flatten() {
-            if !fixed.contains(dest.node.as_str()) {
-                let level = levels.get_mut(dest.node.as_str()).unwrap();
-                *level = next.max(*level);
-            }
-        }
-    }
-    levels
+    pub dots: Vec<Junction>,
 }
 impl<'a> Plot<'a> {
-    pub fn new(g: &'a WorkflowGraph, expanded: bool, messages: bool) -> Self {
-        let names = g.phase_names();
-        let ranks = layers(g, &names);
-        let mut rows: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
-        for name in names {
-            rows.entry(ranks[name]).or_default().push(name)
-        }
-        let mut bypass = 0;
-        if let Some(s) = &g.structure {
-            for (name, n) in &s.topology {
-                bypass += n
-                    .routes
-                    .values()
-                    .flatten()
-                    .filter(|t| ranks[t.node.as_str()] != ranks[name.as_str()] + 1)
-                    .count();
-            }
-        }
-        let left = if bypass == 0 {
-            16.
-        } else {
-            76. + bypass as f32 * 17.
+    pub fn paths(&self) -> impl Iterator<Item = &Edge> {
+        self.edges.iter().chain(self.dots.iter().map(|d| &d.stem))
+    }
+    pub fn highlights(&self, selected: Option<&Pick>) -> BTreeSet<Pick> {
+        let Some(pick) = selected else {
+            return BTreeSet::new();
         };
-        let widest = rows.values().map(Vec::len).max().unwrap_or(1) as f32;
-        let width = (WIDTH + GAP) * widest - GAP;
-        let mut y = 24.;
-        let mut nodes = BTreeMap::new();
-        for row in rows.values() {
-            let mut x = left + (widest - row.len() as f32) * (WIDTH + GAP) / 2.;
-            let mut height = HEIGHT;
-            let mut lanes = 1;
-            for &name in row {
+        self.dots
+            .iter()
+            .find(|d| d.stem.pick == *pick)
+            .map(|d| d.members.clone())
+            .unwrap_or_else(|| BTreeSet::from([pick.clone()]))
+    }
+    pub fn new(g: &'a WorkflowGraph, expanded: bool, messages: bool) -> Self {
+        let nodes = g
+            .phase_names()
+            .into_iter()
+            .map(|name| {
                 let mut members = vec![];
-                if expanded && let Some(a) = g.attempt(name, None) {
-                    members.extend(g.agents.iter().filter(|m| m.attempt_id == a.attempt_id))
+                if expanded && let Some(a) = current_attempt(g, name) {
+                    members.extend(g.agents.iter().filter(|m| m.attempt_id == a.attempt_id));
                 }
                 let h = HEIGHT + AGENT * members.len() as f32;
-                height = height.max(h);
-                if let Some(s) = &g.structure {
-                    lanes = lanes.max(s.topology[name].routes.len())
-                }
-                nodes.insert(name, Node { x, y, h, members });
-                x += WIDTH + GAP;
-            }
-            y += height + 48. + 25. * lanes as f32;
-        }
+                (
+                    name,
+                    Node {
+                        x: 0.,
+                        y: 0.,
+                        h,
+                        floor: h,
+                        members,
+                    },
+                )
+            })
+            .collect();
         let mut result = Self {
-            width: left + width + 16.,
-            height: y - 24.,
             nodes,
             edges: vec![],
+            dots: vec![],
+            width: 0.,
+            height: 0.,
         };
-        let Some(s) = &g.structure else { return result };
-        let mut rail = left - 22.;
-        for (name, n) in &s.topology {
-            let from = name.as_str();
-            let a = &result.nodes[from];
-            let ax = a.x + WIDTH / 2.;
-            let ay = a.y + a.h;
-            for (i, (route, targets)) in n.routes.iter().enumerate() {
-                let count = g
-                    .attempts
-                    .iter()
-                    .filter(|p| p.phase == from && p.route.as_ref() == Some(route))
-                    .count();
-                let title = route_name(g, from, route);
-                let title = if count > 1 {
-                    format!("{title} ×{count}")
-                } else {
-                    title
-                };
-                let pick = Pick::Route(name.clone(), route.clone());
-                for (j, t) in targets.iter().enumerate() {
-                    let dest = t.node.as_str();
-                    let b = &result.nodes[dest];
-                    let bx = b.x + WIDTH / 2.;
-                    let by = b.y;
-                    let cy = ay + 22. + i as f32 * 25.;
-                    let back = ranks[dest] <= ranks[from];
-                    let (points, tag) = if ranks[dest] == ranks[from] + 1 {
-                        (
-                            vec![(ax, ay), (ax, cy), (bx, cy), (bx, by)],
-                            (
-                                if targets.len() == 1 {
-                                    (ax + bx) / 2.
-                                } else {
-                                    ax
-                                },
-                                cy,
-                            ),
-                        )
-                    } else {
-                        let rx = rail;
-                        rail -= 17.;
-                        (
-                            vec![
-                                (ax, ay),
-                                (ax, cy),
-                                (rx, cy),
-                                (rx, by - 14.),
-                                (bx, by - 14.),
-                                (bx, by),
-                            ],
-                            ((ax + rx) / 2., cy),
-                        )
-                    };
-                    result.edges.push(Edge {
-                        points,
-                        color: if count == 0 {
-                            MUTED
-                        } else if back {
-                            WAIT
-                        } else {
-                            DONE
-                        },
-                        label: if j != 0 {
-                            String::new()
-                        } else if back {
-                            format!("↶ {title}")
-                        } else {
-                            title.clone()
-                        },
-                        pick: pick.clone(),
-                        tag,
-                        dashed: false,
-                    });
-                }
-            }
+        let links = routes::project(g);
+        let layers = layers::place(g, &links, &mut result.nodes);
+        if let Some(s) = &g.structure {
+            result.routes(g, &links, &layers);
+            result.activity(g, s, messages);
         }
+        result.finish();
+        result
+    }
+    fn activity(
+        &mut self,
+        g: &WorkflowGraph,
+        s: &runtime::engine::WorkflowStructure,
+        messages: bool,
+    ) {
         // Resolve endpoints by attempt as well as id, even for a reused executor.
         for (index, rule) in s.feeds.iter().enumerate() {
             let current = |a: &AgentRefView| {
-                g.attempt(&a.phase, None)
+                current_attempt(g, &a.phase)
                     .is_some_and(|attempt| attempt.attempt_id == a.attempt_id)
             };
             let mut bound = false;
@@ -214,7 +166,7 @@ impl<'a> Plot<'a> {
                 .filter(|f| f.rule == index && current(&f.publisher) && current(&f.reader))
             {
                 bound = true;
-                result.link(
+                self.link(
                     &feed.publisher,
                     &feed.reader,
                     Pick::Feed(feed.id.clone()),
@@ -224,14 +176,14 @@ impl<'a> Plot<'a> {
             }
             if !bound {
                 let center = |phase: &str| {
-                    let n = &result.nodes[phase];
-                    (n.x, n.y + HEIGHT / 2.)
+                    let n = &self.nodes[phase];
+                    (n.x, n.center().1, n.floor)
                 };
-                result.connector(
+                self.connector(
                     center(&rule.publisher.phase),
                     center(&rule.subscriber.phase),
                     Pick::Planned(index),
-                    MUTED,
+                    FEED,
                     "Feed".into(),
                 );
             }
@@ -247,11 +199,10 @@ impl<'a> Plot<'a> {
                 if seen.insert((&msg.from, &msg.to, &msg.attempt_id))
                     && let (Some(a), Some(b)) = (agent(&msg.from), agent(&msg.to))
                 {
-                    result.link(a, b, Pick::Message(i), LIVE, "Message".into())
+                    self.link(a, b, Pick::Message(i), LIVE, "Message".into())
                 }
             }
         }
-        result
     }
     fn link(&mut self, a: &AgentRefView, b: &AgentRefView, pick: Pick, color: u32, label: String) {
         let endpoint = |agent: &AgentRefView| {
@@ -261,57 +212,129 @@ impl<'a> Plot<'a> {
             } else {
                 n.y + HEIGHT + AGENT * (n.members.iter().position(|m| *m == agent)? as f32 + 0.5)
             };
-            Some((n.x, y))
+            Some((n.x, y, n.floor))
         };
-        let (Some((ax, ay)), Some((bx, by))) = (endpoint(a), endpoint(b)) else {
+        let (Some(start), Some(end)) = (endpoint(a), endpoint(b)) else {
             return;
         };
-        self.connector((ax, ay), (bx, by), pick, color, label)
+        self.connector(start, end, pick, color, label)
     }
+
     fn connector(
         &mut self,
-        (ax, ay): Point,
-        (bx, by): Point,
+        (ax, ay, floor_a): (f32, f32, f32),
+        (bx, by, floor_b): (f32, f32, f32),
         pick: Pick,
         color: u32,
         label: String,
     ) {
-        let by = if ay == by && ax == bx { by + 10. } else { by };
-        let ay = if ax == bx && (ay - by).abs() == 10. {
-            ay - 10.
-        } else {
-            ay
-        };
-        let (points, tag) = if (ax - bx).abs() == WIDTH + GAP && (ay - by).abs() < HEIGHT {
-            let (start, end) = if ax < bx {
+        if ax != bx && floor_a == floor_b && (ax - bx).abs() <= WIDTH + GAP + 1. {
+            let (x, z) = if ax < bx {
                 (ax + WIDTH, bx)
             } else {
                 (ax, bx + WIDTH)
             };
-            let mid = (start + end) / 2.;
-            (
-                vec![(start, ay), (mid, ay), (mid, by), (end, by)],
-                (mid, (ay + by) / 2.),
-            )
+            let mut edge = Edge::direct(pick, color, label, (x, ay), (z, by), true);
+            if ay == by {
+                edge.tag.1 -= 13.;
+            }
+            self.edges.push(edge);
+            return;
+        }
+        let points = if ax == bx && floor_a == floor_b {
+            let (a, b) = if ay == by {
+                (ay - 9., by + 9.)
+            } else {
+                (ay, by)
+            };
+            let edge = ax + WIDTH;
+            vec![(edge, a), (edge + 24., a), (edge + 24., b), (edge, b)]
         } else {
-            let x = self.width + 38.;
-            self.width = x + 47.;
-            (
-                vec![(ax + WIDTH, ay), (x, ay), (x, by), (bx + WIDTH, by)],
-                (x, (ay + by) / 2.),
-            )
+            // Leave via the adjacent gutter before crossing other columns.
+            let y = floor_a + 12.;
+            let z = floor_b + 12.;
+            let x = ax + WIDTH + 14.;
+            let w = bx + WIDTH + 14.;
+            if y == z {
+                vec![
+                    (ax + WIDTH, ay),
+                    (x, ay),
+                    (x, y),
+                    (w, y),
+                    (w, by),
+                    (bx + WIDTH, by),
+                ]
+            } else {
+                let right = self.nodes.values().map(|n| n.x + WIDTH).fold(x, f32::max) + 42.;
+                vec![
+                    (ax + WIDTH, ay),
+                    (x, ay),
+                    (x, y),
+                    (right, y),
+                    (right, z),
+                    (w, z),
+                    (w, by),
+                    (bx + WIDTH, by),
+                ]
+            }
         };
-        self.edges.push(Edge {
-            points,
-            tag,
-            color,
-            label,
-            pick,
-            dashed: true,
-        })
+        self.edges.push(Edge::new(pick, color, label, points))
+    }
+
+    fn finish(&mut self) {
+        self.place_labels();
+        let mut min_x = 0f32;
+        let mut min_y = 0f32;
+        let mut right = 0f32;
+        let mut bottom = 0f32;
+        let mut include = |(x, y): Point| {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
+        };
+        for n in self.nodes.values() {
+            include((n.x, n.y));
+            include((n.x + WIDTH, n.y + n.h));
+        }
+        for edge in self.paths() {
+            for &p in &edge.points {
+                include(p)
+            }
+            if !edge.label.is_empty() {
+                let w = edge.label_width() / 2.;
+                include((edge.tag.0 - w, edge.tag.1 - 10.));
+                include((edge.tag.0 + w, edge.tag.1 + 10.));
+            }
+        }
+        let dx = 16. - min_x;
+        let dy = 14. - min_y;
+        self.width = right + dx + 16.;
+        self.height = bottom + dy + 14.;
+        let shift = |p: &mut Point| {
+            p.0 += dx;
+            p.1 += dy;
+        };
+        for node in self.nodes.values_mut() {
+            node.x += dx;
+            node.y += dy;
+            node.floor += dy;
+        }
+        for dot in &mut self.dots {
+            shift(&mut dot.at);
+        }
+        for e in self
+            .edges
+            .iter_mut()
+            .chain(self.dots.iter_mut().map(|d| &mut d.stem))
+        {
+            shift(&mut e.tag);
+            for point in &mut e.points {
+                shift(point);
+            }
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,7 +353,7 @@ mod tests {
             json!({"agents":{"primary":agent,"helper":agent}}).to_string(),
         )
         .unwrap();
-        let path = home.accounts.directory().join("workflows.json");
+        let path = home.directory.join("workflows.json");
         let spec = json!({"net":{"initial":"split","version":"1","phases":[
             {"name":"end","outcome":"completed","inputs":["one","two","three"]},
             {"name":"z","agent":"helper","assignment":"Z","routes":{"finish":["end.one"],"again":["z"]}},
@@ -363,6 +386,8 @@ mod tests {
         assert_eq!(live.subscriptions.len(), 2);
         let loaded = Plot::new(&live, true, true);
         assert_eq!(loaded.nodes.len(), 5);
+        assert_eq!(loaded.dots.len(), 2);
+        assert_clear(&loaded);
         assert_eq!(loaded.nodes["q"].members.len(), 2);
         assert_eq!(loaded.nodes["z"].y, loaded.nodes["r"].y);
         assert!(loaded.nodes["split"].y < loaded.nodes["z"].y);
@@ -384,5 +409,175 @@ mod tests {
         for (name, node) in &loaded.nodes {
             assert_eq!(plan.nodes[name].x, node.x);
         }
+    }
+    fn assert_clear(plot: &Plot<'_>) {
+        for e in plot.paths() {
+            assert!(e.points.len() >= 2);
+            assert!(
+                e.points
+                    .iter()
+                    .all(|&(x, y)| x >= 0. && x <= plot.width && y >= 0. && y <= plot.height)
+            );
+            for (&name, node) in &plot.nodes {
+                let (x, y) = e.tag;
+                let w = e.label_width() / 2.;
+                assert!(
+                    e.label.is_empty()
+                        || x + w <= node.x
+                        || x - w >= node.x + WIDTH
+                        || y + 10. <= node.y
+                        || y - 10. >= node.y + node.h,
+                    "label {:?} at {:?} covers {name} at {:?}",
+                    e.pick,
+                    e.tag,
+                    node.center()
+                );
+                if !e.curve {
+                    for pair in e.points.windows(2) {
+                        let [(ax, ay), (bx, by)] = [pair[0], pair[1]];
+                        assert!(
+                            ax.max(bx) <= node.x
+                                || ax.min(bx) >= node.x + WIDTH
+                                || ay.max(by) <= node.y
+                                || ay.min(by) >= node.y + node.h,
+                            "path {:?} crosses {name} at {pair:?}",
+                            e.pick
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn graph(spec: serde_json::Value) -> WorkflowGraph {
+        graph_after(spec, 0)
+    }
+
+    fn graph_after(spec: serde_json::Value, completions: usize) -> WorkflowGraph {
+        let dir = tempfile::tempdir().unwrap();
+        let home = support::home(dir.path());
+        fs::write(
+            &home.catalog,
+            json!({"agents":{"primary":{"provider":"claude","model":"claude-scripted"}}})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.directory.join("workflows.json"),
+            json!({"example":spec}).to_string(),
+        )
+        .unwrap();
+        let store = support::chats_with(&home);
+        store.create("chat", &support::binding(dir.path())).unwrap();
+        let engine = store.engine();
+        let id = engine
+            .launch("chat", Launch::new("example", json!({})))
+            .unwrap()
+            .id;
+        if completions == 0 {
+            return engine.workflow_graph(&id, None).unwrap();
+        }
+        // A single turn may drain multiple deterministic phases. Replay
+        // the journal at the exact completion being inspected.
+        engine.turn(&id).unwrap();
+        let run = engine.workflow_graph(&id, None).unwrap();
+        let at = run
+            .attempts
+            .iter()
+            .filter_map(|a| a.completed)
+            .nth(completions - 1)
+            .unwrap();
+        engine.workflow_graph(&id, Some(at)).unwrap()
+    }
+
+    #[test]
+    fn join_progress_uses_recorded_arrivals() {
+        let spec = json!({"initial":"start","version":"1","phases":[
+            {"name":"start","routes":{"run":["left","right"]}},
+            {"name":"left","routes":{"checked":["merge.first"]}},
+            {"name":"right","routes":{"checked":["merge.second"]}},
+            {"name":"merge","inputs":["first","second"],"outcome":"completed"}
+        ]});
+        for count in 0..=2 {
+            let g = graph_after(spec.clone(), 1 + count);
+            let plot = Plot::new(&g, false, false);
+            let join = plot
+                .dots
+                .iter()
+                .find(|d| matches!(d.stem.pick, Pick::Phase(_)))
+                .unwrap();
+            assert_eq!(plot.edges.iter().filter(|e| e.color == DONE).count(), count);
+            assert_eq!(join.stem.color == DONE, count == 2);
+        }
+    }
+
+    #[test]
+    fn alternate_routes_do_not_form_parallel_groups() {
+        let g = graph(json!({"initial":"classify","version":"1","phases":[
+            {"name":"classify","agent":"primary","assignment":"classify","routes":{"one":["a"],"two":["b"]}},
+            {"name":"a","routes":{"ok":["done"]}},
+            {"name":"b","routes":{"ok":["done"]}},
+            {"name":"done","outcome":"completed"}
+        ]}));
+        let plot = Plot::new(&g, false, false);
+        assert!(plot.dots.is_empty());
+        assert_eq!(plot.nodes["classify"].x, plot.nodes["done"].x);
+        assert_eq!(plot.edges.iter().filter(|e| e.curve).count(), 4);
+        assert_clear(&plot);
+    }
+
+    #[test]
+    fn multistep_branches_share_a_trace_and_keep_their_own_labels() {
+        let g = graph(json!({"initial":"start","version":"1","phases":[
+            {"name":"start","routes":{"run":["a","b"]}},
+            {"name":"a","routes":{"go":["z"]}},
+            {"name":"b","routes":{"go":["c"]}},
+            {"name":"c","routes":{"published":["end.two"]}},
+            {"name":"z","routes":{"verified":["end.one"]}},
+            {"name":"end","inputs":["one","two"],"outcome":"completed"}
+        ]}));
+        let plot = Plot::new(&g, false, false);
+        assert_clear(&plot);
+        assert_eq!(plot.dots.len(), 2);
+        assert_eq!(plot.dots[0].members, plot.dots[1].members);
+        assert_eq!(plot.nodes["a"].x, plot.nodes["z"].x);
+        assert_eq!(plot.nodes["b"].x, plot.nodes["c"].x);
+        for name in ["verified", "published", "run"] {
+            assert_eq!(plot.paths().filter(|e| e.label == name).count(), 1);
+        }
+    }
+
+    #[test]
+    fn loops_shared_exit_and_feeds_are_independent_of_declaration_order() {
+        let mut spec = json!({"initial":"start","version":"1","phases":[
+            {"name":"start","agent":"primary","assignment":"start","routes":{"direct":["work"],"stop":["stop"],"review":["gate"]}},
+            {"name":"gate","agent":"primary","assignment":"gate","routes":{"allow":["work"],"reject":["stop"]}},
+            {"name":"work","agent":"primary","assignment":"work","routes":{"again":["work"],"return":["gate"],"pass":["a","b","c"],"stop":["stop"]}},
+            {"name":"a","agent":"primary","assignment":"A","routes":{"ok":["join.a"]}},
+            {"name":"b","agent":"primary","assignment":"B","routes":{"ok":["join.b"]}},
+            {"name":"c","agent":"primary","assignment":"C","routes":{"ok":["join.c"]}},
+            {"name":"join","inputs":["a","b","c"],"agent":"primary","assignment":"check","routes":{"repair":["work"],"pass":["done"]}},
+            {"name":"done","outcome":"completed"},{"name":"stop","outcome":"failed"}
+        ],"feeds":[{"publisher":{"phase":"a"},"subscriber":{"phase":"b"},"projection":"tool_activity"},
+        {"publisher":{"phase":"a"},"subscriber":{"phase":"c"},"projection":"tool_activity"}]});
+        let first = graph(spec.clone());
+        spec["phases"].as_array_mut().unwrap().reverse();
+        let second = graph(spec);
+        let a = Plot::new(&first, false, false);
+        let b = Plot::new(&second, false, false);
+        assert!(a.edges.iter().filter(|e| e.curve).count() >= 2);
+        assert_eq!(a.paths().filter(|e| e.label == "stop").count(), 2);
+        for (&name, n) in &a.nodes {
+            assert_eq!(n.center(), b.nodes[name].center());
+        }
+        assert_clear(&a);
+        assert_eq!(a.dots.len(), 2);
+        assert_eq!(a.dots[0].at.0, a.dots[1].at.0);
+        assert!(a.nodes["gate"].y < a.nodes["work"].y);
+        assert!(a.nodes["stop"].x > a.nodes["work"].x);
+        assert_eq!(a.nodes["a"].x, a.nodes["work"].x);
+        assert_eq!(a.paths().filter(|e| e.label == "ok").count(), 1);
+        assert_eq!(a.edges.iter().filter(|e| e.dashed).count(), 2);
+        assert_eq!(a.edges.iter().filter(|e| e.color == WAIT).count(), 3);
     }
 }

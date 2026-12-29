@@ -9,6 +9,7 @@ use syzygy_runtime_contracts::model::{
 #[test]
 fn a_result_keeps_its_parts_in_order_and_says_when_it_failed() {
     let output = ToolOutput {
+        preserve_parts: false,
         parts: vec![
             Part::Text {
                 text: "Read logo.png".into(),
@@ -46,6 +47,7 @@ fn a_result_keeps_its_parts_in_order_and_says_when_it_failed() {
 #[test]
 fn text_alone_shows_data_as_json_and_names_each_image() {
     let output = ToolOutput {
+        preserve_parts: false,
         parts: vec![
             Part::Text {
                 text: "Two parts follow.".into(),

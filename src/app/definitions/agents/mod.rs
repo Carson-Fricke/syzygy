@@ -6,6 +6,7 @@ use crate::workflows::LAUNCH;
 use runtime::engine::configuration::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use syzygy_harness::catalog;
 use syzygy_local_tools::web;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -126,14 +127,16 @@ pub fn builtin(
 ) -> Result<AgentConfig> {
     use Capability::*;
     let values = parent.values()?;
+    let role = catalog::selected(&values.harness, parent.model())
+        .role(name)
+        .ok_or_else(|| format!("unknown built-in agent {name}"))?;
     let mut spec = parent.spec().clone();
     spec.name = name.into();
     spec.metadata = serde_json::json!({"label":name});
     delegate_input(&mut spec, interactive);
     // Reserve a subtree using the engine's existing delegation accounting.
-    let budget = if name == "worker" {
-        (parent.delegation_budget().saturating_sub(1) / syzygy_harness::codex::MAX_WORKERS as u64)
-            .min(PASSED_ON)
+    let budget = if let Some(workers) = role.workers {
+        (parent.delegation_budget().saturating_sub(1) / workers).min(PASSED_ON)
     } else {
         0
     };
@@ -147,8 +150,8 @@ pub fn builtin(
     }
     spec.delegates = Setting::Fixed(children);
     spec.delegation_budget = Setting::Fixed(budget);
-    let readonly = matches!(name, "Plan" | "Explore");
-    spec.application_tools = Setting::Fixed(if readonly || name == "statusline-setup" {
+    let readonly = role.read_only;
+    spec.application_tools = Setting::Fixed(if readonly || role.files_only {
         ToolSelection::default()
     } else {
         parent
@@ -161,7 +164,7 @@ pub fn builtin(
     let grants = values.capabilities.iter().filter(|c| match c {
         OperatorInput | SubAgents => false,
         _ if readonly => matches!(c, ReadFiles | Search),
-        _ if name == "statusline-setup" => matches!(c, ReadFiles | WriteFiles),
+        _ if role.files_only => matches!(c, ReadFiles | WriteFiles),
         _ => true,
     });
     spec.capabilities = Setting::Fixed(CapabilitySet::new(grants));
@@ -170,10 +173,10 @@ pub fn builtin(
     } else {
         values.permissions.min(most)
     });
-    if let Some(desc) = syzygy_harness::claude_code::delegation::builtins().get(name) {
+    if let Some(desc) = role.description {
         spec.description = desc.clone();
-        if matches!(name, "Explore" | "Plan" | "statusline-setup") {
-            spec.instructions = Instructions::OnHarness(desc.clone());
+        if role.specialized {
+            spec.instructions = Instructions::OnHarness(desc);
         }
     }
     Ok(Arc::new(spec)
@@ -199,18 +202,14 @@ impl Agent {
     pub fn grants(&self, primary: bool) -> Result<Vec<Grant>> {
         let Some(tools) = &self.tools else {
             let defaults = syzygy_coding_agent::capabilities();
-            let profile = self.profile();
+            let profile = catalog::kind(self.profile());
             return Ok(GRANTS
                 .iter()
                 .filter_map(|&(grant, _, _)| match grant {
-                    Grant::Local(Capability::OperatorInput | Capability::ViewImages)
-                        if profile == "claude-code" =>
-                    {
-                        None
-                    }
+                    Grant::Local(cap) if !profile.default_capability(cap) => None,
                     Grant::Local(cap) if defaults.contains(cap) => Some(grant),
                     Grant::Application(LAUNCH) if primary => Some(grant),
-                    Grant::Application(web::SEARCH | web::FETCH) if profile == "codex" => {
+                    Grant::Application(web::SEARCH | web::FETCH) if profile.local_web() => {
                         Some(grant)
                     }
                     _ => None,
@@ -309,26 +308,12 @@ impl Agent {
         spec.capabilities = Setting::parameter(capabilities);
         spec.skills = Setting::parameter(self.skills.iter().cloned().collect());
         let mut delegates = self.delegates.clone();
-        let profile = self.profile();
-        if (profile == "codex" || (profile == "claude-code" && self.tools.is_none()))
-            && delegates.is_empty()
-            && self.delegation_budget != Some(0)
-            && primary
-        {
-            if profile == "codex" {
-                delegates.push("worker".into());
-            } else {
-                let roles = syzygy_harness::claude_code::delegation::builtins();
-                delegates.push("general-purpose".into());
-                delegates.extend(
-                    roles
-                        .keys()
-                        .filter(|name| *name != "general-purpose")
-                        .cloned(),
-                );
-                delegates.push("fork".into());
+        let profile = catalog::kind(self.profile());
+        if delegates.is_empty() && self.delegation_budget != Some(0) && primary {
+            delegates = profile.builtins(self.tools.is_some());
+            if !delegates.is_empty() {
+                spec.metadata["builtin_delegates"] = serde_json::json!(delegates);
             }
-            spec.metadata["builtin_delegates"] = serde_json::json!(delegates);
         }
         spec.delegation_budget = Setting::parameter(match self.delegation_budget {
             Some(budget) => budget,

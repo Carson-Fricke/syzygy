@@ -5,8 +5,11 @@ impl Profile for Claude {
         // Claude Code retries the same input, even after a partial stream.
         false
     }
-    fn inline_summary(&self) -> bool {
-        true
+    fn summary_options(&self) -> SummaryOptions {
+        SummaryOptions {
+            inline: true,
+            export_transcript: true,
+        }
     }
     fn child_prompt(&self, instructions: &Instructions) -> Option<String> {
         let (Instructions::OnHarness(text) | Instructions::Own(text)) = instructions;
@@ -37,8 +40,11 @@ impl Profile for Claude {
     fn needs(&self, _: &Variant) -> WireNeeds {
         WireNeeds {
             context_management: true,
-            ..Default::default()
+            presentation: claude_code::presentation(),
         }
+    }
+    fn preferred_effort(&self, model: &ModelFacts) -> Option<&str> {
+        (model.model.rsplit('/').next() == Some("claude-sonnet-4-6")).then_some("medium")
     }
     fn prompt(&self, _: &Variant) -> Option<Block> {
         Some(block(
@@ -60,7 +66,7 @@ impl Profile for Claude {
     fn prepare_history(
         &self,
         history: &mut Vec<runtime::contracts::model::ModelItem>,
-        checkpoint: Option<&runtime::engine::CompactionCheckpoint>,
+        checkpoint: Option<(usize, &runtime::engine::CompactionCheckpoint)>,
     ) {
         use runtime::contracts::model::ModelItem;
         let mut silent = 0;
@@ -81,11 +87,8 @@ impl Profile for Claude {
                 }
             }
             match &history[i] {
-                ModelItem::Assistant { reply, results }
-                    if reply.id.starts_with("checkpoint:")
-                        && reply.replay.is_null()
-                        && results.is_empty() =>
-                {
+                ModelItem::Assistant { reply, .. } if checkpoint.is_some_and(|(at, _)| i == at) => {
+                    let checkpoint = checkpoint.map(|(_, c)| c);
                     let text = reply.text.trim();
                     let summary = text
                         .strip_prefix("<summary>")
@@ -136,15 +139,20 @@ impl Profile for Claude {
         support: &Support,
     ) -> Vec<NativeTool> {
         let mut tools = granted(&self.tools, c);
-        // Keep the native declaration. Without hosted fetch, the caller reads
-        // the page through the same approved public URL handler as Codex.
+        // A local fetch returns the page for the current model to interpret.
+        // Only the hosted tool can execute a separate prompt.
         if !support.provider_tools.contains(&ProviderToolKind::WebFetch)
             && let Some(fetch) = &self.local_fetch
             && let Some(tool) = tools
                 .iter_mut()
                 .find(|t| t.declaration.name() == "WebFetch")
         {
-            tool.handler = fetch.clone();
+            tool.handler = fetch.handler.clone();
+            tool.operation = fetch.operation;
+            tool.declaration = fetch.declaration.clone();
+            if let Declaration::Function { name, .. } = &mut tool.declaration {
+                *name = "WebFetch".to_owned();
+            }
         }
         if c.contains(Capability::Search) && c.contains(Capability::ReadFiles) {
             for tool in &mut tools {
@@ -299,6 +307,7 @@ impl Local {
         let tasks = self.tasks.clone();
         claude.push(function(
             SubAgents,
+            Operation::Interact,
             &AGENT,
             move |ctx: &ToolContext, args: &Map<String, Value>| {
                 claude_code::delegation::launch(ctx, args, &root, agent_approval.as_ref(), &tasks)
@@ -307,12 +316,14 @@ impl Local {
         let extra = claude_code::project::extra();
         claude.push(function(
             SubAgents,
+            Operation::Read,
             &extra["ListAgents"],
             claude_code::delegation::list,
         ));
         let tasks = self.tasks.clone();
         claude.push(function(
             SubAgents,
+            Operation::Interact,
             &extra["SendMessage"],
             move |ctx: &ToolContext, args: &Map<String, Value>| {
                 claude_code::delegation::send(ctx, args, &tasks)
@@ -330,6 +341,11 @@ impl Local {
             let approval = approve.clone();
             claude.push(function(
                 Shell,
+                if matches!(name, "CronCreate" | "CronDelete") {
+                    Operation::Write
+                } else {
+                    Operation::Read
+                },
                 &extra[name],
                 move |ctx: &ToolContext, args: &Map<String, Value>| {
                     claude_code::deferred::call(ctx, args, &root, approval.as_ref())
@@ -348,6 +364,7 @@ impl Local {
             let approval = approve.clone();
             claude.push(function(
                 WriteFiles,
+                Operation::Write,
                 &extra[name],
                 move |ctx: &ToolContext, args: &Map<String, Value>| {
                     claude_code::worktree::switch(ctx, args, &root, approval.as_ref())
@@ -356,6 +373,7 @@ impl Local {
         }
         claude.push(function(
             Shell,
+            Operation::Execute,
             &extra["Monitor"],
             move |ctx: &ToolContext, args: &Map<String, Value>| {
                 let mut args = args.clone();
@@ -367,6 +385,7 @@ impl Local {
         ));
         claude.push(function(
             SubAgents,
+            Operation::Interact,
             &extra["TaskStop"],
             move |ctx: &ToolContext, args: &Map<String, Value>| {
                 claude_code::delegation::stop(ctx, args, processes.as_ref())
@@ -374,11 +393,13 @@ impl Local {
         ));
         claude.push(function(
             Search,
+            Operation::Read,
             &extra["ReportFindings"],
             claude_code::project::review,
         ));
         claude.push(function(
             Search,
+            Operation::Read,
             &extra["ToolSearch"],
             claude_code::project::search,
         ));

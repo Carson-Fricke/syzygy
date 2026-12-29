@@ -19,6 +19,7 @@ use syzygy_runtime_contracts::model::{
 pub use syzygy_provider_projection::ToolNames;
 pub use syzygy_runtime_contracts::model::Dialect;
 use wire::Catalog;
+pub use wire::routing_parameters;
 
 const STREAM_LIMIT: usize = 32 * 1024 * 1024;
 /// Options the OpenRouter adapter can honor before a client is opened.
@@ -29,6 +30,7 @@ pub const SUPPORT: Support = {
     support.tool_choice = true;
     support.max_output_tokens = true;
     support.json_output = true;
+    support.json_object = true;
     support
 };
 

@@ -1,7 +1,7 @@
 //! Shared schemas for the model's advertised tool catalogue.
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -74,4 +74,20 @@ pub fn validate_tools(tools: &[ToolNamespace]) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+/// The arguments schema a free-form tool's handler is checked against: the
+/// model's text as `input`.
+pub fn freeform_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"input": {"type": "string"}},
+        "required": ["input"],
+        "additionalProperties": false,
+    })
+}
+
+/// Wrap free-form input on interfaces that only accept argument objects.
+pub fn freeform_object(raw: &str) -> Map<String, Value> {
+    Map::from_iter([("input".to_owned(), Value::String(raw.to_owned()))])
 }

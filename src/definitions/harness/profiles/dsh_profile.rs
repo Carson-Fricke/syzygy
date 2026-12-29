@@ -63,11 +63,11 @@ impl Profile for Dsh {
 impl Local {
     pub(super) fn dsh_tools(
         &self,
-        setup: &claude_code::Setup,
-        claude: &[NativeTool],
-        codex: &[NativeTool],
+        workspace: &Workspace,
+        approve: Arc<dyn syzygy_local_tools::Approve>,
+        permissions: PermissionMode,
     ) -> Vec<NativeTool> {
-        use Capability::Shell;
+        use Capability::{ReadFiles, Search, Shell, ViewImages, WriteFiles};
         let mut dsh = vec![];
         static SCHEMAS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(|| {
             serde_json::from_str(include_str!("../dsh/tools.json"))
@@ -77,36 +77,36 @@ impl Local {
             let name = spec["name"].as_str().unwrap().to_owned();
             if name == "pwsh" {
                 let command = crate::dsh::PowerShell {
-                    workspace: setup.workspace.clone(),
+                    workspace: workspace.clone(),
                     tasks: self.tasks.clone(),
-                    approve: setup.approve.clone(),
+                    approve: approve.clone(),
                     shell: self.shell.clone(),
-                    permissions: setup.permissions,
+                    permissions,
                 };
                 dsh.push(function(
                     Shell,
+                    Operation::Execute,
                     spec,
                     crate::shell::Command("command", command),
                 ));
                 continue;
             }
-            let origin = if name == "read_image" {
-                "view_image"
-            } else {
-                &name
+            let (capability, operation) = match name.as_str() {
+                "read" => (ReadFiles, Operation::Read),
+                "read_image" => (ViewImages, Operation::Read),
+                "grep" | "glob" => (Search, Operation::Read),
+                "edit" | "write" | "apply_patch" => (WriteFiles, Operation::Write),
+                _ => panic!("missing binding for pinned DSH tool {name}"),
             };
-            let shared = claude
-                .iter()
-                .chain(codex)
-                .find(|t| t.declaration.name().eq_ignore_ascii_case(origin))
-                .expect("DSH implementation");
             dsh.push(function(
-                shared.capability,
+                capability,
+                operation,
                 spec,
-                crate::dsh::FileTool {
-                    workspace: setup.workspace.clone(),
+                crate::files::FileTool {
+                    dsh: true,
+                    approve: approve.clone(),
+                    workspace: workspace.clone(),
                     name,
-                    handler: shared.handler.clone(),
                 },
             ));
         }

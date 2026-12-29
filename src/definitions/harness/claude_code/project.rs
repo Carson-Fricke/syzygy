@@ -1,5 +1,5 @@
 //! Project instructions and skill bodies are scoped to the workspace.
-//! No discovery outside the root or through a link leaving the workspace.
+//! Only the shared repository ontology uses the enclosing checkout root.
 use runtime::workspace::{
     Workspace,
     project::{entries, file, front_matter, skill_files},
@@ -103,8 +103,8 @@ pub fn search(ctx: &ToolContext, args: &Map<String, Value>) -> Result<ToolOutcom
     }
     let mut outcome = ToolOutcome::ok("");
     for name in names {
-        outcome = outcome.with_part(Part::Json {
-            value: json!({"type":"tool_reference","tool_name":name}),
+        outcome = outcome.with_part(Part::ToolReference {
+            name: name.to_owned(),
         });
     }
     if outcome.parts.is_empty() {
@@ -199,6 +199,7 @@ fn rule_files(ws: &Workspace, target: Option<&str>) -> Vec<(PathBuf, String)> {
 pub fn instructions(ws: &Workspace) -> Option<String> {
     let mut files = rules(ws, ws.root(), true);
     files.extend(rule_files(ws, None));
+    files.extend(crate::profiles::ownership(ws));
     let mut parts = files
         .into_iter()
         .map(|(path, text)| {

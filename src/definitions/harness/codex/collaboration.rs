@@ -5,7 +5,7 @@ use runtime::{
     contracts::session::MessageContent,
     engine::{
         Action, Control, DelegateTool, Delegation, ToolContext, ToolError, ToolOutcome, Window,
-        kinds, read::Fact, sources,
+        kinds, read::Fact,
     },
 };
 use serde_json::{Map, Value, json};
@@ -98,11 +98,9 @@ fn envelope(kind: &str, author: &str, recipient: &str, text: &str) -> String {
 // Preserve the provider's opaque tool argument byte-for-byte. Only the
 // header is readable input. Final reports use ordinary text throughout.
 fn assignment(kind: &str, author: &str, recipient: &str, body: &str) -> (String, Value) {
-    let mut text = envelope(kind, author, recipient, "");
     let mut address = route(author, recipient);
-    address["payload_start"] = text.len().into();
-    text.push_str(body);
-    (text, json!({"agent_route":address}))
+    address["header"] = envelope(kind, author, recipient, "").into();
+    (body.to_owned(), json!({"agent_route":address}))
 }
 
 pub const MAX_WORKERS: usize = 3;
@@ -218,6 +216,7 @@ pub fn invoke(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
             )?;
             if let Some(p) = &mut outcome.pending {
                 p.detail["task_name"] = task.into();
+                p.detail["report_format"] = "codex".into();
                 p.detail["agent_route"] = route(&child, &parent);
                 outcome.text = json!({"task_name":child}).to_string();
             }
@@ -307,6 +306,7 @@ pub fn invoke(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
             }
             if let Some(p) = &mut outcome.pending {
                 p.detail["description"] = task.clone().into();
+                p.detail["report_format"] = "codex".into();
                 p.detail["agent_route"] = route(&child, &caller);
                 p.detail["task_name"] = task.clone().into();
             }
@@ -394,17 +394,8 @@ fn wait(ctx: &ToolContext, args: &Args, sleep: bool) -> Result<ToolOutcome> {
     Ok(ToolOutcome::ok(summary.to_string()))
 }
 
-pub fn report(content: &MessageContent) -> Option<String> {
+pub(crate) fn report(content: &MessageContent) -> Option<String> {
     let fields = content.result()?;
-    if content.source() != sources::CHILD
-        || (!fields.contains_key("agent_route")
-            && !matches!(
-                fields.get("tool")?.as_str()?,
-                "spawn_agent" | "followup_task"
-            ))
-    {
-        return None;
-    }
     let name = fields.get("description")?.as_str()?;
     let payload = fields
         .get("result")

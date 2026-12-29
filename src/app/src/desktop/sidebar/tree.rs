@@ -1,5 +1,6 @@
 //! Build and flatten workspace trees independently of GPUI rendering.
 use super::super::{Chat, ChatOptions, Chats, Result, preview};
+use super::SidebarRow;
 use runtime::engine::Kind;
 use std::{
     collections::{HashMap, HashSet},
@@ -193,6 +194,12 @@ pub(super) fn visible(chats: &[Chat], group: usize, workspace: &Workspace) -> Ve
     let mut roots = vec![vec![]; group + 1];
     group_roots(chats, &mut roots);
     rows_for(chats, roots.pop().unwrap(), workspace, false)
+        .into_iter()
+        .filter_map(|row| match row {
+            SidebarRow::Chat(i, depth) => Some((i, depth)),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(super) fn group_roots(chats: &[Chat], groups: &mut [Vec<(usize, usize)>]) {
@@ -207,28 +214,94 @@ pub(super) fn group_roots(chats: &[Chat], groups: &mut [Vec<(usize, usize)>]) {
 
 pub(super) fn rows_for(
     chats: &[Chat],
-    mut roots: Vec<(usize, usize)>,
+    roots: Vec<(usize, usize)>,
     workspace: &Workspace,
     archived: bool,
-) -> Vec<(usize, usize)> {
+) -> Vec<SidebarRow> {
     if workspace.collapsed {
         return Vec::new();
     }
     let mut rows = vec![];
-    while let Some((i, depth)) = roots.pop() {
-        if chats[i].removed || (chats[i].archived && !archived) {
+    let mut pending: Vec<_> = roots
+        .into_iter()
+        .map(|(i, d)| SidebarRow::Chat(i, d))
+        .collect();
+    while let Some(row) = pending.pop() {
+        let owner = match row {
+            SidebarRow::Chat(i, depth) => {
+                if chats[i].removed || (chats[i].archived && !archived) {
+                    continue;
+                }
+                Some((i, depth))
+            }
+            SidebarRow::Attempt {
+                child: Some(i),
+                depth,
+                ..
+            } => Some((i, depth)),
+            _ => None,
+        };
+        rows.push(row);
+        let Some((i, depth)) = owner.filter(|&(i, _)| chats[i].expanded) else {
             continue;
+        };
+        let children = &chats[i].children;
+        let start = pending.len();
+        let graph = chats[i].workflow.as_ref().and_then(|w| w.graph.as_ref());
+        let mut grouped = HashSet::new();
+        if let Some(g) = graph {
+            // An executor can span several assignments. Each assignment opens
+            // independently. Expose its chat's own subtree only once.
+            let mut agents: HashMap<_, _> = children
+                .iter()
+                .filter(|&&j| chats[j].agent && !chats[j].removed)
+                .map(|&j| (chats[j].id.as_str(), j))
+                .collect();
+            let mut attempts: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (ordinal, a) in g.attempts.iter().enumerate() {
+                attempts.entry(&a.phase).or_default().push(ordinal);
+            }
+            let mut phases = g.phase_names();
+            phases.sort_by_key(|&name| attempts.get(name).map_or(usize::MAX, |v| v[0]));
+            for name in phases.into_iter().rev() {
+                if let Some(ordinals) = attempts.get(name) {
+                    for &ordinal in ordinals.iter().rev() {
+                        let a = &g.attempts[ordinal];
+                        if a.agent.is_none() && ordinals.len() == 1 {
+                            continue;
+                        }
+                        for participant in a.participants.iter().rev() {
+                            if let Some(j) = agents.remove(participant.as_str()) {
+                                grouped.insert(j);
+                                pending.push(SidebarRow::Chat(j, depth + 3));
+                            }
+                        }
+                        let child = a.agent.as_deref().and_then(|who| agents.remove(who));
+                        grouped.extend(child);
+                        pending.push(SidebarRow::Attempt {
+                            index: i,
+                            depth: depth + 2,
+                            ordinal,
+                            child,
+                        });
+                    }
+                }
+                pending.push(SidebarRow::Phase {
+                    index: i,
+                    depth: depth + 1,
+                    name: name.into(),
+                });
+            }
         }
-        rows.push((i, depth));
-        if chats[i].expanded {
-            roots.extend(
-                chats[i]
-                    .children
-                    .iter()
-                    .rev()
-                    .map(|child| (*child, depth + 1)),
-            );
-        }
+        // Leave ordinary chats and forks visible even during discovery.
+        pending.splice(
+            start..start,
+            children
+                .iter()
+                .rev()
+                .filter(|j| !grouped.contains(*j))
+                .map(|&j| SidebarRow::Chat(j, depth + 1)),
+        );
     }
     rows
 }

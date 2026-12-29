@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use syzygy_runtime_contracts::{
     MessageDirection,
-    model::{ModelItem, ModelReply, RequestOptions, ToolChoice},
+    model::{ErrorKind, ModelItem, ModelReply, RequestOptions, ToolChoice},
     session::SessionMessage,
 };
 use syzygy_runtime_storage::{NewEntry, Query};
@@ -771,7 +771,7 @@ impl Turn<'_> {
                 let mut end =
                     RequestEnd::failed(&start.invocation, &error, provider_failure(&error));
                 end.detail = invocation.partial_detail();
-                if summary.context.profile.inline_summary()
+                if matches!(error.kind, ErrorKind::Transient { .. })
                     && let Some((delay, _, _)) = self.provider_retry(&error, &mut end)
                 {
                     // A failed summary consumes no input and inserts no partial reply.
@@ -857,7 +857,7 @@ impl Turn<'_> {
         {
             return self.abandon(&start.invocation, interrupt);
         }
-        if summary.context.profile.inline_summary() {
+        if summary.context.profile.summary_options().export_transcript {
             checkpoint.transcript =
                 host.checkpoint_transcript(self.engine, &self.conversation.id, through);
         }
@@ -1129,7 +1129,7 @@ impl Turn<'_> {
         let model = summary.model;
         let focus = summary.requested.focus.as_str();
         let (anchor, through, _) = summary.plan.boundary;
-        let inline = if summary.context.profile.inline_summary() {
+        let inline = if summary.context.profile.summary_options().inline {
             let added = summary.context.added;
             let mut history = context::assemble_matching(
                 state,
@@ -1177,6 +1177,7 @@ impl Turn<'_> {
                 .support;
             let options = RequestOptions {
                 context_management: false,
+                presentation: Default::default(),
                 summarizing: false,
                 provider_model: model.options.provider_model.clone(),
                 typed_tools: Default::default(),

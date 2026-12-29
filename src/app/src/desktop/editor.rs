@@ -575,7 +575,7 @@ impl Desktop {
         page = page.child(field(
             "Skills",
             if skills.is_empty() {
-                let folder = self.home.accounts.directory().join("skills");
+                let folder = self.home.directory.join("skills");
                 label(format!("Put Markdown files in {}.", folder.display()), TEXT)
             } else {
                 let offered = skills.clone();

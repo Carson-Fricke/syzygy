@@ -61,7 +61,7 @@ static FORK: LazyLock<Arc<Image>> = LazyLock::new(|| {
     )
 });
 
-static BUBBLE: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
+pub(super) static BUBBLE: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
     [0xaaaab5, ACTIVE_CHAT].map(|color| {
         glyph(
             "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3Z",
@@ -151,6 +151,46 @@ pub(super) fn label(text: impl Into<SharedString>, color: u32) -> Div {
         .child(text.into())
 }
 
+/// Keep the styled line at its natural width and fade only where its parent
+/// clips it. Trailing space can reserve room for a menu without fading text.
+pub(super) fn fading_label(line: Div, background: Hsla, trailing: Pixels) -> Div {
+    let line = line
+        .mr(trailing)
+        .relative()
+        .flex_none()
+        .whitespace_nowrap()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |line, _, window, _| {
+                    let clip = window.content_mask().bounds;
+                    let overflow = line.right() - clip.right();
+                    if overflow <= px(0.) || clip.size.width <= px(0.) {
+                        return;
+                    }
+                    let width = px(24.).min(clip.size.width * 0.6).min(overflow * 3.);
+                    let fade = Bounds::new(
+                        point(clip.right() - width, line.top()),
+                        size(width, line.size.height),
+                    );
+                    window.paint_quad(fill(
+                        fade,
+                        linear_gradient(
+                            90.,
+                            linear_color_stop(background.opacity(0.), 0.),
+                            linear_color_stop(background, 1.),
+                        ),
+                    ));
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
+    row().flex_initial().min_w_0().overflow_hidden().child(line)
+}
+
 impl Desktop {
     pub(super) fn workflow_report(
         &self,
@@ -178,10 +218,12 @@ impl Desktop {
     }
 
     pub(super) fn jump_to(&mut self, id: usize, index: usize, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get_mut(&id) else {
+        if !self.tabs.contains_key(&id) {
             return;
-        };
-        tab.jumped_to = Some(index);
+        }
+        let start = self.chat_view(id).turns.start;
+        let tab = self.tabs.get_mut(&id).unwrap();
+        tab.jumped_to = Some(start + index);
         tab.turns.scroll_to(ListOffset {
             item_ix: index,
             offset_in_item: px(0.),
@@ -457,7 +499,8 @@ impl Desktop {
         // shrinks the bubble. Give the text its final width during measurement.
         let cap = column * 0.84;
         let mut prompt_width = cap;
-        if text.len() < 256 && !chat.agent && !inherited {
+        let assignment = chat.agent && turn.is_some_and(|t| !t.operator);
+        if text.len() < 256 && !assignment && !inherited {
             let mut run = window.text_style().to_run(0);
             run.font = font(".SystemUIFont");
             let natural = text
@@ -499,7 +542,7 @@ impl Desktop {
                 HOVER
             }))
             .line_height(relative(1.5))
-            .when(chat.agent, |el| el.child(label("Assignment", MUTED)))
+            .when(assignment, |el| el.child(label("Assignment", MUTED)))
             .when(inherited, |el| el.child(label("Inherited", MUTED)));
         let mut body = stack()
             .w(column)
@@ -617,11 +660,18 @@ impl Desktop {
             .child(body)
     }
 
-    pub(super) fn transcript(&self, id: usize, column: Pixels, cx: &mut Context<Self>) -> Div {
+    pub(super) fn transcript(
+        &self,
+        id: usize,
+        view: &super::workflow::ChatView,
+        column: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let tab = &self.tabs[&id];
-        let index = tab.page.index;
+        let index = view.index;
+        let first = view.turns.start;
         let chat = &self.chats[index];
-        let count = chat.transcript.turns.len() + usize::from(chat.submitted.is_some());
+        let count = view.turns.len() + usize::from(chat.submitted.is_some());
         let state = &tab.turns;
         let old = state.item_count();
         if count != old {
@@ -639,7 +689,7 @@ impl Desktop {
         let turns = list(
             state.clone(),
             cx.processor(move |this, i, window, cx| {
-                this.turn(id, index, i, column, window, cx)
+                this.turn(id, index, first + i, column, window, cx)
                     .into_any_element()
             }),
         )

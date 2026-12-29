@@ -31,6 +31,13 @@ pub enum Part {
     File(FileRef),
     /// Structured data. A provider whose results take no structured data
     /// reads it as compact JSON text.
+    ToolReference {
+        name: String,
+    },
+    /// The opaque assignment of a trusted delegated message.
+    TaskPayload {
+        text: String,
+    },
     Json {
         value: Value,
     },
@@ -42,7 +49,7 @@ impl Part {
     /// naming it.
     pub fn to_text(&self) -> String {
         match self {
-            Self::Text { text } => text.clone(),
+            Self::Text { text } | Self::TaskPayload { text } => text.clone(),
             Self::Image { media_type, .. } => format!("[{media_type} image not shown]"),
             Self::Document {
                 media_type, name, ..
@@ -52,6 +59,7 @@ impl Part {
                 described(&file.media_type, file.name.as_deref())
             ),
             Self::Json { value } => value.to_string(),
+            Self::ToolReference { name } => name.clone(),
         }
     }
 }
@@ -79,6 +87,8 @@ pub struct FileRef {
 /// and whether the call failed.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolOutput {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_parts: bool,
     pub parts: Vec<Part>,
     /// The call failed, and its parts say why.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -89,6 +99,7 @@ impl ToolOutput {
     /// Output that is one text part.
     pub fn text(text: impl Into<String>) -> Self {
         Self {
+            preserve_parts: false,
             parts: vec![Part::Text { text: text.into() }],
             error: false,
         }

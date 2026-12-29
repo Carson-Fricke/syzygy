@@ -150,10 +150,14 @@ impl Session {
         }
     }
 
-    /// The same tools for a conversation no other test uses, since stored
-    /// values and cells outlive an engine.
+    /// The same tools for a conversation no other test uses.
     fn named(conversation: &str) -> Self {
         let mut session = Self::new();
+        session
+            .context
+            .engine
+            .create_chat(conversation, Default::default(), Map::new())
+            .unwrap();
         session.context.conversation = conversation.into();
         session
     }

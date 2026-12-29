@@ -18,18 +18,38 @@ pub(crate) fn children(ctx: &ToolContext) -> Result<Vec<Agent>, ToolError> {
         .collect())
 }
 
-pub(crate) fn recipient(ctx: &ToolContext, name: &str, resume: bool) -> Result<String, ToolError> {
-    let mut agents = children(ctx)?;
+pub(crate) enum RecipientError {
+    Missing,
+    Ambiguous,
+    Lookup(ToolError),
+}
+impl From<RecipientError> for ToolError {
+    fn from(error: RecipientError) -> Self {
+        match error {
+            RecipientError::Missing => "No active child with that name or ID.".into(),
+            RecipientError::Ambiguous => {
+                "Several active agents have that name. Use the agent ID.".into()
+            }
+            RecipientError::Lookup(e) => e,
+        }
+    }
+}
+pub(crate) fn recipient(
+    ctx: &ToolContext,
+    name: &str,
+    resume: bool,
+) -> Result<String, RecipientError> {
+    let mut agents = children(ctx).map_err(RecipientError::Lookup)?;
     agents.retain(|a| resume || !a.status.terminal());
     if let Some(agent) = agents.iter().find(|a| a.id == name) {
         return Ok(agent.id.clone());
     }
     let mut matches = agents.into_iter().filter(|a| a.config.spec().name == name);
     let Some(agent) = matches.next() else {
-        return Err("No active child with that name or ID.".into());
+        return Err(RecipientError::Missing);
     };
     if matches.next().is_some() {
-        return Err("Several active agents have that name. Use the agent ID.".into());
+        return Err(RecipientError::Ambiguous);
     }
     Ok(agent.id)
 }

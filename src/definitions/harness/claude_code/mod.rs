@@ -17,9 +17,7 @@ pub(crate) mod worktree;
 
 use std::{path::Path, path::PathBuf, sync::Arc};
 
-use base64::Engine as _;
 use runtime::{
-    contracts::model::Part,
     engine::{Error, ToolContext, ToolFailure, ToolOutcome, ToolSet, ToolSpec},
     tools::Operation,
 };
@@ -127,6 +125,12 @@ fn count(arguments: &Map<String, Value>, key: &str) -> Option<usize> {
         .map(|n| n as usize)
 }
 
+fn issue(issue: files::FileIssue) -> String {
+    match issue {
+        files::FileIssue::Refused(message) => format!("<tool_use_error>{message}</tool_use_error>"),
+        files::FileIssue::Failure(message) => message,
+    }
+}
 fn answer(tool: &str, result: Result<String, String>) -> ToolOutcome {
     match result {
         Ok(text) => ToolOutcome::ok(text),
@@ -171,7 +175,6 @@ fn read_versioned(
     let path = string(arguments, "file_path").unwrap_or_default();
     let tasks = Workspace::new(&setup.tasks).ok();
     let workspace = reading(setup, &tasks, path);
-    let encode = |data: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(data);
     let offset = count(arguments, "offset");
     let limit = count(arguments, "limit")
         .filter(|limit| *limit > 0)
@@ -187,24 +190,24 @@ fn read_versioned(
         files::read(workspace, path, offset, limit)
     };
     match result {
-        Ok(Read::Text(text)) => ToolOutcome::ok(text),
-        Ok(Read::Image { media_type, data }) => ToolOutcome::ok("").with_part(Part::Image {
-            media_type: media_type.into(),
-            data: encode(data),
+        Ok(Read::Text(page)) => ToolOutcome::ok(if !page.lines.is_empty() {
+            page.numbered("\t")
+        } else if page.total == Some(0) {
+            "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>".into()
+        } else {
+            format!(
+                "<system-reminder>Warning: the file exists but is shorter than the provided offset ({}). The file has {} lines.</system-reminder>",
+                offset.unwrap_or(1),
+                page.total.unwrap_or_default()
+            )
         }),
+        Ok(Read::Image { media_type, data }) => crate::files::image(media_type, data),
         Ok(Read::Document { media_type, data }) => {
             if let Some(pages) = string(arguments, "pages") {
                 return pages::render(&data, pages)
                     .unwrap_or_else(|err| ToolOutcome::failed(ToolFailure::new("Read", err)));
             }
-            let name = Path::new(path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned());
-            ToolOutcome::ok("").with_part(Part::Document {
-                media_type: media_type.into(),
-                data: encode(data),
-                name,
-            })
+            crate::files::document(path, media_type, data)
         }
         Err(text) => ToolOutcome::failed(ToolFailure::new("Read", text)),
     }
@@ -213,6 +216,7 @@ fn read_versioned(
 fn changed(
     setup: &Setup,
     tool: &str,
+    args: &Map<String, Value>,
     result: Result<files::Written, String>,
     version: &mut Version<'_>,
 ) -> ToolOutcome {
@@ -220,7 +224,24 @@ fn changed(
         Ok(written) => {
             version.committed = Some(written.sha256);
             let path = setup.workspace.relative(&written.path);
-            ToolOutcome::ok(written.text).with_effect(diff::effect(
+            let name = string(args, "file_path").unwrap_or_default();
+            let text = match tool {
+                "Write" if written.before.is_none() => format!(
+                    "File created successfully at: {name} (file state is current in your context — no need to Read it back)"
+                ),
+                "Write" => format!(
+                    "The file {name} has been updated successfully. (file state is current in your context — no need to Read it back)"
+                ),
+                _ if written.before.is_some()
+                    && args.get("replace_all") == Some(&Value::Bool(true)) =>
+                {
+                    format!(
+                        "The file {name} has been updated. All occurrences were successfully replaced."
+                    )
+                }
+                _ => format!("The file {name} has been updated successfully."),
+            };
+            ToolOutcome::ok(text).with_effect(diff::effect(
                 &path,
                 written.before.as_deref(),
                 Some(&written.after),
@@ -247,7 +268,7 @@ fn write_versioned(
         setup.approve.as_ref(),
         version.previous,
     );
-    changed(setup, "Write", result, version)
+    changed(setup, "Write", arguments, result, version)
 }
 
 /// Claude Code's Edit.
@@ -272,25 +293,29 @@ fn edit_versioned(
         setup.approve.as_ref(),
         version.previous,
     );
-    changed(setup, "Edit", result, version)
+    changed(setup, "Edit", arguments, result.map_err(issue), version)
 }
 
 /// Claude Code's Glob.
 pub fn glob(setup: &Setup, arguments: &Map<String, Value>) -> ToolOutcome {
     answer(
         "Glob",
-        search::glob(
+        search::glob_checked(
             &setup.workspace,
             string(arguments, "pattern").unwrap_or_default(),
             string(arguments, "path"),
-        ),
+        )
+        .map_err(issue),
     )
 }
 
 /// Claude Code's Grep.
 pub fn grep(setup: &Setup, arguments: &Map<String, Value>) -> ToolOutcome {
     match serde_json::from_value::<GrepOptions>(Value::Object(arguments.clone())) {
-        Ok(options) => answer("Grep", search::grep(&setup.workspace, &options)),
+        Ok(options) => answer(
+            "Grep",
+            search::grep_with(&setup.workspace, &options, search::render_content).map_err(issue),
+        ),
         Err(error) => answer(
             "Grep",
             Err(format!("<tool_use_error>{error}</tool_use_error>")),
@@ -348,4 +373,36 @@ pub fn tools(setup: Setup) -> Result<ToolSet, Error> {
         )?;
     }
     Ok(tools)
+}
+
+/// Presentation for a turn, also used when this harness is hosted independently.
+pub fn presentation() -> runtime::contracts::model::Presentation {
+    use runtime::contracts::model::{Discovery, DiscoveryPlaceholder, Presentation};
+    let deferred = project::extra()
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|name| project::deferred(name))
+        .cloned()
+        .collect();
+    Presentation {
+        turn_notes: true,
+        cache_last_turn: true,
+        omit_thinking: true,
+        sorted_tools: true,
+        namespace_prefix: "mcp__".into(),
+        compact_text: true,
+        block_results: vec!["Agent".into(), "SendMessage".into()],
+        discovery: Some(Discovery {
+            search: "ToolSearch".into(),
+            deferred,
+            placeholder:Some(DiscoveryPlaceholder{
+                name:"DeferredToolPlaceholder".into(),
+                description:"Reserved placeholder that keeps deferred tool loading active; never call this tool.".into(),
+                before: "Write".into(),
+            }),
+        }),
+        use_model_defaults: true,
+        ..Default::default()
+    }
 }

@@ -188,13 +188,11 @@ pub(super) fn grants(
     apps: &[String],
 ) -> Vec<Choice<Grant>> {
     let has = |grant: Grant| match grant {
-        Grant::Local(Capability::Plan) => {
-            matches!(&values.harness,HarnessPick::Named(name) if name=="codex")
-                || matches!(&values.harness, HarnessPick::ModelDefault)
-                    && served.is_some_and(|model| {
-                        syzygy_harness::catalog::family(&model.id).1 == "codex"
-                    })
-        }
+        Grant::Local(Capability::Plan) => syzygy_harness::catalog::selected(
+            &values.harness,
+            served.map_or("", |model| model.id.as_str()),
+        )
+        .supports_plan_mode(),
         Grant::Local(Capability::ViewImages) => {
             served.is_none_or(|served| served.support.media.contains(&MediaKind::Image))
         }

@@ -23,7 +23,7 @@ use serde::Deserialize;
 
 use crate::{
     Workspace,
-    files::{cwd_note, refused, resolve, shown},
+    files::{FileIssue, cwd_note, refused, resolve, shown},
 };
 
 /// The most files [`glob`] lists.
@@ -53,6 +53,13 @@ const NO_MATCHES: &str = "No matches found";
 /// directory, up to its first wildcard. Hidden files are listed and ignore
 /// files are not followed, as in Claude Code.
 pub fn glob(ws: &Workspace, pattern: &str, path: Option<&str>) -> Result<String, String> {
+    glob_checked(ws, pattern, path).map_err(FileIssue::message)
+}
+pub fn glob_checked(
+    ws: &Workspace,
+    pattern: &str,
+    path: Option<&str>,
+) -> Result<String, FileIssue> {
     let (dir, pattern) = if Path::new(pattern).is_absolute() {
         let (base, rest) = split_base(pattern);
         (resolve(ws, &base)?, rest)
@@ -166,6 +173,15 @@ pub struct GrepOptions {
 /// path before its lines or count. Content lines are `path:N:line`, with
 /// `-` for `:` on context lines and `--` between groups of lines.
 pub fn grep(ws: &Workspace, options: &GrepOptions) -> Result<String, String> {
+    grep_with(ws, options, render_content).map_err(FileIssue::message)
+}
+/// Render a page of matching lines without having to parse path separators or text.
+pub type Matches = Vec<(Option<String>, Shown)>;
+pub fn grep_with(
+    ws: &Workspace,
+    options: &GrepOptions,
+    render: impl FnOnce(Matches, bool, String) -> String,
+) -> Result<String, FileIssue> {
     let target = match &options.path {
         Some(path) => {
             let target = resolve(ws, path)?;
@@ -283,35 +299,25 @@ pub fn grep(ws: &Workspace, options: &GrepOptions) -> Result<String, String> {
             let mut lines = Vec::new();
             for (file, _, shown) in found {
                 if (before > 0 || after > 0) && !lines.is_empty() {
-                    lines.push("--".to_owned());
+                    lines.push((None, Shown::Break));
                 }
                 let prefix = (!single).then(|| relative(ws, &file));
                 for line in shown {
-                    lines.push(line.render(prefix.as_deref(), numbers));
+                    lines.push((prefix.clone(), line));
                 }
                 if lines.len() >= needed {
                     break;
                 }
             }
             let (lines, limit) = page(lines, limit, skip);
-            let body = if lines.is_empty() {
-                NO_MATCHES.to_owned()
-            } else {
-                lines.join("\n")
-            };
-            let info = pagination(limit, skip);
-            if info.is_empty() {
-                body
-            } else {
-                format!("{body}\n\n[Showing results with pagination = {info}]")
-            }
+            render(lines, numbers, pagination(limit, skip))
         }
     })
 }
 
 /// A line of content-mode output from one file, before its path is put in
 /// front.
-enum Shown {
+pub enum Shown {
     /// A matching line (or a part of one, with `-o`) or a context line.
     Line {
         number: u64,
@@ -564,7 +570,7 @@ fn split_base(pattern: &str) -> (String, String) {
 
 /// The directory a Glob call names, or the error result for one that is
 /// missing or not a directory.
-fn directory(ws: &Workspace, path: &str) -> Result<PathBuf, String> {
+fn directory(ws: &Workspace, path: &str) -> Result<PathBuf, FileIssue> {
     let dir = resolve(ws, path)?;
     match fs::metadata(&dir) {
         Ok(metadata) if metadata.is_dir() => Ok(dir),
@@ -636,5 +642,22 @@ fn relative(ws: &Workspace, path: &Path) -> String {
             .collect::<Vec<_>>()
             .join(MAIN_SEPARATOR_STR),
         Err(_) => shown(path),
+    }
+}
+pub fn render_content(lines: Matches, numbers: bool, info: String) -> String {
+    let lines: Vec<_> = lines
+        .into_iter()
+        .map(|(path, line)| line.render(path.as_deref(), numbers))
+        .collect();
+    let body = if lines.is_empty() {
+        NO_MATCHES.to_owned()
+    } else {
+        lines.join("\n")
+    };
+
+    if info.is_empty() {
+        body
+    } else {
+        format!("{body}\n\n[Showing results with pagination = {info}]")
     }
 }

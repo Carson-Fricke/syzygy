@@ -51,6 +51,24 @@ pub struct Delivery {
 }
 
 impl Delivery {
+    /// Operator input, suitable for binding to the agent term the operator
+    /// was viewing before passing it to `Engine::deliver`.
+    pub fn operator(message_id: &str, text: &str, parts: Vec<Part>) -> Result<Self, Error> {
+        if text.trim().is_empty() {
+            return Err(Error::Invalid("operator input is empty".into()));
+        }
+        let result = (!parts.is_empty())
+            .then(|| {
+                serde_json::to_value(&parts).map(|parts| Map::from_iter([(PARTS.into(), parts)]))
+            })
+            .transpose()
+            .map_err(|error| Error::Invalid(format!("unserializable parts: {error}")))?;
+        let content = MessageContent::new(text, sources::OPERATOR, None, result, Vec::new())?;
+        let message =
+            SessionMessage::new(message_id, MessageDirection::Incoming, Arc::new(content), 0)?;
+        Ok(Self::new(message, sources::OPERATOR))
+    }
+
     pub fn assignment(text: &str) -> Result<Self, Error> {
         Ok(Self::new(
             crate::agents::incoming("assignment", text, sources::PARENT)?,
@@ -630,21 +648,9 @@ impl Engine {
         parts: Vec<Part>,
         data: Value,
     ) -> Result<Delivered, Error> {
-        if text.trim().is_empty() {
-            return Err(Error::Invalid("operator input is empty".into()));
-        }
-        let result = (!parts.is_empty())
-            .then(|| {
-                serde_json::to_value(&parts).map(|parts| Map::from_iter([(PARTS.into(), parts)]))
-            })
-            .transpose()
-            .map_err(|error| Error::Invalid(format!("unserializable parts: {error}")))?;
-        let content = MessageContent::new(text, sources::OPERATOR, None, result, Vec::new())?;
-        let message =
-            SessionMessage::new(message_id, MessageDirection::Incoming, Arc::new(content), 0)?;
         self.deliver(
             conversation,
-            Delivery::new(message, sources::OPERATOR).data(data),
+            Delivery::operator(message_id, text, parts)?.data(data),
         )
     }
 

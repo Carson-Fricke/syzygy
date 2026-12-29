@@ -1,12 +1,35 @@
 //! Workspace-bound profiles over the shared tool implementations.
 //! Sources and capture procedure in tests/fixtures/PROVENANCE.md.
 use crate::{claude_code, codex};
-use runtime::engine::{AskTool, DelegateTool, Error, Tool, ToolContext, configuration::*};
+use runtime::engine::{
+    AskTool, DelegateTool, Error, Operation, Tool, ToolContext, configuration::*,
+};
 use runtime::workspace::Workspace;
 use serde_json::{Map, Value, json};
 use std::{path::PathBuf, sync::Arc};
 use syzygy_local_tools::{Approve, Shell, approve, process};
 use syzygy_plain::{Plain, block, notice, permission_update, permissions};
+
+/// The same repository context is rendered in each profile's native
+/// project-instruction envelope. Keep it separate from the AGENTS budget.
+pub(crate) fn ownership(ws: &Workspace) -> Option<(PathBuf, String)> {
+    use runtime::workspace::project;
+    match project::ontology(ws) {
+        Ok(Some((path, text))) => Some((
+            path,
+            format!(
+                "Before editing, map each changed behavior to its owner and permitted dependencies. Reuse that implementation and remove competing paths. Review against the original boundaries. Change ownership only when the request calls for it.\n\n{text}"
+            ),
+        )),
+        Ok(None) => None,
+        Err(error) => Some((
+            project::repository(ws).join("ONTOLOGY.md"),
+            format!(
+                "Cannot read the repository ownership map ({error}). Resolve this gap before claiming architectural conformance."
+            ),
+        )),
+    }
+}
 
 pub struct Local {
     pub tasks: PathBuf,
@@ -24,7 +47,7 @@ fn granted(tools: &[NativeTool], caps: &CapabilitySet) -> Vec<NativeTool> {
 struct Claude {
     tools: Vec<NativeTool>,
     workspace: Workspace,
-    local_fetch: Option<Arc<dyn Tool>>,
+    local_fetch: Option<RegisteredTool>,
 }
 impl Claude {
     fn catalog(&self, agent: &AgentConfig, mut tools: Vec<NativeTool>) -> Vec<NativeTool> {
@@ -67,8 +90,14 @@ struct Codex {
 
 use dsh_profile::Dsh;
 
-fn function(capability: Capability, d: &Value, handler: impl Tool + 'static) -> NativeTool {
+fn function(
+    capability: Capability,
+    operation: Operation,
+    d: &Value,
+    handler: impl Tool + 'static,
+) -> NativeTool {
     NativeTool {
+        operation,
         capability,
         handler: Arc::new(handler),
         declaration: Declaration::Function {
@@ -135,15 +164,24 @@ impl Local {
                 other => return Err(Error::Invalid(format!("unassigned capability for {other}"))),
             };
             let native = NativeTool {
+                operation: tool.operation,
                 capability,
                 declaration: tool.declaration,
                 handler: tool.handler,
             };
             if let Some(name) = generic {
-                r.system
-                    .entry(capability)
-                    .or_default()
-                    .push(renamed(native.clone(), name));
+                r.system.entry(capability).or_default().push({
+                    let mut generic = renamed(native.clone(), name);
+                    if matches!(capability, ReadFiles | WriteFiles | Search) {
+                        generic.handler = Arc::new(crate::files::FileTool {
+                            workspace: workspace.clone(),
+                            approve: approve.clone(),
+                            dsh: false,
+                            name: native.declaration.name().to_ascii_lowercase(),
+                        });
+                    }
+                    generic
+                });
             }
             family.push(native);
         }
@@ -153,6 +191,7 @@ impl Local {
             .iter()
             .zip(calls.registered())
             .map(|(tool, call)| NativeTool {
+                operation: call.operation,
                 capability: tool.capability,
                 declaration: call.declaration,
                 handler: call.handler,
@@ -166,6 +205,7 @@ impl Local {
             let approval = approve.clone();
             let tool = function(
                 Shell,
+                Operation::Execute,
                 spec,
                 move |ctx: &ToolContext, args: &Map<String, Value>| {
                     sessions.call(
@@ -190,25 +230,35 @@ impl Local {
             } else {
                 Shell
             };
-            let tool = function(cap, spec, codex::tools::call);
+            let tool = function(
+                cap,
+                if matches!(
+                    spec["name"].as_str(),
+                    Some("clock__curr_time" | "goals__get_goal")
+                ) {
+                    Operation::Read
+                } else {
+                    Operation::Write
+                },
+                spec,
+                codex::tools::call,
+            );
             if cap == Plan {
                 codex.push(tool.clone());
             }
             nested.push(tool);
         }
-        let dsh = self.dsh_tools(&monitor, &claude, &codex);
+        let dsh = self.dsh_tools(&workspace, approve.clone(), f.permissions);
         Codex::operator_input(&mut codex, &mut nested);
         self.extend_claude(r, &mut claude, monitor);
         operator_tools(r);
+        r.route_tools = Some(web::route);
         r.plain = Plain::default().id();
         r.harnesses.register(Arc::new(Plain::default()))?;
         r.harnesses.register(Arc::new(Claude {
             tools: claude,
             workspace: workspace.clone(),
-            local_fetch: r
-                .tools
-                .get(syzygy_local_tools::web::FETCH)
-                .map(|t| t.handler.clone()),
+            local_fetch: r.tools.get(syzygy_local_tools::web::FETCH).cloned(),
         }))?;
         r.harnesses.register(Arc::new(Codex {
             workspace,
@@ -235,6 +285,7 @@ mod codex_profile;
 mod claude_profile;
 
 mod dsh_profile;
+mod web;
 
 fn operator_tools(r: &mut Registries) {
     use Capability::*;
@@ -254,6 +305,7 @@ fn operator_tools(r: &mut Registries) {
     ] {
         r.system.entry(capability).or_default().push(
             NativeTool {
+                operation: Operation::Interact,
                 capability,
                 handler,
                 declaration: Declaration::Function {

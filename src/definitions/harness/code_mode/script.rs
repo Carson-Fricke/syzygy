@@ -27,7 +27,8 @@ use super::{
     describe::{Nested, Returns, identifier},
     store,
 };
-use crate::codex::{image_type, image_url};
+use crate::codex::image_url;
+use syzygy_local_tools::files::image_type;
 
 const MEMORY: usize = 32 * 1024 * 1024;
 const STACK: usize = 512 * 1024;
@@ -196,10 +197,10 @@ impl Running {
         host!("store", |running, _ctx, key: String, value: String| {
             store::set(&running.script.parent, key, value)
         });
-        host!("load", |running, _ctx, key: String| Ok(store::get(
+        host!("load", |running, _ctx, key: String| store::get(
             &running.script.parent,
             &key
-        )));
+        ));
         host!("yield", |running, _ctx| {
             running.script.cell.yield_now();
             Ok(())

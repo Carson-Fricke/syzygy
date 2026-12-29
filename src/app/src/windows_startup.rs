@@ -1,5 +1,5 @@
 //! Direct launches of the Windows app installed by scripts/install-desktop.ps1.
-use super::{AccountStore, ChatOptions, Chats, Home, Result, connect_chats, desktop};
+use super::{ChatOptions, Chats, Home, Result, connect_chats, desktop};
 use std::{
     fs,
     io::ErrorKind,
@@ -59,7 +59,7 @@ fn workspace(exe: &Path) -> Result<PathBuf> {
 
 fn open() -> Result<()> {
     let root = workspace(&std::env::current_exe()?)?;
-    let home = desktop::interactive(Home::new(AccountStore::default_location()?, None));
+    let home = desktop::interactive(Home::open(None)?);
     let store = match std::env::var("SYZYGY_DATABASE_URL") {
         Ok(url) => connect_chats(&url, &home)?,
         Err(_) => {

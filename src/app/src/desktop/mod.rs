@@ -396,6 +396,7 @@ struct Startup {
     unreadable: usize,
     active: usize,
     explicit: bool,
+    resume: std::collections::BTreeSet<usize>,
 }
 impl Startup {
     fn load(
@@ -424,7 +425,43 @@ impl Startup {
             chats[active].refresh(&store)?;
         }
 
+        // Use the whole sidebar, including runs without an open tab. Nested
+        // and parallel workflows share the launching chat's single driver.
+        let mut resume = std::collections::BTreeSet::new();
+        for i in 0..chats.len() {
+            let Some(graph) = chats[i].workflow.as_ref().and_then(|w| w.graph.as_ref()) else {
+                continue;
+            };
+            if graph.run.state != runtime::engine::RunState::Running {
+                continue;
+            }
+            let Some(root) = chats
+                .iter()
+                .position(|c| c.id == graph.run.chat && !c.removed)
+            else {
+                continue;
+            };
+            if resume.contains(&root) {
+                continue;
+            }
+            match store
+                .engine()
+                .workflow_resumable(&chats[i].id)
+                .and_then(|due| Ok(due && store.claim_driver(&chats[root].id)?.is_some()))
+            {
+                Ok(true) => {
+                    if let Err(error) = chats[root].load(&store) {
+                        chats[root].error = Some(error.to_string());
+                    } else {
+                        resume.insert(root);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => chats[root].error = Some(error.to_string()),
+            }
+        }
         Ok(Self {
+            resume,
             home,
             options,
             store,
@@ -437,6 +474,7 @@ impl Startup {
     }
     fn mount(self, window: &mut Window, cx: &mut Context<Desktop>) -> Desktop {
         let Self {
+            resume,
             home,
             options,
             store,
@@ -506,7 +544,9 @@ impl Startup {
             editing: false,
         };
         desktop.init_tabs(explicit.then_some(active), window, cx);
-
+        for root in resume {
+            desktop.start(root, None, window, cx);
+        }
         desktop
     }
 }

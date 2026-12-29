@@ -282,7 +282,8 @@ fn incomplete_replies_are_retryable_and_unknown_tools_reach_the_host() {
     let mut failure = || outcomes.next().unwrap().unwrap_err().kind;
     assert!(matches!(failure(), ErrorKind::Transient { .. })); // no [DONE]
     assert_eq!(failure(), ErrorKind::Truncated);
-    assert!(matches!(failure(), ErrorKind::Transient { .. })); // blank
+    assert_eq!(failure(), ErrorKind::Empty); // blank
+    assert!(ProviderError::new(ErrorKind::Empty, "blank").is_transient());
     assert_eq!(failure(), ErrorKind::Filtered);
     let (unknown, _) = outcomes.next().unwrap().unwrap();
     assert_eq!(unknown.calls[0].namespace, None);
@@ -352,6 +353,7 @@ fn request_bodies_carry_each_requests_options() {
     }
     let options = RequestOptions {
         context_management: false,
+        presentation: Default::default(),
         summarizing: false,
         provider_model: None,
         typed_tools: Default::default(),
@@ -467,6 +469,7 @@ fn tool_messages_carry_a_result_as_text_and_its_media_follows() {
         },
     };
     let output = ToolOutput {
+        preserve_parts: false,
         parts: vec![
             Part::Text {
                 text: "Unreadable.".into(),

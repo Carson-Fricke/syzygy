@@ -1,8 +1,9 @@
 use super::motion::Button;
 use super::{
     Desktop, SendPrompt, options,
-    view::{LINE, MUTED, PANEL, TEXT, icon, label, row, stack},
+    view::{LINE, MUTED, PANEL, SURFACE, TEXT, fading_label, icon, label, row, stack},
     worker,
+    workflow::ChatView,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -20,41 +21,53 @@ static WIFI: LazyLock<Arc<Image>> = LazyLock::new(|| {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Destination {
     Chat(usize),
-    Agent(usize),
+    Agent(usize, u64),
     Parent(usize, String),
 }
 
 impl Desktop {
-    /// A run and its phase views are inspectors. Only conversations accept drafts.
+    /// Bind a draft to the agent term on screen. A read-only workflow must
+    /// never silently route a message to its parent.
     pub(super) fn destination(&self, id: usize) -> Option<Destination> {
-        let tab = &self.tabs[&id];
-        let i = tab.page.index;
+        if self.tabs[&id].is_browser() {
+            return None;
+        }
+        self.chat_destination(&self.chat_view(id))
+    }
+
+    fn chat_destination(&self, view: &ChatView) -> Option<Destination> {
+        let i = view.index;
         let chat = &self.chats[i];
-        if tab.is_browser() || chat.workflow.is_some() {
+        if chat.workflow.is_some() || !view.current || chat.removed {
             return None;
         }
         if !chat.agent {
             return Some(Destination::Chat(i));
         }
         if chat.accepts_input {
-            return Some(Destination::Agent(i));
+            return Some(Destination::Agent(i, chat.transcript.agent_term()?));
         }
         let mut parent = i;
-        while self.chats[parent].agent || self.chats[parent].workflow.is_some() {
+        while self.chats[parent].agent {
             parent = self.chats[parent].parent?;
         }
-        Some(Destination::Parent(parent, chat.title.clone()))
+        self.chats[parent]
+            .workflow
+            .is_none()
+            .then(|| Destination::Parent(parent, chat.title.clone()))
     }
 
     pub(super) fn composer(
         &self,
         id: usize,
         column: Pixels,
-        destination: Destination,
+        view: &ChatView,
         cx: &mut Context<Self>,
     ) -> Div {
         let tab = &self.tabs[&id];
-        let index = tab.page.index;
+        let index = view.index;
+        let destination = self.chat_destination(view);
+        let read_only = destination.is_none();
         let chat = &self.chats[index];
         let has_text = !tab.input.read(cx).value().trim().is_empty();
         let retry = chat.transcript.retry.as_ref().filter(|_| chat.busy);
@@ -77,11 +90,12 @@ impl Desktop {
             );
         }
         let target = match &destination {
-            Destination::Chat(_) => None,
-            Destination::Agent(_) => Some("Message agent".into()),
-            Destination::Parent(_, name) => Some(format!("Ask parent about {name}")),
+            Some(Destination::Chat(_)) => None,
+            Some(Destination::Agent(..)) => Some("Message agent".into()),
+            Some(Destination::Parent(_, name)) => Some(format!("Ask parent about {name}")),
+            None => Some("Read-only".into()),
         };
-        if let Destination::Parent(i, _) = &destination
+        if let Some(Destination::Parent(i, _)) = &destination
             && let Some(error) = &self.chats[*i].error
         {
             panel = panel.child(notice("target-error", error, 0xf0aaa2));
@@ -89,7 +103,8 @@ impl Desktop {
         let stale = tab
             .draft_target
             .as_ref()
-            .is_some_and(|old| *old != destination);
+            .zip(destination.as_ref())
+            .is_some_and(|(old, new)| old != new);
         if stale {
             panel = panel.child(
                 row()
@@ -121,7 +136,7 @@ impl Desktop {
         if let Some(pending) = chat.approvals.front() {
             panel = panel.child(self.approval(index, pending, cx));
         }
-        let action = if chat.busy && !has_text {
+        let action = if !read_only && chat.busy && !has_text {
             Button::new("stop")
                 .child(div().size(px(10.)).rounded(px(2.)).bg(rgb(PANEL)))
                 .tooltip(if chat.stopping { "Stopping…" } else { "Stop" })
@@ -135,9 +150,19 @@ impl Desktop {
                 } else {
                     IconName::ArrowUp
                 })
-                .tooltip(if resume { "Resume" } else { "Send" })
+                .tooltip(if read_only {
+                    "This agent is read-only"
+                } else if resume {
+                    "Resume"
+                } else {
+                    "Send"
+                })
                 .disabled(
-                    chat.loading() || chat.submitted.is_some() || stale || (!has_text && !resume),
+                    read_only
+                        || chat.loading()
+                        || chat.submitted.is_some()
+                        || stale
+                        || (!has_text && !resume),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| this.send(id, window, cx)))
         }
@@ -165,6 +190,10 @@ impl Desktop {
                 .size_full(),
             )
             .debug_selector(|| format!("composer-{id}"))
+            .when(read_only, |el| {
+                el.opacity(0.58)
+                    .debug_selector(|| format!("readonly-composer-{id}"))
+            })
             .key_context("Composer")
             .on_action(
                 cx.listener(move |this, _: &SendPrompt, window, cx| this.send(id, window, cx)),
@@ -179,6 +208,7 @@ impl Desktop {
             .p(px(6.))
             .child(
                 Input::new(&tab.input)
+                    .disabled(read_only)
                     .appearance(false)
                     .flex_1()
                     .min_w_0()
@@ -189,24 +219,54 @@ impl Desktop {
         // Each split owns its location. Give the controls their own row
         // when the pane is too narrow for both the path and the picker.
         let narrow = column < px(490.);
+        // The path sizes to its contents, bounded by the folder and status.
+        // A zero flex basis gives the title only what the workspace and slash leave.
+        let path = row()
+            .min_w_0()
+            .gap_1()
+            .child(
+                label(self.workspaces[chat.workspace].name(), MUTED)
+                    .debug_selector(|| format!("location-workspace-{id}"))
+                    .min_w_0()
+                    .truncate(),
+            )
+            .child(
+                label("/", MUTED)
+                    .debug_selector(|| format!("location-slash-{id}"))
+                    .flex_none(),
+            )
+            .child(
+                fading_label(
+                    label(chat.title.clone(), MUTED)
+                        .debug_selector(|| format!("location-line-{id}")),
+                    rgb(SURFACE).into(),
+                    px(0.),
+                )
+                .flex_1()
+                .debug_selector(|| format!("location-title-{id}")),
+            );
         let location = row()
+            // Leave a pixel for fractional rounding across nested split panes.
+            .pr(px(1.))
             .debug_selector(|| format!("chat-location-{id}"))
             .min_w_0()
             .gap_1()
             .overflow_hidden()
-            .child(icon(IconName::FolderOpen, 13.).text_color(rgb(MUTED)))
             .child(
-                label(self.workspaces[chat.workspace].name(), MUTED)
-                    .min_w_0()
-                    .max_w(px(142.))
-                    .truncate(),
+                icon(IconName::FolderOpen, 13.)
+                    .text_color(rgb(MUTED))
+                    .flex_none(),
             )
-            .child(label("/", MUTED).flex_none())
-            .child(label(chat.title.clone(), MUTED).min_w_0().truncate())
-            .when(!chat.status.is_empty(), |el| {
-                el.child(label(chat.status.clone(), 0x80d1ae).flex_none())
+            .child(path)
+            .when(view.current && !chat.status.is_empty(), |el| {
+                el.child(
+                    label(chat.status.clone(), 0x80d1ae)
+                        .debug_selector(|| format!("location-status-{id}"))
+                        .flex_none(),
+                )
             });
         let controls = row()
+            .debug_selector(|| format!("location-controls-{id}"))
             .min_w_0()
             .justify_end()
             .gap_2()
@@ -214,9 +274,11 @@ impl Desktop {
                 el.child(label(text, MUTED).min_w_0().truncate())
             })
             .when(!chat.agent, |el| {
-                el.child(self.agent_picker(id, column, cx))
+                // When the picker shares a row, leave room for the workspace and status.
+                let available = if narrow { column } else { column - px(330.) };
+                el.child(self.agent_picker(id, available, cx))
             })
-            .child(self.context_meter(id, cx));
+            .when(view.current, |el| el.child(self.context_meter(id, cx)));
         let footer = if narrow {
             stack().gap_1().child(location).child(controls.w_full())
         } else {

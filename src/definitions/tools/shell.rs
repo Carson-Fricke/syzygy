@@ -9,6 +9,7 @@ use runtime::engine::configuration::PermissionMode;
 pub use crate::process::{Ended, LocalShell, Owner, Polled, Ran};
 
 /// A command to run, under the permissions of the call that asks for it.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Command {
     pub argv: Vec<String>,
     pub cwd: PathBuf,
@@ -17,7 +18,7 @@ pub struct Command {
 }
 
 /// How long to wait for a command, and how many bytes to keep of its output.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Limit {
     pub duration: Duration,
     pub bytes: usize,

@@ -60,9 +60,9 @@ pub enum FactKind {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct WireNeeds {
-    pub freeform_tools: bool,
     pub context_management: bool,
-    pub provider_typed_tools: Vec<String>,
+    #[serde(default)]
+    pub presentation: syzygy_runtime_contracts::model::Presentation,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -399,6 +399,12 @@ pub struct AgentPhase {
 // Phase { name, inputs, kind: Agent(AgentPhase) | Deterministic | Terminal,
 //         route, required } is unchanged.
 
+#[derive(Default, Clone, Copy)]
+pub struct SummaryOptions {
+    pub inline: bool,
+    pub export_transcript: bool,
+}
+
 pub trait Profile: Send + Sync {
     fn id(&self) -> HarnessRef;
     fn version(&self) -> &str;
@@ -411,6 +417,10 @@ pub trait Profile: Send + Sync {
     fn variant(&self, model: &ModelFacts) -> Variant;
     /// What it wants from the wire, each with a fallback.
     fn needs(&self, variant: &Variant) -> WireNeeds;
+    /// Override a model default only if its provider offers the preference.
+    fn preferred_effort(&self, _model: &ModelFacts) -> Option<&str> {
+        None
+    }
 
     fn prompt(&self, variant: &Variant) -> Option<Block>;
     /// Specialize the working prompt for an agent launched by a parent.
@@ -418,8 +428,8 @@ pub trait Profile: Send + Sync {
         None
     }
     /// Request a summary in the original conversation, keeping its declarations.
-    fn inline_summary(&self) -> bool {
-        false
+    fn summary_options(&self) -> SummaryOptions {
+        SummaryOptions::default()
     }
     /// Whether the model sees interrupted attempts and retry notices for
     /// transient transport failures. The log always retains both.
@@ -430,7 +440,7 @@ pub trait Profile: Send + Sync {
     fn prepare_history(
         &self,
         _history: &mut Vec<syzygy_runtime_contracts::model::ModelItem>,
-        _checkpoint: Option<&crate::CompactionCheckpoint>,
+        _checkpoint: Option<(usize, &crate::CompactionCheckpoint)>,
     ) {
     }
     /// Thread-level policies take effect in model context at the next
@@ -512,6 +522,7 @@ pub enum Role {
 
 #[derive(Clone)]
 pub struct NativeTool {
+    pub operation: crate::Operation,
     pub capability: Capability, // replaces the system tool for it
     pub declaration: Declaration,
     pub handler: Arc<dyn Tool>, // native result text over the shared implementation
@@ -569,13 +580,13 @@ pub enum Notice {
     },
 }
 
-/// The model catalog: what a model is, wherever it is served.
+/// Model facts from a single provider and account.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelFacts {
     pub model: ModelRef, // "claude-opus-5-5", "gpt-5.5", "deepseek-v4.1-flash"
     pub family: Family,
-    pub default_harness: HarnessRef, // Claude → claude-code, Gpt → codex, DeepSeek → dsh
+    pub default_harness: HarnessRef,
     pub context_window: u32,
     /// The largest window the model accepts, when that exceeds its default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -593,11 +604,12 @@ pub struct ModelFacts {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Family {
-    Claude,
-    Gpt,
-    DeepSeek,
+    /// Preserve legacy externally tagged identifiers in persisted snapshots.
     Other(String),
-} // Other → plain
+    /// Host-defined name. Any new family can be registered without engine changes.
+    #[serde(untagged)]
+    Named(String),
+}
 
 /// One row per provider; most are data.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

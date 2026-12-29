@@ -25,30 +25,7 @@ const VALUE_TEXT: usize = 96;
 const SCHEMA_TEXT: usize = 256;
 const MESSAGE_TEXT: usize = 512;
 
-/// Keywords whose values map names to subschemas.
-const MAP_KEYWORDS: [&str; 5] = [
-    "$defs",
-    "definitions",
-    "properties",
-    "patternProperties",
-    "dependentSchemas",
-];
-/// Keywords whose value is one subschema.
-const SINGLE_KEYWORDS: [&str; 11] = [
-    "items",
-    "contains",
-    "additionalProperties",
-    "unevaluatedProperties",
-    "unevaluatedItems",
-    "propertyNames",
-    "not",
-    "if",
-    "then",
-    "else",
-    "contentSchema",
-];
-/// Keywords whose value lists subschemas.
-const LIST_KEYWORDS: [&str; 4] = ["allOf", "anyOf", "oneOf", "prefixItems"];
+use syzygy_runtime_contracts::schema::{LIST_KEYWORDS, children};
 /// Keywords whose value maps names to subschemas or requirements, as they
 /// appear in an evaluation path.
 const NAMED_KEYWORDS: [&str; 6] = [
@@ -553,20 +530,7 @@ fn check_references(root: &Value) -> Result<(), SchemaError> {
                 "tool schemas use local references without $id resources".into(),
             ));
         }
-        let mut children = Vec::new();
-        for keyword in MAP_KEYWORDS {
-            if let Some(Value::Object(named)) = node.get(keyword) {
-                children.extend(named.values());
-            }
-        }
-        for keyword in SINGLE_KEYWORDS {
-            children.extend(node.get(keyword));
-        }
-        for keyword in LIST_KEYWORDS {
-            if let Some(Value::Array(listed)) = node.get(keyword) {
-                children.extend(listed);
-            }
-        }
+        let children = children(node).collect::<Vec<_>>();
         pending.extend(children.into_iter().rev());
     }
     Ok(())
@@ -598,19 +562,7 @@ fn anchored<'v>(root: &'v Value, name: &str) -> Option<&'v Value> {
         {
             return Some(node);
         }
-        for keyword in MAP_KEYWORDS {
-            if let Some(Value::Object(named)) = fields.get(keyword) {
-                pending.extend(named.values());
-            }
-        }
-        for keyword in SINGLE_KEYWORDS {
-            pending.extend(fields.get(keyword));
-        }
-        for keyword in LIST_KEYWORDS {
-            if let Some(Value::Array(listed)) = fields.get(keyword) {
-                pending.extend(listed);
-            }
-        }
+        pending.extend(children(fields));
     }
     None
 }

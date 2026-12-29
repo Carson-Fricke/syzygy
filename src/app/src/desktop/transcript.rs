@@ -21,17 +21,24 @@ pub(super) struct Transcript {
     /// What an automatic retry waits for, while one does.
     pub retry: Option<String>,
     pub runs: Vec<(usize, String)>,
-    assignment: Option<runtime::engine::Binding>,
+    terms: Vec<AgentTerm>,
     read: read::Transcript,
     /// The settings in effect at `position`.
     settings: Option<Box<Resolution>>,
+}
+
+// Each agent rebind starts a contiguous slice of the same transcript.
+struct AgentTerm {
+    number: u64,
+    start: usize,
+    workflow: Option<runtime::engine::Binding>,
 }
 
 pub(super) struct Turn {
     pub source: String,
     pub id: String,
     pub prompt: String,
-    pub assignment: Option<runtime::engine::Binding>,
+    pub operator: bool,
     pub through: Option<u64>,
     pub latest_update: Option<SavedUpdate>,
     pub work: Vec<Work>,
@@ -253,15 +260,30 @@ fn work_label(work: &[Work], thinking: &str, live: bool) -> Option<String> {
     }
 }
 
-// Older task deliveries carried only the model-facing envelope. Read the
-// summary only after the engine has identified a trusted task notification.
-fn task_summary(text: &str) -> Option<&str> {
-    let (_, task) = text.split_once("<task-notification>")?;
-    let (_, summary) = task.split_once("<summary>")?;
-    Some(summary.split_once("</summary>")?.0)
-}
-
+use syzygy_harness::transcript::task_summary;
 impl Transcript {
+    pub fn agent_term(&self) -> Option<u64> {
+        self.terms.last().map(|t| t.number)
+    }
+
+    pub fn attempt_turns(
+        &self,
+        run: &str,
+        attempt: &runtime::engine::Attempt,
+    ) -> (std::ops::Range<usize>, bool) {
+        let mut end = self.turns.len();
+        for term in self.terms.iter().rev() {
+            if term.workflow.as_ref().is_some_and(|b| {
+                b.run == run && b.phase == attempt.phase && b.attempt == attempt.attempt
+            }) {
+                let current = self.agent_term() == Some(term.number) && attempt.completed.is_none();
+                return (term.start..end, current);
+            }
+            end = term.start;
+        }
+        (0..0, false)
+    }
+
     pub fn turn_work(&self, index: usize) -> TurnWork<'_> {
         let turn = &self.turns[index];
         // An operator prompt can land before the old request has sealed.
@@ -322,12 +344,14 @@ impl Transcript {
     fn apply_counted(&mut self, event: &Event) {
         self.position = event.position;
         match &event.fact {
-            Fact::Bound(bound) => {
-                self.assignment = bound
+            Fact::Bound(bound) => self.terms.push(AgentTerm {
+                number: bound.term,
+                start: self.turns.len(),
+                workflow: bound
                     .spec
                     .get("workflow")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-            }
+                    .and_then(|v| serde_json::from_value(v.clone()).ok()),
+            }),
             Fact::ConfigCreated(c) => self.resolve(&c.effective),
             Fact::ConfigChanged(c) => {
                 if let (Some(last), Some(turn)) = (&self.settings, self.turns.last_mut()) {
@@ -348,7 +372,7 @@ impl Transcript {
         for opened in &self.read.turns[self.turns.len() - self.inherited..] {
             self.turns.push(Turn {
                 source: event.conversation.clone(),
-                assignment: self.assignment.clone(),
+                operator: opened.input.steers(),
                 id: opened.input.id().to_owned(),
                 through: None,
                 latest_update: None,

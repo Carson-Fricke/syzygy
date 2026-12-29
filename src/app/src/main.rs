@@ -9,6 +9,7 @@ mod desktop;
 #[path = "../tests/unit/profiles.rs"]
 mod profiles;
 mod providers;
+mod sessions;
 mod settings;
 #[cfg(test)]
 #[path = "../tests/unit/support.rs"]
@@ -18,7 +19,7 @@ mod terminal;
 mod windows_startup;
 
 use catalog::{Agents, Home};
-use chats::{Chats, display_result};
+use chats::{Chats, WORKSPACE, display_result};
 use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser};
 use runtime::engine::configuration::{
     Account, AgentConfig, Configuration, ContextSize, Facts, Field, Speed,
@@ -83,6 +84,8 @@ impl AccountOptions {
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(hide = true)]
+    ShellSession,
     /// Sign in with a subscription on this computer.
     Login(AccountOptions),
     /// Disconnect the selected provider locally. Chat history is retained.
@@ -294,6 +297,14 @@ fn main() {
     chats::processes().shutdown();
     if let Err(error) = outcome {
         eprintln!("Syzygy: {}", printable(&error.to_string()));
+        if error
+            .downcast_ref::<runtime::contracts::model::ProviderError>()
+            .is_some_and(|e| e.kind == runtime::contracts::model::ErrorKind::Auth)
+        {
+            eprintln!(
+                "For subscription accounts, run `syzygy login --provider <provider>` to reconnect."
+            );
+        }
         std::process::exit(1);
     }
 }
@@ -350,8 +361,16 @@ fn sign_in_claude_code() -> Result<()> {
 }
 
 fn entry(cli: Cli) -> Result<()> {
-    let accounts = AccountStore::default_location()?;
+    let catalog = match &cli.command {
+        Action::Chat { options, .. } => options.config.clone(),
+        #[cfg(feature = "desktop")]
+        Action::Ui { options, .. } => options.config.clone(),
+        _ => None,
+    };
+    let home = Home::open(catalog)?;
+    let accounts = &home.accounts;
     match cli.command {
+        Action::ShellSession => sessions::serve(),
         Action::Login(options) => {
             match options.selected() {
                 LoginProvider::Codex => {
@@ -383,19 +402,18 @@ fn entry(cli: Cli) -> Result<()> {
             Ok(())
         }
         Action::Models { provider } => {
-            for model in providers::models(&provider, &accounts)? {
+            for model in providers::models(&provider, accounts)? {
                 println!("{}\t{}", printable(&model.id), printable(&model.name));
             }
             Ok(())
         }
         #[cfg(feature = "desktop")]
         Action::Ui { options, chat } => {
-            let home = desktop::interactive(Home::new(accounts, options.config.clone()));
+            let home = desktop::interactive(home);
             let chats = open_chats(&home)?;
             desktop::open(home, options, chat, chats)
         }
         Action::Chat { options, prompt } => {
-            let home = Home::new(accounts, options.config.clone());
             let chats = open_chats(&home)?;
             let binding = options.binding(&home)?;
             let chat = Uuid::new_v4().to_string();
@@ -404,13 +422,12 @@ fn entry(cli: Cli) -> Result<()> {
             terminal::chat_loop(&chats, &home.accounts, &chat, &binding, prompt)
         }
         Action::Resume { chat, prompt } => {
-            let home = Home::new(accounts, None);
             let chats = open_chats(&home)?;
             let binding = chats.binding(&chat)?;
             terminal::chat_loop(&chats, &home.accounts, &chat, &binding, prompt)
         }
         Action::List => {
-            let (saved, unreadable) = open_chats(&Home::new(accounts, None))?.list()?;
+            let (saved, unreadable) = open_chats(&home)?.list()?;
             for (id, binding) in saved {
                 println!(
                     "{}\t{}\t{}",
@@ -424,9 +441,8 @@ fn entry(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Action::Show { chat } => show(&open_chats(&Home::new(accounts, None))?, &chat),
+        Action::Show { chat } => show(&open_chats(&home)?, &chat),
         Action::Configure { chat, changes } => {
-            let home = Home::new(accounts, None);
             let chats = open_chats(&home)?;
             let edits = changes.edits(&home)?;
             if let Some(plan) = settings::plan(&chats, &home, &chat, edits)? {
@@ -594,7 +610,14 @@ fn open_chats(home: &Home) -> Result<Chats> {
 fn connect_chats(url: &str, home: &Home) -> Result<Chats> {
     let log = PostgresLog::connect(url)?;
     let files = Arc::new(log.files());
-    Ok(Chats::new(Arc::new(log), files, home.clone())?)
+    let mut home = home.clone();
+    if home.interactive {
+        home.session_host = Some(Arc::new(sessions::Sessions::new(
+            url,
+            std::env::current_exe()?,
+        )));
+    }
+    Ok(Chats::new(Arc::new(log), files, home)?)
 }
 
 fn printable(input: &str) -> String {

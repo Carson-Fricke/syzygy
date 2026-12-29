@@ -30,7 +30,7 @@ fn deny(_: Approval<'_>) -> io::Result<bool> {
 
 fn read_text(ws: &Workspace, name: &str, offset: Option<usize>, limit: Option<usize>) -> String {
     match files::read(ws, &path(ws, name), offset, limit) {
-        Ok(Read::Text(text)) => text,
+        Ok(Read::Text(text)) => text.numbered("\t"),
         other => panic!("not text: {other:?}"),
     }
 }
@@ -49,7 +49,11 @@ fn read_numbers_lines_from_the_offset_without_padding() {
     // A relative path is read from the root.
     assert_eq!(
         files::read(&ws, "a.txt", None, Some(1)),
-        Ok(Read::Text("1\tl1".into()))
+        Ok(Read::Text(files::TextPage {
+            first: 1,
+            lines: vec!["l1".into()],
+            total: None
+        }))
     );
 }
 
@@ -94,7 +98,11 @@ fn windows_cross_reader_boundaries_and_an_observation_covers_the_entire_file() {
     .unwrap();
     assert_eq!(
         window,
-        Read::Text(format!("2\t{}", "\u{1fa90}".repeat(LINE_CHARS)))
+        Read::Text(files::TextPage {
+            first: 2,
+            lines: vec!["\u{1fa90}".repeat(LINE_CHARS)],
+            total: None
+        })
     );
     assert_eq!(read_text(&ws, "wide", Some(3), None), "3\tz\n4\t");
     let path = ws.resolve("wide").unwrap();
@@ -107,6 +115,7 @@ fn windows_cross_reader_boundaries_and_an_observation_covers_the_entire_file() {
     assert!(
         files::edit_checked(&ws, "wide", "y", "q", false, &never, previous)
             .unwrap_err()
+            .message()
             .contains("Read the current")
     );
     assert!(
@@ -122,19 +131,21 @@ fn read_reminds_of_an_empty_file_or_an_offset_past_the_end() {
     fs::write(dir.path().join("empty.txt"), "").unwrap();
     fs::write(dir.path().join("three.txt"), "a\nb\nc").unwrap();
     fs::write(dir.path().join("ended.txt"), "a\nb\n").unwrap();
-    let empty =
-        "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>";
-    assert_eq!(read_text(&ws, "empty.txt", None, None), empty);
-    assert_eq!(read_text(&ws, "empty.txt", Some(5), None), empty);
-    assert_eq!(
-        read_text(&ws, "three.txt", Some(10), None),
-        "<system-reminder>Warning: the file exists but is shorter than the provided offset (10). The file has 3 lines.</system-reminder>"
-    );
-    // The empty line after the last break holds no text either.
-    assert_eq!(
-        read_text(&ws, "ended.txt", Some(3), None),
-        "<system-reminder>Warning: the file exists but is shorter than the provided offset (3). The file has 3 lines.</system-reminder>"
-    );
+    for (name, first, total) in [
+        ("empty.txt", 1, 0),
+        ("empty.txt", 5, 0),
+        ("three.txt", 10, 3),
+        ("ended.txt", 3, 3),
+    ] {
+        assert_eq!(
+            files::read(&ws, name, Some(first), None),
+            Ok(Read::Text(files::TextPage {
+                first,
+                lines: vec![],
+                total: Some(total)
+            }))
+        );
+    }
 }
 
 #[test]
@@ -225,12 +236,7 @@ fn write_creates_directories_and_shows_the_host_the_change() {
     };
     let name = path(&ws, "deep/er/new.txt");
     let written = files::write(&ws, &name, "one\n", &record).unwrap();
-    assert_eq!(
-        written.text,
-        format!(
-            "File created successfully at: {name} (file state is current in your context — no need to Read it back)"
-        )
-    );
+    assert_eq!(written.path, ws.resolve(&name).unwrap());
     assert_eq!(written.before, None);
     assert_eq!(written.after, "one\n");
     assert_eq!(
@@ -275,20 +281,18 @@ fn edit_refuses_what_claude_code_refuses() {
     let name = path(&ws, "a.txt");
     assert_eq!(
         files::edit(&ws, &name, "x", "x", false, &allow),
-        Err("<tool_use_error>No changes to make: old_string and new_string are exactly the same.</tool_use_error>".into())
+        Err("No changes to make: old_string and new_string are exactly the same.".into())
     );
     assert_eq!(
         files::edit(&ws, &name, "", "y", false, &allow),
-        Err(
-            "<tool_use_error>Cannot create new file - file already exists.</tool_use_error>".into()
-        )
+        Err("Cannot create new file - file already exists.".into())
     );
     let root = ws.root().display().to_string();
     let root = root.strip_prefix(r"\\?\").unwrap_or(&root);
     assert_eq!(
         files::edit(&ws, &path(&ws, "gone.txt"), "x", "y", false, &allow),
         Err(format!(
-            "<tool_use_error>File does not exist. Note: your current working directory is {root}.</tool_use_error>"
+            "File does not exist. Note: your current working directory is {root}."
         ))
     );
     fs::create_dir(dir.path().join("sub")).unwrap();
@@ -307,10 +311,7 @@ fn edit_with_an_empty_old_string_creates_or_fills_a_file() {
     let (dir, ws) = workspace();
     let name = path(&ws, "made/here.txt");
     let edited = files::edit(&ws, &name, "", "fresh\n", false, &allow).unwrap();
-    assert_eq!(
-        edited.text,
-        format!("The file {name} has been updated successfully.")
-    );
+    assert_eq!(edited.after, "fresh\n");
     assert_eq!(edited.before, None);
     assert_eq!(
         fs::read_to_string(dir.path().join("made/here.txt")).unwrap(),
@@ -362,13 +363,7 @@ fn removing_text_takes_the_line_break_after_it() {
     fs::write(&file, "x\ny\nx\n").unwrap();
     let edited = files::edit(&ws, &path(&ws, "a.txt"), "x", "", true, &allow).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), "y\n");
-    assert_eq!(
-        edited.text,
-        format!(
-            "The file {} has been updated. All occurrences were successfully replaced.",
-            path(&ws, "a.txt")
-        )
-    );
+    assert_eq!(edited.after, "y\n");
     // Replacement text is taken literally.
     fs::write(&file, "price\n").unwrap();
     files::edit(&ws, &path(&ws, "a.txt"), "price", "$1 $&", false, &allow).unwrap();

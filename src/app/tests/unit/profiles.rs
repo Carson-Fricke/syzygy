@@ -140,7 +140,11 @@ fn new_chats_know_how_much_their_model_holds() {
         };
         let mut registry = Default::default();
         providers::add(&mut registry, &account, model, None).unwrap();
-        assert_eq!(registry.models[model].context_window, window, "{model}");
+        assert_eq!(
+            registry.models[&(provider.into(), "account".into(), model.into())].context_window,
+            window,
+            "{model}"
+        );
     }
 }
 

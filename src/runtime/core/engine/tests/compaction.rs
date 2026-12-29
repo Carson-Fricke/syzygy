@@ -1614,3 +1614,19 @@ fn fork_reuses_the_summary_and_retained_evidence_at_the_cut() {
     assert!(contains(&active, "job-keep"));
     assert!(!contains(&active, "evidence-0:"));
 }
+
+#[test]
+fn transient_summary_failure_retries_without_losing_the_pending_message() {
+    let f = fixture();
+    f.seed("chat", 0, 6, 1_000);
+    f.send("chat", "pending", "Still pending");
+    f.script.then(vec![Step::Refuse(ProviderError::transient(
+        "temporary outage",
+    ))]);
+    f.say("summary-1", SUMMARY);
+    f.script.reply("final", "Done", &[]);
+    f.turn("chat");
+    assert_eq!(f.audits("chat", "summary").len(), 2);
+    assert_eq!(f.engine.checkpoints("chat").unwrap().len(), 1);
+    assert!(format!("{:?}", f.requests().last().unwrap()).contains("Still pending"));
+}

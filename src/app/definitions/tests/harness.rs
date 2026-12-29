@@ -31,7 +31,7 @@ fn registry(f: &Facts, model: &str, freeform: bool) -> Registries {
     }
     .register(&mut r, f)
     .unwrap();
-    r.models.insert(model.into(), model_facts(&served(model)));
+    r.register_model("local", "acct", model_facts(&served(model)));
     r.accounts.push(Account {
         provider: "local".into(),
         fingerprint: "acct".into(),
@@ -87,6 +87,32 @@ fn compile(r: &Registries, f: &Facts, config: &AgentConfig) -> Compilation {
 }
 fn names(snapshot: &Compilation) -> Vec<&str> {
     snapshot.tools.iter().map(Declaration::name).collect()
+}
+
+#[test]
+fn repository_ontology_reaches_both_native_profiles_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("ONTOLOGY.md"), "Only the indexer owns indexing").unwrap();
+    std::fs::write(root.join("CLAUDE.md"), "Claude guidance").unwrap();
+    std::fs::write(root.join("AGENTS.md"), "General guidance").unwrap();
+    let f = facts(root.into(), PermissionMode::Ask);
+    for (model, guidance) in [
+        ("claude-opus-5-5", "Claude guidance"),
+        ("gpt-5.5", "General guidance"),
+    ] {
+        let r = registry(&f, model, true);
+        let snapshot = compile(&r, &f, &coding(model.into(), None));
+        let docs = snapshot
+            .blocks
+            .iter()
+            .filter(|b| b.block.role == Role::UserNote)
+            .map(|b| b.block.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(docs.matches("Only the indexer owns indexing").count(), 1);
+        assert!(docs.contains(guidance));
+    }
 }
 
 #[test]
@@ -261,7 +287,7 @@ fn discovery_and_coding_share_the_compiler_and_do_not_leak_metadata() {
             .text
             .contains(" - Is a git repository: false")
     );
-    assert!(claude.snapshot.needs.context_management);
+    assert!(claude.needs.context_management);
     assert!(matches!(
         claude.snapshot.resolved.compaction,
         Compaction::Summary { .. }
@@ -335,6 +361,17 @@ fn discovery_and_coding_share_the_compiler_and_do_not_leak_metadata() {
             "knowledge_search"
         ]
     );
+    // A Search grant can offer delegation. Sending a message still has side effects.
+    let operation = |name: &str| {
+        explicit
+            .handlers
+            .registered()
+            .find(|t| t.declaration.name() == name)
+            .unwrap()
+            .operation
+    };
+    assert_eq!(operation("SendMessage"), Operation::Interact);
+    assert_eq!(operation("Grep"), Operation::Read);
     assert!(
         !explicit
             .blocks
@@ -395,4 +432,91 @@ fn app_defaults_extend_the_shared_agent_without_leaking_to_other_hosts() {
     assert_eq!(values.permissions, PermissionMode::ReadOnly);
     assert_eq!(worker.spec().input, InputKind::OneShot);
     assert!(worker.delegates().is_empty());
+}
+
+/// No accounts, clients or HTTP. Exercise real compilers and wire projections.
+#[test]
+fn every_profile_can_offer_its_tools_on_every_installed_wire() {
+    use runtime::{
+        anthropic,
+        contracts::model::{ModelItem, RequestOptions},
+        openrouter, responses,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let f = facts(tmp.path().into(), PermissionMode::Ask);
+    let history = [ModelItem::user("Inspect this project.")];
+    for (model, profile) in [
+        ("gpt-5.5", "codex"),
+        ("gpt-6-sol", "codex"),
+        ("claude-opus-5-6", "claude-code"),
+        ("deepseek-v4-pro", "dsh"),
+        ("plain", "plain"),
+    ] {
+        for (wire, freeform) in [
+            ("messages", false),
+            ("responses", true),
+            ("app_server", true),
+            ("router", false),
+            ("deepseek", false),
+        ] {
+            let r = registry(&f, model, freeform);
+            let config = coding(model.into(), None)
+                .with_harness(HarnessPick::Named(profile.into()))
+                .unwrap();
+            let compiled = compile(&r, &f, &config);
+            let needs = &compiled.needs;
+            let options = RequestOptions {
+                presentation: needs.presentation.clone(),
+                context_management: needs.context_management && wire == "messages",
+                tools: compiled.handlers.advertised(),
+                ..Default::default()
+            };
+            let body: Value = match wire {
+                "messages" => {
+                    anthropic::request_body(model, "mock", &Default::default(), &history, &options)
+                        .unwrap()
+                }
+                "responses" | "app_server" => {
+                    let settings = if wire == "responses" {
+                        responses::Settings::codex(model)
+                    } else {
+                        responses::Settings::app_server(model)
+                    };
+                    serde_json::from_str(
+                        &responses::request_body(model, "mock", &history, &options, &settings)
+                            .unwrap(),
+                    )
+                    .unwrap()
+                }
+                _ => {
+                    let settings = if wire == "router" {
+                        openrouter::Settings::default()
+                    } else {
+                        openrouter::Settings::deepseek()
+                    };
+                    serde_json::from_str(
+                        &openrouter::request_body(model, "mock", &settings, &history, &options)
+                            .unwrap(),
+                    )
+                    .unwrap()
+                }
+            };
+            let tools = body["tools"]
+                .as_array()
+                .or_else(|| body["input"][0]["tools"].as_array())
+                .unwrap();
+            assert!(!tools.is_empty(), "{profile} via {wire}");
+            if wire == "messages" {
+                for tool in tools {
+                    let schema = &tool["input_schema"];
+                    assert_eq!(schema["type"], "object", "{profile}: {}", tool["name"]);
+                    assert!(
+                        ["oneOf", "anyOf", "allOf"]
+                            .iter()
+                            .all(|key| schema.get(key).is_none())
+                    );
+                }
+            }
+        }
+    }
 }

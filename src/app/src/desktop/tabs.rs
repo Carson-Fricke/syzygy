@@ -40,8 +40,6 @@ pub(super) struct Tab {
     pub input: Entity<InputState>,
     pub draft_tokens: usize,
     pub draft_target: Option<Destination>,
-    /// Phase transcripts scroll as one document. Chat views measure only nearby turns.
-    pub scroll: ScrollHandle,
     pub turns: ListState,
     pub selection: view::Selection,
     pub composer_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -99,10 +97,6 @@ impl Tab {
                 cx.notify();
             }
         }));
-        let scroll = ScrollHandle::new();
-        if page.phase.is_some() {
-            scroll.scroll_to_bottom();
-        }
         let parent = cx.weak_entity();
         let selector = cx.new(|cx| TurnSelector::new(parent, id, window, cx));
         Self {
@@ -113,7 +107,6 @@ impl Tab {
             input,
             strip: ScrollHandle::new(),
             draft_tokens: 0,
-            scroll,
             turns,
             selection: view::Selection::new(cx),
             composer_bounds: Default::default(),
@@ -137,24 +130,16 @@ impl Tab {
         }
     }
     pub fn following(&self) -> bool {
-        let distance = if self.page.phase.is_some() {
-            self.scroll.offset().y + self.scroll.max_offset().height
-        } else {
-            self.turns.scroll_px_offset_for_scrollbar().y
-                + self.turns.max_offset_for_scrollbar().height
-        };
+        let distance = self.turns.scroll_px_offset_for_scrollbar().y
+            + self.turns.max_offset_for_scrollbar().height;
         distance < px(40.)
     }
 
     pub fn scroll_to_bottom(&self) {
-        if self.page.phase.is_some() {
-            self.scroll.scroll_to_bottom()
-        } else {
-            self.turns.scroll_to(ListOffset {
-                item_ix: self.turns.item_count(),
-                offset_in_item: px(0.),
-            });
-        }
+        self.turns.scroll_to(ListOffset {
+            item_ix: self.turns.item_count(),
+            offset_in_item: px(0.),
+        });
     }
 }
 
@@ -170,7 +155,7 @@ struct Saved {
 
 impl Desktop {
     fn layout_path(&self) -> PathBuf {
-        self.home.accounts.directory().join("desktop-layout.json")
+        self.home.directory.join("desktop-layout.json")
     }
     pub(super) fn save_layout(&self) {
         // Keep presentation state out of the execution log. Never persist prompts,

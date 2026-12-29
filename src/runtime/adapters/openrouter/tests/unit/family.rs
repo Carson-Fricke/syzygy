@@ -2,6 +2,7 @@
 
 use super::*;
 use serde_json::json;
+use syzygy_provider_projection::schema::explicit_type;
 
 #[test]
 fn the_vendor_part_of_the_model_id_names_the_family() {

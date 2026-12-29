@@ -12,6 +12,7 @@ members = [
     "src/runtime/adapters/openrouter",
     "src/runtime/adapters/postgres",
     "src/runtime/adapters/shared/http",
+    "src/runtime/adapters/shared/local",
     "src/runtime/adapters/shared/projection",
     "src/runtime/core",
     "src/runtime/core/contracts",
@@ -43,6 +44,7 @@ syzygy-adapter-postgres = { path = "src/runtime/adapters/postgres" }
 syzygy-app-definitions = { path = "src/app/definitions" }
 syzygy-coding-agent = { path = "src/definitions/agents/coding" }
 syzygy-harness = { path = "src/definitions/harness" }
+syzygy-local-home = { path = "src/runtime/adapters/shared/local" }
 syzygy-local-tools = { path = "src/definitions/tools" }
 syzygy-plain = { path = "src/definitions/harness/plain" }
 syzygy-provider-http = { path = "src/runtime/adapters/shared/http" }

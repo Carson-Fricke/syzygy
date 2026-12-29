@@ -153,6 +153,7 @@ pub(crate) fn open(
 ) -> Result<Arc<dyn Transport>, ProviderError> {
     let (spec, wire) = definition(provider)?;
     Ok(match wire {
+        WireKind::Other(id) => return Err(ProviderError::invalid(format!("no adapter for {id}"))),
         WireKind::OpenAiResponses => {
             let backend = responses_backend(&spec.auth)?;
             Arc::new(ResponsesProvider::for_chat(
@@ -184,15 +185,28 @@ impl ModelList {
 /// The model lists this process has read, by the account that sees them.
 static LISTS: Mutex<Option<Lists>> = Mutex::new(None);
 
-/// A Codex worker can only select models from its parent's Responses provider.
+/// Pinned alternatives must be resolvable on the same transport. Never open another account.
+pub(crate) fn available_locally(account: &Account, model: &str) -> bool {
+    if let Some(list) = catalog(account, Duration::MAX) {
+        return list.get(model).is_some();
+    }
+    match definition(&account.provider) {
+        Ok((_, WireKind::AnthropicMessages)) => anthropic::catalog::knows(model),
+        Ok((_, WireKind::OpenAiResponses)) => responses::catalog::knows(model),
+        Ok((_, wire)) => described(wire, model).is_some(),
+        _ => false,
+    }
+}
+/// Listed alternatives are scoped to the same account.
 pub(crate) fn agent_models(account: &Account) -> Arc<[ServedModel]> {
+    if let Some(list) = catalog(account, Duration::MAX) {
+        return list.rows.clone();
+    }
     match definition(&account.provider) {
         Ok((_, WireKind::OpenAiResponses)) => {
             static DEFAULTS: std::sync::LazyLock<Arc<[ServedModel]>> =
                 std::sync::LazyLock::new(|| responses::catalog::listed().into());
-            catalog(account, Duration::MAX)
-                .map(|list| list.rows.clone())
-                .unwrap_or_else(|| DEFAULTS.clone())
+            DEFAULTS.clone()
         }
         _ => Arc::default(),
     }
@@ -250,6 +264,7 @@ pub(crate) fn models(
     // A client is made for one model. Listing them asks for none.
     let any = "models";
     let models = match wire {
+        WireKind::Other(id) => return Err(ProviderError::invalid(format!("no adapter for {id}"))),
         WireKind::OpenAiResponses => {
             let client = ChatGpt::for_backend(responses_backend(&spec.auth)?)?;
             accounts.models(&client)?
@@ -264,6 +279,7 @@ pub(crate) fn models(
 /// What the adapter itself says of a model. OpenRouter must be asked.
 fn described(wire: WireKind, model: &str) -> Option<ServedModel> {
     match wire {
+        WireKind::Other(_) => None,
         WireKind::OpenAiResponses => Some(responses::catalog::model(model)),
         WireKind::AnthropicMessages => Some(anthropic::catalog::model(model)),
         WireKind::ChatCompletions(Dialect::DeepSeek) => {
@@ -342,6 +358,7 @@ fn served(account: &Account, model: &str) -> Result<ServedModel, ProviderError> 
 pub(crate) fn account(provider: &str, accounts: &AccountStore) -> Result<Account, ProviderError> {
     let (spec, wire) = definition(provider)?;
     let fingerprint = match wire {
+        WireKind::Other(id) => return Err(ProviderError::invalid(format!("no adapter for {id}"))),
         WireKind::OpenAiResponses => accounts
             .scope_for(responses_backend(&spec.auth)?)
             .map_err(|error| ProviderError::auth(error.to_string()))?,
@@ -376,8 +393,8 @@ pub(crate) fn add(
         unreachable!("the app lists every provider's models")
     };
     if registry
-        .tool_calling
-        .contains(&(id.clone(), model.to_owned()))
+        .models
+        .contains_key(&(id.clone(), account.fingerprint.clone(), model.to_owned()))
     {
         return Ok(());
     }
@@ -394,8 +411,16 @@ pub(crate) fn add(
             (syzygy_harness::catalog::model_facts(&served), row)
         }
     };
-    rows.push(row);
-    registry.models.insert(model.into(), facts);
+    if let Some(existing) = rows.iter().find(|existing| existing.model == row.model) {
+        if *existing != row {
+            return Err(runtime::engine::Error::Invalid(format!(
+                "conflicting listed provider capabilities for {id}/{model}"
+            )));
+        }
+    } else {
+        rows.push(row);
+    }
+    registry.register_model(&account.provider, &account.fingerprint, facts);
     registry.tool_calling.insert((id, model.into()));
     if !registry.accounts.contains(account) {
         registry.accounts.push(account.clone());

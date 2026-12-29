@@ -12,6 +12,7 @@ desktop = ["dep:async-channel", "dep:embed-resource", "dep:gpui", "dep:gpui-comp
 embed-resource = { version = "3", optional = true }
 
 [dependencies]
+syzygy-local-home.workspace = true
 async-channel = { version = "2", optional = true }
 clap = { version = "4", features = ["derive"] }
 gpui = { version = "0.2.2", optional = true }

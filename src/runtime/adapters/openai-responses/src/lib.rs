@@ -24,7 +24,7 @@ pub use auth::{HostId, Session};
 pub use syzygy_runtime_contracts::model::{
     FunctionTool, OutputFormat, RequestOptions, Tool, ToolChoice, ToolNamespace,
 };
-pub use wire::Settings;
+pub use wire::{Protocol, Settings};
 
 use stream::ResponseStream;
 use syzygy_runtime_contracts::model::ProviderBinding;
@@ -38,6 +38,7 @@ pub const SUPPORT: Support = {
     support.tool_choice = true;
     support.max_output_tokens = false;
     support.json_output = true;
+    support.json_object = true;
     support
 };
 
@@ -241,6 +242,7 @@ pub enum Error {
     Provider {
         event: String,
         code: Option<String>,
+        retry_after: Option<Duration>,
     },
     Interrupted,
     SignIn(&'static str),
@@ -257,7 +259,7 @@ impl fmt::Display for Error {
                 "OpenAI HTTP {status} ({})",
                 code.as_deref().unwrap_or("unknown")
             ),
-            Self::Provider { event, code } => write!(
+            Self::Provider { event, code, .. } => write!(
                 f,
                 "OpenAI {event} ({})",
                 code.as_deref().unwrap_or("unknown")
@@ -310,7 +312,17 @@ impl From<Error> for ProviderError {
             Error::Transport(_) => Self::disconnected(error.to_string()),
             Error::Interrupted => Self::transient(error.to_string()),
             Error::SignIn(_) | Error::Reconnect => Self::auth(error.to_string()),
-            Error::Provider { ref code, .. } => match code.as_deref() {
+            Error::Provider {
+                ref code,
+                retry_after,
+                ..
+            } => match code.as_deref() {
+                // A streaming failure may arrive after HTTP 200, without a
+                // status of its own. Only retry known temporary conditions.
+                Some("server_is_overloaded" | "server_error" | "rate_limit_exceeded") => Self::new(
+                    syzygy_runtime_contracts::model::ErrorKind::Transient { retry_after },
+                    error.to_string(),
+                ),
                 Some("max_output_tokens" | "length") => Self::truncated(error.to_string()),
                 Some("content_filter" | "content_policy_violation") => {
                     Self::filtered(error.to_string())
@@ -410,9 +422,7 @@ impl ChatGpt {
     fn require_registered(&self) -> Result<(), Error> {
         match self.backend {
             Backend::ChatGpt => Ok(()),
-            Backend::Codex => Err(Error::SignIn(
-                "Use `syzygy login codex` to connect the Codex provider",
-            )),
+            Backend::Codex => Err(Error::SignIn("Codex account is not connected")),
         }
     }
 

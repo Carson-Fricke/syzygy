@@ -34,7 +34,8 @@ pub type ToolRouting =
 
 #[derive(Default, Clone)]
 pub struct Registries {
-    pub models: BTreeMap<ModelRef, ModelFacts>,
+    /// Facts belong to one provider, account and logical model.
+    pub models: BTreeMap<(ProviderRef, AccountFingerprint, ModelRef), ModelFacts>,
     pub providers: BTreeMap<ProviderRef, ProviderSpec>,
     /// Host tool namespace and compaction action. Only selected handlers are installed.
     pub namespace: Option<Arc<crate::ToolSet>>,
@@ -44,7 +45,6 @@ pub struct Registries {
     pub plain: HarnessRef,
     pub tools: BTreeMap<String, RegisteredTool>,
     pub route_tools: Option<ToolRouting>,
-    pub provider_tool_name: Option<fn(&ProviderTool) -> &'static str>,
     pub completion: Option<RegisteredTool>,
     pub phase_completion: Option<RegisteredTool>,
     pub system: BTreeMap<Capability, Vec<RegisteredTool>>,
@@ -69,6 +69,27 @@ impl Declaration {
     }
 }
 impl Registries {
+    pub fn register_model(&mut self, provider: &str, account: &str, facts: ModelFacts) {
+        self.models.insert(
+            (provider.into(), account.into(), facts.model.clone()),
+            facts,
+        );
+    }
+    pub fn facts(&self, resolved: &Resolved) -> Result<&ModelFacts, ConfigError> {
+        self.models
+            .get(&(
+                resolved.binding.provider.clone(),
+                resolved.binding.account.clone(),
+                resolved.model.clone(),
+            ))
+            .ok_or_else(|| {
+                Layer::Provider.rejects("missing facts for the resolved account and model")
+            })
+    }
+    pub fn model_ids(&self) -> BTreeSet<&ModelRef> {
+        self.models.keys().map(|(_, _, model)| model).collect()
+    }
+
     pub fn candidates<'a>(
         &'a self,
         model: &'a str,
@@ -100,11 +121,7 @@ impl Registries {
         })
     }
     pub fn row(&self, resolved: &Resolved) -> Result<&ProviderModel, ConfigError> {
-        let model = self
-            .models
-            .get(&resolved.model)
-            .ok_or_else(|| Layer::Provider.rejects("missing model"))?;
-        self.candidates(&model.model)
+        self.candidates(&self.facts(resolved)?.model)
             .find(|(b, _)| b == &resolved.binding)
             .map(|(_, row)| row)
             .ok_or_else(|| Layer::Provider.rejects("missing account or model"))
@@ -118,24 +135,13 @@ impl AgentConfig {
     ) -> Result<Resolved, ConfigError> {
         self.validate()?;
         let model = self.model();
-        let facts = registries
-            .models
-            .get(model)
-            .ok_or_else(|| Layer::Provider.rejects(format!("unknown model {model}")))?;
+        if !registries.models.keys().any(|(_, _, id)| id == model) {
+            return Err(Layer::Provider.rejects(format!("unknown model {model}")));
+        }
         let config = self.settings()?;
         let selected = self.selected();
         let s = &self.selections;
         let spec = &self.spec;
-        let harness = match config.harness.value(selected.harness.as_ref()) {
-            HarnessPick::ModelDefault => &facts.default_harness,
-            HarnessPick::Named(id) => id,
-            HarnessPick::Plain => &registries.plain,
-        };
-        let profile = registries
-            .harnesses
-            .get(harness)
-            .ok_or_else(|| Layer::Provider.rejects(format!("missing harness {harness}")))?;
-        let variant = profile.variant(facts);
         let pick = config.provider.value(selected.provider.as_ref());
         let effort = config.reasoning.value(selected.reasoning.as_ref());
         let reasoning = if effort.is_empty() {
@@ -147,21 +153,6 @@ impl AgentConfig {
             .provider_tools
             .value(selected.provider_tools.as_ref());
         let speed = *config.speed.value(selected.speed.as_ref());
-        let context_window = match config.context.value(selected.context.as_ref()) {
-            ContextSize::ModelDefault => None,
-            ContextSize::Tokens(size) if *size == facts.context_window => None,
-            ContextSize::Tokens(size) => {
-                let most = facts.max_context_window.unwrap_or(facts.context_window);
-                if *size == 0 || *size > most {
-                    return Err(Layer::Provider
-                        .rejects(format!("{model} accepts a context of up to {most} tokens")));
-                }
-                Some(*size)
-            }
-        };
-        let window = context_window.unwrap_or(facts.context_window);
-        let (capabilities, tools, application_tools) =
-            self.grants(registries, harness, profile.supports_plan_mode(), tools)?;
         let mut choices = registries
             .candidates(model)
             .filter(|(b, _)| match pick {
@@ -180,6 +171,39 @@ impl AgentConfig {
         let mut failures = vec![];
         let mut denials = vec![];
         for (binding, row) in choices {
+            let Some(facts) = registries.models.get(&(
+                binding.provider.clone(),
+                binding.account.clone(),
+                model.clone(),
+            )) else {
+                continue;
+            };
+            let harness = match config.harness.value(selected.harness.as_ref()) {
+                HarnessPick::ModelDefault => &facts.default_harness,
+                HarnessPick::Named(id) => id,
+                HarnessPick::Plain => &registries.plain,
+            };
+            let profile = registries
+                .harnesses
+                .get(harness)
+                .ok_or_else(|| Layer::Provider.rejects(format!("missing harness {harness}")))?;
+            let variant = profile.variant(facts);
+            let context_window = match config.context.value(selected.context.as_ref()) {
+                ContextSize::ModelDefault => None,
+                ContextSize::Tokens(size) if *size == facts.context_window => None,
+                ContextSize::Tokens(size) => {
+                    let most = facts.max_context_window.unwrap_or(facts.context_window);
+                    if *size == 0 || *size > most {
+                        failures.push("context window");
+                        continue;
+                    }
+                    Some(*size)
+                }
+            };
+            let window = context_window.unwrap_or(facts.context_window);
+            let (capabilities, tools, application_tools) =
+                self.grants(registries, harness, profile.supports_plan_mode(), tools)?;
+
             let support = &row.support;
             let mut calls = !application_tools.is_empty()
                 || !capabilities.0.is_empty()
@@ -236,7 +260,15 @@ impl AgentConfig {
                     version: profile.version().into(),
                     variant: variant.clone(),
                 },
-                reasoning: reasoning.clone(),
+                reasoning: reasoning.clone().or_else(|| {
+                    profile
+                        .preferred_effort(facts)
+                        .filter(|e| {
+                            support.reasoning.iter().any(|s| s == e)
+                                && facts.reasoning.iter().any(|s| s == e)
+                        })
+                        .map(str::to_owned)
+                }),
                 fast: speed == Speed::Fast
                     || speed == Speed::ModelDefault && facts.default_fast && support.fast,
                 context_window,
@@ -286,8 +318,8 @@ impl AgentConfig {
         policy: &dyn HostPolicy,
     ) -> BTreeMap<ModelRef, Result<Resolved, ConfigError>> {
         registries
-            .models
-            .keys()
+            .model_ids()
+            .into_iter()
             .map(|id| {
                 let choice = if id == self.model() {
                     Ok(self.clone())

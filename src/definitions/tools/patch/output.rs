@@ -20,6 +20,10 @@ pub const DECLINED: &str = "patch rejected by user";
 /// then deleted, each as the patch writes it, a moved file by its
 /// destination.
 pub fn summary(changes: &[Change]) -> String {
+    summary_with(changes, str::to_owned)
+}
+
+pub fn summary_with(changes: &[Change], display: impl Fn(&str) -> String) -> String {
     let (mut added, mut modified, mut deleted) = (Vec::new(), Vec::new(), Vec::new());
     for change in changes {
         match &change.kind {
@@ -33,7 +37,7 @@ pub fn summary(changes: &[Change]) -> String {
     let mut out = String::from("Success. Updated the following files:\n");
     for (mark, paths) in [("A", added), ("M", modified), ("D", deleted)] {
         for path in paths {
-            out.push_str(&format!("{mark} {path}\n"));
+            out.push_str(&format!("{mark} {}\n", display(path)));
         }
     }
     out

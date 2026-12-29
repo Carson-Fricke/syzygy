@@ -64,7 +64,10 @@ pub fn text_document(name: Option<&str>, text: &str) -> String {
 /// store that cannot answer fails the request, which can be retried.
 pub fn media(part: &Part, files: Option<&Files>) -> Result<Option<Media>, ProviderError> {
     Ok(Some(match part {
-        Part::Text { .. } | Part::Json { .. } => return Ok(None),
+        Part::Text { .. }
+        | Part::TaskPayload { .. }
+        | Part::Json { .. }
+        | Part::ToolReference { .. } => return Ok(None),
         Part::Image { media_type, data } => match kind(media_type) {
             Some(Kind::Image) => Media::Image {
                 media_type: media_type.clone(),

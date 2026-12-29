@@ -6,7 +6,7 @@ use gpui_component::{
     dialog::DialogButtonProps,
     input::{Input, InputState},
 };
-use serde_json::Value;
+use runtime::engine::Delivery;
 
 impl Chat {
     pub(super) fn manageable(&self) -> bool {
@@ -51,6 +51,7 @@ impl Desktop {
     pub(super) fn steer_agent(
         &mut self,
         index: usize,
+        term: u64,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -64,7 +65,11 @@ impl Desktop {
                 .iter()
                 .position(|c| c.id == root && !c.removed)
                 .ok_or("agent's chat is unavailable")?;
-            engine.send(&chat.id, &Uuid::new_v4().to_string(), &text, Value::Null)?;
+            // A reused executor can start another assignment between render
+            // and delivery. Admission checks the term in the same append.
+            let mut message = Delivery::operator(&Uuid::new_v4().to_string(), &text, Vec::new())?;
+            message.term = Some(term);
+            engine.deliver(&chat.id, message)?;
             Ok(owner)
         };
         match deliver() {

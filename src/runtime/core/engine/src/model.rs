@@ -228,8 +228,9 @@ impl Turn<'_> {
         model.options.provider_tools = resolved.provider_tools.clone();
         model.options.typed_tools = typed_tools;
         model.options.provider_model = Some(Arc::new(snapshot.provider_model.clone()));
+        model.options.presentation = prepared.needs.presentation;
         model.options.context_management =
-            snapshot.needs.context_management && snapshot.provider_model.support.context_management;
+            prepared.needs.context_management && snapshot.provider_model.support.context_management;
         let own = snapshot.provider_model.support.prompt
             == crate::configuration::Placement::Instructions
             && matches!(

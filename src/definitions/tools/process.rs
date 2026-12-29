@@ -34,7 +34,7 @@ mod sessions;
 mod socket;
 
 use sessions::{Live, Sessions};
-pub use sessions::{Polled, SESSION};
+pub use sessions::{Polled, SESSION, job_id as session_job_id};
 
 /// The job kinds of processes that outlive their call.
 pub const BACKGROUND: &str = "shell.background";
@@ -93,7 +93,7 @@ fn dropped_marker(dropped: usize) -> String {
 }
 
 /// How a command ran: what it printed and how it ended.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Ran {
     pub argv: Vec<String>,
     pub stdout: String,
@@ -298,6 +298,7 @@ pub struct LocalShell {
     closing: Arc<std::sync::atomic::AtomicBool>,
     launching: Arc<Mutex<usize>>,
     sessions: Arc<Sessions>,
+    session_host: Option<Arc<dyn shell::InteractiveSessions>>,
     stops: Arc<Mutex<HashMap<JobKey, mpsc::Sender<()>>>>,
 }
 
@@ -392,6 +393,13 @@ fn finish_job(owner: &Owner, id: &str, code: Option<i32>, elapsed: Duration) {
 }
 
 impl LocalShell {
+    /// Hand interactive commands to a longer-lived owner. Foreground batch
+    /// commands and background jobs keep their normal runner.
+    pub fn with_session_host(mut self, host: Option<Arc<dyn shell::InteractiveSessions>>) -> Self {
+        self.session_host = host;
+        self
+    }
+
     pub fn scoped(&self, cancellation: Option<runtime::contracts::model::Cancellation>) -> Self {
         Self {
             cancellation,

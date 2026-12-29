@@ -15,6 +15,10 @@ pub const MESSAGE: &str = "message_agent";
 pub const COMPLETE: &str = "complete_phase";
 pub type Catalog = BTreeMap<String, Arc<Definition>>;
 
+pub fn can_launch(config: &AgentConfig) -> bool {
+    config.application_tools().iter().any(|tool| tool == LAUNCH)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workflow {
@@ -280,7 +284,7 @@ pub fn register(registry: &mut Registries, definitions: &Catalog, config: &Agent
         operation: Operation::Write,
         handler,
     };
-    if config.application_tools().iter().any(|tool| tool == LAUNCH) {
+    if can_launch(config) {
         let defs = definitions.values().map(Arc::as_ref).collect::<Vec<_>>();
         registry.tools.insert(
             LAUNCH.into(),

@@ -68,6 +68,12 @@ pub(super) fn prepare_launch(
     if let Some(denial) = check_limits(engine, caller, launch.budget)? {
         return Ok(Err(denial));
     }
+    if let Err(reason) = definition
+        .extension
+        .capture_launch(engine, caller, &mut launch.data)
+    {
+        return Ok(Err(Denial::new("rejected", reason)));
+    }
     let body = LaunchBody {
         structure: Some(structure),
         definition: definition.id.clone(),

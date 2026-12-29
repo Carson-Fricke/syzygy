@@ -70,6 +70,7 @@ pub use state::Activity;
 pub use syzygy_tool_dispatch::{Certainty, Operation};
 pub use tools::{
     Append, Pending, Tool, ToolContext, ToolError, ToolFailure, ToolOutcome, ToolSet, ToolSpec,
+    freeform_schema,
 };
 pub use turn::{Ended, TurnOutcome, Turned};
 pub use worker::{Ran, Worker, WorkerOptions};

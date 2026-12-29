@@ -20,9 +20,9 @@ impl Desktop {
         }
         let index = match destination {
             Destination::Chat(i) => i,
-            Destination::Agent(i) => {
+            Destination::Agent(i, term) => {
                 if !text.trim().is_empty() {
-                    self.steer_agent(i, text, window, cx)
+                    self.steer_agent(i, term, text, window, cx)
                 }
                 return;
             }

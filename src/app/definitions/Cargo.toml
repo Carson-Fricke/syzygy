@@ -8,7 +8,7 @@ rust-version.workspace = true
 path = "lib.rs"
 
 [dependencies]
-runtime.workspace = true
+runtime = { workspace = true, features = ["workspace"] }
 serde.workspace = true
 serde_json.workspace = true
 syzygy-coding-agent.workspace = true
@@ -16,4 +16,5 @@ syzygy-harness.workspace = true
 syzygy-local-tools.workspace = true
 
 [dev-dependencies]
+runtime = { workspace = true, features = ["anthropic", "responses", "openrouter"] }
 tempfile = "3"

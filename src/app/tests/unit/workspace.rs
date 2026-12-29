@@ -7,6 +7,9 @@ use tempfile::tempdir;
 #[path = "selector.rs"]
 mod selector;
 
+#[path = "workflow_chat.rs"]
+mod workflow_chat;
+
 fn mount_desktop(
     cx: &mut gpui::TestAppContext,
     start: Startup,
@@ -218,8 +221,7 @@ fn desktop_splits_share_events_but_keep_independent_drafts(cx: &mut gpui::TestAp
             assert_eq!(d.chats[0].transcript.turns.len(), 1);
             assert_eq!(d.chats[0].transcript.turns[0].prompt, "Shared input");
             let layout =
-                std::fs::read_to_string(home.accounts.directory().join("desktop-layout.json"))
-                    .unwrap();
+                std::fs::read_to_string(home.directory.join("desktop-layout.json")).unwrap();
             assert!(!layout.contains("draft") && !layout.contains("Shared input"));
             d.close_tab(b, w, cx);
             assert!(d.tabs[&b].confirm_close);
@@ -810,6 +812,48 @@ fn title_bar_two_then_three_panes_both_dividers_resize(cx: &mut gpui::TestAppCon
     }
 }
 
+#[test]
+fn startup_queues_each_unattended_workflow_root_once_without_open_tabs() {
+    use runtime::engine::Launch;
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    std::fs::write(home.directory.join("workflows.json"),
+        r#"{"sample":{"version":"1","initial":"work","phases":[{"name":"work","routes":{"done":["end"]}},{"name":"end","outcome":"completed"}]}}"#).unwrap();
+    let store = support::chats_with(&home);
+    let binding = support::binding(dir.path());
+    for id in ["unfinished", "busy", "stopped", "ordinary"] {
+        store.create(id, &binding).unwrap();
+    }
+    let launch = || Launch::new("sample", serde_json::json!({}));
+    for id in ["unfinished", "unfinished", "busy", "stopped"] {
+        store.engine().launch(id, launch()).unwrap();
+    }
+    store.stop("stopped").unwrap();
+    store
+        .engine()
+        .send("ordinary", "msg", "Hello", Value::Null)
+        .unwrap();
+    let _busy = store.claim_driver("busy").unwrap().unwrap();
+    let start = Startup::load(
+        home,
+        ChatOptions {
+            workspace: dir.path().to_owned(),
+            ..Default::default()
+        },
+        None,
+        store,
+    )
+    .unwrap();
+    assert_eq!(
+        start
+            .resume
+            .iter()
+            .map(|&i| start.chats[i].id.as_str())
+            .collect::<Vec<_>>(),
+        ["unfinished"]
+    );
+}
+
 #[gpui::test]
 fn workflow_panes_only_inspect_and_the_graph_pans_and_zooms(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
@@ -1014,6 +1058,133 @@ fn drag_selects_literal_prompt_text(cx: &mut gpui::TestAppContext) {
         });
         let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
         assert_eq!(copied, Some(expected), "{bubble:?} {from:?} -> {to:?}");
+    }
+}
+
+#[gpui::test]
+fn composer_clips_only_the_chat_title_across_split_resizes(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let name = "workspace-with-a-full-display-name";
+    let root = dir.path().join(name);
+    std::fs::create_dir(&root).unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    store.create("chat", &support::binding(&root)).unwrap();
+    let start = Startup::load(
+        home,
+        ChatOptions {
+            workspace: root,
+            ..Default::default()
+        },
+        Some("chat".into()),
+        store,
+    )
+    .unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.update(|w, cx| view.update(cx, |d, cx| d.split(1, layout::Axis::Across, w, cx)));
+    cx.simulate_resize(size(px(2000.), px(940.)));
+    let rename = |cx: &mut gpui::VisualTestContext, name: &str, status: &str| {
+        cx.update(|_, cx| {
+            view.update(cx, |d, cx| {
+                d.chats[0].status = status.into();
+                d.rename_chat(0, name).unwrap();
+                assert_eq!(
+                    d.store.engine().chat("chat").unwrap().attributes["title"],
+                    name
+                );
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    };
+    let natural = cx.update(|window, _| {
+        let mut run = window.text_style().to_run(name.len());
+        run.font = font(".SystemUIFont");
+        run.font.weight = FontWeight::MEDIUM;
+        window
+            .text_system()
+            .shape_line(name.into(), px(12.), &[run], None)
+            .width
+            .ceil()
+    });
+    assert!(natural > px(142.));
+    for (status, long) in [
+        ("", "Review the workspace changes ".repeat(5)),
+        ("active", "W".repeat(160)),
+    ] {
+        rename(cx, "Plan", status);
+        let workspace = cx.debug_bounds("location-workspace-1").unwrap();
+        let slash = cx.debug_bounds("location-slash-1").unwrap();
+        let short = cx.debug_bounds("location-title-1").unwrap();
+        let controls = cx.debug_bounds("location-controls-1").unwrap();
+        let badge = cx.debug_bounds("location-status-1");
+        assert_eq!(workspace.size.width, natural);
+        assert_eq!(cx.debug_bounds("location-line-1").unwrap(), short);
+        assert_eq!(badge.is_some(), !status.is_empty());
+        if let Some(badge) = badge {
+            assert_eq!(badge.left() - short.right(), short.left() - slash.right());
+        }
+
+        rename(cx, long.trim_end(), status);
+        assert_eq!(cx.debug_bounds("location-workspace-1").unwrap(), workspace);
+        assert_eq!(cx.debug_bounds("location-slash-1").unwrap(), slash);
+        assert_eq!(cx.debug_bounds("location-controls-1").unwrap(), controls);
+        let line = cx.debug_bounds("location-line-1").unwrap();
+        assert_eq!(line.size.height, short.size.height);
+        assert_eq!(line.left(), short.left());
+
+        // Keep the long title mounted while the split crosses the breakpoint
+        // in both directions and eventually runs out of space for the prefix.
+        let start = cx.debug_bounds("sash-[]").unwrap().center();
+        for shift in [0., 290., 310., 400., 460., 600., 310., 290., 0.] {
+            let grip = cx.debug_bounds("sash-[]").unwrap().center();
+            let moved = start - point(px(shift), px(0.));
+            cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(moved, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
+            cx.run_until_parked();
+
+            let input = cx.debug_bounds("composer-1").unwrap();
+            let location = cx.debug_bounds("chat-location-1").unwrap();
+            let controls = cx.debug_bounds("location-controls-1").unwrap();
+            let prefix = cx.debug_bounds("location-workspace-1").unwrap();
+            let separator = cx.debug_bounds("location-slash-1").unwrap();
+            let title = cx.debug_bounds("location-title-1").unwrap();
+            let text = cx.debug_bounds("location-line-1").unwrap();
+            let current = cx.debug_bounds("location-status-1");
+            eprintln!(
+                "{shift} input={:?} location={:?} workspace={:?} slash={:?} title={:?} badge={:?}",
+                input.size.width, location, prefix, separator, title, current
+            );
+            assert_eq!(input.size.width < px(490.), shift >= 310.);
+            if input.size.width < px(490.) {
+                assert!(location.bottom() <= controls.top());
+            } else {
+                assert!(location.right() <= controls.left());
+            }
+            assert_eq!(current.map(|b| b.size), badge.map(|b| b.size));
+            let end = current.map_or(location.right(), |b| {
+                assert!(b.right() <= location.right());
+                b.left()
+            });
+            assert!(prefix.right() < separator.left() && separator.right() < title.left());
+            assert_eq!(separator.size, slash.size);
+            assert_eq!(prefix.size.height, workspace.size.height);
+            assert_eq!(text.size, line.size);
+            assert_eq!(text.left(), title.left());
+            assert!(text.right() > title.right() && title.right() <= end);
+            if shift == 600. {
+                assert!(prefix.size.width < natural);
+                assert_eq!(title.size.width, px(0.));
+            } else {
+                assert_eq!(prefix.size.width, natural);
+            }
+        }
+
+        rename(cx, "Plan", status);
+        assert_eq!(cx.debug_bounds("location-title-1").unwrap(), short);
+        assert_eq!(cx.debug_bounds("location-line-1").unwrap(), short);
+        assert_eq!(cx.debug_bounds("location-status-1"), badge);
     }
 }
 

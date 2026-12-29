@@ -1,6 +1,13 @@
 use super::*;
 
 impl Chats {
+    pub(crate) fn claim_driver(&self, chat: &str) -> Result<Option<runtime::storage::Hold>, Error> {
+        Ok(self
+            .engine
+            .log()
+            .hold_in(self.engine.workspace(), &format!("syzygy:driver:{chat}"))?)
+    }
+
     /// Run the chat's turns with `run`, after sending `input` (its id and
     /// text) if there is one, until nothing is left to do now. A continuation
     /// the engine schedules after a temporary provider failure is waited for;
@@ -11,6 +18,11 @@ impl Chats {
         run: Run,
         input: Option<(String, String)>,
     ) -> Result<Finish, Error> {
+        // A turn hold ends between requests and while waiting for children.
+        // Only one app may drive the complete tree across those gaps.
+        let _driver = self
+            .claim_driver(chat)?
+            .ok_or_else(|| Error::Conflict("this chat is running in another process".into()))?;
         // A resumed conversation keeps its recorded environment except for
         // the date. Only journal a delta when the local day actually changes.
         let today = syzygy_local_tools::environment::today();
@@ -47,8 +59,12 @@ impl Chats {
                 }
             }
         };
+        // The workflow driver advances its own frontier. A chat may launch
+        // one even when it cannot delegate directly to any other agent.
+        let config = &run.initial.config;
         if self.engine.conversation(chat)?.kind == runtime::engine::Kind::Workflow
-            || run.initial.config.delegates().is_empty()
+            || (config.delegates().is_empty()
+                && !syzygy_app_definitions::workflows::can_launch(config))
         {
             return Ok((run_ready(run.clone())?, Finish::Done));
         }
@@ -60,7 +76,7 @@ impl Chats {
                 observe(event);
                 if event.conversation == parent
                     && let Fact::Awaiting(wait) = &event.fact
-                    && wait.kind == "agent"
+                    && matches!(wait.kind.as_str(), "agent" | "workflow")
                     && wait.detail.get("request_message").is_none()
                 {
                     let id = wait.handle.split('#').next().unwrap_or_default();

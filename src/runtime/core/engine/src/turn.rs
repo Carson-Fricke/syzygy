@@ -621,11 +621,24 @@ impl Turn<'_> {
             }
         }
         if interrupted_work {
-            own.push(notice(
+            let mut recovery = notice(
                 format!("{RECOVERED}{}", state.newest),
                 INTERRUPTED.into(),
                 None,
-            )?);
+            )?;
+            // A workflow executor cannot leave its caller waiting forever
+            // after sealing a dead request. Wake it on the recovery record
+            // itself, never by reissuing an already claimed tool call.
+            if crate::Agent::assignment(&self.conversation).is_some_and(|a| a.workflow.is_some())
+                && !state.cancelled()
+                && state
+                    .runs
+                    .last()
+                    .is_some_and(|r| r.position > state.barrier())
+            {
+                recovery = recovery.with("wake", "true");
+            }
+            own.push(recovery);
         }
         self.write(&own, &[])
     }

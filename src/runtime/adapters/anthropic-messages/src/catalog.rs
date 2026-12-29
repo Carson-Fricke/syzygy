@@ -26,14 +26,12 @@ const EFFORT_PER_MESSAGE: [&str; 10] = [
 /// Models with a fast mode on the Claude API itself. Claude Opus 5.6 has one
 /// only on Google Cloud, and Claude Opus 5 only by arrangement.
 const FAST: [&str; 3] = ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5"];
-/// Models that default to `medium`. Claude Sonnet 4.6 defaults to `high` on
-/// the API, but Claude Code runs it at `medium`.
-const MEDIUM: [&str; 5] = [
+/// Provider defaults for adaptive thinking.
+const MEDIUM: [&str; 4] = [
     "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-sonnet-5-6",
     "claude-haiku-5-5",
-    "claude-sonnet-4-6",
 ];
 /// Every model this file describes.
 const KNOWN: [&str; 16] = [

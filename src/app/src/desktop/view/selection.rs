@@ -103,7 +103,11 @@ impl Desktop {
         if a.0 == b.0 && a.0.part != Part::Prompt {
             return None;
         }
-        let chat = self.phase_agent(id).unwrap_or(tab.page.index);
+        let view = self.chat_view(id);
+        if !view.turns.contains(&a.0.turn) || !view.turns.contains(&b.0.turn) {
+            return None;
+        }
+        let chat = view.index;
         let transcript = &self.chats[chat].transcript;
         let turns = &transcript.turns;
         let start = a.0.turn.min(b.0.turn);

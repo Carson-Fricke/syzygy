@@ -188,7 +188,7 @@ impl Desktop {
         {
             return (panel.draft.clone(), panel.served(self));
         }
-        let chat = &self.chats[self.tabs[&id].page.index];
+        let chat = &self.chats[self.pane_index(id)];
         (chat.shown(), chat.served.as_ref())
     }
 

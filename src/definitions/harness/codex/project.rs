@@ -7,7 +7,7 @@ use runtime::engine::{
 };
 use runtime::workspace::{
     Workspace, plain,
-    project::{file, skill_files},
+    project::{file, repository, skill_files},
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -23,16 +23,13 @@ fn home() -> Option<PathBuf> {
         .or_else(|| std::env::home_dir().map(|p| p.join(".codex")))
 }
 fn project(ws: &Workspace) -> Vec<Workspace> {
-    let mut dirs = vec![ws.clone()];
-    if let Some(root) = ws.root().ancestors().find(|p| p.join(".git").exists()) {
-        dirs.extend(
-            ws.root()
-                .ancestors()
-                .skip(1)
-                .take_while(|p| p.starts_with(root))
-                .filter_map(|p| Workspace::new(p).ok()),
-        );
-    }
+    let root = repository(ws);
+    let mut dirs: Vec<_> = ws
+        .root()
+        .ancestors()
+        .take_while(|p| p.starts_with(root))
+        .filter_map(|p| Workspace::new(p).ok())
+        .collect();
     dirs.reverse();
     dirs
 }
@@ -61,6 +58,12 @@ fn load(ws: &Workspace, global: Option<&Path>) -> Option<String> {
             docs.truncate(docs.floor_char_boundary(DOC_BYTES));
             break;
         }
+    }
+    if let Some((path, ownership)) = crate::profiles::ownership(ws) {
+        if !docs.is_empty() {
+            docs.push_str("\n\n");
+        }
+        docs.push_str(&format!("# {}\n\n{ownership}", path.display()));
     }
     let body = match (global, docs.is_empty()) {
         (None, true) => return None,

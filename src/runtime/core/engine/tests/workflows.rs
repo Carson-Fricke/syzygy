@@ -28,6 +28,44 @@ fn memory() -> Arc<dyn Log> {
     Arc::new(MemoryLog::default())
 }
 
+#[test]
+fn launch_arguments_keep_each_workflow_paired_with_its_own_input() {
+    use syzygy_runtime_engine::LaunchTool;
+    use syzygy_tool_dispatch::ArgumentSchema;
+
+    let f = fixture(memory());
+    let definition = |name: &str, required: &str| {
+        let mut d = review(f.extension.clone(), "1");
+        d.id = name.into();
+        d.input = json!({"type": "object", "required": [required]});
+        d
+    };
+    let first = definition("review", "topic");
+    let second = definition("test", "suite");
+    let schema = |definitions: &[&Definition]| {
+        let parameters = LaunchTool::parameters(definitions);
+        ArgumentSchema::compile(&parameters).unwrap()
+    };
+    let single = schema(&[&first]);
+    let multiple = schema(&[&first, &second]);
+    let review = json!({"workflow":"review","input":{"topic":"architecture"}});
+    let test = json!({"workflow":"test","input":{"suite":"unit"}});
+    assert!(multiple.violations(&test, "").is_empty());
+    assert!(!single.violations(&test, "").is_empty());
+    for validator in [single, multiple] {
+        assert!(validator.violations(&review, "").is_empty());
+        for invalid in [
+            json!({"workflow":"review","input":{"suite":"unit"}}),
+            json!({"workflow":"other","input":{"topic":"architecture"}}),
+            json!({"workflow":"review"}),
+            json!({"input":{"topic":"architecture"}}),
+            json!({"workflow":"review","input":{"topic":"architecture"},"extra":true}),
+        ] {
+            assert!(!validator.violations(&invalid, "").is_empty(), "{invalid}");
+        }
+    }
+}
+
 /// The run's root agent for a phase attempt.
 fn agent(run: &str, phase: &str, attempt: u64) -> String {
     format!("{run}:{phase}:{attempt}")

@@ -120,6 +120,7 @@ fn every_captured_call_gets_the_result_claude_code_sent() {
     let mut context = support::context();
     let options = RequestOptions {
         context_management: true,
+        presentation: claude_code::presentation(),
         tools: tools.advertised(),
         ..Default::default()
     };

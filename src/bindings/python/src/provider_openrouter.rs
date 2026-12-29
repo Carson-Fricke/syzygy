@@ -33,9 +33,13 @@ fn scoped(mut history: Vec<ModelItem>, account: &str, model: &str) -> Vec<ModelI
     for item in &mut history {
         if let ModelItem::Assistant { reply, .. } = item
             && !reply.replay.is_null()
-            && (reply.replay["connection"] != account
-                || reply.replay["model"] != model
-                || reply.replay["provider"] != "openrouter")
+            && (runtime::contracts::model::ReplayScope {
+                provider: OPENROUTER,
+                model,
+                connection: account,
+            })
+            .open(&reply.replay)
+            .is_err()
         {
             reply.replay = Value::Null;
             reply.id.clear();
@@ -56,24 +60,12 @@ struct Routing {
 impl Routing {
     fn request_parameters<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let profile = self.profile.bind(py);
-        let parameters = PyDict::new(py);
-        let routing = PyDict::new(py);
-        let effort = profile.getattr("reasoning_effort")?;
-        let upstream = profile.getattr("upstream_provider")?;
-        if !effort.is_none() {
-            let reasoning = PyDict::new(py);
-            reasoning.set_item("effort", effort)?;
-            parameters.set_item("reasoning", reasoning)?;
-        }
-        if !upstream.is_none() {
-            routing.set_item("only", PyList::new(py, [upstream])?)?;
-            routing.set_item("allow_fallbacks", false)?;
-        }
-        if !parameters.is_empty() || !routing.is_empty() {
-            routing.set_item("require_parameters", true)?;
-            parameters.set_item("provider", routing)?;
-        }
-        Ok(parameters)
+        let effort: Option<String> = profile.getattr("reasoning_effort")?.extract()?;
+        let upstream: Option<String> = profile.getattr("upstream_provider")?.extract()?;
+        crate::json_codec::object(
+            py,
+            &runtime::openrouter::routing_parameters(effort.as_deref(), upstream.as_deref()),
+        )
     }
 
     /// The profile's model and the settings its requests go with.
@@ -115,6 +107,7 @@ impl Routing {
         };
         let request = RequestOptions {
             context_management: false,
+            presentation: Default::default(),
             summarizing: false,
             provider_model: None,
             typed_tools: Default::default(),

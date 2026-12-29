@@ -12,6 +12,18 @@ use tiny_http::{Header, Request, Server};
 
 #[path = "compare.rs"]
 mod compare;
+fn presentation() -> syzygy_runtime_contracts::model::Presentation {
+    syzygy_runtime_contracts::model::Presentation {
+        turn_notes: true,
+        cache_last_turn: true,
+        omit_thinking: true,
+        sorted_tools: true,
+        namespace_prefix: "mcp__".into(),
+        compact_text: true,
+        use_model_defaults: true,
+        ..Default::default()
+    }
+}
 
 fn with_cache_and_binding(mut captured: Value) -> Value {
     assert!(captured.get("cache_control").is_none());
@@ -169,6 +181,7 @@ fn profile_replays_raw_mcp_names_and_moves_the_cache_boundary_for_a_summary() {
     let capture: Value = serde_json::from_str(include_str!("../claude_code_wire.json")).unwrap();
     let mut options = RequestOptions {
         context_management: true,
+        presentation: presentation(),
         ..options()
     };
     let sources = wire::Sources {
@@ -249,6 +262,22 @@ fn isolated_subscription_web_search_uses_supported_thinking_options() {
 }
 
 #[test]
+fn context_management_alone_does_not_switch_the_rest_of_the_request() {
+    let mut settings = options();
+    let expected = prepare(&[opening()], &settings).unwrap();
+    settings.context_management = true;
+    let mut actual = prepare(&[opening()], &settings).unwrap();
+    assert!(
+        actual
+            .as_object_mut()
+            .unwrap()
+            .remove("context_management")
+            .is_some()
+    );
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn every_request_is_cached_and_keeps_replayed_thinking_usable() {
     let body = prepare(&[opening()], &options()).unwrap();
     assert_eq!(body["cache_control"], json!({"type":"ephemeral"}));
@@ -258,6 +287,7 @@ fn every_request_is_cached_and_keeps_replayed_thinking_usable() {
     );
     let mut claude_code = options();
     claude_code.context_management = true;
+    claude_code.presentation = presentation();
     let claude_code = prepare(&[opening()], &claude_code).unwrap();
     assert_eq!(claude_code["thinking"]["display"], "omitted");
     assert!(claude_code.get("cache_control").is_none());
@@ -468,6 +498,7 @@ fn results_send_their_images_and_data_and_say_when_a_call_failed() {
         replay: Value::Null,
     };
     let shown = ToolOutput {
+        preserve_parts: false,
         parts: vec![
             Part::Text {
                 text: "Chart attached.".into(),
@@ -518,6 +549,7 @@ fn results_send_their_images_and_data_and_say_when_a_call_failed() {
     // Namespaced results retain their block format under the profile, too.
     let profile = RequestOptions {
         context_management: true,
+        presentation: presentation(),
         ..options()
     };
     let mut profiled = prepare(&history, &profile).unwrap();
@@ -1389,6 +1421,7 @@ fn top_level_tools_keep_their_own_names() {
     let plain = prepare(&history, &native).unwrap();
     let profile = RequestOptions {
         context_management: true,
+        presentation: presentation(),
         ..native
     };
     let profiled = prepare(&history, &profile).unwrap();
@@ -1456,6 +1489,7 @@ fn context_edits_are_authorized_on_the_actual_http_request() {
     });
     let mut request = options();
     request.context_management = true;
+    request.presentation = presentation();
     let frames = claude.request(&[opening()], &request).unwrap();
     assert!(
         frames
@@ -1470,6 +1504,7 @@ fn hosted_abilities_and_profile_context_are_explicit_wire_settings() {
     use syzygy_runtime_contracts::model::ProviderTool;
     let options = RequestOptions {
         context_management: true,
+        presentation: presentation(),
         provider_model: None,
         typed_tools: Default::default(),
         provider_tools: vec![
@@ -1540,6 +1575,7 @@ fn native_bash_has_a_local_handler_but_uses_the_provider_schema() {
 fn profile_defaults_yield_to_explicit_effort_and_output_limit() {
     let mut profile = RequestOptions {
         context_management: true,
+        presentation: presentation(),
         ..Default::default()
     };
     let defaults = prepare(&[opening()], &profile).unwrap();

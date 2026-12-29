@@ -16,6 +16,7 @@
 pub mod catalog;
 // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
 pub mod claude_subscription;
+mod schema;
 mod stream;
 mod wire;
 

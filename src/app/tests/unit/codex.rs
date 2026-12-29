@@ -144,7 +144,7 @@ fn both_coding_profiles_use_the_same_search_and_mcp_handlers() {
         let dir = tempdir().unwrap();
         let home = support::home(dir.path());
         std::fs::write(
-            home.accounts.directory().join("mcp.json"),
+            home.directory.join("mcp.json"),
             json!({"sample":{"url":"http://127.0.0.1:1","allowed_tools":["echo"]}}).to_string(),
         )
         .unwrap();
@@ -239,11 +239,7 @@ fn claude_on_responses_uses_the_local_fetch_policy() {
     script.reply(
         "fetch",
         "",
-        &[(
-            "fetch",
-            "WebFetch",
-            r#"{"url":"http://127.0.0.1/","prompt":"Read this"}"#,
-        )],
+        &[("fetch", "WebFetch", r#"{"url":"http://127.0.0.1/"}"#)],
     );
     script.reply("done", "Done.", &[]);
     let run = support::run(&binding, &script, &Arc::new(Seen::default()), true);
@@ -254,6 +250,22 @@ fn claude_on_responses_uses_the_local_fetch_policy() {
         Finish::Done
     );
     let requests = script.requests();
+    let fetch = requests
+        .last()
+        .unwrap()
+        .1
+        .tools
+        .iter()
+        .flat_map(|group| &group.tools)
+        .find_map(|tool| match tool {
+            runtime::contracts::model::Tool::Function(f) if f.name == "WebFetch" => {
+                Some(&f.parameters)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(fetch["properties"].get("url").is_some());
+    assert!(fetch["properties"].get("prompt").is_none());
     assert!(
         outputs(&requests.last().unwrap().0)
             .join("\n")
@@ -1233,7 +1245,7 @@ fn live_web_tools() {
         _ => panic!("expected codex or chatgpt"),
     };
     // Keep saved personal agents, skills and MCP connections out of the test.
-    let auth = Home::new(accounts, None);
+    let auth = Home::new(home.directory.clone(), accounts, None);
     let workspace = tempdir().unwrap();
     let chats = support::chats_with(&home);
     let task = format!(

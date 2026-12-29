@@ -86,6 +86,7 @@ pub(crate) enum Step {
 /// A model that plays queued responses and records every request.
 #[derive(Default)]
 pub(crate) struct Script {
+    scoped: bool,
     /// The model it serves, when not the one `binding` names.
     model: Option<String>,
     responses: Mutex<VecDeque<Vec<Step>>>,
@@ -95,6 +96,11 @@ pub(crate) struct Script {
 }
 
 impl Script {
+    pub(crate) fn scoped(mut self) -> Self {
+        self.scoped = true;
+        self
+    }
+
     pub(crate) fn serving(model: &str) -> Self {
         Self {
             model: Some(model.to_owned()),
@@ -124,6 +130,9 @@ impl Script {
 }
 
 impl Transport for Script {
+    fn conversation_scoped(&self) -> bool {
+        self.scoped
+    }
     fn wire(&self) -> runtime::contracts::model::WireKind {
         if self.model.as_deref().is_some_and(|m| m.starts_with("gpt-")) {
             runtime::contracts::model::WireKind::OpenAiResponses
@@ -212,7 +221,11 @@ pub(crate) fn reply(id: &str, text: &str, calls: &[(&str, &str, &str)]) -> Model
 
 /// What the operator keeps in `directory`.
 pub(crate) fn home(directory: &Path) -> Home {
-    Home::new(AccountStore::at(directory).unwrap(), None)
+    Home::new(
+        directory.to_owned(),
+        AccountStore::at(directory).unwrap(),
+        None,
+    )
 }
 
 /// Chats of an operator who has saved nothing.

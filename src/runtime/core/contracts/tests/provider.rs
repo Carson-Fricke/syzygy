@@ -183,11 +183,20 @@ fn capabilities_reject_options_a_provider_cannot_honour() {
             ErrorKind::Invalid
         );
     }
+    let schema_only = Support {
+        json_output: true,
+        ..Support::basic()
+    };
+    assert_eq!(
+        schema_only.check(&json_only).unwrap_err().kind,
+        ErrorKind::Invalid
+    );
     let full = Support {
         freeform_tools: true,
         tool_choice: true,
         max_output_tokens: true,
         json_output: true,
+        json_object: true,
         ..Support::basic()
     };
     for options in [&custom, &restricted, &limited, &json_only] {

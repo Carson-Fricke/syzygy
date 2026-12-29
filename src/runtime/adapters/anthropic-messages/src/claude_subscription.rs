@@ -40,31 +40,16 @@ const OAUTH_SCOPE: &str = "org:create_api_key user:profile user:inference";
 const GRANT_FILE: &str = "claude.grant";
 
 fn not_connected() -> ProviderError {
-    ProviderError::auth(
-        "Claude Code subscription is not connected; run `syzygy login --provider \
-         claude-subscription` to sign in",
-    )
+    ProviderError::auth("Claude Code subscription is not connected")
 }
-
 fn not_signed_in() -> ProviderError {
-    ProviderError::auth(
-        "Claude Code is not signed in; run `claude auth login` or sign in with `syzygy login \
-         --provider claude-subscription`, or set CLAUDE_CODE_OAUTH_TOKEN",
-    )
+    ProviderError::auth("Claude Code is not signed in")
 }
-
 fn expired() -> ProviderError {
-    ProviderError::auth(
-        "Claude Code subscription sign-in expired; run `claude auth login` and reconnect with \
-         `syzygy login --provider claude-subscription`",
-    )
+    ProviderError::auth("Claude Code subscription sign-in expired")
 }
-
 fn unreadable_grant() -> ProviderError {
-    ProviderError::auth(
-        "the Claude Code subscription grant is unreadable; run `syzygy login --provider \
-         claude-subscription` to sign in again",
-    )
+    ProviderError::auth("the Claude Code subscription grant is unreadable")
 }
 
 fn now_ms() -> u64 {
@@ -85,13 +70,6 @@ fn explicit_config_dir() -> Option<PathBuf> {
     env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-}
-
-fn syzygy_home() -> Option<PathBuf> {
-    env::var_os("SYZYGY_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|home| home.join(".syzygy")))
 }
 
 /// The paths one connection resolves: Syzygy's grant, Claude Code's files for
@@ -131,7 +109,7 @@ impl Paths {
                     .filter(|token| !token.is_empty())
             });
         Self {
-            home: syzygy_home(),
+            home: syzygy_local_home::directory().ok(),
             config,
             accounts,
             token,
@@ -296,15 +274,7 @@ fn save_grant(paths: &Paths, grant: &Grant) -> Result<(), ProviderError> {
         .home
         .as_ref()
         .ok_or_else(|| ProviderError::auth("set SYZYGY_HOME to a private directory"))?;
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(home)
+    syzygy_local_home::ensure_private(home)
         .map_err(|_| ProviderError::invalid("could not create the Syzygy data directory"))?;
     write_grant(&home.join(GRANT_FILE), grant)
 }

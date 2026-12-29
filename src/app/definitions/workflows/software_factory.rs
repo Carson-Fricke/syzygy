@@ -6,9 +6,14 @@ use crate::agents::{
     software_factory::{NAME, workers},
 };
 use crate::skills::DIMENSIONS;
-use runtime::engine::{Definition, Extension, Launch, PhaseCompletion, PhaseInput, Seed};
+use runtime::{
+    engine::{
+        Conversation, Definition, Engine, Extension, Launch, PhaseCompletion, PhaseInput, Seed,
+    },
+    workspace::{Workspace, project},
+};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 pub fn definition(
     primary: &Agent,
@@ -71,6 +76,36 @@ fn latest<'a>(p: &'a PhaseInput, phase: &str) -> Result<&'a Value, String> {
         .ok_or_else(|| format!("missing {phase} result"))
 }
 
+fn ownership(scope: &Value) -> Result<&serde_json::Map<String, Value>, String> {
+    let owners = scope["ownership"].as_object().filter(|map| !map.is_empty())
+        .ok_or("Include ownership as a nonempty object mapping behaviors to their canonical owner paths.")?;
+    for key in owners.keys() {
+        if key.trim().is_empty() {
+            return Err("Every ownership key must name a behavior.".into());
+        }
+        field(&scope["ownership"], key).map_err(|e| format!("ownership.{e}"))?;
+    }
+    Ok(owners)
+}
+
+fn conformance(scope: &Value, review: &Value) -> Result<bool, String> {
+    let verdict = &review["conformance"];
+    let passed = verdict["passed"]
+        .as_bool()
+        .ok_or("Include conformance.passed as a boolean.")?;
+    for behavior in ownership(scope)?.keys() {
+        field(&verdict["evidence"], behavior).map_err(|e| format!("conformance.evidence.{e}"))?;
+    }
+    Ok(passed)
+}
+
+fn ontology(path: &Path) -> Result<Option<String>, String> {
+    Workspace::new(path)
+        .and_then(|ws| project::ontology(&ws))
+        .map(|doc| doc.map(|(_, text)| text))
+        .map_err(|err| format!("Cannot verify ONTOLOGY.md in {} ({err})", path.display()))
+}
+
 impl Extension for Factory {
     fn validate_launch(&self, launch: &mut Launch) -> Result<(), String> {
         field(&launch.input, "goal")?;
@@ -79,6 +114,21 @@ impl Extension for Factory {
         }
         self.ready.clone()?;
         self.base.validate_launch(launch)
+    }
+
+    fn capture_launch(
+        &self,
+        engine: &Engine,
+        caller: &Conversation,
+        data: &mut Value,
+    ) -> Result<(), String> {
+        let config = engine
+            .current_configuration(&caller.id)
+            .map_err(|e| e.to_string())?
+            .ok_or("The factory requires a configured workspace.")?;
+        let workspace = &config.facts.workspace;
+        *data = json!({"workspace":workspace,"ontology":ontology(workspace)?});
+        Ok(())
     }
 
     fn seed(&self, p: &PhaseInput) -> Result<Option<Seed>, String> {
@@ -94,6 +144,9 @@ impl Extension for Factory {
                     .push_str(&format!("\nScope: {}", latest(p, "scope")?));
             }
         }
+        if p.phase == "implement" && latest(p, "scope")?.get("ownership").is_none() {
+            seed.text.push_str("\nThis run predates structured planning. Before editing, reconstruct ownership from the original scope. Include ownership in the build result as a nonempty object mapping each behavior to its canonical owner path.");
+        }
         Ok(Some(seed))
     }
 
@@ -102,6 +155,9 @@ impl Extension for Factory {
         let route = field(result, "route")?;
         let mut output = result.clone();
         match p.phase.as_str() {
+            "scope" if route != "blocked" => {
+                ownership(result)?;
+            }
             "consent" => {
                 let answer = p
                     .operator_answer
@@ -114,6 +170,21 @@ impl Extension for Factory {
             }
             "implement" if route == "built" => {
                 field(result, "revision")?;
+                if latest(p, "scope")?.get("ownership").is_none() {
+                    ownership(result)?;
+                }
+                // Only immutable launch data can supply the original. Do not
+                // repeat the document in each phase when it hasn't changed.
+                output["ontology"] = if let Some(original) = p.launch_data.get("ontology") {
+                    let current = ontology(Path::new(field(&p.launch_data, "workspace")?))?;
+                    if current.as_deref() != original.as_str() {
+                        json!({"changed":true,"before":original,"present":current.is_some()})
+                    } else {
+                        json!({"changed":false,"present":current.is_some()})
+                    }
+                } else {
+                    json!({"baseline":"Earlier run. Verify original ownership independently and fail if evidence is insufficient."})
+                };
             }
             "tests" | "review" | "cross_review" => {
                 field(result, "revision")?;
@@ -121,11 +192,21 @@ impl Extension for Factory {
                     return Err("Include passed as a boolean and report the evidence.".into());
                 }
                 if p.phase != "tests" {
+                    let scope = latest(p, "scope")?;
+                    let plan = if scope.get("ownership").is_some() {
+                        scope
+                    } else {
+                        latest(p, "implement")?
+                    };
+                    let conforms = conformance(plan, result)?;
+                    if !conforms {
+                        output["passed"] = json!(false);
+                    }
                     // A reviewer can report insufficient evidence, but can never
                     // pass with a missing dimension or a self-reported average.
                     output["score"] = match score(&result["architecture"]) {
                         Ok(mean) => json!(mean),
-                        Err(_) if result["passed"] == false => Value::Null,
+                        Err(_) if output["passed"] == false => Value::Null,
                         Err(e) => return Err(e),
                     };
                 }
@@ -146,7 +227,9 @@ impl Extension for Factory {
             if field(check, "revision")? != revision {
                 problems.push(format!("{port} inspected a different revision"));
             }
-            if check["passed"] != true {
+            if port != "tests" && check["conformance"]["passed"] != true {
+                problems.push(format!("{port} failed architectural conformance"));
+            } else if check["passed"] != true {
                 problems.push(format!("{port} failed"));
             }
             if port != "tests" {
@@ -159,7 +242,7 @@ impl Extension for Factory {
         }
         let passed = problems.is_empty();
         let report = if passed {
-            format!("Tests and both architecture reviews passed for {revision}.")
+            format!("Tests, ownership and both architecture reviews passed for {revision}.")
         } else {
             format!(
                 "Repair and rerun tests and both reviews. {}",
@@ -179,9 +262,22 @@ impl Extension for Factory {
             && let Some(mean) = output["score"].as_f64()
         {
             let mut report = format!(
-                "**Architecture {mean:.1}/10** (equal-weight mean)\n\n{}",
+                "**Architecture {mean:.1}/10** (equal-weight mean) · Ownership {}\n\n{}",
+                if output["conformance"]["passed"] == true {
+                    "passed"
+                } else {
+                    "failed"
+                },
                 field(output, "report")?
             );
+            if let Some(evidence) = output["conformance"]["evidence"].as_object() {
+                for (behavior, reason) in evidence {
+                    report.push_str(&format!(
+                        "\n\n- **{behavior}** — {}",
+                        reason.as_str().unwrap_or_default()
+                    ));
+                }
+            }
             for key in DIMENSIONS {
                 let item = &output["architecture"][key];
                 report.push_str(&format!(
@@ -200,6 +296,29 @@ impl Extension for Factory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conformance_needs_a_real_verdict_and_evidence_for_every_owner() {
+        for bad in [
+            json!({}),
+            json!({"ownership":{}}),
+            json!({"ownership":{"":"src"}}),
+            json!({"ownership":{"render":" "}}),
+        ] {
+            assert!(ownership(&bad).is_err());
+        }
+        let scope = json!({"ownership":{"read":"files","render":"viewer"}});
+        let mut review = json!({"passed": true, "conformance":{"evidence":{"read":"files.rs"}}});
+        assert!(conformance(&scope, &review).is_err());
+        review["conformance"]["passed"] = json!(true);
+        assert!(conformance(&scope, &review).is_err());
+        review["conformance"]["evidence"]["render"] = json!("  ");
+        assert!(conformance(&scope, &review).is_err());
+        review["conformance"]["evidence"]["render"] = json!("viewer.rs");
+        assert_eq!(conformance(&scope, &review), Ok(true));
+        review["conformance"]["passed"] = json!(false);
+        assert_eq!(conformance(&scope, &review), Ok(false));
+    }
 
     #[test]
     fn reviews_require_every_dimension_and_score_them_equally() {

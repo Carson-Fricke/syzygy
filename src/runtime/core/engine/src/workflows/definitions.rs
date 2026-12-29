@@ -289,6 +289,18 @@ pub trait Extension: Send + Sync {
         Ok(())
     }
 
+    /// Capture caller-specific evidence before admission. Only the committed
+    /// launch data is used on recovery. Keep this hook free of mutations
+    /// outside the launch, since a proposed admission can lose a race.
+    fn capture_launch(
+        &self,
+        _engine: &crate::Engine,
+        _caller: &crate::Conversation,
+        _data: &mut Value,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Domain state folded from a phase's causal history, handed to the
     /// other hooks as `PhaseInput::state`.
     fn state(&self, phase: &PhaseInput) -> Result<Value, String> {
@@ -411,6 +423,8 @@ pub struct PhaseInput {
     pub epoch: u64,
     /// The launch's input.
     pub launch: Value,
+    /// Opaque launch data, separate from the inputs sent to phase agents.
+    pub launch_data: Value,
     /// Each input port's value: the output of the completion that delivered
     /// it, or the launch input at the entry.
     pub inputs: BTreeMap<String, Value>,

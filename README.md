@@ -151,6 +151,11 @@ to live** to resume following the run. The inline graph stays live.
 Run and phase panes have no composer. Open a conversation to send a message
 or answer an agent's question.
 
+On startup the desktop resumes unfinished workflows in their original chats,
+even if their tabs are closed. A run waiting for approval still waits for your
+answer. **Stop** prevents automatic resumption. Queued, cancelled, failed and
+completed runs stay as they are.
+
 See [registering and inspecting workflows](docs/workflows.md) for the
 workflow catalog, subscriptions, and replay API.
 
@@ -246,7 +251,8 @@ send arrow becomes a stop square. Press it to end the turn and keep the text
 streamed so far. Sending a message with Enter during a turn steers it.
 The model's reply in progress ends at its
 next boundary, and the turn goes on with the new message. A temporary provider
-failure is retried automatically, first within seconds and then after longer
+failure, including an OpenAI overload reported midstream, is retried
+automatically in the same turn, first within seconds and then after longer
 waits, and the composer shows the wait. A curved arrow resumes interrupted
 work. In the desktop and CLI, chats, agents and workflows continue automatically
 when the runtime yields with work ready. This adds no message to the model's
@@ -258,6 +264,12 @@ their order. Syzygy recognizes simple inspection commands such as `git diff`,
 `rg`, `ls` and `Get-Content`. Commands it cannot classify, edits, interactive
 sessions and working directory changes stay ordered. Each call keeps its own
 approval checks and the model receives results in request order.
+
+Codex code-mode values saved with `store` persist in the conversation log.
+On desktop, interactive commands run in separate session processes so
+`write_stdin` can reconnect after the app closes. Stop ends the session.
+A machine restart ends live processes. If a session is lost, check its
+recorded outcome and the workspace before repeating a command.
 
 ## Run the coding app
 
@@ -414,20 +426,15 @@ They compose the reusable coding agent with the operator's catalog and tool gran
 The model family selects Claude Code, Codex, DSH or Plain unless the agent chooses
 a profile explicitly.
 
-| Location | Responsibility |
-| --- | --- |
-| [src/app/src](src/app/src/) | Saved catalogs, accounts, installed providers, terminal and desktop |
-| [src/app/definitions](src/app/definitions/) | Default chat settings, built-in delegates, grants and operator policy |
-| [src/definitions/agents](src/definitions/agents/) | Reusable coding agent and role descriptions |
-| [src/definitions/harness](src/definitions/harness/) | Model profiles, prompts, tool schemas and result formats |
-| [src/definitions/harness/plain](src/definitions/harness/plain/) | Standalone profile for hosts with their own tools and instructions |
-| [src/definitions/tools](src/definitions/tools/) | Files, patching, search, processes, approvals, web and MCP |
-| [src/definitions/skills](src/definitions/skills/) | Bundled skill content |
-| [runtime workspace](src/runtime/core/src/workspace.rs) | Workspace paths and shared instruction and skill discovery |
-| [engine/configuration](src/runtime/core/engine/src/configuration/) | Agent settings, validation, composition and log folding |
-| [contracts/model](src/runtime/core/contracts/src/model/) | Provider model rows, support, codec and transport boundary |
-| [adapters](src/runtime/adapters/) | Wire formats, shared HTTP delivery and PostgreSQL storage |
-| [bindings/python](src/bindings/python/) | PyO3 configuration and provider projection |
+See [the architecture ontology](ONTOLOGY.md) for canonical owners and
+permitted dependencies. Codex and Claude Code load the checkout's root
+`ONTOLOGY.md` with project instructions, including in a nested workspace.
+The map is optional in other projects. Keep it within 32 KiB. An unreadable
+or oversized map produces a diagnostic and prevents a new factory launch.
+Run `python scripts/check-architecture.py` to check direct production dependencies
+between workspace crates. CI uses the most specific scope for each Cargo manifest
+to select its `Uses` rules. File coverage and behavioral ownership are reviewed
+separately by the architecture reviewers.
 
 The runtime supplies the graph types and driver through `runtime::workflows`
 and `runtime::engine`. Register concrete workflows from the consuming application.
@@ -441,6 +448,14 @@ specification without a profile dependency. `syzygy-plain` accepts a host's own 
 `syzygy-harness` registers the coding profiles and uses `syzygy-local-tools` for
 workspace operations. Enable the runtime's `workspace` feature to use its file and
 skill readers independently.
+
+See [ownership and dependencies](ONTOLOGY.md) when extending the system.
+Register limits and defaults with `Registries::register_model` for each provider,
+account and model. The harness supplies the tool contract and presentation
+preferences. Preserve the canonical schema for local validation. Each provider
+adapter composes shared projection, replay and transport utilities to render
+the request its protocol accepts. Adding another adapter should require no
+special cases in a tool, harness or workflow.
 
 See the [runtime documentation](src/runtime/core/README.md) for execution and recovery.
 
@@ -497,6 +512,7 @@ the ChatGPT connection. The test uses plan quota, searches for Rust
 documentation and fetches example.com from an empty workspace.
 
 ```text
+python scripts/check-architecture.py
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features

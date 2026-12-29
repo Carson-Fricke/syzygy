@@ -21,7 +21,7 @@ pub const SESSION: &str = "shell.session";
 
 /// What a session printed since it was last read, and its exit code once the
 /// process has ended.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Polled {
     pub output: String,
     /// Output beyond the limit was dropped from its middle.
@@ -212,6 +212,14 @@ impl LocalShell {
         let id = loop {
             // Numbers, as Codex gives its sessions.
             let id = (1_000 + random_number() % 99_000).to_string();
+            match owner.engine.job(&job_id(&owner.conversation, &id)) {
+                Ok(Some(_)) => continue,
+                Ok(None) => {}
+                Err(error) => {
+                    live.terminate();
+                    return Err(text(error));
+                }
+            }
             let mut sessions = lock(&self.sessions.active);
             if self.stopped() {
                 live.terminate();
@@ -242,7 +250,7 @@ impl LocalShell {
 }
 
 /// A session's job id: unique to its conversation and session.
-fn job_id(conversation: &str, session: &str) -> String {
+pub fn job_id(conversation: &str, session: &str) -> String {
     format!("{conversation}:session:{session}")
 }
 
@@ -315,6 +323,11 @@ impl shell::InteractiveSessions for LocalShell {
         shell: &shell::Command,
         owner: &Owner,
     ) -> Result<(Option<String>, Polled), String> {
+        if let Some(host) = &self.session_host {
+            permitted(shell)?;
+            let _running = self.begin()?;
+            return host.open(shell, owner);
+        }
         self.open_session(shell, owner, false)
     }
     fn open_pty(
@@ -322,6 +335,11 @@ impl shell::InteractiveSessions for LocalShell {
         shell: &shell::Command,
         owner: &Owner,
     ) -> Result<(Option<String>, Polled), String> {
+        if let Some(host) = &self.session_host {
+            permitted(shell)?;
+            let _running = self.begin()?;
+            return host.open_pty(shell, owner);
+        }
         self.open_session(shell, owner, true)
     }
 
@@ -333,6 +351,9 @@ impl shell::InteractiveSessions for LocalShell {
         input: &str,
         wait: Duration,
     ) -> Result<Polled, String> {
+        if let Some(host) = &self.session_host {
+            return host.poll(owner, session, input, wait);
+        }
         let until = Instant::now() + wait;
         let live = self
             .session(owner, session)
