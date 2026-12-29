@@ -205,21 +205,32 @@ fn capabilities_reject_options_a_provider_cannot_honour() {
 }
 
 #[test]
-fn invalid_and_empty_completions_keep_their_accounting() {
+fn silent_completions_keep_their_accounting_and_cannot_erase_visible_text() {
     let usage = TokenUsage {
         input_tokens: Some(4),
         output_tokens: Some(0),
         ..TokenUsage::default()
     }
     .normalized();
-    let replay = json!({"id":"bad"});
-    for id in ["", "valid"] {
-        let mut unusable = reply(id, Vec::new());
-        unusable.usage = usage.map(Box::new);
-        unusable.replay = replay.clone();
-        let checked = outcomes(&[], vec![Ok(Frame::Completed(unusable)), delta()]);
-        assert_eq!(checked.len(), 1);
-        let failure = checked[0].as_ref().unwrap_err();
+    let replay = json!({"id":"silent"});
+    let mut silent = reply("silent", Vec::new());
+    silent.usage = usage.map(Box::new);
+    silent.replay = replay.clone();
+    let completed = Ok(Frame::Completed(silent.clone()));
+    assert_eq!(outcomes(&[], vec![completed.clone(), delta()]), [completed]);
+
+    let mut invalid = silent.clone();
+    invalid.id.clear();
+    for (frames, kind) in [
+        (vec![Ok(Frame::Completed(invalid))], ErrorKind::Invalid),
+        (
+            vec![delta(), Ok(Frame::Completed(silent))],
+            ErrorKind::Empty,
+        ),
+    ] {
+        let checked = outcomes(&[], frames);
+        let failure = checked.last().unwrap().as_ref().unwrap_err();
+        assert_eq!(failure.kind, kind);
         assert_eq!(failure.outcome(), ProviderOutcome::Failed);
         assert_eq!(failure.usage.as_deref(), usage.as_ref());
         assert_eq!(*failure.evidence, replay);

@@ -423,6 +423,11 @@ impl Catalog {
                 },
             });
         }
+        if choice["finish_reason"] == "tool_calls" && calls.is_empty() {
+            return Err(invalid(
+                "OpenRouter finished with tool calls but supplied none",
+            ));
+        }
         Ok(ModelReply {
             id: id.to_owned(),
             text: text.to_owned(),

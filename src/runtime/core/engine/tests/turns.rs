@@ -34,6 +34,46 @@ fn a_plain_reply_streams_durable_output_and_replays_natively() {
 }
 
 #[test]
+fn a_silent_reply_finishes_once_and_the_next_turn_replays_it_without_a_retry() {
+    for thinking in [false, true] {
+        let f = fixture(memory());
+        f.chat("chat");
+        let mut frames = Vec::new();
+        if thinking {
+            frames.push(Step::Reasoning("Considering the instruction."));
+        }
+        frames.push(Step::Complete(reply("silent", "", &[])));
+        f.script.then(frames);
+        f.engine
+            .send("chat", "input", "Say nothing at all", Value::Null)
+            .unwrap();
+        let outcome = f.turn("chat");
+        assert_eq!(
+            (outcome.ended, outcome.requests, outcome.calls),
+            (Ended::Idle, 1, 0)
+        );
+        assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+        assert_eq!(f.newest("chat", kinds::MODEL_END)["outcome"], "completed");
+        assert_eq!(f.turn("chat").requests, 0);
+        assert_eq!(f.script.count(), 1);
+
+        f.script.reply("next", "Hello", &[]);
+        f.engine
+            .send("chat", "follow-up", "Say hello", Value::Null)
+            .unwrap();
+        assert_eq!(f.turn("chat").ended, Ended::Idle);
+        let requests = f.script.requests();
+        assert_eq!(requests.len(), 2);
+        let [_, ModelItem::Assistant { reply, .. }, ModelItem::User(_)] = requests[1].as_slice()
+        else {
+            panic!("expected one settled assistant reply followed by the next prompt");
+        };
+        assert!(reply.text.is_empty() && reply.calls.is_empty());
+        assert_eq!(reply.replay["native"], "silent");
+    }
+}
+
+#[test]
 fn tool_calls_are_checked_claimed_and_answered_once_each() {
     support::tool_calls(memory());
 }

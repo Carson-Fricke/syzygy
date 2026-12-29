@@ -1,7 +1,7 @@
 //! The single render, send and read boundary. Only the transport owns credentials.
 use super::{
     Account, Cancellation, FrameStream, ModelItem, ProviderBinding, ProviderError, ProviderModel,
-    RequestOptions, Support, WireKind, checked_stream,
+    RequestOptions, Support, WireKind, provider::checked_request,
 };
 use std::io::Read;
 
@@ -259,8 +259,9 @@ pub fn dispatch<T: Transport + ?Sized>(
     let codec = transport.codec(request)?;
     let body = codec.render(request, row)?;
     let stream = transport.send(body, &account)?;
-    Ok(checked_stream(
+    Ok(checked_request(
         request.history,
+        request.options,
         codec.read(stream, binding)?,
     ))
 }

@@ -248,6 +248,46 @@ fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
 }
 
 #[test]
+fn a_clean_stop_cannot_replace_a_required_result() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let provider = provider(&server);
+    let requests = [
+        RequestOptions {
+            summarizing: true,
+            ..options()
+        },
+        RequestOptions {
+            tool_choice: ToolChoice::Required,
+            ..options()
+        },
+        RequestOptions {
+            output_format: Some(OutputFormat::JsonObject),
+            ..options()
+        },
+    ];
+    let count = requests.len();
+    let worker = thread::spawn(move || {
+        for _ in 0..count {
+            let (request, _) = request(&server);
+            send(
+                request,
+                &[
+                    json!({"id":"silent","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}),
+                ],
+                true,
+            );
+        }
+    });
+    for options in requests {
+        let frames = provider
+            .request(&[ModelItem::user("Answer")], &options)
+            .unwrap();
+        assert_eq!(frames.last().unwrap().unwrap_err().kind, ErrorKind::Empty);
+    }
+    worker.join().unwrap();
+}
+
+#[test]
 fn incomplete_replies_are_retryable_and_unknown_tools_reach_the_host() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let provider = provider(&server);
@@ -260,8 +300,9 @@ fn incomplete_replies_are_retryable_and_unknown_tools_reach_the_host() {
     let responses = [
         (vec![call("workspace__read", "tool_calls")], false),
         (vec![call("workspace__read", "length")], true),
-        (vec![text("r", " ", "stop")], true),
+        (vec![text("r", "", "tool_calls")], true),
         (vec![text("r", "Withheld", "content_filter")], true),
+        (vec![text("r", " ", "stop")], true),
         (vec![call("unsupported", "tool_calls")], true),
         (
             vec![
@@ -278,13 +319,15 @@ fn incomplete_replies_are_retryable_and_unknown_tools_reach_the_host() {
         }
     });
     let history = [ModelItem::user("Hi")];
-    let mut outcomes = (0..6).map(|_| complete(&provider, &history));
+    let mut outcomes = (0..7).map(|_| complete(&provider, &history));
     let mut failure = || outcomes.next().unwrap().unwrap_err().kind;
     assert!(matches!(failure(), ErrorKind::Transient { .. })); // no [DONE]
     assert_eq!(failure(), ErrorKind::Truncated);
-    assert_eq!(failure(), ErrorKind::Empty); // blank
-    assert!(ProviderError::new(ErrorKind::Empty, "blank").is_transient());
+    assert_eq!(failure(), ErrorKind::Invalid); // promised tool calls are missing
     assert_eq!(failure(), ErrorKind::Filtered);
+    let (silent, _) = outcomes.next().unwrap().unwrap();
+    assert_eq!(silent.text, " ");
+    assert!(silent.calls.is_empty());
     let (unknown, _) = outcomes.next().unwrap().unwrap();
     assert_eq!(unknown.calls[0].namespace, None);
     assert_eq!(unknown.calls[0].name, "unsupported");
@@ -741,8 +784,9 @@ fn unusable_replies_keep_evidence_and_usage_without_offering_calls() {
     assert_eq!(cut.evidence["finish_reason"], "length");
     assert_eq!(cut.evidence["usage"]["completion_tokens"], 9);
     assert_eq!(cut.usage.unwrap().output_tokens, Some(9));
-    let blank = failure();
-    assert!(blank.is_transient());
+    let (blank, _) = complete(&provider, &history).unwrap();
+    assert!(blank.text.trim().is_empty() && blank.calls.is_empty());
+    assert_eq!(blank.replay["finish_reason"], "stop");
     assert_eq!(blank.usage.unwrap().output_tokens, Some(0));
     let held = failure();
     assert_eq!(held.kind, ErrorKind::Filtered);

@@ -872,6 +872,43 @@ fn complete(claude: &Claude, history: &[ModelItem]) -> Result<ModelReply, Provid
 }
 
 #[test]
+fn thinking_only_end_turn_completes_and_replays_without_synthetic_text() {
+    let (server, claude) = server();
+    let stream = events(&[
+        json!({"type":"message_start","message":{"id":"silent","role":"assistant","content":[]}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Thinking."}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"test-signature"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":90}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let worker = thread::spawn(move || {
+        let (request, _) = receive(&server);
+        respond(
+            request,
+            200,
+            &[("Content-Type", "text/event-stream")],
+            stream,
+        );
+    });
+    let mut history = vec![ModelItem::user("Say nothing at all")];
+    let reply = complete(&claude, &history).unwrap();
+    worker.join().unwrap();
+    assert!(reply.text.is_empty() && reply.calls.is_empty());
+    assert_eq!(reply.usage.as_deref().unwrap().output_tokens, Some(90));
+    let native = reply.replay["message"]["content"].clone();
+    assert_eq!(native[0]["type"], "thinking");
+    history.push(ModelItem::Assistant {
+        reply,
+        results: vec![],
+    });
+    history.push(ModelItem::user("Now say hello"));
+    let request = prepare_for(&claude, &history);
+    assert_eq!(request["messages"][1]["content"], native);
+}
+
+#[test]
 fn requests_reach_the_messages_api_as_syzygy() {
     let (server, claude) = server();
     let fixture = fixture();

@@ -3,6 +3,7 @@
 
 use std::{collections::HashSet, error::Error as StdError, fmt, time::Duration};
 
+use crate::{OutputChannel, session::blank};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -57,7 +58,7 @@ pub struct RequestOptions {
     /// Request the provider's clear-thinking policy with every turn retained.
     pub context_management: bool,
     pub presentation: super::Presentation,
-    /// The last user message requests a checkpoint of the preceding history.
+    /// The request must produce a checkpoint summary of the preceding history.
     pub summarizing: bool,
     /// Local lifetime only. Never included in a request body or audit.
     pub cancellation: Option<Cancellation>,
@@ -149,7 +150,7 @@ pub enum ErrorKind {
     Rejected,
     /// The provider withheld the generation. Partial text is display-only.
     Filtered,
-    /// A completed generation contained neither text nor calls.
+    /// A completion omitted required output or discarded streamed text.
     Empty,
     /// A generation limit cut off the reply. Its calls must never run.
     Truncated,
@@ -338,8 +339,24 @@ pub fn settled_calls<'a>(
 /// satisfy. The stream ends after the completed reply or the first error.
 pub fn checked_stream(
     history: &[ModelItem],
+    frames: impl Iterator<Item = Result<Frame, ProviderError>> + Send + 'static,
+) -> FrameStream {
+    checked_request(history, &RequestOptions::default(), frames)
+}
+
+pub(super) fn checked_request(
+    history: &[ModelItem],
+    options: &RequestOptions,
     mut frames: impl Iterator<Item = Result<Frame, ProviderError>> + Send + 'static,
 ) -> FrameStream {
+    // A clean terminal frame may intentionally say nothing, even after
+    // reasoning. It cannot satisfy a required result or erase visible deltas.
+    let mut needs_output = options.summarizing
+        || options.tool_choice == ToolChoice::Required
+        || matches!(
+            options.output_format,
+            Some(OutputFormat::JsonObject | OutputFormat::JsonSchema { .. })
+        );
     let previous: HashSet<String> = history
         .iter()
         .filter_map(|item| match item {
@@ -358,7 +375,11 @@ pub fn checked_stream(
             return None;
         }
         let frame = match frames.next()? {
-            Ok(Frame::Completed(reply)) => match check_reply(&reply, &previous) {
+            Ok(Frame::Delta(delta)) => {
+                needs_output |= delta.channel == OutputChannel::Text && !blank(&delta.text);
+                Ok(Frame::Delta(delta))
+            }
+            Ok(Frame::Completed(reply)) => match check_reply(&reply, &previous, needs_output) {
                 Ok(()) => Ok(Frame::Completed(reply)),
                 Err(error) => Err(error
                     .with_usage(reply.usage.as_deref().copied())
@@ -374,18 +395,17 @@ pub fn checked_stream(
 /// A reply needs an identity and fresh, distinct call identities. Arguments
 /// are not checked here: the tool layer validates them against the tool's
 /// schema and reports problems to the model, which can then correct itself.
-fn check_reply(reply: &ModelReply, previous: &HashSet<String>) -> Result<(), ProviderError> {
+fn check_reply(
+    reply: &ModelReply,
+    previous: &HashSet<String>,
+    needs_output: bool,
+) -> Result<(), ProviderError> {
     if reply.id.trim().is_empty() {
         return Err(ProviderError::invalid(
             "a completed reply needs an identity",
         ));
     }
-    if reply.calls.is_empty()
-        && reply
-            .text
-            .chars()
-            .all(|c| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
-    {
+    if needs_output && reply.calls.is_empty() && blank(&reply.text) {
         return Err(ProviderError::new(
             ErrorKind::Empty,
             "the provider returned no answer or tool calls",

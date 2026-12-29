@@ -33,11 +33,15 @@ impl From<&'static str> for MessageError {
 /// what Python's `str.strip` removes: Unicode whitespace and the four ASCII
 /// information separators, which FCA's messages have always rejected as blank.
 pub fn nonblank(value: String, field: &str) -> Result<String, MessageError> {
-    let blank = |c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c);
-    if value.chars().all(blank) {
+    if blank(&value) {
         return Err(MessageError(format!("{field} must be non-empty text")));
     }
     Ok(value)
+}
+
+pub(crate) fn blank(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
 }
 
 /// One operation a model asked for. The arguments are the model's text,

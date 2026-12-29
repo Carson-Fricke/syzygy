@@ -1178,7 +1178,7 @@ impl Turn<'_> {
             let options = RequestOptions {
                 context_management: false,
                 presentation: Default::default(),
-                summarizing: false,
+                summarizing: true,
                 provider_model: model.options.provider_model.clone(),
                 typed_tools: Default::default(),
                 provider_tools: vec![],
