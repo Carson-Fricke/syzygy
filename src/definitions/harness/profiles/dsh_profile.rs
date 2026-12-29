@@ -3,6 +3,9 @@ use super::*;
 // DeepSeek Harness dsh-v0.3.0-rc.3, MIT. See third_party/dsh.
 pub(super) struct Dsh(pub(super) Vec<NativeTool>);
 impl Profile for Dsh {
+    fn usage_notices(&self) -> bool {
+        false
+    }
     fn summary(&self, model: &ModelFacts) -> Option<runtime::engine::Compaction> {
         Some(syzygy_plain::summary(model))
     }

@@ -1,4 +1,6 @@
 use super::*;
+use claude_code::usage::Countdown;
+use runtime::contracts::model::{ModelItem, ModelReply, TokenUsage, ToolOutput, ToolResult};
 
 impl Profile for Claude {
     fn replay_transport_failures(&self) -> bool {
@@ -64,29 +66,38 @@ impl Profile for Claude {
                 && agent.spec().metadata.get("builtin_delegates").is_some(),
         )
     }
+    fn usage_notices(&self) -> bool {
+        false
+    }
+    fn prepare_tool_results(
+        &self,
+        model: &str,
+        reply: &ModelReply,
+        usage: Option<TokenUsage>,
+        results: &mut [ToolResult],
+    ) -> Option<ModelItem> {
+        for call in &reply.calls {
+            if call.namespace.is_none()
+                && matches!(call.name.as_str(), "NotebookEdit" | "ScheduleWakeup")
+                && let Some(result) = results
+                    .iter_mut()
+                    .find(|r| r.call_id == call.call_id && r.output.error)
+            {
+                result.output = ToolOutput::text(format!(
+                    "<tool_use_error>Error: No such tool available: {0}. {0} is disabled for this session, in subagents as well as here.</tool_use_error>",call.name
+                )).failed();
+            }
+        }
+        Countdown::for_model(model)?.after_tools(usage, results)
+    }
     fn prepare_history(
         &self,
-        history: &mut Vec<runtime::contracts::model::ModelItem>,
+        history: &mut Vec<ModelItem>,
         checkpoint: Option<(usize, &runtime::engine::CompactionCheckpoint)>,
     ) {
-        use runtime::contracts::model::ModelItem;
         let mut silent = 0;
         let mut i = 0;
         while i < history.len() {
-            if let ModelItem::Assistant { reply, results } = &mut history[i] {
-                for call in &reply.calls {
-                    if call.namespace.is_none()
-                        && matches!(call.name.as_str(), "NotebookEdit" | "ScheduleWakeup")
-                        && let Some(result) = results
-                            .iter_mut()
-                            .find(|r| r.call_id == call.call_id && r.output.error)
-                    {
-                        result.output = runtime::contracts::model::ToolOutput::text(format!(
-                            "<tool_use_error>Error: No such tool available: {0}. {0} is disabled for this session, in subagents as well as here.</tool_use_error>",call.name
-                        )).failed();
-                    }
-                }
-            }
             match &history[i] {
                 ModelItem::Assistant { reply, .. } if checkpoint.is_some_and(|(at, _)| i == at) => {
                     let checkpoint = checkpoint.map(|(_, c)| c);
@@ -265,10 +276,25 @@ impl Profile for Claude {
             text.push_str("\n\n");
             text.push_str(guidance);
         }
-        blocks.push(block(
-            Role::Instruction,
-            format!("{text}\n\nToday's date is {}.", f.date),
-        ));
+        let date = format!("Today's date is {}.", f.date);
+        if let Some(countdown) = Countdown::for_model(agent.model()) {
+            let initial = changed
+                .contains(&FactKind::Workspace)
+                .then(|| countdown.reminder(0));
+            let notes = initial.into_iter().chain([countdown.envelope(date)]);
+            if matches!(countdown, Countdown::User) {
+                blocks.extend(notes.map(|note| block(Role::UserNote, note)));
+            } else {
+                for note in notes {
+                    text.push_str("\n\n");
+                    text.push_str(&note);
+                }
+            }
+        } else {
+            text.push_str("\n\n");
+            text.push_str(&date);
+        }
+        blocks.push(block(Role::Instruction, text));
         blocks
     }
     fn notice(&self, n: &Notice) -> Block {

@@ -223,6 +223,103 @@ fn claude_code_profile_matches_the_captured_request_through_a_tool_call() {
     compare::requests(&[first, second], &actual);
 }
 
+#[test]
+fn claude_countdowns_follow_the_captured_model_and_each_completed_tool_batch() {
+    for model in [
+        "claude-sonnet-4-6",
+        "claude-sonnet-5",
+        "claude-opus-4-8",
+        "claude-opus-5-5",
+    ] {
+        let directory = tempdir().unwrap();
+        let (chats, mut binding) = delegating_session(directory.path(), "ask", model, model);
+        binding.facts.date = "2026-12-17".parse().unwrap();
+        chats.create("chat", &binding).unwrap();
+        let path = directory.path().join("notes.txt");
+        fs::write(&path, "hello").unwrap();
+        let args = json!({"file_path":path}).to_string();
+        let script = Arc::new(Script::serving(model));
+        let calls = [("c1", "Read", args.as_str()), ("c2", "Read", args.as_str())];
+        for (id, calls, tokens) in [
+            ("r1", &calls[..], 60_398),
+            ("r2", &[("c3", "Read", args.as_str())][..], 60_399),
+        ] {
+            let mut reply = support::reply(id, "", calls);
+            reply.usage = Some(Box::new(runtime::contracts::model::TokenUsage {
+                input_tokens: Some(tokens),
+                output_tokens: Some(5),
+                ..Default::default()
+            }));
+            script.then(vec![Step::Complete(reply)]);
+        }
+        script.reply("r3", "Done.", &[]);
+        let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
+        assert_eq!(
+            chats
+                .drive("chat", run, input("input", "Read notes.txt"))
+                .unwrap(),
+            Finish::Done
+        );
+        let actual = bodies(&script, &binding);
+        assert_eq!(actual.len(), 3);
+        if model == "claude-opus-5-5" {
+            assert!(
+                actual
+                    .iter()
+                    .all(|body| !body["messages"].to_string().contains("<total_tokens>"))
+            );
+            continue;
+        }
+        let wrap = |text: &str| {
+            if model == "claude-opus-4-8" {
+                text.to_owned()
+            } else {
+                format!("<system-reminder>\n{text}\n</system-reminder>")
+            }
+        };
+        let start = wrap("<total_tokens>15000000 tokens left</total_tokens>");
+        let date = wrap("Today's date is 2026-12-17.");
+        let first = wrap("<total_tokens>14939597 tokens left</total_tokens>");
+        let second = wrap("<total_tokens>14939596 tokens left</total_tokens>");
+        let messages = &actual[2]["messages"];
+        for (i, body) in actual.iter().enumerate() {
+            assert_eq!(
+                body["messages"]
+                    .to_string()
+                    .matches("<total_tokens>")
+                    .count(),
+                i + 1,
+                "{model}"
+            );
+        }
+        assert_eq!(messages[3]["content"][0]["content"], "1\thello");
+        if model == "claude-sonnet-4-6" {
+            assert_eq!(messages[0]["role"], "user");
+            assert_eq!(messages[0]["content"][0]["text"], start);
+            assert_eq!(messages[0]["content"][1]["text"], date);
+            assert_eq!(
+                messages[3]["content"][1]["content"],
+                format!("1\thello\n\n{first}")
+            );
+            assert_eq!(
+                messages[5]["content"][0]["content"],
+                format!("1\thello\n\n{second}")
+            );
+        } else {
+            assert_eq!(messages[1]["role"], "system");
+            assert!(
+                messages[1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("{start}\n\n{date}"))
+            );
+            assert_eq!(messages[4], json!({"role":"system","content":first}));
+            assert_eq!(messages[7]["role"], "system");
+            assert_eq!(messages[7]["content"][0]["text"], second);
+        }
+    }
+}
+
 fn restricted() -> Value {
     serde_json::from_str(include_str!(
         "../../../definitions/harness/tests/fixtures/claude-2.1.347/restricted.json"

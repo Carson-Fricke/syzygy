@@ -9,6 +9,15 @@ unchanged.
 * Claude Code 2.1.347, captured with capture_results.py. Retained the
   working prompt, seven core tools and generation settings. Removed billing,
   client identity, messages, metadata, other tools and local memory paths.
+* The countdown assertions in the app's chat tests use additional Claude
+  Code 2.1.347 loopback captures with default settings. Two Read batches
+  reported 60,121 then 60,122 input tokens, 200 cached, 77 cache creation
+  and 5 output tokens each. The opening allowance was 15,000,000. Each
+  later value subtracts the preceding request's total from that allowance.
+  Sonnet 4.6 wrapped the initial user note and appended later reminders
+  to the last tool result. Sonnet 5 wrapped system reminders. Opus 4.8
+  used unwrapped system reminders and Opus 5.5 omitted the countdown.
+  The allowance is independent of the model's context window.
 * The additional `claude-2.1.347/sessions.json` fragments came from the same
   pinned Windows executable against the loopback mock with a new HOME,
   synthetic key and disposable project per scenario. The mock requested

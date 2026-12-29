@@ -44,6 +44,10 @@ Native Syzygy workflows remain responsible for deterministic orchestration.
 
 ### Tool grants and context
 
+- Codex, DSH and Claude Code omit the runtime's periodic context estimates
+  from their requests. The capacity threshold still triggers checkpoints.
+  Claude Code uses the [captured model conventions](tests/fixtures/PROVENANCE.md)
+  for its token countdown. The plain profile keeps the runtime estimates.
 - The default Claude coding chat uses Bash, Read, Write, Edit, Glob, Grep,
   Agent, ListAgents, ReportFindings, Skill and ToolSearch. The twelfth
   opening declaration is the deferred tool placeholder. Explicit tool and

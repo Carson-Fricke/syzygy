@@ -1,6 +1,10 @@
 use super::*;
 
 impl Profile for Codex {
+    // The pinned model catalog disables token budget reminders by default.
+    fn usage_notices(&self) -> bool {
+        false
+    }
     fn permissions_on_prompt(&self) -> bool {
         true
     }

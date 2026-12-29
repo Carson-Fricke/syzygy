@@ -96,6 +96,11 @@ impl Notice {
 }
 
 impl StoredMessage {
+    pub(crate) fn usage_notice(&self) -> bool {
+        self.source == sources::RUNTIME
+            && matches!(notice_kind(self), Some(NoticeKind::Usage { .. }))
+    }
+
     /// Transport bookkeeping, identified by the producer and structured
     /// failure. Truncation has separate recovery instructions for the model.
     pub(crate) fn transport_failure(&self) -> bool {

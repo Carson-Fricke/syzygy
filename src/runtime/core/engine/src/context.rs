@@ -204,6 +204,7 @@ pub(crate) fn assemble_matching(
 ) -> Result<Vec<ModelItem>, Error> {
     let order = Order::new(state);
     let replay_failures = profile.replay_transport_failures();
+    let usage_notices = profile.usage_notices();
     let mut scope: Vec<&StoredMessage> = order
         .visible(checkpoint)
         .filter(|message| include(&order, message))
@@ -211,6 +212,7 @@ pub(crate) fn assemble_matching(
         // corresponding job end exactly once, including after a switch.
         .filter(|m| m.job_wakeup().is_none())
         .filter(|m| replay_failures || !m.transport_failure())
+        .filter(|m| usage_notices || !m.usage_notice())
         .collect();
     scope.sort_by_key(|message| order.key(message));
     let mut items = Vec::new();
@@ -250,11 +252,22 @@ pub(crate) fn assemble_matching(
         while let Some((_, item)) = added.next_if(|(at, _)| *at <= order.read(scope[index])) {
             items.push(item.clone());
         }
-        items.push(match item {
+        let mut projected = match item {
             Item::Ordinary { index } => ordinary(scope[index], origin, host),
             Item::Incomplete { index, reason } => incomplete(scope[index], reason),
             Item::Group { index, results } => group(&scope, index, &results, origin, host),
-        });
+        };
+        let reminder = match &mut projected {
+            ModelItem::Assistant { reply, results } if !results.is_empty() => {
+                let usage = order
+                    .request(scope[index])
+                    .and_then(|run| run.end.as_ref()?.1.usage);
+                profile.prepare_tool_results(&origin.0.model_id, reply, usage, results)
+            }
+            _ => None,
+        };
+        items.push(projected);
+        items.extend(reminder);
     }
     items.extend(added.map(|(_, item)| item.clone()));
     profile.prepare_history(&mut items, handoff);

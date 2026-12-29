@@ -436,6 +436,23 @@ pub trait Profile: Send + Sync {
     fn replay_transport_failures(&self) -> bool {
         true
     }
+    /// Emit and replay the runtime's periodic context estimates. Profiles
+    /// with native conventions can opt out without changing capacity checks.
+    fn usage_notices(&self) -> bool {
+        true
+    }
+    /// Format a completed batch and optionally follow it with a reminder.
+    /// Usage belongs to the request that made the calls. Changes affect
+    /// only the projected request, never the stored results.
+    fn prepare_tool_results(
+        &self,
+        _model: &str,
+        _reply: &syzygy_runtime_contracts::model::ModelReply,
+        _usage: Option<syzygy_runtime_contracts::model::TokenUsage>,
+        _results: &mut [syzygy_runtime_contracts::model::ToolResult],
+    ) -> Option<syzygy_runtime_contracts::model::ModelItem> {
+        None
+    }
     /// Prepare the model-visible history after the host has assembled the log.
     fn prepare_history(
         &self,

@@ -10,6 +10,16 @@ pub fn resources(
     tools: Arc<ToolSet>,
     summary: Option<Compaction>,
 ) -> Result<Resources, HostError> {
+    resources_with_usage(conversation, model, tools, summary, true)
+}
+
+pub fn resources_with_usage(
+    conversation: &Conversation,
+    model: Model,
+    tools: Arc<ToolSet>,
+    summary: Option<Compaction>,
+    usage_notices: bool,
+) -> Result<Resources, HostError> {
     let binding = cfg::ProviderBinding {
         provider: (&model.profile).into(),
         account: model.provider.connection().into(),
@@ -96,15 +106,26 @@ pub fn resources(
             summary,
             reasoning: levels,
         }],
-        |summaries| Arc::new(Scripted(summaries)),
+        |summaries| {
+            Arc::new(Scripted {
+                summaries,
+                usage_notices,
+            })
+        },
     )
 }
 
 use syzygy_runtime_engine::configuration as cfg;
 
 /// Scripted requests observe the engine's events without installing any product profile.
-struct Scripted(std::collections::BTreeMap<cfg::ModelRef, Compaction>);
+struct Scripted {
+    summaries: std::collections::BTreeMap<cfg::ModelRef, Compaction>,
+    usage_notices: bool,
+}
 impl cfg::Profile for Scripted {
+    fn usage_notices(&self) -> bool {
+        self.usage_notices
+    }
     fn id(&self) -> String {
         "scripted".into()
     }
@@ -145,6 +166,6 @@ impl cfg::Profile for Scripted {
         }
     }
     fn summary(&self, m: &cfg::ModelFacts) -> Option<Compaction> {
-        self.0.get(&m.model).cloned()
+        self.summaries.get(&m.model).cloned()
     }
 }

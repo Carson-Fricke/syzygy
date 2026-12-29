@@ -1,7 +1,7 @@
 //! Context compaction, as FCA does it, on the log.
 //!
 //! Before each model request the engine estimates the whole request. From
-//! half the window on, the model gets a usage notice in each new 5% band.
+//! half the window on, profiles using runtime notices get one per new 5% band.
 //! When the model asked for a checkpoint with the compact tool, or the
 //! request would not fit, the oldest consumed history is summarised by the
 //! same model without executing tools, and a `checkpoint` entry stands in for it from
@@ -367,7 +367,11 @@ impl Turn<'_> {
                 Planned::Nothing => {}
             }
         }
-        self.notify(state, &compaction.policy, usage, tools)
+        if context.profile.usage_notices() {
+            self.notify(state, &compaction.policy, usage, tools)
+        } else {
+            Ok(None)
+        }
     }
 
     /// From half the window on, tell the model how full its context is,
@@ -394,7 +398,7 @@ impl Turn<'_> {
             .iter()
             .rev()
             .take_while(|message| message.position() > since)
-            .find(|message| message.id().starts_with(USAGE))
+            .find(|message| message.usage_notice())
             .and_then(|message| {
                 let usage = message.result("context_usage")?;
                 let tokens = usage.get("estimated_input_tokens")?.as_u64()?;

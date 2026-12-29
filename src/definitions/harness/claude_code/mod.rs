@@ -13,6 +13,7 @@ pub mod delegation;
 mod pages;
 pub(crate) mod project;
 mod state;
+pub(crate) mod usage;
 pub(crate) mod worktree;
 
 use std::{path::Path, path::PathBuf, sync::Arc};

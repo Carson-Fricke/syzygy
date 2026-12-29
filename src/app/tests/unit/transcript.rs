@@ -73,6 +73,58 @@ impl Fixture {
 }
 
 #[test]
+fn runtime_usage_is_hidden_even_when_a_prompt_has_identical_text() {
+    use runtime::{
+        contracts::session::{MessageContent, MessageDirection, SessionMessage},
+        engine::{Delivery, sources},
+    };
+    let f = fixture();
+    let text = "Context usage estimate";
+    f.script.reply("r1", "Ready.", &[]);
+    assert_eq!(f.drive("first", text), Finish::Done);
+    let result = serde_json::json!({"context_usage": {
+        "window_tokens": 1000, "estimated_input_tokens": 600, "estimated_used_percent": 60.0,
+        "reserved_output_tokens": 100, "reserved_safety_tokens": 50, "remaining_input_tokens": 250
+    }});
+    let content = MessageContent::new(
+        text,
+        sources::RUNTIME,
+        None,
+        result.as_object().cloned(),
+        vec![],
+    )
+    .unwrap();
+    let message =
+        SessionMessage::new("estimate", MessageDirection::Incoming, Arc::new(content), 0).unwrap();
+    f.chats
+        .engine()
+        .deliver("chat", Delivery::new(message, sources::RUNTIME))
+        .unwrap();
+    let mut transcript = Transcript::default();
+    let events = f.events();
+    assert!(events.iter().any(|event| matches!(
+        &event.fact,
+        Fact::Notice(read::Notice {
+            kind: NoticeKind::Usage { .. },
+            ..
+        })
+    )));
+    for event in events {
+        transcript.apply(&event);
+    }
+    let [turn] = &transcript.turns[..] else {
+        panic!("expected one prompt")
+    };
+    assert_eq!(turn.prompt, text);
+    assert!(
+        !turn
+            .work
+            .iter()
+            .any(|work| matches!(work, Work::Message(_, body) if body == text))
+    );
+}
+
+#[test]
 fn loading_a_tool_stays_in_the_original_turn_during_replay() {
     let f = fixture();
     f.script.reply(

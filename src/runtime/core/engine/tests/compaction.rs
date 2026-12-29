@@ -84,6 +84,7 @@ impl Transport for Capable {
 }
 
 struct CompactingHost {
+    usage_notices: AtomicBool,
     script: Arc<Script>,
     tools: Arc<ToolSet>,
     compaction: Mutex<Option<Compaction>>,
@@ -98,7 +99,7 @@ impl Host for CompactingHost {
         conversation: &Conversation,
         _: Option<&syzygy_runtime_engine::configuration::Configuration>,
     ) -> Result<syzygy_runtime_engine::configuration::Resources, HostError> {
-        scripted::resources(
+        scripted::resources_with_usage(
             conversation,
             Model {
                 provider: Arc::new(Capable(Arc::clone(&self.script))),
@@ -117,6 +118,7 @@ impl Host for CompactingHost {
                 );
                 c
             }),
+            self.usage_notices.load(Ordering::Relaxed),
         )
     }
 
@@ -201,6 +203,7 @@ fn open(log: Arc<dyn Log>, policy: Option<ContextPolicy>, max_iterations: usize)
     let script = Arc::new(Script::default());
     let runs = Arc::new(AtomicUsize::new(0));
     let host = Arc::new(CompactingHost {
+        usage_notices: AtomicBool::new(true),
         script: Arc::clone(&script),
         tools: Arc::new(tools(Arc::clone(&runs))),
         compaction: Mutex::new(policy.map(|policy| Compaction {
@@ -572,6 +575,17 @@ fn usage_notices_start_at_half_the_window_in_five_percent_steps() {
     assert_eq!(result["context_usage"]["estimated_input_tokens"], 560);
     assert_eq!(result["context_usage"]["estimated_used_percent"], 56.0);
     assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+
+    // A profile switch must also handle estimates already in the log.
+    f.host.usage_notices.store(false, Ordering::Relaxed);
+    f.seed("chat", 5, 1, 100);
+    f.script.reply("e", "Done.", &[]);
+    f.send("chat", "input-e", "Context usage estimate");
+    f.turn("chat");
+    assert_eq!(notices(&f), all, "no new notice in the next band");
+    let request = f.requests().pop().unwrap();
+    assert!(!contains(&request, "context_usage"));
+    assert!(contains(&request, "Context usage estimate"));
 }
 
 #[test]
@@ -645,6 +659,7 @@ fn an_image_counts_by_its_size_and_its_bytes_never_reach_a_summary() {
 #[test]
 fn the_capacity_backstop_summarises_consumed_history_and_keeps_late_input() {
     let f = fixture();
+    f.host.usage_notices.store(false, Ordering::Relaxed);
     let rule = SessionMessage::new(
         "rule",
         MessageDirection::Instruction,

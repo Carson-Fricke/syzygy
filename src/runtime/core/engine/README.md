@@ -128,9 +128,12 @@ an invocation is the position of its `model` entry, and its reply is
   tools and replay evidence included, with `Host::estimate_tokens`: a third
   of the UTF-8 bytes unless the host counts otherwise. An image in a result
   counts as 1,600 tokens whatever its size, and a summary request reads that
-  it was there without its bytes. From half the window
-  on, a `notice:usage:` notice reports the estimate once per 5% band; it
-  never wakes the conversation or covers input. When the model called the
+  it was there without its bytes. By default, starting at half the window,
+  a `notice:usage:` notice reports the estimate once per 5% band. It
+  never wakes the conversation or covers input. Profiles can disable new
+  estimates and their replay with `Profile::usage_notices`. Capacity checks
+  still run. A profile can format its own reminder from a tool batch's
+  recorded usage in `Profile::prepare_tool_results`. When the model called the
   compact tool (`ToolSet::add_compact`, under the host's name; its `focus`
   reaches the summary as data) or the request would pass the input limit,
   the oldest consumed history is summarised by the same model without tools,

@@ -558,6 +558,10 @@ impl Transcript {
                     .unwrap_or_else(|| format!("Background task {id}"));
                 turn.work.push(Work::Background(label));
             }
+            Fact::Notice(read::Notice {
+                kind: NoticeKind::Usage { .. },
+                ..
+            }) => {}
             // The tool call already appears in the work group. Its extra
             // model context belongs in replay, not in the conversation UI.
             Fact::Notice(notice) if notice.message.source == runtime::engine::sources::TOOL => {}
