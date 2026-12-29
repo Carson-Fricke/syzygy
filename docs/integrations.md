@@ -1,10 +1,57 @@
-# Integrations in Syzygy
+# Customize and integrations in Syzygy
 
 Design proposal for the desktop and terminal. This describes intended behavior. The [current MCP setup](../src/definitions/harness/README.md#web-search-and-mcp) still uses the shared command grant.
 
 ## Decision
 
-Give the operator a **Customize** destination in the sidebar. Use **Browse** for discovery, **Installed** for management and the existing **Edit agent → Access** for authorization. In chat, show interactive MCP Apps at the point where a tool returns a result. Moving a chat between harnesses can change how a tool is called. It must never give the chat more access.
+**Customize** opens one application-wide tab for the current user's Syzygy home, normally `~/.syzygy`. It works even with no workspace open. Start with personal settings only. Keep conversation overrides in the chat and agent grants in **Agents → Access**. In chat, show interactive MCP Apps where a tool returns a result. Moving a chat between harnesses can change how a tool is called. It must never give the chat more access.
+
+## The Customize page
+
+Open it from the main sidebar, next to the application commands. Reuse the tab if it is open. Keep the current chat and draft intact. On first visit show **Settings**. Remember the last section for subsequent visits. A link from an agent, MCP result or skill opens the corresponding item directly. Back returns to the originating view.
+
+Use a persistent category list and one content area. Show **Application** and the resolved home path together. Keep that label static while only one scope exists. At narrow widths replace the category list with a section picker.
+
+| Section | What changes here |
+| --- | --- |
+| Settings | Desktop preferences and defaults for new chats. Show the active home and any explicit configuration path. |
+| Providers | Accounts, sign-in and model availability. Credentials remain private. |
+| Agents | Saved definitions. Reuse the existing General, Instructions and Access editor, including its save semantics. |
+| Tools | Application availability and defaults for built-in, hosted and contributed actions. Show the source and which agents use each action. Enabling availability never adds a grant to a saved agent. |
+| MCP servers | Add, import, authenticate, inspect and test a connection. Control inline MCP Apps and open the corresponding tools. |
+| Plugins | Installed packages, sources, updates and a Browse action for discovery. Link to contributed items in their own sections. |
+| Skills | Read, create, edit and choose how personal skills can be invoked. Inspect installed and built-in skills. |
+| Hooks | Review supported events, commands, enablement and approval requirements. A new hook starts disabled. Saving a command never runs it. |
+| Workflows | Saved workflows, phase assignments and required skills. Link to the existing workflow inspector for runs. |
+
+Each item shows its source and actual save destination. The page calls the same host operations as other editors. A chat's **More → Tools** changes that chat. A link from it to Customize makes the wider effect explicit. App-wide changes cannot silently expand an existing chat or an agent's grants. Revocations still apply before the next action.
+
+### Choosing a skill layout
+
+| Option | Behavior | Tradeoff |
+| --- | --- | --- |
+| Split view | Keep the list visible. Selecting a skill updates the detail pane with its description, source, invocation mode, agent usage and rendered instructions. **Expand** gives the detail the full content area. | Fastest when switching between skills. At small widths the list takes space away from the editor. |
+| Modal | A row opens a centered dialog above the list. Escape or Close returns focus to that row. | Good for a quick check. Comparing three skills requires repeatedly closing and opening the dialog. Long instructions and related files can crowd it. |
+| Full page | Selecting a row replaces the list with a dedicated detail page. **All skills** restores the previous filter, scroll position and selection. | Best for writing and inspecting supporting files. Browsing adds a navigation step. |
+
+**Recommendation.** Start in split view when the category list, skill list and reading pane fit. Use the same full page for **Expand**, long edits and narrow panes. Base this on the available pane width, including when Syzygy itself is split. Keep the same draft, cursor and selection across resizes. Reserve dialogs for short tasks such as copying a skill or confirming removal.
+
+Show the rendered instructions first. Editing a personal skill opens its source with **Save** and **Cancel**. Validate before writing and preserve unknown front matter. Keep a flat Markdown file flat. Editing a bundle writes its `SKILL.md` without moving its other files. Warn before discarding changes or overwriting an externally modified file. Make bundled and plugin sources read-only with **Copy to personal skills**. A copy gets a distinct identity and no implicit agent assignments. Existing saved overrides retain their current precedence.
+
+The skill's application setting limits availability to **On demand**, **Manual only** or **Off**. An agent can narrow that setting. Show the affected agents and link to Access for exceptions. Turning a skill off must explain any affected required workflow phases before saving. Required instructions cannot silently disappear.
+
+### Possible workspace settings later
+
+Add this only when a setting genuinely needs different values across projects. No workspace selector, override files or new workspace menu action ship in the initial design. Existing project discovery, workspace isolation and chat settings continue unchanged.
+
+Both future entry points would open the same page at the same section.
+
+- In the sidebar, **Workspace → … → Customize workspace** opens that workspace directly.
+- In Customize, turn the **Application** label into a picker with Application, recent workspaces and **Choose folder…**. Preserve the current section and item when applicable.
+
+Keep the selected workspace name and full path visible. Switching chat tabs must never change the target of an open editor. Show inherited values, explicit overrides and **Reset to application default**. Workspace changes are limited to supported fields. Keep credentials, installation trust and maximum grants under user control. Require a decision on unsaved edits before switching scope. Opening a repository never installs a package or enables a hook.
+
+## Integration concepts
 
 | Concept | What it means | What the operator controls |
 | --- | --- | --- |
@@ -42,9 +89,9 @@ The [desktop profile](https://github.com/deepseek-ai/deepseek-harness/blob/maste
 
 ## Desktop flow
 
-Open Customize in a regular workspace tab, preserving the chat. Browse offers search, type filters and preview before installation. Installed groups entries by origin with name, status and one primary action per row. Selecting a row opens a detail pane. At narrow widths drill into the same detail with Back. Show the source and scope, who uses the item, the connection and any action needed first. Put schema inspection, versions, logs and storage location behind details. Keep the agent picker and policy editor in their existing contexts.
+Within Plugins, Browse offers search, type filters and a preview before installation. Installed groups entries by origin with name, status and one primary action per row. Individual servers and skills also have their own sections. Show the source, who uses the item, the connection and any action needed first. Put schema inspection, versions and logs behind details.
 
-1. In **Customize → Browse**, choose a plugin, MCP server or skill. **Add custom** accepts a local package, server or skill. **Import** previews supported sources with conflicts, unresolved paths and credential requirements. Never modify another client's files. Scope shows personal or a named workspace. Every contributed item links back to its package.
+1. In **Customize → Plugins → Browse**, choose a package. **Add custom** accepts a local folder. In **MCP servers** or **Skills**, add an individual item directly. **Import** previews supported sources with conflicts, unresolved paths and credential requirements. Never modify another client's files. Every contributed item links back to its package.
 2. Open an example plugin, **Issue triage**. Review the source, version, requested network destination, one server and one skill. **Install** records the reviewed version without executing code, contacting that destination or enabling an agent. A standalone server starts at the next step.
 3. On **Tracker**, review the URL and account or the full executable, arguments, working directory and environment variable names. Choose **Connect and inspect**. Explicitly authorize starting a local process. Discovery lists tools, input schemas, resource support and any errors. Test performs discovery only. Show the negotiated version and last successful refresh.
 4. Choose **Assign to agent**. Open the existing **Edit agent → Access** for `primary`. Select **Allow** for `search_issues`, **Ask** for `create_issue`, leave `close_issue` and resource access **Off**. Enable the **Triage issues** skill on demand. Show the effective decision beside each choice. **Save** affects new chats. **Save and use in this chat** follows existing settings and reprocessing rules.
@@ -59,8 +106,11 @@ Use one catalog reader and writer across desktop and terminal. The following lay
 
 | Location | Authoritative data |
 | --- | --- |
+| `settings.json` (proposed) | Personal preferences, new-chat defaults, tool availability and skill invocation limits. Keep window layout in the existing `desktop-layout.json`. |
+| `hooks.json` (proposed) | Personal hook definitions for supported host events. Preserve the existing [Claude worktree hooks](../src/definitions/harness/claude_code/worktree.rs) in their project settings. Reuse shared [worktree permission checks](../src/definitions/tools/worktree.rs) for that operation. No automatic import or execution of package scripts. |
+| `workflows.json` | Existing application workflow catalog. |
 | `mcp.json` | Standalone server definitions in the existing top-level name map, including command or URL, arguments, bearer environment reference and tool limits. Keep the strict existing decoder. |
-| `integrations.json` (new) | Versioned installation index with package IDs, sources, pinned revisions, enabled flags, link to each server's definition, stable instance IDs, account references, reviewed fingerprints, workspace restrictions and inline display choices. No duplicate endpoints or secret values. |
+| `integrations.json` (new) | Versioned installation index with package IDs, sources, pinned revisions, enabled flags, links to server definitions, stable instance IDs, account references, reviewed fingerprints and inline display choices. No duplicate endpoints or secret values. |
 | `plugins/<installation-id>/<revision>/` (new) | Reviewed package contents. Resolve its contributed servers and skills in place. Keep personal overrides in the index. |
 | `skills/` | Existing flat Markdown and proposed personal `<name>/SKILL.md` bundles. Project skill files stay in their current locations. |
 | `agents.json` or the selected agent catalog | Agent selections keyed by stable contribution IDs, tool approval overrides, skill invocation modes and explicit app action grants. Changes to the catalog affect new chats unless applied to an open chat. |
@@ -105,7 +155,7 @@ Keep shared resource listing, template listing and reading where supported. Rest
 
 ## Policy, identity and changes
 
-**Authority.** Start with the trusted installation and permitted account. Intersect server limits, workspace restrictions, saved agent or explicit chat selection, parent ceiling, and active runtime policy. The most restrictive applicable decision wins. **Off** hides a tool and denies dispatch. **Ask** adds a prompt even in Autonomous. **Allow** still obeys the chat's approval mode. Ask and Accept Edits prompt for external execution. Initially classify opaque MCP calls as `Execute`, including resource requests. Keep them out of Read Only and Plan mode. Treat descriptions, annotations and results as untrusted input. A server claiming read-only behavior cannot authorize itself. A narrower classification needs a trusted effect contract.
+**Authority.** Start with the trusted installation and permitted account. Intersect application availability, server limits, saved agent or explicit chat selection, parent ceiling, and active runtime policy. The most restrictive applicable decision wins. **Off** hides a tool and denies dispatch. **Ask** adds a prompt even in Autonomous. **Allow** still obeys the chat's approval mode. Ask and Accept Edits prompt for external execution. Initially classify opaque MCP calls as `Execute`, including resource requests. Keep them out of Read Only and Plan mode. Treat descriptions, annotations and results as untrusted input. A server claiming read-only behavior cannot authorize itself. A narrower classification needs a trusted effect contract.
 
 **Identity.** Keep a stable installation ID, server instance ID and original case-sensitive tool name. Bind the instance to a reviewed definition and account. Persist a deterministic, collision-checked registry name per identity, independent of display labels. Map normalized collisions to stable distinct names. Fail closed on duplicate raw names within a server. Keep the schema digest, definition revision and account binding alongside the offer. Never use the friendly label, the normalized name alone or an access token as authority.
 
@@ -119,7 +169,7 @@ Keep shared resource listing, template listing and reading where supported. Rest
 
 ## Packaging and skills
 
-Use the [Agent Plugins format](https://agent-plugins.org/) as an import target. Start with root `plugin.json`, `skills/<name>/SKILL.md` and optional plugin `mcp.json`. Detect a supported manifest version before parsing. The existing Syzygy home `mcp.json` has its own schema. Translate both to the same internal server records. Report unsupported requirements before install. Support sandboxed MCP Apps. Defer executable hooks, in-process extension code, arbitrary desktop UI extensions and marketplace publishing. Never run install scripts as a side effect of inspection.
+Use the [Agent Plugins format](https://agent-plugins.org/) as an import target. Start with root `plugin.json`, `skills/<name>/SKILL.md` and optional plugin `mcp.json`. Detect a supported manifest version before parsing. The existing Syzygy home `mcp.json` has its own schema. Translate both to the same internal server records. Report unsupported requirements before install. Support sandboxed MCP Apps. Defer plugin-supplied executable hooks, in-process extension code, arbitrary desktop UI extensions and marketplace publishing. Never run install scripts as a side effect of inspection.
 
 Follow [Agent Skills progressive disclosure](https://agentskills.io/specification#progressive-disclosure). Show metadata first, load instructions on selection, read supporting files only as needed within the reviewed root. Offer **Off**, **Manual** and **On demand**. A manual skill can be selected by the operator but is absent from automatic discovery. A skill can recommend tools and display unavailable dependencies. It cannot grant access, start a server or execute a bundled script. Scripts use normal executable permissions.
 
@@ -140,6 +190,8 @@ Use the owners and dependencies in [ONTOLOGY.md](../ONTOLOGY.md). This proposal 
 The existing application tool registry requires its key to match the declaration name. Use one stable registry name before profile packaging. Keep the identity lookup in the host and harness. The current request snapshot hashes declarations, which can miss a changed endpoint or a nested tool hidden behind an unchanged script declaration. Verify the bound revision separately on dispatch and recovery. Check FCA's runtime and Python consumers and independently usable provider crates before any public contract change.
 
 ## Delivery and exit criteria
+
+Verify the application page with no workspace open, with a non-default `SYZYGY_HOME`, and with a chat using `--config`. Show any alternate catalog explicitly. Editing personal defaults must never write to the open repository. Verify keyboard navigation, cancel, external file changes, copying a package skill, resizing during an edit and returning from agent Access with the previous selection intact.
 
 1. **One complete path.** Add, trust, inspect and assign one server from the app. Support stdio and Streamable HTTP, legacy initialization and [modern MCP discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning). Resolve compatibility during discovery, never by retrying a mutation. Exercise one named tool with shell disabled through all four profiles, including Codex Code Mode. Preserve approvals, results and history.
    Include an inline MCP App fixture in this first path. Test a local edit, denied and allowed submissions, duplicate clicks, parallel nested results, transfer to a pane, blocked cross-server calls, forged messages, stale views after revocation, failed resource loads and text-only replay. Verify that no private metadata reaches any model or exported transcript and that reopening a result performs zero writes.
