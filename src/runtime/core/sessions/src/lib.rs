@@ -4,7 +4,8 @@
 //! output and delivery. This state records repeated failure signatures and
 //! chooses whether an already authorized operation should begin.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
+use syzygy_runtime_contracts::model::{ErrorKind, ProviderError};
 
 mod context;
 mod output;
@@ -31,8 +32,42 @@ pub fn wait_for_recovery<E>(
     assert_owned()
 }
 
-const RECOVERY_DELAYS: [f64; 3] = [1.0, 2.0, 4.0];
-const MAX_RECOVERY_DELAY: f64 = 60.0;
+const RECOVERY_DELAYS: [u64; 3] = [1, 2, 4];
+const MAX_RECOVERY_DELAY: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Reply,
+    Summary,
+}
+
+/// The host records this decision. A block needs fresh input, a fault also
+/// propagates to the host. Scheduled retries survive the current turn.
+pub enum Recovery {
+    Retry {
+        delay: Duration,
+        attempt: usize,
+        limit: usize,
+    },
+    Schedule,
+    Block,
+    Fault,
+}
+
+pub fn continuation_delay(
+    base: Duration,
+    cap: Duration,
+    attempt: u32,
+    requested: Option<Duration>,
+) -> Duration {
+    let requested = requested
+        .unwrap_or_default()
+        .min(Duration::from_secs(86_400));
+    base.saturating_mul(2_u32.pow(attempt.clamp(1, 5) - 1))
+        .min(cap)
+        .max(requested)
+}
+
 const MAX_IDENTICAL_FAILURES: usize = 3;
 
 #[derive(Default)]
@@ -61,29 +96,37 @@ impl SessionPolicy {
         self.provider_failures = 0;
     }
 
-    /// A provider failure can schedule a fresh request within the remaining slice.
+    /// Both replies and inline summaries spend the same retry budget.
+    /// Transport status is adapter evidence, never a second classification.
     pub fn provider_recovery(
-        &self,
-        retry_after: Option<f64>,
-        recoverable: bool,
-        has_remaining_iteration: bool,
-    ) -> Option<(f64, usize, usize)> {
-        let retry_after = retry_after.unwrap_or(0.0);
-        if !recoverable
-            || retry_after.is_nan()
-            || retry_after > MAX_RECOVERY_DELAY
-            || !has_remaining_iteration
-        {
-            return None;
+        &mut self,
+        error: &ProviderError,
+        purpose: Purpose,
+        more: bool,
+    ) -> Recovery {
+        if error.kind == ErrorKind::Fault {
+            return Recovery::Fault;
         }
-        let delay = RECOVERY_DELAYS
-            .get(self.provider_failures)?
-            .max(retry_after);
-        Some((delay, self.provider_failures + 1, RECOVERY_DELAYS.len()))
-    }
-
-    pub fn record_provider_recovery(&mut self) {
-        self.provider_failures += 1;
+        // An unusable checkpoint cannot be continued as a partial answer.
+        if !error.is_transient()
+            || (purpose == Purpose::Summary
+                && matches!(error.kind, ErrorKind::Empty | ErrorKind::Truncated))
+        {
+            return Recovery::Block;
+        }
+        let requested = error.retry_after().unwrap_or_default();
+        if more
+            && requested <= MAX_RECOVERY_DELAY
+            && let Some(&seconds) = RECOVERY_DELAYS.get(self.provider_failures)
+        {
+            self.provider_failures += 1;
+            return Recovery::Retry {
+                delay: Duration::from_secs(seconds).max(requested),
+                attempt: self.provider_failures,
+                limit: RECOVERY_DELAYS.len(),
+            };
+        }
+        Recovery::Schedule
     }
 
     pub fn observe_tool_failures(&mut self, signature: Vec<(String, String)>) -> bool {

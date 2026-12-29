@@ -53,6 +53,10 @@ pub trait BatchShell: CommandRunner + BackgroundJobs {}
 impl<T: CommandRunner + BackgroundJobs> BatchShell for T {}
 
 pub trait CommandRunner: Send + Sync {
+    /// Lets fixed local helpers honor the same stop signal as shell calls.
+    fn cancelled(&self) -> bool {
+        false
+    }
     /// Run a command until it exits, or stop it at its limit.
     fn run(&self, command: &Command) -> Result<Ran, String>;
 }

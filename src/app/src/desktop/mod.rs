@@ -1,4 +1,5 @@
 //! GPUI host for the same conversations and provider bindings as the CLI.
+mod attachments;
 mod branches;
 #[cfg(windows)]
 pub(crate) mod browser;
@@ -27,7 +28,7 @@ mod worker;
 use super::{
     ChatOptions, Result,
     catalog::Home,
-    chats::{Chats, Finish, blocked_message},
+    chats::{Chats, Finish, Prompt, blocked_message},
     providers,
     settings::{self, Edit},
 };
@@ -115,6 +116,7 @@ struct Submission {
     prompt: String,
     tab: Id,
     draft: String,
+    images: Vec<attachments::ImageSlot>,
     target: Destination,
 }
 
@@ -156,7 +158,7 @@ struct Chat {
     resumable: bool,
     submitted: Option<Submission>,
     /// Failed sends whose original composer was closed or already has new text.
-    unsent: VecDeque<String>,
+    unsent: VecDeque<Submission>,
     /// Actions waiting for the operator, oldest first.
     approvals: VecDeque<worker::PendingApproval>,
     error: Option<String>,

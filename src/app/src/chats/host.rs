@@ -55,7 +55,7 @@ fn scoped_registry(
     syzygy_app_definitions::workflows::register(&mut registry, &workflows, config);
     providers::add(&mut registry, account, config.model(), recorded)?;
     let browser = home.browser;
-    syzygy_local_tools::web::register(
+    syzygy_harness::profiles::web::register(
         &mut registry,
         facts,
         syzygy_local_tools::approve::gate(facts.permissions, approve.clone()),

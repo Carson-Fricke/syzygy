@@ -233,7 +233,8 @@ impl LocalShell {
         let job = job_id(&owner.conversation, &id);
         let pid = lock(&live.child).id();
         let held = hold(owner, &job).and_then(|hold| {
-            let job = Job::new(job, SESSION).with_detail(json!({"command": shell.argv}));
+            let job =
+                Job::new(job, SESSION).with_detail(json!({"command": shell.argv,"cwd":shell.cwd}));
             start_job(owner, job, pid).map(|()| hold)
         });
         match held {

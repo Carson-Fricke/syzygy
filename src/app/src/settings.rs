@@ -34,7 +34,11 @@ pub(crate) enum Edit {
 impl Edit {
     /// `config` with this change. `provider` serves the chat now.
     pub(crate) fn apply(self, config: &AgentConfig, provider: &str) -> Result<AgentConfig> {
-        Ok(match self {
+        let selects_harness = matches!(
+            self,
+            Self::Model { .. } | Self::Harness(_) | Self::Reset(Field::Model | Field::Harness)
+        );
+        let next = match self {
             Self::Model {
                 provider: to,
                 model,
@@ -59,7 +63,12 @@ impl Edit {
             Self::Application(tools) => config.with_tools(tools)?,
             Self::Reset(field) => config.reset(field)?,
             Self::Agent(agent) => *agent,
-        })
+        };
+        if selects_harness {
+            syzygy_app_definitions::agents::refresh_delegates(next)
+        } else {
+            Ok(next)
+        }
     }
 }
 

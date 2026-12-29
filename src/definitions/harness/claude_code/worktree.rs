@@ -1,51 +1,80 @@
-//! A local child checkout stays available for inspection and replay.
-use runtime::workspace::{Workspace, plain};
-use std::{fs, path::PathBuf, process::Command};
-use syzygy_local_tools::Approve;
-
-use runtime::engine::{ToolContext, ToolError, ToolOutcome, Window, read::Fact};
+//! Translate session conventions to the shared, authorized Git operations.
+use runtime::{
+    engine::{ToolContext, ToolError, ToolOutcome, Window, kinds, read::Fact},
+    workspace::{Workspace, plain, project},
+};
 use serde_json::{Map, Value, json};
-use std::path::Path;
+use std::path::PathBuf;
+use syzygy_local_tools::{Approve, worktree};
 
-fn git(root: &Path) -> Command {
-    let mut git = Command::new("git");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        git.creation_flags(0x08000000);
-    }
-    git.current_dir(root)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
-    git
+const DIRECTORY: &str = ".claude/worktrees";
+const SESSION: &str = "claude.worktree";
+
+fn setting(ws: &Workspace, key: &str) -> Option<Value> {
+    [".claude/settings.local.json", ".claude/settings.json"]
+        .into_iter()
+        .find_map(|file| {
+            let (_, text) = project::file(ws, &ws.root().join(file))?;
+            serde_json::from_str::<Value>(&text)
+                .ok()?
+                .pointer(key)
+                .cloned()
+        })
 }
 
-fn run(command: &mut Command) -> Result<String, String> {
-    let output = command.output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().into());
+fn fresh(ws: &Workspace) -> Result<bool, String> {
+    match setting(ws, "/worktree/baseRef") {
+        None => Ok(true),
+        Some(v) if v == "fresh" => Ok(true),
+        Some(v) if v == "head" => Ok(false),
+        _ => Err("Expected worktree.baseRef to be fresh or head.".into()),
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim_end().into())
 }
 
-fn authorize(approve: &dyn Approve, root: &Path, command: &str) -> Result<(), String> {
-    if !syzygy_local_tools::approve::command(approve, root, command).map_err(|e| e.to_string())? {
-        return Err("Worktree operation was declined.".into());
+fn hook(
+    ctx: &ToolContext,
+    ws: &Workspace,
+    approve: &dyn Approve,
+    action: worktree::Hook<'_>,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let event = match action {
+        worktree::Hook::Create => "WorktreeCreate",
+        worktree::Hook::Remove(_) => "WorktreeRemove",
+    };
+    let config = setting(ws, &format!("/hooks/{event}"));
+    let commands: Vec<_> = config
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group["hooks"].as_array())
+        .flatten()
+        .filter(|h| h["type"] == "command")
+        .filter_map(|h| h["command"].as_str())
+        .collect();
+    let [command] = commands.as_slice() else {
+        if commands.is_empty() && event == "WorktreeCreate" {
+            return Err("Cannot create a worktree: not in a git repository and no WorktreeCreate hooks are configured. Configure WorktreeCreate/WorktreeRemove hooks in settings.json to use worktree isolation with other VCS systems.".into());
+        }
+        return Err(format!(
+            "Expected one {event} command hook in settings.json."
+        ));
+    };
+    let mut input = json!({"session_id":ctx.conversation,"cwd":plain(ws.root()),"hook_event_name":event,"name":name});
+    if let worktree::Hook::Remove(path) = action {
+        input["worktree_path"] = json!(path);
     }
-    Ok(())
+    worktree::hook(ctx, approve, ws, action, command, &input)
 }
 
-fn checkout(
+pub(super) fn create(
+    ctx: &ToolContext,
     ws: &Workspace,
     approve: &dyn Approve,
     name: &str,
     branch: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let root = plain(ws.root());
-    if !root.join(".git").exists() {
-        return Err("Cannot create a worktree: not in a git repository and no WorktreeCreate hooks are configured. Configure WorktreeCreate/WorktreeRemove hooks in settings.json to use worktree isolation with other VCS systems.".into());
-    }
     if name.len() > 64
         || name.split('/').any(|p| {
             p.is_empty()
@@ -59,40 +88,21 @@ fn checkout(
     {
         return Err("Invalid worktree name.".into());
     }
-    let relative = format!(".claude/worktrees/{name}");
-    let resolve = || {
-        ws.resolve(&relative)
-            .map(|p| plain(&p))
-            .map_err(|e| e.to_string())
-    };
-    let path = resolve()?;
-    if path.symlink_metadata().is_ok() {
-        return Err("The worktree path already exists.".into());
+
+    if !worktree::repository(ws.root()) {
+        return hook(ctx, ws, approve, worktree::Hook::Create, name);
     }
-    let flags = branch.map_or("--detach".into(), |b| format!("-b {b}"));
-    authorize(
+    worktree::checkout(
+        ctx,
+        ws,
         approve,
-        &root,
-        &format!("git worktree add {flags} -- {relative} HEAD"),
-    )?;
-    fs::create_dir_all(path.parent().ok_or("invalid worktree path")?).map_err(|e| e.to_string())?;
-    let path = resolve()?;
-    let mut add = git(&root);
-    add.args(["worktree", "add"]);
-    match branch {
-        Some(branch) => add.args(["-b", branch]),
-        None => add.arg("--detach"),
-    };
-    run(add.arg("--").arg(&path).arg("HEAD"))
-        .map_err(|e| format!("Cannot create an isolated worktree: {e}"))?;
-    Ok(path)
+        &format!("{DIRECTORY}/{name}"),
+        branch,
+        fresh(ws)?,
+    )
 }
 
-pub(super) fn create(ws: &Workspace, approve: &dyn Approve) -> Result<PathBuf, String> {
-    checkout(ws, approve, &random_name(), None)
-}
-
-fn random_name() -> String {
+pub(super) fn random_name() -> String {
     format!(
         "agent-{}",
         syzygy_local_tools::process::random_id(12, b"0123456789abcdef")
@@ -100,12 +110,17 @@ fn random_name() -> String {
 }
 
 fn active(ctx: &ToolContext) -> Result<Option<Value>, ToolError> {
+    if let Some(saved) = super::state::latest(ctx, SESSION)? {
+        return Ok((!saved.is_null()).then_some(saved));
+    }
+    // Sessions created before the indexed state entry used only the receipt.
     let events = ctx
         .engine
         .events(
             &ctx.conversation,
             Window {
                 newest_first: true,
+                kinds: &[kinds::MESSAGE],
                 ..Default::default()
             },
         )
@@ -131,6 +146,12 @@ fn active(ctx: &ToolContext) -> Result<Option<Value>, ToolError> {
     Ok(None)
 }
 
+fn origin(state: &Value) -> Result<PathBuf, ToolError> {
+    Ok(PathBuf::from(
+        state["from"].as_str().ok_or("missing worktree origin")?,
+    ))
+}
+
 pub(crate) fn switch(
     ctx: &ToolContext,
     args: &Map<String, Value>,
@@ -139,105 +160,100 @@ pub(crate) fn switch(
 ) -> Result<ToolOutcome, ToolError> {
     let root = plain(ws.root());
     let current = active(ctx)?;
+    // After a removal was prepared, recovery may have sealed its receipt
+    // as interrupted. The persisted workspace is authoritative in that case.
+    let current = current.filter(|state| state["from"] != json!(root));
+    if let Some(state) = &current
+        && state["path"] != json!(root)
+    {
+        return Err("Worktree location has changed.".into());
+    }
     if ctx.tool == "EnterWorktree" {
-        if current.is_some() {
-            return Err("Already in a worktree session.".into());
-        }
-        let (path, branch) = if let Some(existing) = super::string(args, "path") {
+        let from = current
+            .as_ref()
+            .map(origin)
+            .transpose()?
+            .unwrap_or_else(|| root.clone());
+        let (path, branch, hook_name) = if let Some(existing) = super::string(args, "path") {
             if args.contains_key("name") {
                 return Err("Specify either name or path.".into());
             }
-            let path = plain(
-                &ws.resolve(existing)
-                    .and_then(fs::canonicalize)
-                    .map_err(|e| e.to_string())?,
-            );
-            let list = run(git(&root).args(["worktree", "list", "--porcelain", "-z"]))?;
-            let registered = list
-                .split('\0')
-                .filter_map(|s| s.strip_prefix("worktree "))
-                .filter_map(|p| fs::canonicalize(p).ok())
-                .any(|p| plain(&p) == path);
-            if path == root || !registered {
-                return Err("Not a linked worktree of this repository.".into());
-            }
-            authorize(
-                approve,
-                &root,
-                &format!("Switch to worktree {}", path.display()),
-            )?;
-            (path, None)
+            let launch = Workspace::new(&from).map_err(|e| e.to_string())?;
+            let restrict = (current.is_some() || ctx.agent.is_some()).then_some(DIRECTORY);
+            (
+                worktree::linked(&launch, &root, existing, restrict, approve)?,
+                None,
+                None,
+            )
         } else {
+            if current.is_some() {
+                return Err("Already in a worktree session.".into());
+            }
             let name = super::string(args, "name")
                 .map(str::to_owned)
                 .unwrap_or_else(random_name);
             let branch = format!("worktree-{name}");
-            (checkout(ws, approve, &name, Some(&branch))?, Some(branch))
+            let git = worktree::repository(ws.root());
+            let path = create(ctx, ws, approve, &name, Some(&branch))?;
+            (path, git.then_some(branch), (!git).then_some(name))
         };
+        let mut state = json!({"from":from,"path":path,"branch":branch});
         let mut fields = Map::new();
-        fields.insert(
-            "worktree".into(),
-            json!({"from":root,"path":path,"branch":branch}),
-        );
+        fields.insert("worktree".into(), state.clone());
+        if let Some(name) = hook_name {
+            state["hook_name"] = name.into();
+        }
         let change = ctx
-            .change_workspace(path.clone(), true)
+            .change_workspace(path.clone(), worktree::repository(&path))
             .map_err(|e| e.to_string())?;
-        return Ok(
-            ToolOutcome::ok(format!("Entered worktree at {}", path.display()))
-                .with_result(fields)
-                .with_append(change),
-        );
+        let out = ToolOutcome::ok(format!("Entered worktree at {}", path.display()))
+            .with_result(fields)
+            .with_append(change);
+        return Ok(super::state::remember(ctx, SESSION, state, out));
     }
     let Some(state) = current else {
         return Ok(super::deferred::failure("No-op: there is no active EnterWorktree session to exit. This tool only operates on worktrees created by EnterWorktree in the current session — it will not touch worktrees created manually or in a previous session. No filesystem changes were made.".into()));
     };
-    let from = PathBuf::from(state["from"].as_str().ok_or("missing worktree origin")?);
-    if state["path"] != json!(root) || !from.join(".git").exists() {
-        return Err("Worktree location has changed.".into());
-    }
-    let change = ctx
-        .change_workspace(from.clone(), true)
-        .map_err(|e| e.to_string())?;
+
+    let from = origin(&state)?;
     let mut message = format!("Returned to {}", from.display());
-    match super::string(args, "action") {
-        Some("keep") => message.push_str(&format!(". Worktree kept at {}", root.display())),
+    let outcome = match super::string(args, "action") {
+        Some("keep") => {
+            let launch = Workspace::new(&from).map_err(|e| e.to_string())?;
+            let change = ctx
+                .change_workspace(from.clone(), worktree::repository(launch.root()))
+                .map_err(|e| e.to_string())?;
+            ToolOutcome::ok(format!("{message}. Worktree kept at {}", root.display()))
+                .with_append(change)
+        }
+        Some("remove") if state["hook_name"].is_string() => {
+            let launch = Workspace::new(&from).map_err(|e| e.to_string())?;
+            hook(
+                ctx,
+                &launch,
+                approve,
+                worktree::Hook::Remove(&root),
+                state["hook_name"].as_str().unwrap(),
+            )?;
+            ToolOutcome::ok(message)
+        }
         Some("remove") => {
             let branch = state["branch"]
                 .as_str()
                 .ok_or("A pre-existing worktree can only be kept.")?;
-            let current = run(git(&root).args(["branch", "--show-current"]))?;
-            if current != branch {
-                return Err("The worktree branch changed. Keep the worktree.".into());
-            }
-            let dirty = !run(git(&root).args(["status", "--porcelain", "--ignored"]))?.is_empty();
-            let ahead =
-                !run(git(&from).args(["rev-list", "--max-count=1", &format!("HEAD..{branch}")]))?
-                    .is_empty();
-            if (dirty || ahead) && args.get("discard_changes") != Some(&Value::Bool(true)) {
-                return Err("Worktree has changes or unmerged commits. Keep it or explicitly set discard_changes.".into());
-            }
-            let force = dirty || ahead;
-            let flag = if force { "--force" } else { "" };
-            let delete = if force { "-D" } else { "-d" };
-            authorize(
+            if let Some(e) = worktree::remove(
+                ctx,
                 approve,
+                &root,
                 &from,
-                &format!(
-                    "git worktree remove {flag} -- \"{}\" && git branch {delete} -- {branch}",
-                    root.display()
-                ),
-            )?;
-            let mut remove = git(&from);
-            remove.args(["worktree", "remove"]);
-            if force {
-                remove.arg("--force");
-            }
-            run(remove.arg("--").arg(&root))?;
-            if let Err(e) = run(git(&from).args(["branch", delete, "--", branch])) {
+                branch,
+                args.get("discard_changes") == Some(&Value::Bool(true)),
+            )? {
                 message.push_str(&format!(". Branch {branch} retained: {e}"));
             }
+            ToolOutcome::ok(message)
         }
         _ => return Err("Specify keep or remove.".into()),
-    }
-    Ok(ToolOutcome::ok(message).with_append(change))
+    };
+    Ok(super::state::remember(ctx, SESSION, Value::Null, outcome))
 }

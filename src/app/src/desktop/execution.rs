@@ -10,7 +10,9 @@ impl Desktop {
         };
         self.focus_tab(id, cx);
         let tab = &self.tabs[&id];
-        let mut text = tab.input.read(cx).value().to_string();
+        let Some(mut prompt) = tab.prompt(cx) else {
+            return;
+        };
         if tab
             .draft_target
             .as_ref()
@@ -21,16 +23,19 @@ impl Desktop {
         let index = match destination {
             Destination::Chat(i) => i,
             Destination::Agent(i, term) => {
-                if !text.trim().is_empty() {
-                    self.steer_agent(i, term, text, window, cx)
+                if !prompt.text.trim().is_empty() {
+                    self.steer_agent(i, term, prompt, window, cx)
                 }
                 return;
             }
             Destination::Parent(i, name) => {
-                if text.trim().is_empty() {
+                if prompt.text.trim().is_empty() {
                     return;
                 }
-                text = format!("Regarding {name} ({}):\n{text}", self.chats[self.active].id);
+                prompt.text = format!(
+                    "Regarding {name} ({}):\n{}",
+                    self.chats[self.active].id, prompt.text
+                );
                 i
             }
         };
@@ -44,29 +49,25 @@ impl Desktop {
             return;
         }
         if chat.busy {
-            if !text.trim().is_empty() {
-                let id = Uuid::new_v4().to_string();
-                let sent = self.store.engine().send(&chat.id, &id, &text, Value::Null);
-                match sent
-                    .map_err(|e| e.to_string())
-                    .and_then(|_| chat.refresh(&self.store).map_err(|e| e.to_string()))
-                {
+            if !prompt.text.trim().is_empty() {
+                match self.store.send_prompt(&chat.id, &prompt, None) {
                     Ok(()) => {
+                        chat.error = chat.refresh(&self.store).err().map(|e| e.to_string());
                         self.set_input(String::new(), window, cx);
                     }
-                    Err(error) => chat.error = Some(error),
+                    Err(error) => chat.error = Some(error.to_string()),
                 }
             }
             cx.notify();
             return;
         }
-        let prompt = if text.trim().is_empty() {
+        let prompt = if prompt.text.trim().is_empty() {
             if !chat.resumable {
                 return;
             }
             None
         } else {
-            Some((Uuid::new_v4().to_string(), text))
+            Some(prompt)
         };
         self.start(index, prompt, window, cx);
     }
@@ -91,7 +92,7 @@ impl Desktop {
     pub(super) fn start(
         &mut self,
         index: usize,
-        prompt: Option<(String, String)>,
+        prompt: Option<Prompt>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -105,7 +106,7 @@ impl Desktop {
         if prompt.is_some() {
             chat.transcript.retry = None;
         }
-        let pending = prompt.clone();
+        let pending = prompt.as_ref().map(|p| (p.id.clone(), p.text.clone()));
         let request = Request {
             chats: Arc::clone(&self.store),
             home: self.home.clone(),
@@ -181,17 +182,19 @@ impl Desktop {
         let Some(target) = self.destination(tab) else {
             return;
         };
+        let images = std::mem::take(&mut self.tabs.get_mut(&tab).unwrap().images);
         self.clear_sent(tab, &draft, window, cx);
         self.chats[index].submitted = Some(Submission {
             message,
             prompt,
             tab,
             draft,
+            images,
             target,
         });
     }
 
-    fn restore_submission(
+    pub(super) fn restore_submission(
         &mut self,
         index: usize,
         sent: Submission,
@@ -202,10 +205,11 @@ impl Desktop {
             && tab.input.read(cx).value().is_empty()
         {
             tab.draft_target = Some(sent.target);
+            tab.images = sent.images;
             tab.input
                 .update(cx, |input, cx| input.set_value(sent.draft, window, cx));
         } else {
-            self.chats[index].unsent.push_back(sent.draft);
+            self.chats[index].unsent.push_back(sent);
         }
     }
 
@@ -272,7 +276,6 @@ impl Desktop {
                     (Err(error), _) | (_, Err(error)) => Some(error),
                     (Ok(Finish::Done), Ok(())) => None,
                     (Ok(Finish::Blocked(reason)), Ok(())) => Some(blocked_message(&reason)),
-                    (Ok(Finish::Failed(reason)), Ok(())) => Some(reason),
                 };
                 let resume = chat.error.is_none() && chat.resumable;
                 // Refresh first. An input can commit even when the provider

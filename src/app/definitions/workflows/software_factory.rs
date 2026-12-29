@@ -5,7 +5,6 @@ use crate::agents::{
     Agent,
     software_factory::{NAME, workers},
 };
-use crate::skills::DIMENSIONS;
 use runtime::{
     engine::{
         Conversation, Definition, Engine, Extension, Launch, PhaseCompletion, PhaseInput, Seed,
@@ -41,22 +40,6 @@ pub fn definition(
 struct Factory {
     base: Declarative,
     ready: Result<(), String>,
-}
-
-const MINIMUM: f64 = 9.0;
-
-fn score(architecture: &Value) -> Result<f64, String> {
-    let mut total = 0.0;
-    for key in DIMENSIONS {
-        let entry = &architecture[key];
-        let value = entry["score"]
-            .as_f64()
-            .filter(|n| (0.0..=10.0).contains(n))
-            .ok_or_else(|| format!("architecture.{key}.score must be a number from 0 to 10"))?;
-        field(entry, "reason").map_err(|e| format!("architecture.{key}.{e}"))?;
-        total += value;
-    }
-    Ok(total / DIMENSIONS.len() as f64)
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -198,17 +181,9 @@ impl Extension for Factory {
                     } else {
                         latest(p, "implement")?
                     };
-                    let conforms = conformance(plan, result)?;
-                    if !conforms {
+                    if !conformance(plan, result)? {
                         output["passed"] = json!(false);
                     }
-                    // A reviewer can report insufficient evidence, but can never
-                    // pass with a missing dimension or a self-reported average.
-                    output["score"] = match score(&result["architecture"]) {
-                        Ok(mean) => json!(mean),
-                        Err(_) if output["passed"] == false => Value::Null,
-                        Err(e) => return Err(e),
-                    };
                 }
             }
             _ => {}
@@ -232,13 +207,6 @@ impl Extension for Factory {
             } else if check["passed"] != true {
                 problems.push(format!("{port} failed"));
             }
-            if port != "tests" {
-                match check["score"].as_f64() {
-                    Some(n) if n >= MINIMUM => {}
-                    Some(n) => problems.push(format!("{port} scored {n}/10, below {MINIMUM}")),
-                    None => problems.push(format!("{port} did not score all six dimensions")),
-                }
-            }
         }
         let passed = problems.is_empty();
         let report = if passed {
@@ -257,38 +225,6 @@ impl Extension for Factory {
     }
 
     fn report(&self, p: &PhaseInput, completion: &PhaseCompletion) -> Result<Value, String> {
-        let output = &completion.output;
-        if matches!(p.phase.as_str(), "review" | "cross_review")
-            && let Some(mean) = output["score"].as_f64()
-        {
-            let mut report = format!(
-                "**Architecture {mean:.1}/10** (equal-weight mean) · Ownership {}\n\n{}",
-                if output["conformance"]["passed"] == true {
-                    "passed"
-                } else {
-                    "failed"
-                },
-                field(output, "report")?
-            );
-            if let Some(evidence) = output["conformance"]["evidence"].as_object() {
-                for (behavior, reason) in evidence {
-                    report.push_str(&format!(
-                        "\n\n- **{behavior}** — {}",
-                        reason.as_str().unwrap_or_default()
-                    ));
-                }
-            }
-            for key in DIMENSIONS {
-                let item = &output["architecture"][key];
-                report.push_str(&format!(
-                    "\n\n- **{} {}/10** — {}",
-                    key.replace('_', " "),
-                    item["score"],
-                    field(item, "reason")?
-                ));
-            }
-            return Ok(report.into());
-        }
         self.base.report(p, completion)
     }
 }
@@ -318,30 +254,6 @@ mod tests {
         assert_eq!(conformance(&scope, &review), Ok(true));
         review["conformance"]["passed"] = json!(false);
         assert_eq!(conformance(&scope, &review), Ok(false));
-    }
-
-    #[test]
-    fn reviews_require_every_dimension_and_score_them_equally() {
-        let mut card: Value = DIMENSIONS
-            .iter()
-            .map(|key| {
-                (
-                    key.to_string(),
-                    json!({"score":9, "reason":"Traced the consumer"}),
-                )
-            })
-            .collect();
-        card["interface_clarity"]["score"] = 8.into();
-        card["dead_code"]["score"] = 10.into();
-        assert_eq!(score(&card), Ok(9.0));
-        for invalid in [json!(-1), json!(10.1), json!("10"), Value::Null] {
-            card["dead_code"]["score"] = invalid;
-            assert!(score(&card).is_err());
-        }
-        card["dead_code"] = json!({"score":10, "reason":" "});
-        assert!(score(&card).is_err());
-        card.as_object_mut().unwrap().remove("dead_code");
-        assert!(score(&card).is_err());
     }
 
     #[test]

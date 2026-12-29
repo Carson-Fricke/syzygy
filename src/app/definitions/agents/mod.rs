@@ -7,7 +7,7 @@ use runtime::engine::configuration::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use syzygy_harness::catalog;
-use syzygy_local_tools::web;
+use syzygy_harness::profiles::web;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -115,6 +115,39 @@ fn delegate_input(spec: &mut AgentSpec, interactive: bool) {
         InputKind::OneShot
     };
     spec.completion = Some(CompletionMode::Text);
+}
+
+/// The spec records where delegates came from. Their active names follow
+/// the selected harness, which can change independently of the saved agent.
+pub fn uses_builtins(config: &AgentConfig) -> bool {
+    config.spec().metadata.get("builtin_delegates").is_some()
+}
+
+pub fn refresh_delegates(config: AgentConfig) -> Result<AgentConfig> {
+    let spec = config.spec();
+    if !uses_builtins(&config) || matches!(spec.delegates, Setting::Fixed(_)) {
+        return Ok(config);
+    }
+    let profile = catalog::selected(&config.values()?.harness, config.model());
+    let delegates = profile.builtins(spec.metadata["explicit_tools"] == true);
+    if delegates == config.delegates() {
+        return Ok(config);
+    }
+    let mut next = if &delegates == spec.delegates.initial() {
+        config.reset(Field::Delegates)?
+    } else {
+        config.with_delegates(delegates)?
+    };
+    // A primary starting on a harness with no roles has no initial budget.
+    // Explicitly disabled delegation never receives the built-in marker.
+    if *spec.delegation_budget.initial() == 0 {
+        next = if next.delegates().is_empty() {
+            next.reset(Field::DelegationBudget)?
+        } else {
+            next.with_delegation_budget(DELEGATIONS)?
+        };
+    }
+    Ok(next)
 }
 
 /// Built-ins inherit the current chat's grants. Codex workers may pass on
@@ -311,8 +344,9 @@ impl Agent {
         let profile = catalog::kind(self.profile());
         if delegates.is_empty() && self.delegation_budget != Some(0) && primary {
             delegates = profile.builtins(self.tools.is_some());
-            if !delegates.is_empty() {
-                spec.metadata["builtin_delegates"] = serde_json::json!(delegates);
+            spec.metadata["builtin_delegates"] = serde_json::json!(delegates);
+            if self.tools.is_some() {
+                spec.metadata["explicit_tools"] = true.into();
             }
         }
         spec.delegation_budget = Setting::parameter(match self.delegation_budget {

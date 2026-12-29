@@ -7,7 +7,7 @@ use runtime::{
 };
 use serde_json::json;
 
-fn latest(ctx: &ToolContext, kind: &str) -> Result<Option<Value>, String> {
+pub(super) fn latest(ctx: &ToolContext, kind: &str) -> Result<Option<Value>, String> {
     let window = Window {
         newest_first: true,
         limit: Some(1),
@@ -21,7 +21,12 @@ fn latest(ctx: &ToolContext, kind: &str) -> Result<Option<Value>, String> {
         .pop()
         .map(|e| e.body))
 }
-fn remember(ctx: &ToolContext, kind: &str, value: Value, out: ToolOutcome) -> ToolOutcome {
+pub(super) fn remember(
+    ctx: &ToolContext,
+    kind: &str,
+    value: Value,
+    out: ToolOutcome,
+) -> ToolOutcome {
     let entry = NewEntry::new(format!("{kind}:{}", ctx.idempotency_key), kind, value);
     out.with_append(Append {
         conversation: ctx.conversation.clone(),
@@ -88,21 +93,12 @@ pub(super) fn save_cwd(
     ctx: &ToolContext,
     ws: &Workspace,
     at: &Path,
-    report: &Path,
+    report: syzygy_local_tools::process::output::DirectoryReport,
     out: ToolOutcome,
 ) -> ToolOutcome {
-    let Ok(raw) = std::fs::read_to_string(report) else {
+    let Some(next) = report.read(ws) else {
         return out;
     };
-    if raw.is_empty() {
-        return out;
-    }
-    let next = ws
-        .resolve(raw.trim_end_matches(['\n', '\r']))
-        .ok()
-        .filter(|p| p.is_dir())
-        .map(|p| plain(&p))
-        .unwrap_or_else(|| plain(ws.root()));
     if next == at {
         return out;
     }

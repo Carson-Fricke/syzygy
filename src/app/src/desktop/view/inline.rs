@@ -1,5 +1,6 @@
 //! Shape whole paragraphs, including inline code and emoji. The visible text
 //! and its source offsets are independent of decoration and animation.
+use super::markdown::math::Equation;
 use super::*;
 use ::markdown::mdast::Node;
 use std::ops::Range;
@@ -30,6 +31,7 @@ pub(super) struct Line {
     pub start: usize,
     pub text: SharedString,
     spans: Vec<Span>,
+    equations: Vec<(Range<usize>, Equation)>,
     links: Vec<(Range<usize>, SharedString)>,
 }
 
@@ -177,6 +179,17 @@ impl Line {
         let mut source = offset + node.position()?.start.offset;
         let value = match node {
             Node::Text(t) => t.value.as_str(),
+            Node::InlineMath(m) => {
+                if !style.link
+                    && let Some(equation) = Equation::inline(&m.value)
+                {
+                    self.equations
+                        .push((start..start + m.value.len(), equation));
+                    plain.text.push_str(&m.value);
+                    return Some(());
+                }
+                &m.value
+            }
             Node::InlineCode(c) => {
                 style.code = true;
                 source += 1;
@@ -301,6 +314,88 @@ impl Line {
     }
 
     pub fn render(&self, paint: &Paint, cx: &mut Context<Desktop>) -> Div {
+        if self.equations.is_empty() {
+            return self.render_text(paint, cx);
+        }
+        // Let flex wrap between words while keeping each image indivisible.
+        let mut lines = stack().w_full().min_w_0();
+        let row = || div().flex().flex_wrap().items_center().w_full().min_w_0();
+        let mut current = row();
+        let mut from = 0;
+        let mut equations = self.equations.iter().peekable();
+        while from < self.text.len() {
+            if let Some((range, equation)) = equations.peek()
+                && range.start == from
+            {
+                let selected = paint
+                    .selection
+                    .as_ref()
+                    .is_some_and(|s| s.contains(&(self.start + from)));
+                current = current.child(
+                    equation
+                        .inline_view()
+                        .flex_none()
+                        .when(selected, |el| el.bg(cx.theme().selection)),
+                );
+                from = range.end;
+                equations.next();
+                continue;
+            }
+            let limit = equations.peek().map_or(self.text.len(), |(r, _)| r.start);
+            let rest = &self.text[from..limit];
+            if rest.starts_with('\n') {
+                lines = lines.child(current);
+                current = row();
+                from += 1;
+                continue;
+            }
+            let end = from
+                + rest
+                    .find([' ', '\n'])
+                    .map_or(rest.len(), |i| i + usize::from(rest.as_bytes()[i] == b' '));
+            let part = self.fragment(from..end);
+            current = current.child(
+                part.render_text(paint, cx)
+                    .w_auto()
+                    .max_w_full()
+                    .flex_none(),
+            );
+            from = end;
+        }
+        lines.child(current)
+    }
+
+    fn fragment(&self, range: Range<usize>) -> Self {
+        let clip = |r: &Range<usize>| {
+            let start = r.start.max(range.start);
+            let end = r.end.min(range.end);
+            (start < end).then(|| start - range.start..end - range.start)
+        };
+        let first = self.spans.partition_point(|s| s.bytes.end <= range.start);
+        Self {
+            start: self.start + range.start,
+            text: self.text[range.clone()].to_owned().into(),
+            spans: self.spans[first..]
+                .iter()
+                .take_while(|s| s.bytes.start < range.end)
+                .filter_map(|s| {
+                    Some(Span {
+                        source: s.source + range.start.saturating_sub(s.bytes.start),
+                        bytes: clip(&s.bytes)?,
+                        style: s.style,
+                    })
+                })
+                .collect(),
+            links: self
+                .links
+                .iter()
+                .filter_map(|(r, url)| Some((clip(r)?, url.clone())))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn render_text(&self, paint: &Paint, cx: &mut Context<Desktop>) -> Div {
         let content = StyledText::new(self.text.clone()).with_runs(self.runs(
             paint.weight,
             &paint.selection,
@@ -431,5 +526,34 @@ fn paint_code(layout: &TextLayout, text: &str, range: Range<usize>, window: &mut
             break;
         }
         row_start = end;
+    }
+}
+
+#[cfg(test)]
+mod math_tests {
+    use super::super::markdown::document;
+    use super::{Line, Plain};
+
+    #[test]
+    fn inline_math_preserves_source() {
+        for (text, expected) in [
+            (r"Try $x_1^2$ and $\frac{a}{b}$.", 2),
+            ("$5 and $10", 0),
+            ("Pay $5 or $10 then $x$.", 1),
+            ("unfinished $x^", 0),
+            ("finished $x^2$", 1),
+            (r"invalid $\frac{$", 0),
+            ("code `$x$`", 0),
+            (r"escaped \$x\$", 0),
+        ] {
+            let root = document(text).unwrap();
+            let node = &root.children[0];
+            let mut plain = Plain::default();
+            let line = Line::parse(node, 0, &mut plain).unwrap();
+            assert_eq!(line.equations.len(), expected, "{text}");
+            if !text.starts_with("code") && !text.starts_with("escaped") {
+                assert_eq!(plain.copy(0..plain.text.len()).unwrap(), text);
+            }
+        }
     }
 }

@@ -164,7 +164,7 @@ impl Bash {
                 .unwrap_or(false);
         let cwd = super::state::cwd(context, &self.workspace);
         let report = if !background && context.agent.is_none() {
-            match tempfile::NamedTempFile::new() {
+            match process::output::DirectoryReport::new() {
                 Ok(f) => Some(f),
                 Err(e) => return failed(e.to_string()),
             }
@@ -225,13 +225,7 @@ impl Bash {
                         && !ran.timed_out
                         && let Some(file) = report
                     {
-                        super::state::save_cwd(
-                            context,
-                            &self.workspace,
-                            &cmd.cwd,
-                            file.path(),
-                            outcome,
-                        )
+                        super::state::save_cwd(context, &self.workspace, &cmd.cwd, file, outcome)
                     } else {
                         outcome
                     }
@@ -240,9 +234,6 @@ impl Bash {
             };
         }
         let id = process::random_id(9, b"0123456789abcdefghijklmnopqrstuvwxyz");
-        if let Err(error) = std::fs::create_dir_all(&self.tasks) {
-            return failed(format!("The output directory could not be made: {error}"));
-        }
         let output = plain(&self.tasks).join(format!("{id}.output"));
         let owner = Owner {
             engine: context.engine.clone(),

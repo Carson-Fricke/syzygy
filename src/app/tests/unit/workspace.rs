@@ -7,6 +7,9 @@ use tempfile::tempdir;
 #[path = "selector.rs"]
 mod selector;
 
+#[path = "attachments.rs"]
+mod attachments_tests;
+
 #[path = "workflow_chat.rs"]
 mod workflow_chat;
 
@@ -119,7 +122,7 @@ fn failed_submission_restores_the_original_without_overwriting_follow_up_text(
                 );
                 assert_eq!(d.chats[i].unsent.len(), usize::from(newer));
             }
-            assert_eq!(d.chats[i].unsent[0], "unsent");
+            assert_eq!(d.chats[i].unsent[0].draft, "unsent");
         });
     });
 }
@@ -348,7 +351,7 @@ fn work_chat(dir: &tempfile::TempDir, script: &Arc<support::Script>) -> Startup 
     for (id, prompt) in [("first", "Read main.rs"), ("second", "Really?")] {
         let run = support::run(&binding, script, &Arc::default(), false);
         store
-            .drive("chat", run, Some((id.into(), prompt.into())))
+            .drive("chat", run, Some(Prompt::new(id, prompt)))
             .unwrap();
     }
     let options = ChatOptions {
@@ -683,7 +686,7 @@ fn long_transcripts_render_the_visible_range_and_preserve_a_readers_position(
     script.reply("r", "A reply.", &[]);
     let run = support::run(&binding, &script, &Arc::default(), false);
     store
-        .drive("chat", run, Some(("first".into(), "A prompt".into())))
+        .drive("chat", run, Some(Prompt::new("first", "A prompt")))
         .unwrap();
     let events = store.events("chat", 0).unwrap();
     let options = ChatOptions {
@@ -1043,7 +1046,7 @@ fn drag_selects_literal_prompt_text(cx: &mut gpui::TestAppContext) {
         .drive(
             "chat",
             support::run(&binding, &script, &Arc::default(), false),
-            Some(("first".into(), prompt.into())),
+            Some(Prompt::new("first", prompt)),
         )
         .unwrap();
     script.reply("r2", "Done.", &[]);
@@ -1051,7 +1054,7 @@ fn drag_selects_literal_prompt_text(cx: &mut gpui::TestAppContext) {
         .drive(
             "chat",
             support::run(&binding, &script, &Arc::default(), false),
-            Some(("second".into(), "Again?".into())),
+            Some(Prompt::new("second", "Again?")),
         )
         .unwrap();
     let start = Startup::load(
@@ -1251,7 +1254,7 @@ fn narrow_chat_wraps_and_keeps_rename_in_view(cx: &mut gpui::TestAppContext) {
         .drive(
             "chat",
             support::run(&binding, &script, &Arc::default(), false),
-            Some(("first".into(), prompt.into())),
+            Some(Prompt::new("first", prompt)),
         )
         .unwrap();
     let start = Startup::load(

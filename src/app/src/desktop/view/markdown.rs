@@ -1,5 +1,6 @@
 use super::*;
 mod flow;
+pub(super) mod math;
 use flow::Flow;
 
 #[derive(Debug, PartialEq)]
@@ -9,6 +10,7 @@ pub(super) struct MarkdownBlock {
     table: bool,
     version: u64,
     flow: Option<Flow>,
+    equation: Option<math::Equation>,
     pub(super) text: SharedString,
     pub(super) heading: Option<(u8, SharedString)>,
     pub(super) gap: Pixels,
@@ -31,9 +33,21 @@ fn version(s: &str) -> u64 {
 // missing and the first cell starts with emphasis or inline code. Retry
 // just that case using the same GFM parser. Keep the original byte positions
 // for copying, incremental parsing and the stream fade.
-fn document(text: &str) -> Option<::markdown::mdast::Root> {
+pub(super) fn document(text: &str) -> Option<::markdown::mdast::Root> {
+    let mut root = parse_document(text)?;
+    if text.contains('$') {
+        for node in &mut root.children {
+            math::restore_inline_source(node, text);
+        }
+    }
+    Some(root)
+}
+
+fn parse_document(text: &str) -> Option<::markdown::mdast::Root> {
     use ::markdown::{ParseOptions, mdast::Node};
-    let options = ParseOptions::gfm();
+    let mut options = ParseOptions::gfm();
+    options.constructs.math_flow = true;
+    options.constructs.math_text = true;
     let Node::Root(root) = ::markdown::to_mdast(text, &options).ok()? else {
         return None;
     };
@@ -134,6 +148,7 @@ fn parse(text: &str, offset: usize, prior: Option<&MarkdownBlock>) -> Vec<Markdo
             table: false,
             version: version(text),
             flow: None,
+            equation: None,
             text: text.to_owned().into(),
             gap: px(0.),
             heading: None,
@@ -181,6 +196,7 @@ fn parse(text: &str, offset: usize, prior: Option<&MarkdownBlock>) -> Vec<Markdo
             table: matches!(node, Node::Table(_)),
             version: version(&text[start..pos.end.offset]),
             flow: Flow::parse(node, offset),
+            equation: math::Equation::parse(node, &text[start..pos.end.offset]),
             heading,
             text: text[start..pos.end.offset].to_owned().into(),
             gap: px(gap),
@@ -300,7 +316,9 @@ impl MarkdownCache {
                     .line_height(relative(1.35))
                     .font_weight(weight);
             }
-            let child = if let Some(flow) = &block.flow {
+            let child = if let Some(equation) = &block.equation {
+                equation.render()
+            } else if let Some(flow) = &block.flow {
                 flow.render(
                     inline::Paint {
                         message,

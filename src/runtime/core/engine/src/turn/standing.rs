@@ -96,14 +96,12 @@ impl Turn<'_> {
     pub(crate) fn continuation(&self, state: &State, retry_after: Option<Duration>) -> (u32, u64) {
         let settings = self.engine.settings();
         let attempt = state.continuation_attempt();
-        let requested = retry_after
-            .unwrap_or_default()
-            .min(Duration::from_secs(86_400));
-        let delay = settings
-            .continuation
-            .saturating_mul(2_u32.pow(attempt.clamp(1, 5) - 1))
-            .min(settings.continuation_cap)
-            .max(requested);
+        let delay = syzygy_session_policy::continuation_delay(
+            settings.continuation,
+            settings.continuation_cap,
+            attempt,
+            retry_after,
+        );
         (attempt, self.engine.later(delay))
     }
 
@@ -195,14 +193,21 @@ impl Turn<'_> {
             return Ok(Next::Continue);
         }
         let rejection = rejection(&failure);
+        let category = if failure["status"]
+            .as_u64()
+            .is_some_and(|n| (400..500).contains(&n))
+        {
+            " as a client error"
+        } else {
+            ""
+        };
         let text = format!(
-            "Reply interrupted: {message}. The provider rejected the request as a client error ({rejection}), \
+            "Reply interrupted: {message}. The provider rejected the request{category} ({rejection}), \
             which automatic retry cannot fix, so this conversation is blocked and will not continue automatically. \
             It resumes when a new message arrives."
         );
-        let reported = format!(
-            "the provider rejected its model request as a client error ({rejection}): {message}"
-        );
+        let reported =
+            format!("the provider rejected its model request{category} ({rejection}): {message}");
         self.stand(state, covered, failure, own, text, &reported, true)?;
         Ok(Next::Continue)
     }

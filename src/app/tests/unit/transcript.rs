@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    chats::{Chats, Finish},
+    chats::{Chats, Finish, Prompt},
     support::{self, Gate, Script, Seen, Step},
 };
 use runtime::{
@@ -63,7 +63,7 @@ impl Fixture {
     fn drive(&self, id: &str, text: &str) -> Finish {
         let seen = Arc::new(Seen::default());
         let run = support::run(&self.binding, &self.script, &seen, false);
-        let input = Some((id.to_owned(), text.to_owned()));
+        let input = Some(Prompt::new(id, text));
         self.chats.drive("chat", run, input).unwrap()
     }
 
@@ -339,7 +339,7 @@ fn a_stopped_turn_folds_to_its_streamed_text() {
         thread::spawn(move || {
             let seen = Arc::new(Seen::default());
             let run = support::run(&binding, &script, &seen, false);
-            chats.drive("chat", run, Some(("turn".into(), "Explain".into())))
+            chats.drive("chat", run, Some(Prompt::new("turn", "Explain")))
         })
     };
     gate.reached();
@@ -390,7 +390,7 @@ fn steering_ends_the_running_turn_and_the_reply_answers_the_new_one() {
         thread::spawn(move || {
             let seen = Arc::new(Seen::default());
             let run = support::run(&binding, &script, &seen, false);
-            chats.drive("chat", run, Some(("first".into(), "First question".into())))
+            chats.drive("chat", run, Some(Prompt::new("first", "First question")))
         })
     };
     gate.reached();

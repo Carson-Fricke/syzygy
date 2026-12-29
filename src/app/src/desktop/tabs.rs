@@ -38,6 +38,7 @@ pub(super) struct Tab {
     pub page: Page,
     pub graph: workflow::View,
     pub input: Entity<InputState>,
+    pub images: Vec<attachments::ImageSlot>,
     pub draft_tokens: usize,
     pub draft_target: Option<Destination>,
     pub turns: ListState,
@@ -73,10 +74,10 @@ impl Tab {
                     }
                     InputEvent::Change => {
                         let value = input.read(cx).value();
-                        let Some(dest) = this.destination(id) else {
-                            return;
-                        };
+                        let destination = this.destination(id);
                         let tab = this.tabs.get_mut(&id).unwrap();
+                        tab.images.retain(|image| value.contains(&image.marker()));
+                        let Some(dest) = destination else { return };
                         tab.draft_tokens = context_usage::tokens(&value);
                         tab.confirm_close = false;
                         if value.trim().is_empty() {
@@ -105,6 +106,7 @@ impl Tab {
             page,
             graph: Default::default(),
             input,
+            images: Vec::new(),
             strip: ScrollHandle::new(),
             draft_tokens: 0,
             turns,
@@ -446,8 +448,9 @@ impl Desktop {
     }
 
     pub(super) fn set_input(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.tabs[&self.focused]
-            .input
+        let tab = self.tabs.get_mut(&self.focused).unwrap();
+        tab.images.clear();
+        tab.input
             .update(cx, |input, cx| input.set_value(text, window, cx));
     }
     pub(super) fn clear_sent(

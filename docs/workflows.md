@@ -52,19 +52,22 @@ migration question waits for an operator reply.
 4. A fresh test runner and two independent reviewers check the same revision
    in parallel. Both reviewers see the runner's tool names and statuses.
    Each receives the complete `codebase-architecture-review` skill. A saved
-   version in `SYZYGY_HOME/skills` overrides the bundled rubric.
+   version in `SYZYGY_HOME/skills` takes precedence over the
+   [bundled skill](../src/app/definitions/skills/codebase-architecture-review.md#decide-whether-the-review-passes).
    On a changed or removed ontology the factory supplies the original map.
    Both reviewers check the request against that original and inspect the
    actual diff for unplanned behavior. Each returns `conformance.passed` and
    a `conformance.evidence` entry for every key from the ownership plan.
    Missing evidence is returned for correction. A negative verdict sends
    the implementation back for repair even with perfect scores.
-5. Each reviewer must pass the change and score the changed scope at least
-   **9/10**. The workflow calculates each mean separately, weighting the six
-   dimensions equally. Every score requires a concrete reason. The decision
-   uses the unrounded mean. The run pane shows one decimal place. A failed
-   test, failed or low-scoring review, or mismatched revision sends all three
-   reports to the implementer. All three checks run again after repair.
+5. Each reviewer applies the active skill, writes its full review in
+   `report` and sets `passed` to its verdict. The bundled skill asks for a
+   seven-dimension mean of at least 9/10 and at least 9/10 for ontology
+   adherence itself. The factory displays each review as written and
+   trusts the verdict. It does no score calculation. A failed test,
+   negative review, failed conformance check or mismatched revision sends
+   all three reports to the implementer. All three checks run again after
+   repair.
 6. The workflow returns the diff summary, revision and verification reports
    to the caller. An external blocker ends the run with a failure report.
 

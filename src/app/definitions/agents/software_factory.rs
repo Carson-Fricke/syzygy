@@ -1,9 +1,6 @@
 //! The app's intake role and the permissions each factory assignment needs.
 use super::Agent;
-use crate::{
-    skills::{ARCHITECTURE, DIMENSIONS},
-    workflows::LAUNCH,
-};
+use crate::{skills::ARCHITECTURE, workflows::LAUNCH};
 use runtime::contracts::model::ServedModel;
 use std::collections::BTreeMap;
 use syzygy_harness::catalog::{claude_family, family};
@@ -58,7 +55,7 @@ pub fn intake(primary: &Agent) -> Agent {
          Never simulate phases yourself. If the tool is missing or fails, report the blocker and stop. \
          Never claim a launch without a real run. Do not relaunch a pending or returned run. \
          When the outcome arrives, \
-         summarize changes, checks, both architecture scores, revision, residual risks and unresolved blockers. \
+         summarize changes, checks, both architecture reviews and their scores, revision, residual risks and unresolved blockers. \
          Never describe a blocked, cancelled, failed or unverified run as delivered."
     );
     agent
@@ -76,22 +73,15 @@ fn reviewer(base: &Agent) -> Agent {
         agent.skills.push(ARCHITECTURE.into());
     }
     agent.instructions = format!(
-        "Apply the {ARCHITECTURE} skill to the changed scope and affected callers. Verify every \
-         acceptance criterion. Trace dynamic consumers, alternate implementations, retired paths, \
-         migrations and missing tests. Never infer correctness from a build or a feed. Do not edit. \
-         Return route checked, the revision inspected, boolean passed, and report with findings, \
-         file locations, ownership, coverage limits and residual risks. Fail incomplete scope, \
-         duplicate behavior or insufficient evidence. Independently verify every planned owner \
-         against the actual diff, including unplanned behavior. Compare any ontology change with \
-         the supplied baseline and the original request. Return conformance with boolean passed \
-         and an evidence object keyed by every exact scope ownership key, each value a nonempty \
-         explanation citing the actual owner and implementation paths. Include additional findings \
-         in report. Fail conformance for violations or insufficient evidence even with high scores. \
-         Include an architecture object with keys {}. \
-         Each value must be an object with numeric score from 0 to 10 and a concrete reason. \
-         The workflow computes the mean. If evidence is insufficient, fail and explain the gap \
-         instead of inventing scores.",
-        DIMENSIONS.join(", ")
+        "Apply the {ARCHITECTURE} skill to the changed scope and affected callers. \
+         Use its rubric to decide whether the review passes. Verify every acceptance \
+         criterion, including migrations and tests. A build or feed alone is insufficient. \
+         Fail incomplete scope, duplicate behavior or insufficient evidence. Do not edit. \
+         Check the actual diff against the plan, the supplied ontology baseline and the request. \
+         Return route checked, the inspected revision, boolean passed for your verdict and the \
+         complete review in report. Include conformance with boolean passed and an evidence \
+         object. For every exact scope ownership key give a nonempty explanation citing \
+         the owner and implementation paths.",
     );
     agent
 }

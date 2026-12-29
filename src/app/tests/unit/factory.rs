@@ -1,10 +1,7 @@
 //! Drive real workflow phases through both native harnesses without network calls.
 use super::*;
 use runtime::engine::RunState;
-use syzygy_app_definitions::{
-    agents::{DEFAULT_AGENT, software_factory::NAME},
-    skills::DIMENSIONS,
-};
+use syzygy_app_definitions::agents::{DEFAULT_AGENT, software_factory::NAME};
 
 fn plan(route: &str) -> Value {
     json!({"route":route, "report":"Review the reader", "ownership":{"read":"src/reader.rs"}})
@@ -57,7 +54,7 @@ impl Factory {
         }
     }
 
-    fn drive(&self, prompt: Option<(String, String)>) {
+    fn drive(&self, prompt: Option<Prompt>) {
         let run = support::run(
             &self.binding,
             &self.parent,
@@ -101,35 +98,36 @@ impl Factory {
         codex::call(&self.gpt, id, "functions", "exec", json!(code));
     }
 
-    fn build(&self, revision: &str, other: &str, conforms: bool, score: f64) {
+    fn build(&self, revision: &str) {
+        self.build_with_review(revision, revision, true, Ok("Verified"));
+    }
+
+    fn build_with_review(
+        &self,
+        revision: &str,
+        other: &str,
+        conforms: bool,
+        verdict: Result<&str, &str>,
+    ) {
         self.step(
             &format!("build-{revision}"),
             json!({
                 "route":"built","revision":revision,"report":"Migrated callers and compiled"
             }),
         );
-        let assessment = |rev: &str, ownership: bool, n: f64| {
-            let architecture: Value = DIMENSIONS
-                .iter()
-                .map(|key| {
-                    (
-                        key.to_string(),
-                        json!({"score":n,"reason":format!("Evidence for {key}")}),
-                    )
-                })
-                .collect();
-            json!({"route":"checked","revision":rev,"passed":true,"report":"Verified",
-                "conformance":{"passed":ownership,"evidence":{"read":"Inspected src/reader.rs and its callers"}},
-                "architecture":architecture,"score":10})
+        let assessment = |rev: &str, ownership: bool, verdict: Result<&str, &str>| {
+            json!({"route":"checked","revision":rev,"passed":verdict.is_ok(),
+                "report":verdict.unwrap_or_else(|reason|reason),
+                "conformance":{"passed":ownership,"evidence":{"read":"Inspected src/reader.rs and its callers"}}})
         };
         // The test runner and first reviewer can start in either order.
         for i in 0..2 {
             self.step(
                 &format!("gpt-{revision}-{i}"),
-                assessment(revision, true, 9.0),
+                assessment(revision, true, Ok("Verified")),
             );
         }
-        let body = json!({"completion":assessment(other, conforms, score)});
+        let body = json!({"completion":assessment(other, conforms, verdict)});
         let id = format!("claude-{revision}");
         self.claude.reply(
             &id,
@@ -152,7 +150,7 @@ fn workflow_starts_before_the_launchers_next_reply_finishes() {
         Step::Complete(support::reply("wait", "Waiting.", &[])),
     ]);
     f.step("scope", plan("direct"));
-    f.build("r", "r", true, 9.5);
+    f.build("r");
     f.parent.reply("final", "Delivered.", &[]);
     let mut run = support::run(&f.binding, &f.parent, &Arc::new(Seen::default()), false);
     run.observe = Arc::new(move |e| {
@@ -182,17 +180,28 @@ fn factory_reuses_the_writer_and_requires_two_fresh_reviews_of_the_tested_revisi
         "compile",
         json!({"route":"retry","report":"Unmigrated caller"}),
     );
-    f.build("a", "a", false, 10.);
-    f.build("b", "stale", true, 10.);
-    f.build("c", "c", true, 8.9);
-    f.build("d", "d", true, 9.);
+    f.build_with_review("a", "a", false, Ok("Ownership failed"));
+    f.build_with_review("b", "stale", true, Ok("Verified"));
+    f.build_with_review(
+        "c",
+        "c",
+        true,
+        Err("Ontology adherence 8/10. Clarify the reader boundary."),
+    );
+    f.build("d");
     f.parent.reply("final", "Delivered.", &[]);
     f.drive(input("goal", "Implement"));
     let graph = f.graph();
     assert_eq!(graph.run.state, RunState::Completed, "{graph:?}");
     assert_eq!(graph.subscriptions.len(), 8);
     let failed = &graph.attempt("decide", Some(1)).unwrap().output;
-    assert_eq!(failed["checks"]["cross_review"]["score"], 10.0);
+    let rejected = &graph.attempt("decide", Some(3)).unwrap().output;
+    assert_eq!(rejected["route"], "repair");
+    assert_eq!(
+        rejected["checks"]["cross_review"]["conformance"]["passed"],
+        true
+    );
+    assert_eq!(rejected["checks"]["cross_review"]["passed"], false);
     assert_eq!(failed["checks"]["cross_review"]["passed"], false);
     assert_eq!(failed["route"], "repair");
     let attempts = |name: &str| {
@@ -215,7 +224,8 @@ fn factory_reuses_the_writer_and_requires_two_fresh_reviews_of_the_tested_revisi
     let result = &graph.attempt("decide", None).unwrap().output;
     assert_eq!(result["revision"], "d");
     for review in ["review", "cross_review"] {
-        assert_eq!(result["checks"][review]["score"], 9.0);
+        assert_eq!(result["checks"][review]["passed"], true);
+        assert_eq!(result["checks"][review]["report"], "Verified");
     }
     assert_eq!(f.claude.requests().len(), 4);
     for phase in ["scope", "implement", "tests", "review", "cross_review"] {
@@ -234,7 +244,7 @@ fn factory_reuses_the_writer_and_requires_two_fresh_reviews_of_the_tested_revisi
             assert_eq!(r.skills, ["codebase-architecture-review"]);
         }
     }
-    let rubric = "Interface segregation";
+    let rubric = "## Ontology adherence";
     let gpt = f.gpt.requests();
     assert_eq!(
         gpt.iter()
@@ -250,13 +260,46 @@ fn factory_reuses_the_writer_and_requires_two_fresh_reviews_of_the_tested_revisi
 }
 
 #[test]
+fn both_reviewers_use_the_saved_skill_and_the_factory_trusts_their_verdicts() {
+    let tmp = tempdir().unwrap();
+    let skills = tmp.path().join("skills");
+    fs::create_dir(&skills).unwrap();
+    let local = "Local rubric accepts an ontology score of 8.";
+    fs::write(skills.join("codebase-architecture-review.md"), local).unwrap();
+    let f = Factory::new(tmp.path(), NAME);
+    f.launch();
+    f.step("scope", plan("direct"));
+    let report = "Ontology adherence 8/10. Pass under the local rubric.";
+    f.build_with_review("r", "r", true, Ok(report));
+    f.parent.reply("final", "Delivered.", &[]);
+    f.drive(input("goal", "Implement"));
+    let graph = f.graph();
+    assert_eq!(graph.run.state, RunState::Completed);
+    let decision = &graph.attempt("decide", Some(1)).unwrap().output;
+    assert_eq!(decision["route"], "pass");
+    assert_eq!(decision["checks"]["cross_review"]["report"], report);
+    let using_local = |wire: &str| wire.contains(local) && !wire.contains("## Ontology adherence");
+    assert!(
+        f.gpt
+            .requests()
+            .iter()
+            .any(|(m, _)| using_local(&texts(m).join(" ")))
+    );
+    assert!(
+        bodies(&f.claude, &f.binding)
+            .iter()
+            .any(|body| using_local(&body.to_string()))
+    );
+}
+
+#[test]
 fn primary_can_launch_the_factory_through_its_default_tools() {
     let dir = tempdir().unwrap();
     let f = Factory::new(dir.path(), DEFAULT_AGENT);
     let request = "use the software factory workflow to migrate the reader";
     f.launch();
     f.step("scope", plan("direct"));
-    f.build("r", "r", true, 9.5);
+    f.build("r");
     f.parent.reply("final", "Delivered.", &[]);
     f.drive(input("request", request));
     assert_eq!(f.graph().run.state, RunState::Completed);
@@ -367,7 +410,7 @@ fn factory_recovers_the_interrupted_attempt_and_retries_a_transient_provider_fai
         "exec",
         json!(r#"text(load("key"))"#),
     );
-    f.build("r", "r", true, 9.5);
+    f.build("r");
     f.parent.reply("final", "Delivered.", &[]);
     f.drive(None);
     let done = f.graph();
@@ -458,7 +501,7 @@ fn factory_requires_a_real_operator_approval_before_the_migration_route() {
                 "accepted",
                 json!({"route":"approved","report":"Approved conversion"}),
             );
-            f.build("r1", "r1", true, 9.5);
+            f.build("r1");
         } else {
             f.step(
                 "override",

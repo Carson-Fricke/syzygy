@@ -416,6 +416,25 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    /// Retain the target of an external mutation before it starts. Recovery
+    /// reports this hint with the interrupted receipt, never reruns the call.
+    pub fn record_intent(&self, description: &str) -> Result<(), Error> {
+        let entry = NewEntry::new(
+            crate::ids::intent(&self.call_id),
+            "tool.intent",
+            json!(description),
+        );
+        self.engine.log().append(
+            &self.workspace,
+            &[syzygy_runtime_storage::Write {
+                conversation: &self.conversation,
+                after: None,
+                entries: &[entry],
+            }],
+        )?;
+        Ok(())
+    }
+
     /// Publish nonblocking progress through the current host's output stream.
     pub fn notify(&self, text: String) -> Result<(), ToolError> {
         let conversation = self
@@ -647,13 +666,17 @@ impl Execution {
     }
 
     /// A call that ran but whose result was never recorded.
-    pub fn interrupted(tool: &str) -> Self {
+    pub fn interrupted(tool: &str, intent: Option<&str>) -> Self {
         let settlement = Settlement {
             certainty: Certainty::UnknownOutcome,
             retry_safe: false,
         };
         let message = "tool execution was interrupted before its result was recorded; check its effects before repeating it";
-        Self::failure("interrupted", message.into(), tool, settlement, Map::new())
+        let message = match intent {
+            Some(hint) => format!("{message}. {hint}"),
+            None => message.into(),
+        };
+        Self::failure("interrupted", message, tool, settlement, Map::new())
     }
 }
 

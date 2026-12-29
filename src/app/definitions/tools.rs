@@ -53,18 +53,18 @@ pub const GRANTS: [(Grant, &str, &str); 13] = [
         "Run code at the provider",
     ),
     (
-        Grant::Application(syzygy_local_tools::web::SEARCH),
-        syzygy_local_tools::web::SEARCH,
+        Grant::Application(syzygy_harness::profiles::web::SEARCH),
+        syzygy_harness::profiles::web::SEARCH,
         "Search web (auto)",
     ),
     (
-        Grant::Application(syzygy_local_tools::web::FETCH),
-        syzygy_local_tools::web::FETCH,
+        Grant::Application(syzygy_harness::profiles::web::FETCH),
+        syzygy_harness::profiles::web::FETCH,
         "Fetch URL as Markdown",
     ),
     (
-        Grant::Application(syzygy_local_tools::web::BROWSER),
-        syzygy_local_tools::web::BROWSER,
+        Grant::Application(syzygy_harness::profiles::web::BROWSER),
+        syzygy_harness::profiles::web::BROWSER,
         "Control browser",
     ),
 ];
@@ -84,11 +84,11 @@ pub fn granted(values: &Values, apps: &[String], grant: Grant) -> bool {
     match grant {
         Grant::Application(name) => {
             apps.iter().any(|app| app == name)
-                || (name == syzygy_local_tools::web::SEARCH
+                || (name == syzygy_harness::profiles::web::SEARCH
                     && values
                         .provider_tools
                         .iter()
-                        .any(syzygy_local_tools::web::legacy_search))
+                        .any(syzygy_harness::profiles::web::legacy_search))
         }
         Grant::Local(capability) => values.capabilities.contains(capability),
         Grant::Hosted(kind) => values.provider_tools.iter().any(|tool| tool.kind() == kind),

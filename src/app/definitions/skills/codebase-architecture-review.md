@@ -1,6 +1,6 @@
 ---
 name: codebase-architecture-review
-description: Audit architectural ownership and score a repository, subsystem or changed scope against the user's 9/10 rubric. Use for architecture assessments, ontology conformance and software factory architecture reviews. A routine change review alone does not call for this assessment.
+description: Audit architectural ownership and score a repository, subsystem or changed scope against the seven-dimension architecture rubric. Use for architecture assessments, ontology conformance and software factory architecture reviews. A routine change review alone does not call for this assessment.
 ---
 
 # Codebase architecture review
@@ -31,11 +31,32 @@ Report **conformance** separately as pass, fail or insufficient evidence, with p
 | Dependency inversion | Do core policies depend on abstractions they can use independently of storage, UI, transport or specific vendors? |
 | Interface segregation | Can each consumer use or implement just what it needs? Look for unused methods, forwarding wrappers and clients that decode internal state. |
 | Dead code | Check real entry points, optional features, registration, public APIs and known external consumers. Distinguish proven unreachable code from code with no known caller. |
+| Ontology adherence | Are responsibilities, boundaries and allowed dependencies clear? Trace each decision to its owner. Evaluate the quality of the ownership map itself and how closely the implementation follows it. |
+
+## Ontology adherence
+
+| Score | Evidence in the reviewed scope |
+|---|---|
+| 10 | Meets 9 and makes future violations difficult. Show how an extension follows the intended path and which contracts or checks protect the boundary. |
+| 9 | Responsibilities, boundaries and allowed dependencies are very clearly laid out. Every reviewed decision has a clear owner and there are no violations. |
+| 8 | No violations found, but some boundaries are ambiguous, incomplete or require inference. |
+| 7 | Boundaries are generally coherent, with isolated ownership violations. |
+| 5–6 | Several decisions are misplaced, owners overlap or enforcement is inconsistent. |
+| 3–4 | The documented architecture frequently disagrees with the implementation. |
+| 0–2 | Responsibilities are largely indistinguishable or ownership is arbitrary. |
+
+An explicit contract in another document or interface can establish clear ownership if the repository lacks an ontology. Explain what establishes it. When evidence is insufficient, mark the dimension unscored and fail the review. Never award 9 solely because you found no violations. State which boundaries you checked and cite the evidence.
+
+## Decide whether the review passes
+
+Give each of the seven dimensions a score out of 10 and a concrete reason. Weight them equally. Pass only if the unrounded mean is at least 9/10, ontology adherence is at least 9/10 on its own, and conformance passes. An ontology score of 8.99 calls for repair even if the other six scores are 10. Apply these criteria independently of other reviewers.
+
+If evidence is insufficient, identify the unscored areas and fail the review. When reviewing for the software factory, set `passed` to your verdict. If the change fails, explain what the implementer needs to repair.
 
 ## Report
 
-Give each dimension a score out of 10 with a concrete reason. For comparability, default to an equal-weight mean rounded to one decimal and disclose that choice. The original criteria specify the 9/10 benchmark without weights. If evidence is insufficient, identify the unscored areas and qualify any partial score.
+Include the seven ratings, their reasons, the mean, the conformance verdict and your overall decision. Show the mean to one decimal place. Include the unrounded value if rounding would obscure a failure.
 
-Lead with the most consequential findings. Include file and line references, the behavior or maintenance cost, and the smallest change that clarifies ownership. Note strengths worth preserving. Give the count of files over 500 lines and explain which warrant action. Distinguish reproduced failures from source-based inferences, and summarize verification and coverage limits. A passing architecture review requires conformance and the unrounded six-dimension mean to reach the requested benchmark. No score offsets a failed or unverified boundary.
+Lead with the most consequential findings. Include file and line references, the behavior or maintenance cost, and the smallest change that clarifies ownership. Note strengths worth preserving. Give the count of files over 500 lines and explain which warrant action. Distinguish reproduced failures from source-based inferences, and summarize verification and coverage limits.
 
 Treat a review as read-only unless the user also asks for changes.

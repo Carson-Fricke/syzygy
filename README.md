@@ -54,6 +54,15 @@ as `--provider claude --model claude-opus-5-5` or
 pass `--chat ID`. To install the desktop command, run
 `cargo install --locked --path src/app --features desktop`.
 
+Click **+** in the composer to choose images or paste an image with
+**Ctrl+V** (**Cmd+V** on macOS). Each image gets a thumbnail above the
+composer and a marker like `[Image 1]` at the cursor. Click **×** on a
+thumbnail or delete its marker to remove the image. When you send, Syzygy
+numbers the remaining attachments in order and replaces their markers with
+references like `[Attached image 1]`. Choose a model that accepts images.
+You can attach up to 10 PNG, JPEG, GIF, WebP or BMP images per message,
+up to 20 MiB each. Provider limits may be lower.
+
 Click **Open workspace** to choose another folder. Hover over a workspace
 and click the compose icon to start a new chat there.
 The **â€¦** menu opens the folder or copies its path. Click the folder name
@@ -135,7 +144,9 @@ Ask the primary agent to run any registered workflow. It gets
 
 Tests run alongside two independent architecture reviews. With the default
 ChatGPT primary, Claude Opus 5.6 reviews through Claude Subscription. Both
-reviewers must pass the revision and score it at least 9/10. See the
+reviewers must approve the tested revision using the active architecture
+review skill. The bundled skill asks each reviewer for at least 9/10 on
+ontology adherence and an overall mean of at least 9/10. See the
 [software factory guide](docs/workflows.md#software-factory) for the
 migration decision and delivery rules.
 

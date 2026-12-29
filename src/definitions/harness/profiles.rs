@@ -258,7 +258,7 @@ impl Local {
         r.harnesses.register(Arc::new(Claude {
             tools: claude,
             workspace: workspace.clone(),
-            local_fetch: r.tools.get(syzygy_local_tools::web::FETCH).cloned(),
+            local_fetch: r.tools.get(crate::profiles::web::FETCH).cloned(),
         }))?;
         r.harnesses.register(Arc::new(Codex {
             workspace,
@@ -285,7 +285,7 @@ mod codex_profile;
 mod claude_profile;
 
 mod dsh_profile;
-mod web;
+pub mod web;
 
 fn operator_tools(r: &mut Registries) {
     use Capability::*;

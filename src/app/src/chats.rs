@@ -49,6 +49,30 @@ use text::{reason, record_message};
 /// The log workspace that holds the app's chats.
 pub(crate) const WORKSPACE: &str = "syzygy";
 
+/// A single operator message. Keep draft files in memory until delivery so
+/// cancelling a draft never writes to the workspace's file store.
+#[derive(Clone)]
+pub(crate) struct Attachment {
+    pub media_type: &'static str,
+    pub bytes: Arc<[u8]>,
+}
+
+pub(crate) struct Prompt {
+    pub id: String,
+    pub text: String,
+    pub images: Vec<Attachment>,
+}
+
+impl Prompt {
+    pub fn new(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+}
+
 /// How a run of a chat's turns ended.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Finish {
@@ -56,9 +80,6 @@ pub(crate) enum Finish {
     Done,
     /// A new message is needed after a rejection or a filtered response.
     Blocked(String),
-    /// A model request failed in a way automatic retry cannot fix. The chat
-    /// tries again later when it is resumed, or at once on a new message.
-    Failed(String),
 }
 
 pub(crate) fn blocked_message(reason: &str) -> String {
@@ -289,7 +310,7 @@ impl Chats {
         if self.engine.activity(chat)? != Activity::Blocked {
             return Ok(None);
         }
-        Ok(Some(self.failure(chat)?.0))
+        Ok(Some(self.failure(chat)?))
     }
 }
 

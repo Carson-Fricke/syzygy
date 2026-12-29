@@ -33,7 +33,15 @@ pub(crate) fn launch(
     tasks: &std::path::Path,
 ) -> Result<ToolOutcome, ToolError> {
     let string = |key: &str| args.get(key).and_then(Value::as_str);
-    let checkout = || super::worktree::create(workspace, approve);
+    let checkout = || {
+        super::worktree::create(
+            context,
+            workspace,
+            approve,
+            &super::worktree::random_name(),
+            None,
+        )
+    };
     let isolate = match string("isolation") {
         None => None,
         Some("worktree") => Some(&checkout as &dyn Fn() -> Result<std::path::PathBuf, String>),
@@ -124,16 +132,10 @@ fn receipt(outcome: &mut ToolOutcome, tasks: &std::path::Path) -> Result<(), Too
         return Ok(());
     };
     let id = pending.handle.split('#').next().unwrap_or_default();
-    let allocate = || -> std::io::Result<_> {
-        std::fs::create_dir_all(tasks)?;
-        let (_, path) = tempfile::Builder::new()
-            .prefix("agent-")
-            .suffix(".output")
-            .tempfile_in(tasks)?
-            .keep()?;
-        Ok(runtime::workspace::plain(&path).display().to_string())
-    };
-    let output = allocate().map_err(|e| format!("Cannot prepare agent transcript: {e}"))?;
+    let output = syzygy_local_tools::process::output::transcript(tasks, "agent-", ".output")
+        .map_err(|e| format!("Cannot prepare agent transcript: {e}"))?
+        .display()
+        .to_string();
     pending.detail["output_file"] = output.clone().into();
     outcome.text = include_str!("receipt.md")
         .replace("{agent}", id)

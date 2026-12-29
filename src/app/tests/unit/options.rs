@@ -97,7 +97,7 @@ fn provider_tools_are_offered_where_the_model_has_them() {
     let chosen = regranted(&values, apps, search);
     let defaults = agent.grants(true).unwrap();
     let mut with_search = defaults.clone();
-    with_search.push(Grant::Application(syzygy_local_tools::web::SEARCH));
+    with_search.push(Grant::Application(syzygy_harness::profiles::web::SEARCH));
     assert_eq!(chosen, with_search);
     let (local, hosted) = syzygy_app_definitions::tools::split(&chosen);
     assert!(local.contains(Capability::Shell));

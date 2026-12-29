@@ -68,11 +68,16 @@ fn choices<T: 'static>(
     body
 }
 
-fn tool_group(grant: Grant) -> &'static str {
+fn tool_group(grant: Grant) -> (u8, &'static str) {
+    use syzygy_app_definitions::workflows;
+    use syzygy_harness::profiles::web;
+
     match grant {
-        Grant::Local(_) => "Workspace",
-        Grant::Application(_) => "Web",
-        Grant::Hosted(_) => "Provider",
+        Grant::Local(_) => (0, "Workspace"),
+        Grant::Application(workflows::LAUNCH) => (1, "Workflows"),
+        Grant::Application(web::SEARCH | web::FETCH | web::BROWSER) => (2, "Web"),
+        Grant::Application(_) => (3, "Application"),
+        Grant::Hosted(_) => (4, "Provider"),
     }
 }
 
@@ -250,11 +255,7 @@ impl Desktop {
         let q = self.query(cx);
         let mut all = panel.grants(self);
         all.retain(|g| g.label.to_lowercase().contains(&q));
-        all.sort_by_key(|g| match g.value {
-            Grant::Local(_) => 0,
-            Grant::Application(_) => 1,
-            Grant::Hosted(_) => 2,
-        });
+        all.sort_by_key(|g| tool_group(g.value));
         all
     }
 
@@ -266,7 +267,7 @@ impl Desktop {
         }
         let mut last = "";
         for (i, tool) in tools.into_iter().enumerate() {
-            let group = tool_group(tool.value);
+            let (_, group) = tool_group(tool.value);
             if group != last {
                 list = list.child(label(group, MUTED).px_2().pt_2().pb_1());
                 last = group;

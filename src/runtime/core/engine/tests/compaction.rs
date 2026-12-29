@@ -1219,7 +1219,7 @@ fn outstanding_calls_cross_a_checkpoint_and_their_results_arrive_as_evidence() {
     f.script.reply("reuse", "Again.", &[("one", "count", "{}")]);
     f.send("chat", "reuse", "Continue");
     let outcome = f.turn("chat");
-    assert!(matches!(outcome.ended, Ended::Scheduled(_)));
+    assert_eq!(outcome.ended, Ended::Blocked);
     assert_eq!(f.runs.load(Ordering::SeqCst), 0);
     let end = f
         .entries("chat")

@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use super::{
     AccountStore, Result, Session, approval_preview,
-    chats::{Chats, Finish, Run, blocked_message, retrying},
+    chats::{Chats, Finish, Prompt, Run, blocked_message, retrying},
     printable,
 };
 
@@ -108,7 +108,9 @@ pub(super) fn chat_loop(
         eprintln!("Syzygy: {}", printable(&reason));
     }
     loop {
-        let input = prompt.take().map(|text| (Uuid::new_v4().to_string(), text));
+        let input = prompt
+            .take()
+            .map(|text| Prompt::new(Uuid::new_v4().to_string(), text));
         if input.is_some() || chats.resumable(chat)? {
             let run = terminal.run(binding, accounts, chat)?;
             if input.is_none()
@@ -123,7 +125,6 @@ pub(super) fn chat_loop(
             let reason = match finish? {
                 Finish::Done => None,
                 Finish::Blocked(reason) => Some(blocked_message(&reason)),
-                Finish::Failed(reason) => Some(reason),
             };
             match reason {
                 Some(reason) if !interactive => return Err(reason.into()),

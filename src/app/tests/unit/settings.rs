@@ -1,4 +1,5 @@
 use super::*;
+use crate::chats::Prompt;
 use crate::support::{self, Script, Seen};
 use runtime::{contracts::model::ModelItem, engine::read::Fact};
 use std::sync::Arc;
@@ -39,7 +40,7 @@ impl Fixture {
         let script = Arc::new(Script::serving(binding.config.model()));
         script.reply(&format!("reply-{id}"), "Hi.", &[]);
         let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
-        let input = Some((id.to_owned(), text.to_owned()));
+        let input = Some(Prompt::new(id, text));
         self.chats.drive("chat", run, input).unwrap();
         script.requests().remove(0).0
     }
@@ -60,6 +61,94 @@ fn model(id: &str) -> Edit {
         provider: None,
         model: Some(id.into()),
     }
+}
+
+#[test]
+fn switching_a_gpt_draft_to_opus_can_send_and_resume_with_claude_delegates() {
+    use syzygy_app_definitions::{agents::Agent, skills::ARCHITECTURE};
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let mut primary = Agent::plain("chatgpt", "gpt-6.3-astra");
+    primary.skills.push(ARCHITECTURE.into());
+    let original = primary.definition(Some("primary")).unwrap();
+    assert_eq!(original.delegates(), ["worker"]);
+    let select = Edit::Model {
+        provider: Some("claude-subscription".into()),
+        model: Some("claude-opus-5-6".into()),
+    };
+    let mut binding = support::binding(dir.path());
+    binding.config = select.apply(&original, "chatgpt").unwrap();
+    binding.account.provider = "claude-subscription".into();
+    let chats = support::chats_with(&home);
+    chats.create("chat", &binding).unwrap();
+    let saved = chats.binding("chat").unwrap();
+    let native = Agent::plain("claude-subscription", "claude-opus-5-6")
+        .definition(None)
+        .unwrap();
+    assert_eq!(saved.config.delegates(), native.delegates());
+    assert_eq!(saved.config.values().unwrap().skills, [ARCHITECTURE]);
+    let script = Arc::new(Script::serving("claude-opus-5-6"));
+    script.reply("reply", "Hello.", &[]);
+    let run = support::run(&saved, &script, &Arc::new(Seen::default()), false);
+    chats
+        .drive("chat", run, Some(Prompt::new("in", "Hi")))
+        .unwrap();
+    assert_eq!(script.requests().len(), 1);
+
+    let f = Fixture {
+        directory: dir,
+        home,
+        chats,
+    };
+    f.apply(Edit::Harness(HarnessPick::Plain));
+    assert!(
+        f.chats
+            .binding("chat")
+            .unwrap()
+            .config
+            .delegates()
+            .is_empty()
+    );
+    f.apply(Edit::Reset(Field::Harness));
+    let resumed = f.chats.binding("chat").unwrap();
+    assert_eq!(resumed.config.delegates(), native.delegates());
+    let back = Edit::Reset(Field::Model)
+        .apply(&resumed.config, "claude-subscription")
+        .unwrap();
+    assert_eq!(back.delegates(), ["worker"]);
+    assert_eq!(back.delegation_budget(), original.delegation_budget());
+}
+
+#[test]
+fn harness_changes_respect_the_saved_agents_delegation_choices() {
+    use syzygy_app_definitions::agents::Agent;
+    let claude = |agent: &Agent| {
+        let config = agent.definition(Some("primary")).unwrap();
+        Edit::Harness(HarnessPick::Named("claude-code".into()))
+            .apply(&config, &agent.provider)
+            .unwrap()
+    };
+    let mut agent = Agent::plain("chatgpt", "gpt-6.3-astra");
+    agent.delegation_budget = Some(3);
+    let selected = claude(&agent);
+    assert_eq!(selected.delegation_budget(), 3);
+    assert!(selected.delegates().iter().any(|name| name == "Explore"));
+    agent.delegates.push("worker".into());
+    let custom = claude(&agent);
+    assert_eq!(custom.delegates(), ["worker"]);
+    assert!(!syzygy_app_definitions::agents::uses_builtins(&custom));
+    agent.delegates.clear();
+    agent.delegation_budget = Some(0);
+    assert!(claude(&agent).delegates().is_empty());
+    agent.delegation_budget = None;
+    agent.tools = Some(vec!["read-files".into()]);
+    assert!(claude(&agent).delegates().is_empty());
+
+    let mut plain = Agent::plain("claude", "claude-opus-5-6");
+    plain.harness = Some("plain".into());
+    let selected = claude(&plain);
+    assert!(!selected.delegates().is_empty());
+    assert!(selected.delegation_budget() > 0);
 }
 
 #[test]
@@ -177,7 +266,7 @@ fn changing_settings_restarts_the_reply_without_inventing_input() {
     std::thread::scope(|scope| {
         let task = scope.spawn(|| {
             f.chats
-                .drive("chat", run, Some(("1".into(), "Do this".into())))
+                .drive("chat", run, Some(Prompt::new("1", "Do this")))
         });
         gate.reached();
         assert!(

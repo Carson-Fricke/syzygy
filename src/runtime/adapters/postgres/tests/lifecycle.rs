@@ -308,7 +308,8 @@ fn a_claim_whose_acknowledgement_was_lost_is_sealed_and_never_run() {
         .send("chat", "turn-2", "what next?", Value::Null)
         .unwrap();
     let outcome = ran(reopened.turn("chat").unwrap());
-    assert!(matches!(outcome.ended, Ended::Scheduled(_)));
+    assert_eq!(outcome.ended, Ended::Blocked);
+    assert_eq!(reopened.activity("chat").unwrap(), Activity::Blocked);
     assert_eq!(outcome.calls, 0);
 }
 

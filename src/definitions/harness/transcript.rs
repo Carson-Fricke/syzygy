@@ -70,9 +70,12 @@ pub const UNKNOWN_OUTCOME: &str =
 
 // Export only visible conversation content. Provider replay, account settings,
 // configuration events and private reasoning stay in the durable store.
-pub fn record_message(out: &mut std::fs::File, event: &Event, child: bool) -> std::io::Result<()> {
+pub fn record_message(
+    out: &mut impl std::io::Write,
+    event: &Event,
+    child: bool,
+) -> std::io::Result<()> {
     use serde_json::json;
-    use std::io::Write;
     let (role, content) = match &event.fact {
         Fact::Input(input) => ("user", json!(render(&input.message))),
         Fact::Reply(reply) => {

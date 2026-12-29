@@ -130,8 +130,14 @@ pub(crate) fn command(argv: &[String], cwd: &Path) -> io::Result<Command> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an empty command"))?;
+    let mut command = program_command(program, cwd);
+    command.args(args);
+    Ok(command)
+}
+
+pub(crate) fn program_command(program: &str, cwd: &Path) -> Command {
     let mut command = Command::new(program);
-    command.args(args).current_dir(cwd);
+    command.current_dir(cwd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -143,7 +149,7 @@ pub(crate) fn command(argv: &[String], cwd: &Path) -> io::Result<Command> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    Ok(command)
+    command
 }
 
 /// Stop a process and everything it started.
@@ -198,14 +204,15 @@ fn pump(
 /// Run `argv` in `cwd` until it exits or `timeout` passes, keeping up to
 /// `limit` bytes of each stream. Standard input is empty.
 pub fn run(argv: &[String], cwd: &Path, timeout: Duration, limit: usize) -> io::Result<Ran> {
-    run_until(argv, cwd, timeout, limit, || false)
+    run_until(argv, cwd, timeout, limit, Stdio::null(), || false)
 }
 
-fn run_until(
+pub(crate) fn run_until(
     argv: &[String],
     cwd: &Path,
     timeout: Duration,
     limit: usize,
+    input: Stdio,
     stopped: impl Fn() -> bool,
 ) -> io::Result<Ran> {
     if stopped() {
@@ -213,7 +220,7 @@ fn run_until(
     }
     let started = Instant::now();
     let mut child = command(argv, cwd)?
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -517,6 +524,9 @@ impl LocalShell {
 }
 
 impl shell::CommandRunner for LocalShell {
+    fn cancelled(&self) -> bool {
+        self.stopped()
+    }
     fn run(&self, command: &shell::Command) -> Result<Ran, String> {
         permitted(command)?;
         let _running = self.begin()?;
@@ -526,6 +536,7 @@ impl shell::CommandRunner for LocalShell {
             &command.cwd,
             limit.duration,
             limit.bytes,
+            Stdio::null(),
             || self.stopped(),
         )
         .map_err(text)
@@ -533,5 +544,6 @@ impl shell::CommandRunner for LocalShell {
 }
 
 mod background;
+pub mod output;
 
 mod interpreter;

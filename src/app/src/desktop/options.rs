@@ -197,7 +197,7 @@ pub(super) fn grants(
             served.is_none_or(|served| served.support.media.contains(&MediaKind::Image))
         }
         Grant::Local(_) => true,
-        Grant::Application(name) => name != syzygy_local_tools::web::BROWSER || cfg!(windows),
+        Grant::Application(name) => name != syzygy_harness::profiles::web::BROWSER || cfg!(windows),
         Grant::Hosted(kind) => {
             served.is_some_and(|served| served.support.provider_tools.contains(&kind))
         }

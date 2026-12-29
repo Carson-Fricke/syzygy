@@ -1,12 +1,11 @@
 //! Chat actions keep stable sidebar indices even while another run streams.
-use super::{Chat, Desktop, Result, Uuid};
+use super::{Chat, Desktop, Prompt, Result, Uuid};
 use gpui::{Context, Window, div, prelude::*, px};
 use gpui_component::{
     WindowExt,
     dialog::DialogButtonProps,
     input::{Input, InputState},
 };
-use runtime::engine::Delivery;
 
 impl Chat {
     pub(super) fn manageable(&self) -> bool {
@@ -52,7 +51,7 @@ impl Desktop {
         &mut self,
         index: usize,
         term: u64,
-        text: String,
+        prompt: Prompt,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -67,9 +66,7 @@ impl Desktop {
                 .ok_or("agent's chat is unavailable")?;
             // A reused executor can start another assignment between render
             // and delivery. Admission checks the term in the same append.
-            let mut message = Delivery::operator(&Uuid::new_v4().to_string(), &text, Vec::new())?;
-            message.term = Some(term);
-            engine.deliver(&chat.id, message)?;
+            self.store.send_prompt(&chat.id, &prompt, Some(term))?;
             Ok(owner)
         };
         match deliver() {

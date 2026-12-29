@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [features]
 desktop-tests = ["desktop", "gpui/test-support"]
-desktop = ["dep:async-channel", "dep:embed-resource", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:image", "dep:markdown", "dep:tiktoken-rs", "dep:unicode-properties", "dep:unicode-segmentation", "dep:windows-sys"]
+desktop = ["dep:async-channel", "dep:embed-resource", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:image", "dep:latex-rust", "dep:markdown", "dep:tiktoken-rs", "dep:unicode-properties", "dep:unicode-segmentation", "dep:windows-sys"]
 
 [build-dependencies]
 embed-resource = { version = "3", optional = true }
@@ -18,7 +18,8 @@ clap = { version = "4", features = ["derive"] }
 gpui = { version = "0.2.2", optional = true }
 gpui-component = { version = "=0.5.1", optional = true }
 gpui-component-assets = { version = "=0.5.1", optional = true }
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"], optional = true }
+latex-rust = { version = "2.1.1", optional = true }
 markdown = { version = "1", optional = true }
 runtime = { workspace = true, features = ["anthropic", "responses", "postgres", "openrouter", "workspace"] }
 serde.workspace = true
@@ -35,7 +36,7 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 base64 = "0.22"
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_System_Ole"], optional = true }
 
 [dev-dependencies]
 syzygy-plain.workspace = true

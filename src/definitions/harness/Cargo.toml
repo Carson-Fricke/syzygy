@@ -19,8 +19,8 @@ runtime = { workspace = true, features = ["workspace"] }
 serde_json.workspace = true
 syzygy-local-tools.workspace = true
 syzygy-plain.workspace = true
-tempfile = "3"
 
 [dev-dependencies]
+tempfile = "3"
 runtime = { workspace = true, features = ["anthropic", "workspace"] }
 sha2.workspace = true

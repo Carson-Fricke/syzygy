@@ -39,8 +39,108 @@ fn texts(history: &[ModelItem]) -> Vec<String> {
         .collect()
 }
 
-fn input(id: &str, text: &str) -> Option<(String, String)> {
-    Some((id.to_owned(), text.to_owned()))
+fn input(id: &str, text: &str) -> Option<Prompt> {
+    Some(Prompt::new(id, text))
+}
+
+#[test]
+fn attached_images_reach_both_coding_harnesses_and_replay_from_storage() {
+    for codex in [false, true] {
+        let dir = tempdir().unwrap();
+        let (chats, binding) = if codex {
+            codex::session(dir.path())
+        } else {
+            let model = "claude-opus-5-5";
+            let (chats, binding) = delegating_session(dir.path(), "ask", model, model);
+            chats.create("chat", &binding).unwrap();
+            (chats, binding)
+        };
+        let model = binding.config.model();
+        let script = Arc::new(Script::serving(model));
+        let mut prompt = Prompt::new("first", "Compare [Attached image 1] and [Attached image 2]");
+        for bytes in [b"one", b"two"] {
+            prompt.images.push(Attachment {
+                media_type: "image/png",
+                bytes: bytes.as_slice().into(),
+            });
+        }
+        for prompt in [prompt, Prompt::new("again", "Look again")] {
+            script.reply(&format!("r-{}", prompt.id), "Done.", &[]);
+            let run = support::run(&binding, &script, &Arc::default(), false);
+            assert_eq!(
+                chats.drive("chat", run, Some(prompt)).unwrap(),
+                Finish::Done
+            );
+        }
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        for (history, options) in &requests {
+            let files = options.files.as_ref().unwrap();
+            let images: Vec<_> = history
+                .iter()
+                .filter_map(|item| match item {
+                    ModelItem::User(parts) => Some(parts),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|part| match part {
+                    Part::File(file) => Some(file),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(images.len(), 2);
+            assert_eq!(files.read(images[0]).unwrap(), b"one");
+            assert_eq!(files.read(images[1]).unwrap(), b"two");
+            let messages = if codex {
+                let body = runtime::responses::request_body(
+                    model,
+                    "test-connection",
+                    history,
+                    options,
+                    &runtime::responses::Settings::app_server(model),
+                )
+                .unwrap();
+                serde_json::from_str::<Value>(&body).unwrap()["input"].take()
+            } else {
+                runtime::anthropic::request_body(
+                    model,
+                    &binding.account.fingerprint,
+                    &Default::default(),
+                    history,
+                    options,
+                )
+                .unwrap()["messages"]
+                    .take()
+            };
+            let content = messages
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|message| message["content"].as_array())
+                .find(|parts| {
+                    parts.iter().any(|part| {
+                        part["text"].as_str().is_some_and(|s| {
+                            s.contains("Compare [Attached image 1] and [Attached image 2]")
+                        })
+                    })
+                })
+                .unwrap();
+            let blocks: Vec<_> = content
+                .iter()
+                .filter(|part| part["type"] == "input_image" || part["type"] == "image")
+                .collect();
+            assert_eq!(blocks.len(), 2);
+            if codex {
+                assert_eq!(blocks[0]["image_url"], "data:image/png;base64,b25l");
+                assert_eq!(blocks[1]["image_url"], "data:image/png;base64,dHdv");
+            } else {
+                // Anthropic's offline request audit identifies uploads by digest.
+                for (block, file) in blocks.iter().zip(images) {
+                    assert_eq!(block["source"]["sha256"], file.sha256);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -922,12 +1022,9 @@ fn failures_automatic_retry_cannot_fix_end_the_run() {
     let run = support::run(&binding, &script, &seen, false);
     assert_eq!(
         chats.drive("chat", run, input("first", "Hello")).unwrap(),
-        Finish::Failed("unsupported request".into())
+        Finish::Blocked("unsupported request".into())
     );
-    assert!(
-        chats.resumable("chat").unwrap(),
-        "the engine continues it later"
-    );
+    assert!(!chats.resumable("chat").unwrap());
 
     script.then(vec![Step::Refuse(
         ProviderError::invalid("bad request").with_status(400),
@@ -1849,6 +1946,72 @@ fn foreground_agent_returns_once_as_its_tool_result() {
         .into();
     compare::requests(&[expected], std::slice::from_ref(result));
     assert!(!chats.resumable("chat").unwrap());
+}
+
+#[test]
+fn a_live_job_pins_a_hook_checkout_even_when_discarding_changes() {
+    use runtime::engine::{Job, JobEnd};
+    let dir = tempdir().unwrap();
+    let (chats, binding) = delegating(dir.path(), "ask");
+    let config = dir.path().join(".claude");
+    fs::create_dir_all(&config).unwrap();
+    let hook = |command: &str| json!([{"hooks":[{"type":"command","command":command}]}]);
+    let settings = json!({"hooks":{
+        "WorktreeCreate":hook("mkdir isolated && echo isolated"),
+        "WorktreeRemove":hook("rmdir isolated")
+    }});
+    fs::write(config.join("settings.local.json"), settings.to_string()).unwrap();
+    let path = dir.path().join("isolated");
+    let job = Job::new("active", syzygy_local_tools::process::BACKGROUND)
+        .with_detail(json!({"cwd":path}));
+    chats.engine().submit("chat", job).unwrap();
+    let run = |id: &str, calls: &[(&str, &str, &str)]| {
+        let script = Arc::new(Script::default());
+        for &(call, name, args) in calls {
+            script.reply(call, "", &[(call, name, args)]);
+        }
+        script.reply(id, "Done", &[]);
+        let run = support::run(&binding, &script, &Arc::new(Seen::default()), true);
+        assert_eq!(
+            chats
+                .drive("chat", run, input(id, "Switch worktrees"))
+                .unwrap(),
+            Finish::Done
+        );
+        bodies(&script, &binding).last().unwrap().to_string()
+    };
+    let wire = run(
+        "first",
+        &[
+            (
+                "load",
+                "ToolSearch",
+                r#"{"query":"select:ExitWorktree,EnterWorktree"}"#,
+            ),
+            ("enter", "EnterWorktree", r#"{"name":"test"}"#),
+            (
+                "decline",
+                "ExitWorktree",
+                r#"{"action":"remove","discard_changes":true}"#,
+            ),
+        ],
+    );
+    assert!(
+        wire.contains("A task may still be running"),
+        "{}",
+        &wire[wire.floor_char_boundary(wire.len().saturating_sub(1700))..]
+    );
+    assert!(path.is_dir());
+    chats
+        .engine()
+        .finish_job(JobEnd::succeeded("active", Value::Null))
+        .unwrap();
+    let wire = run(
+        "second",
+        &[("remove", "ExitWorktree", r#"{"action":"remove"}"#)],
+    );
+    assert!(wire.contains("Returned to"));
+    assert!(!path.exists());
 }
 
 #[test]

@@ -60,7 +60,8 @@ impl Profile for Claude {
         claude_code::project::skills(
             &self.workspace,
             selected,
-            agent.spec().metadata.get("builtin_delegates").is_some(),
+            !agent.delegates().is_empty()
+                && agent.spec().metadata.get("builtin_delegates").is_some(),
         )
     }
     fn prepare_history(
@@ -352,7 +353,7 @@ impl Local {
                 },
             ));
         }
-        if r.tools.contains_key(syzygy_local_tools::web::SEARCH) {
+        if r.tools.contains_key(crate::profiles::web::SEARCH) {
             let search = claude
                 .iter()
                 .find(|t| t.declaration.name() == "WebSearch")

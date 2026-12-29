@@ -572,7 +572,7 @@ impl ChatOptions {
             config = config.with_permissions(agents::permission_mode(mode)?)?;
         }
         if let Some(id) = &self.harness {
-            config = config.with_harness(agents::harness(id))?;
+            config = Edit::Harness(agents::harness(id)).apply(&config, &agent.provider)?;
         }
         Ok(config)
     }

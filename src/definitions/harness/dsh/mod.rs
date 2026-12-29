@@ -53,7 +53,6 @@ impl Tool for PowerShell {
         };
         if args.get("run_in_background") == Some(&Value::Bool(true)) {
             let job = process::random_id(16, b"0123456789abcdef");
-            std::fs::create_dir_all(&self.tasks).map_err(|e| e.to_string())?;
             let output = self.tasks.join(format!("{job}.output"));
             let owner = shell::Owner {
                 engine: ctx.engine.clone(),

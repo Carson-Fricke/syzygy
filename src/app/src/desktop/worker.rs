@@ -4,7 +4,7 @@
 use super::super::{
     ChatOptions, Result, Session, approval_preview,
     catalog::Home,
-    chats::{Chats, Finish, Run},
+    chats::{Chats, Finish, Prompt, Run},
 };
 use async_channel::Sender;
 use runtime::{
@@ -50,7 +50,7 @@ pub(super) struct Request {
     /// unless its account's first model is still to be found.
     pub draft: Option<(ChatOptions, Option<AgentConfig>)>,
     /// The operator's message and its id, if any.
-    pub prompt: Option<(String, String)>,
+    pub prompt: Option<Prompt>,
 }
 
 impl Request {

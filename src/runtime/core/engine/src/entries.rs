@@ -210,6 +210,10 @@ pub mod ids {
         format!("call:{call_id}")
     }
 
+    pub fn intent(call_id: &str) -> String {
+        format!("intent:{call_id}")
+    }
+
     /// The `n`th thing a call did, counting from one.
     pub fn effect(call_id: &str, n: usize) -> String {
         format!("effect:{call_id}:{n}")

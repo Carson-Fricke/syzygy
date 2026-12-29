@@ -20,6 +20,13 @@ impl shell::BackgroundJobs for LocalShell {
         let held = hold(&owner, &task.job).map_err(text)?;
         let started = Instant::now();
         let deadline = started + shell.limit.duration;
+        if let Some(directory) = task
+            .output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(directory).map_err(text)?;
+        }
         let file = File::create(&task.output).map_err(text)?;
         if let Some(source) = task.socket.take() {
             let send = task
@@ -51,7 +58,7 @@ impl shell::BackgroundJobs for LocalShell {
             })
             .map_err(text)?;
         let job = Job::new(&task.job, BACKGROUND).with_detail(json!({
-            "command": shell.argv,
+            "command": shell.argv, "cwd": shell.cwd,
             "output": task.output.to_string_lossy(),
         }));
         if let Err(error) = start_job(&owner, job, Some(child.id())) {

@@ -1,6 +1,35 @@
 use super::*;
+use runtime::{contracts::model::Part, engine::Delivery};
 
 impl Chats {
+    /// Use the same file references for initial input, steering and agents.
+    pub(crate) fn send_prompt(
+        &self,
+        chat: &str,
+        prompt: &Prompt,
+        term: Option<u64>,
+    ) -> Result<(), Error> {
+        let mut stored = Vec::new();
+        let result = (|| {
+            let mut parts = Vec::with_capacity(prompt.images.len());
+            for image in &prompt.images {
+                let file = self
+                    .engine
+                    .store_file(&image.bytes, image.media_type, None)?;
+                stored.push(file.sha256.clone());
+                parts.push(Part::File(file));
+            }
+            let mut message = Delivery::operator(&prompt.id, &prompt.text, parts)?;
+            message.term = term;
+            self.engine.deliver(chat, message)?;
+            Ok(())
+        })();
+        if result.is_err() && !stored.is_empty() {
+            let _ = self.engine.forget_files(stored.iter().map(String::as_str));
+        }
+        result
+    }
+
     pub(crate) fn claim_driver(&self, chat: &str) -> Result<Option<runtime::storage::Hold>, Error> {
         Ok(self
             .engine
@@ -8,15 +37,15 @@ impl Chats {
             .hold_in(self.engine.workspace(), &format!("syzygy:driver:{chat}"))?)
     }
 
-    /// Run the chat's turns with `run`, after sending `input` (its id and
-    /// text) if there is one, until nothing is left to do now. A continuation
+    /// Run the chat's turns with `run`, after sending `input` if there
+    /// is one, until nothing is left to do now. A continuation
     /// the engine schedules after a temporary provider failure is waited for;
     /// new input or a stop ends the wait.
     pub(crate) fn drive(
         &self,
         chat: &str,
         run: Run,
-        input: Option<(String, String)>,
+        input: Option<Prompt>,
     ) -> Result<Finish, Error> {
         // A turn hold ends between requests and while waiting for children.
         // Only one app may drive the complete tree across those gaps.
@@ -36,9 +65,9 @@ impl Chats {
             facts.date = today;
             self.engine.record_facts(chat, position, facts)?;
         }
-        if let Some((id, text)) = input {
+        if let Some(prompt) = input {
             let _open = Open::new(&self.runs, chat, run.clone());
-            self.engine.send(chat, &id, &text, Value::Null)?;
+            self.send_prompt(chat, &prompt, None)?;
         }
         self.advance(chat, &run)
     }
@@ -111,17 +140,10 @@ impl Chats {
                             "this chat is running in another process".into(),
                         ));
                     }
-                    (Turned::Ran(outcome), _) => {
-                        if let Ended::Scheduled(_) = outcome.ended {
-                            let (reason, recoverable) = self.failure(chat)?;
-                            if !recoverable {
-                                return Ok(Finish::Failed(reason));
-                            }
-                        }
-                    }
+                    (Turned::Ran(_), _) => {}
                 },
                 Activity::Scheduled(_) => self.wait(chat)?,
-                Activity::Blocked => return Ok(Finish::Blocked(self.failure(chat)?.0)),
+                Activity::Blocked => return Ok(Finish::Blocked(self.failure(chat)?)),
                 Activity::Waiting => {
                     let due = self.engine.ready_agents(chat)?;
                     if due.is_empty() {
@@ -202,7 +224,7 @@ impl Chats {
         };
         self.record_agent(agent, &mut quiet)?;
         let finish = self.advance(agent, &quiet)?;
-        let (Finish::Blocked(reason) | Finish::Failed(reason)) = &finish else {
+        let Finish::Blocked(reason) = &finish else {
             return Ok(finish);
         };
         // The operator can't answer for it, so whoever asked hears why.
@@ -250,7 +272,7 @@ impl Chats {
         run.observe = Arc::new(move |event| {
             if event.conversation == id {
                 let mut out = file.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Err(e) = record_message(&mut out, event, true) {
+                if let Err(e) = record_message(&mut *out, event, true) {
                     eprintln!("Could not write agent transcript: {e}");
                 }
             }
@@ -259,11 +281,10 @@ impl Chats {
         Ok(())
     }
 
-    /// The failure the chat's newest status records, and whether automatic
-    /// retry may fix it.
-    pub(super) fn failure(&self, chat: &str) -> Result<(String, bool), Error> {
+    /// The failure the chat's newest status records.
+    pub(super) fn failure(&self, chat: &str) -> Result<String, Error> {
         let failure = match self.engine.status(chat)? {
-            Some(Status::Retry { failure, .. } | Status::Blocked { failure, .. }) => failure,
+            Some(Status::Blocked { failure, .. }) => failure,
             _ => None,
         };
         let message = reason(failure.as_ref());
@@ -277,7 +298,7 @@ impl Chats {
             }) => format!("{message} (HTTP {status})"),
             _ => message.to_owned(),
         };
-        Ok((reason, failure.is_some_and(|failure| failure.recoverable)))
+        Ok(reason)
     }
 
     /// Wait while the chat waits for a scheduled continuation. Anything that

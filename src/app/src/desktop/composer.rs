@@ -7,7 +7,9 @@ use super::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, IconName, Sizable, button::ButtonVariants, input::Input,
+    ActiveTheme, Disableable, IconName, Sizable,
+    button::ButtonVariants,
+    input::{Input, Paste},
 };
 use std::sync::{Arc, LazyLock};
 
@@ -76,14 +78,25 @@ impl Desktop {
         if let Some(error) = &chat.error {
             panel = panel.child(notice("chat-error", error, 0xf0aaa2));
         }
-        if !chat.unsent.is_empty() {
+        if let Some(sent) = chat.unsent.front() {
+            let restore = !sent.images.is_empty();
             panel = panel.child(
                 Button::new("copy-unsent")
                     .small()
-                    .label("Copy unsent message")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(text) = this.chats[index].unsent.pop_front() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    .label(if restore {
+                        "Restore unsent message and images"
+                    } else {
+                        "Copy unsent message"
+                    })
+                    .disabled(restore && (read_only || !tab.input.read(cx).value().is_empty()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(mut sent) = this.chats[index].unsent.pop_front() {
+                            if sent.images.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(sent.draft));
+                            } else {
+                                sent.tab = id;
+                                this.restore_submission(index, sent, window, cx);
+                            }
                             cx.notify();
                         }
                     })),
@@ -161,6 +174,7 @@ impl Desktop {
                     read_only
                         || chat.loading()
                         || chat.submitted.is_some()
+                        || !tab.images_ready()
                         || stale
                         || (!has_text && !resume),
                 )
@@ -171,6 +185,68 @@ impl Desktop {
         .size(px(28.))
         .p_0();
         let bounds = tab.composer_bounds.clone();
+        if !tab.images.is_empty() {
+            let mut previews = row()
+                .id("attached-images")
+                .flex_wrap()
+                .gap_2()
+                .max_h(px(182.))
+                .overflow_y_scroll();
+            let mut errors = Vec::new();
+            for (i, slot) in tab.images.iter().enumerate() {
+                let marker = slot.marker();
+                let picture = div()
+                    .w_full()
+                    .h(px(58.))
+                    .flex()
+                    .items_center()
+                    .justify_center();
+                let picture = match &slot.preview {
+                    Some(Ok(preview)) => picture.child(
+                        img(preview.thumbnail.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                    Some(Err(error)) => {
+                        errors.push(format!("{marker} {error}"));
+                        picture.child(label("Unavailable", 0xf0aaa2))
+                    }
+                    None => picture.child(label("Loading…", MUTED)),
+                };
+                previews = previews.child(
+                    stack()
+                        .debug_selector(|| format!("attached-image-{id}-{i}"))
+                        .flex_none()
+                        .w(px(98.))
+                        .p_1()
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .rounded_md()
+                        .child(picture)
+                        .child(
+                            row()
+                                .justify_between()
+                                .child(label(marker.clone(), TEXT))
+                                .child(
+                                    Button::new(("remove-image", i))
+                                        .ghost()
+                                        .icon(IconName::Close)
+                                        .size(px(20.))
+                                        .p_0()
+                                        .tooltip(format!("Remove {marker}"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.remove_image(id, &marker, window, cx);
+                                        })),
+                                ),
+                        ),
+                );
+            }
+            if !errors.is_empty() {
+                panel = panel.child(notice("image-error", &errors.join("\n"), 0xf0aaa2));
+            }
+            panel = panel.child(previews);
+        }
         let overlay = (id == self.focused && self.panel.is_some()).then(|| cx.entity_id());
         let box_ = row()
             .relative()
@@ -195,6 +271,11 @@ impl Desktop {
                     .debug_selector(|| format!("readonly-composer-{id}"))
             })
             .key_context("Composer")
+            .capture_action(cx.listener(move |this, _: &Paste, window, cx| {
+                if !read_only {
+                    this.paste_images(id, window, cx);
+                }
+            }))
             .on_action(
                 cx.listener(move |this, _: &SendPrompt, window, cx| this.send(id, window, cx)),
             )
@@ -206,6 +287,18 @@ impl Desktop {
             .border_color(rgb(LINE))
             .rounded_lg()
             .p(px(6.))
+            .child(
+                Button::new("attach-images")
+                    .ghost()
+                    .icon(IconName::Plus)
+                    .size(px(28.))
+                    .p_0()
+                    .tooltip("Attach images")
+                    .disabled(read_only)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.pick_images(id, window, cx)),
+                    ),
+            )
             .child(
                 Input::new(&tab.input)
                     .disabled(read_only)

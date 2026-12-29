@@ -7,7 +7,9 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-use syzygy_app_definitions::agents::{Agent, DEFAULT_AGENT, builtin, software_factory};
+use syzygy_app_definitions::agents::{
+    Agent, DEFAULT_AGENT, builtin, software_factory, uses_builtins,
+};
 
 use crate::{Result, providers};
 
@@ -333,13 +335,7 @@ impl Home {
             if registry.delegates.contains_key(&name) {
                 continue;
             }
-            if config
-                .spec()
-                .metadata
-                .get("builtin_delegates")
-                .and_then(Value::as_array)
-                .is_some_and(|names| names.iter().any(|n| n == &name))
-            {
+            if uses_builtins(config) {
                 let delegate = builtin(config, &name, most, self.interactive)?;
                 supply_models(registry, account, &delegate)?;
                 registry.delegates.insert(name, delegate);

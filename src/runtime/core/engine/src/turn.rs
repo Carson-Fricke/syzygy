@@ -607,7 +607,14 @@ impl Turn<'_> {
         }
         for claim in state.open_calls() {
             let request = ToolRequest::new(&claim.call_id, &claim.tool, "")?;
-            let interrupted = Execution::interrupted(request.name());
+            let intent = self.engine.log().read(
+                &Query::conversation(self.engine.workspace(), &self.conversation.id)
+                    .ids(&[&entries::ids::intent(&claim.call_id)]),
+            )?;
+            let interrupted = Execution::interrupted(
+                request.name(),
+                intent.first().and_then(|e| e.body.as_str()),
+            );
             own.push(self.receipt(&claim.reply, &request, &interrupted, true, false)?);
         }
         if let Some((reply, requests)) = state.unstarted() {

@@ -204,7 +204,7 @@ fn read_versioned(
         Ok(Read::Image { media_type, data }) => crate::files::image(media_type, data),
         Ok(Read::Document { media_type, data }) => {
             if let Some(pages) = string(arguments, "pages") {
-                return pages::render(&data, pages)
+                return pages::render(&data, pages, || setup.processes.cancelled())
                     .unwrap_or_else(|err| ToolOutcome::failed(ToolFailure::new("Read", err)));
             }
             crate::files::document(path, media_type, data)

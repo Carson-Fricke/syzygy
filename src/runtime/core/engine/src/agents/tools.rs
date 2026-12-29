@@ -533,7 +533,6 @@ impl DelegateTool {
             if let Some(create) = choices.isolate {
                 facts.workspace = create().map_err(Error::Invalid)?;
                 detail["workspace"] = json!(facts.workspace);
-                facts.git = true;
             }
             resources
                 .delegated(&delegate, &facts, 1, 4)

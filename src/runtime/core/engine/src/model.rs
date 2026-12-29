@@ -23,7 +23,7 @@ use syzygy_runtime_contracts::{
     },
     session::{MessageContent, SessionMessage, ToolRequest},
 };
-use syzygy_session_policy::OutputBuffer;
+use syzygy_session_policy::{OutputBuffer, Purpose, Recovery};
 
 use crate::{
     Error,
@@ -529,26 +529,6 @@ impl Turn<'_> {
         Ok(next)
     }
 
-    /// Use a single bounded retry budget for the provider, including inline
-    /// summaries. Each attempt gets its own audited request and deadline.
-    pub(crate) fn provider_retry(
-        &mut self,
-        error: &ProviderError,
-        end: &mut RequestEnd,
-    ) -> Option<(Duration, usize, usize)> {
-        let more = self.outcome.requests < self.engine.settings().max_iterations;
-        let (delay, attempt, limit) = self.policy.provider_recovery(
-            error.retry_after().map(|delay| delay.as_secs_f64()),
-            error.is_transient(),
-            more,
-        )?;
-        self.policy.record_provider_recovery();
-        let delay = Duration::from_secs_f64(delay);
-        end.recovery = Some(attempt);
-        end.retry_at = Some(self.engine.later(delay));
-        Some((delay, attempt, limit))
-    }
-
     fn fail(
         &mut self,
         state: &State,
@@ -582,42 +562,70 @@ impl Turn<'_> {
             end.reply = Some(message.message_id().to_owned());
             own.push(self.model_message(&message)?);
         }
-        if error.kind == ErrorKind::Fault {
-            // A defect in the provider's own code: nothing automatic can fix
-            // it, so the conversation blocks and the turn fails loudly.
-            end.blocked = true;
-            own.push(entries::model_end(&end));
-            self.halt(state, invocation.through, failure, own)?;
-            return Err(Error::Host(error.message));
-        }
-        let retry_after = error.retry_after();
-        if let Some((delay, attempt, limit)) = self.provider_retry(&error, &mut end) {
-            own.push(entries::model_end(&end));
-            own.push(recovery_notice(
-                &invocation.id,
-                &failure,
+        self.finish_failure(state, invocation.through, error, end, own, None)
+    }
+
+    /// Summary failures have no partial reply or recovery prompt. Keep their
+    /// pending input intact and report their own diagnostic on a block.
+    pub(crate) fn finish_failure(
+        &mut self,
+        state: &State,
+        covered: u64,
+        error: ProviderError,
+        mut end: RequestEnd,
+        mut own: Vec<syzygy_runtime_storage::NewEntry>,
+        summary_failure: Option<Value>,
+    ) -> Result<Next, Error> {
+        let more = self.outcome.requests < self.engine.settings().max_iterations;
+        let failure = end.failure.as_ref().expect("failed request").detail.clone();
+        let purpose = if summary_failure.is_some() {
+            Purpose::Summary
+        } else {
+            Purpose::Reply
+        };
+        match self.policy.provider_recovery(&error, purpose, more) {
+            Recovery::Fault => {
+                end.blocked = true;
+                own.push(entries::model_end(&end));
+                self.halt(state, covered, failure, own)?;
+                Err(Error::Host(error.message))
+            }
+            Recovery::Retry {
                 delay,
                 attempt,
                 limit,
-            )?);
-            self.write(&own, &[])?;
-            return Ok(Next::Sleep(delay));
+            } => {
+                end.recovery = Some(attempt);
+                end.retry_at = Some(self.engine.later(delay));
+                own.push(entries::model_end(&end));
+                if summary_failure.is_none() {
+                    own.push(recovery_notice(
+                        &end.invocation,
+                        &failure,
+                        delay,
+                        attempt,
+                        limit,
+                    )?);
+                }
+                self.write(&own, &[])?;
+                Ok(Next::Sleep(delay))
+            }
+            Recovery::Block => {
+                end.blocked = true;
+                own.push(entries::model_end(&end));
+                match summary_failure {
+                    Some(reason) => self.overflow(state, reason, own),
+                    None => self.block(state, covered, failure, own),
+                }
+            }
+            Recovery::Schedule => {
+                let (attempt, at) = self.continuation(state, error.retry_after());
+                end.continuation = Some(attempt);
+                end.retry_at = Some(at);
+                own.push(entries::model_end(&end));
+                self.continue_later(state, failure, (attempt, at), covered, own)
+            }
         }
-        if error.kind == ErrorKind::Filtered
-            || (!error.is_transient()
-                && error
-                    .status
-                    .is_some_and(|status| (400..500).contains(&status)))
-        {
-            end.blocked = true;
-            own.push(entries::model_end(&end));
-            return self.block(state, invocation.through, failure, own);
-        }
-        let (attempt, at) = self.continuation(state, retry_after);
-        end.continuation = Some(attempt);
-        end.retry_at = Some(at);
-        own.push(entries::model_end(&end));
-        self.continue_later(state, failure, (attempt, at), invocation.through, own)
     }
 }
 
