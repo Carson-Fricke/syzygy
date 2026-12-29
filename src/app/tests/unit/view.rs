@@ -2,6 +2,21 @@ use super::{GUTTER, MAX_COLUMN, column_width, markdown_blocks};
 use gpui::px;
 
 #[test]
+fn status_marks_copy_the_original_emoji_and_preserve_code_and_sequences() {
+    let text = "✅ Pass 👩🏽‍💻 • ❌ 🟡 ⚠️ and `✅`";
+    let tree = markdown::to_mdast(text, &markdown::ParseOptions::gfm()).unwrap();
+    let mut plain = super::inline::Plain::default();
+    super::inline::Line::parse(&tree.children().unwrap()[0], 0, &mut plain).unwrap();
+    assert_eq!(plain.text, "✓ Pass 👩🏽‍💻 • ✕ ● ⚠ and ✅");
+    assert_eq!(
+        plain.copy(0..plain.text.len()).unwrap(),
+        "✅ Pass 👩🏽‍💻 • ❌ 🟡 ⚠️ and ✅"
+    );
+    let mark = plain.text.find('●').unwrap();
+    assert_eq!(plain.copy(mark..mark + '●'.len_utf8()).unwrap(), "🟡");
+}
+
+#[test]
 fn chat_column_reflows_continuously_below_the_width_cap() {
     let threshold = MAX_COLUMN + GUTTER * 2.;
     assert_eq!(column_width(threshold + px(100.)), MAX_COLUMN);
@@ -51,9 +66,20 @@ fn markdown_preserves_code_indentation_and_reference_links() {
 }
 
 #[test]
+fn formatted_first_cell_without_leading_pipe_stays_in_table() {
+    let table = "Change | Benefit\n---|---\n`engine/read.rs` | clearer\n**Next** | ✅";
+    let source = format!("Start\n\n{table}\n\nNext paragraph.");
+    let blocks = markdown_blocks(&source);
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[1].text.as_ref(), table);
+    assert_eq!(blocks[2].text.as_ref(), "Next paragraph.");
+}
+
+#[test]
 fn incremental_markdown_matches_whole_document_at_stream_boundaries() {
     let mut doc = super::Markdown::default();
     for source in [
+        "Before\n\nA | B\n---|---\n`read.rs` | 🪐\n**More** | Y\n\nEnd",
         "Intro ✓\n\n## Next\n\nDetails\n\n1. One\n2. Two\n\n\
          \x20  body\n\n3. Three\n\n~~~rust\nfn f() {\n\n}\n~~~\n\nA | B\n--- | ---\n1 | 2",
         "Prologue\n\nTitle\n-----\n\n> quoted\n> text\n\n- [x] check\n- [ ] later",

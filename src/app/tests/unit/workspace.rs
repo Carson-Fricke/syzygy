@@ -391,6 +391,42 @@ fn a_single_work_group_opens_in_one_click_with_or_without_an_update(cx: &mut gpu
 }
 
 #[gpui::test]
+fn markdown_cells_wrap_prose_and_code_and_copy_across_columns(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let script = Arc::new(support::Script::default());
+    script.reply("first", "Reviewing.", &[]);
+    let path = "engine/agent/conversations/phase/retry/changes/engine/read.rs";
+    let benefit =
+        "Restores ownership and consolidates operations behind a single public interface.";
+    script.reply("answer", "| Change | Expected benefit |\n|---|---|\n\
+        | `engine/agent/conversations/phase/retry/changes/engine/read.rs` | **Restores** ownership and consolidates operations behind a single public interface. |\n\
+        | Done | ✅ 👩🏽‍💻 |", &[]);
+    let (_view, cx) = mount_desktop(cx, work_chat(&dir, &script));
+    cx.run_until_parked();
+    let wide = cx.debug_bounds("cell-1-1-0-1-0").unwrap();
+    cx.simulate_resize(size(px(760.), px(940.)));
+    cx.run_until_parked();
+    let left = cx.debug_bounds("cell-1-1-0-1-0").unwrap();
+    let right = cx.debug_bounds("cell-1-1-0-1-1").unwrap();
+    let next = cx.debug_bounds("cell-1-1-0-2-0").unwrap();
+    assert!(left.size.height > wide.size.height, "{left:?} vs {wide:?}");
+    assert_eq!(left.size.height, right.size.height);
+    assert!(next.top() >= left.bottom() - px(1.));
+    let from = left.origin + point(px(11.), px(7.));
+    let to = right.bottom_right() - point(px(12.), px(10.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied, Some(format!("{path}\t{benefit}")));
+}
+
+#[gpui::test]
 fn latest_update_actions_precede_tools_and_fork_at_the_displayed_text(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -410,6 +446,7 @@ fn latest_update_actions_precede_tools_and_fork_at_the_displayed_text(
     cx.update(|w, cx| {
         view.update(cx, |d, cx| {
             d.chats[0].transcript = Transcript::default();
+            d.chats[0].busy = true;
             for e in events {
                 if matches!(&e.fact, runtime::engine::read::Fact::Reply(r) if r.completes()) {
                     break;
@@ -422,6 +459,9 @@ fn latest_update_actions_precede_tools_and_fork_at_the_displayed_text(
     cx.run_until_parked();
     let update = cx.debug_bounds("update-1-0-3").unwrap();
     let tools = cx.debug_bounds("group-toggle-1-0-3").unwrap();
+    let status = cx.debug_bounds("working-1-0").unwrap();
+    assert!(status.right() <= tools.left());
+    assert!((status.center().y - tools.center().y).abs() <= px(1.));
     cx.simulate_mouse_move(update.center(), None, Modifiers::default());
     cx.run_until_parked();
     let copy = cx.debug_bounds("copy-1-0").unwrap();
@@ -485,6 +525,7 @@ fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestApp
         view.update(cx, |d, cx| {
             d.split(1, layout::Axis::Across, w, cx);
             d.chats[0].transcript = Transcript::default();
+            d.chats[0].busy = true;
             for e in &events[..before_answer] {
                 d.receive(0, Update::Committed(Box::new(e.clone())), w, cx);
             }
@@ -516,6 +557,10 @@ fn work_folds_between_prompt_and_reply_and_opens_per_pane(cx: &mut gpui::TestApp
     assert!(first.bottom() <= toggle.top() && toggle.bottom() <= second.top());
     assert!(second.bottom() <= next.top());
     assert!(next.bottom() <= cx.debug_bounds("stream-1-0").unwrap().top());
+    assert!(
+        cx.debug_bounds("working-1-0").unwrap().top()
+            >= cx.debug_bounds("stream-1-0").unwrap().bottom()
+    );
     assert_eq!(first.left(), second.left());
     assert!(cx.debug_bounds("work-1-0-2").is_none());
     cx.simulate_click(toggle.center(), Modifiers::default());

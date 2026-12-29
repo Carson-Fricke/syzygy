@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [features]
 desktop-tests = ["desktop", "gpui/test-support"]
-desktop = ["dep:async-channel", "dep:embed-resource", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:image", "dep:markdown", "dep:tiktoken-rs", "dep:windows-sys"]
+desktop = ["dep:async-channel", "dep:embed-resource", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:image", "dep:markdown", "dep:tiktoken-rs", "dep:unicode-properties", "dep:unicode-segmentation", "dep:windows-sys"]
 
 [build-dependencies]
 embed-resource = { version = "3", optional = true }
@@ -28,6 +28,8 @@ syzygy-coding-agent.workspace = true
 syzygy-local-tools.workspace = true
 syzygy-harness.workspace = true
 tiktoken-rs = { version = "0.12.1", optional = true }
+unicode-properties = { version = "0.1.5", optional = true }
+unicode-segmentation = { version = "1", optional = true }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]

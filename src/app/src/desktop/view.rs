@@ -206,6 +206,7 @@ impl Desktop {
             turn: attempt.position as usize,
             part: Part::Answer,
             selection: &tab.selection,
+            fade: None,
         };
         self.markdown.reply(
             tab.page.index,
@@ -526,6 +527,16 @@ impl Desktop {
             turn: i,
             part,
             selection: &tab.selection,
+            fade: Some(&chat.transcript.arrivals).filter(|a| {
+                a.turn == i
+                    && match part {
+                        Part::Update(group) => a.group == group,
+                        Part::Answer => {
+                            turn.is_some_and(|t| t.latest_update.is_none_or(|u| u.start < a.group))
+                        }
+                        Part::Prompt => false,
+                    }
+            }),
         };
         let prompt = stack()
             .debug_selector(|| format!("prompt-{id}-{i}"))
@@ -553,8 +564,14 @@ impl Desktop {
             .child(message(Part::Prompt).prompt(prompt, text, cx));
 
         let container = stack().w_full().flex_none().items_center().py_4();
+        let working = (chat.busy || (chat.agent && chat.status == "running"))
+            && !chat.stopping
+            && chat.approvals.is_empty()
+            && chat.transcript.retry.is_none();
         let Some(turn) = turn else {
-            return container.id(("sending", id)).child(body);
+            return container
+                .id(("sending", id))
+                .child(body.when(working, |b| b.child(work::working(id, i))));
         };
         let reply_id = SharedString::from(format!("reply-{id}-{}-{}-{i}", chat.id, turn.id));
         let key = super::tabs::WorkKey {
@@ -563,6 +580,8 @@ impl Desktop {
             group: None,
         };
         let work = chat.transcript.turn_work(i);
+        let mut indicator =
+            (working && work.active && chat.submitted.is_none()).then(|| work::working(id, i));
         let hover = Hover::read(reply_id.clone(), window, cx);
         let show_work = work.visible(tab.disclosed.contains(&key));
         let update = turn
@@ -613,7 +632,16 @@ impl Desktop {
                 };
                 if group_toggles {
                     if let Some(caption) = group.label() {
-                        body = body.child(self.work_toggle(id, activity_key, caption, cx));
+                        let toggle = self.work_toggle(id, activity_key, caption, cx);
+                        body = body.child(
+                            if group.current
+                                && let Some(status) = indicator.take()
+                            {
+                                row().gap_1().child(status).child(toggle)
+                            } else {
+                                toggle
+                            },
+                        );
                     }
                     if !tab.disclosed.contains(&activity_key) {
                         continue;
@@ -625,6 +653,7 @@ impl Desktop {
                 );
             }
         }
+        body = body.children(indicator);
         if let Some(text) = &turn.summary {
             if let Some(ending) = turn.ending {
                 body = body.child(label(ending, MUTED));
@@ -781,6 +810,7 @@ mod tests;
 
 mod work;
 
+mod inline;
 mod markdown;
 
 #[cfg(test)]

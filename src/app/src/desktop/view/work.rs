@@ -1,5 +1,28 @@
 use super::*;
 
+// The T02 sequence is rendered at twice its display size. Give the image a
+// stable identity as the current tool count changes so it keeps its place.
+static WORKING: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Gif,
+        include_bytes!("../../../assets/working.gif").to_vec(),
+    ))
+});
+
+pub(super) fn working(pane: usize, turn: usize) -> Div {
+    row()
+        .debug_selector(|| format!("working-{pane}-{turn}"))
+        .h(px(20.))
+        .gap(px(6.))
+        .child(
+            img(WORKING.clone())
+                .id("working-orbs")
+                .size(px(16.))
+                .flex_none(),
+        )
+        .child(label("Working", MUTED))
+}
+
 impl Desktop {
     pub(super) fn work_toggle(
         &self,

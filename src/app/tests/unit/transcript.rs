@@ -16,6 +16,27 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
+#[test]
+fn only_new_bytes_in_the_current_request_fade() {
+    let mut arrivals = Arrivals::default();
+    let start = Instant::now();
+    let mid = start + FADE / 2;
+    arrivals.push(0, 1, 0, start);
+    arrivals.push(0, 1, "hello 🪐".len(), mid);
+    let samples: Vec<_> = arrivals.samples(mid).collect();
+    assert_eq!(samples.len(), 2);
+    assert!(samples[0].1 > samples[1].1 && samples[1].1 > 0.);
+    assert_eq!(
+        arrivals.samples(start + FADE).next().unwrap().0,
+        "hello 🪐".len()
+    );
+    assert_eq!(arrivals.samples(mid + FADE).count(), 0);
+    arrivals.push(0, 2, 0, mid);
+    assert_eq!(arrivals.samples(mid).count(), 1);
+    arrivals.push(1, 1, 0, mid);
+    assert_eq!(arrivals.samples(mid).count(), 1);
+}
+
 struct Fixture {
     _workspace: TempDir,
     chats: Arc<Chats>,
@@ -188,7 +209,7 @@ fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
     assert_eq!(turn.prompt, "Read main.rs");
     assert_eq!(
         transcript.turn_work(0).label().as_deref(),
-        Some("Working · 1 tool call")
+        Some("1 tool call")
     );
     assert!(turn.summary.is_none());
     let [Work::Message("Assistant", _), Work::Tool(call)] = &turn.work[..] else {
@@ -207,7 +228,7 @@ fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
             Some(("Assistant", "Reading the entry point."))
         );
         assert!(matches!(group.details, [Work::Tool(_)]));
-        assert_eq!(group.label().as_deref(), Some("Working · 1 tool call"));
+        assert_eq!(group.label().as_deref(), Some("1 tool call"));
         assert!(groups.next().is_none());
     }
     let live = transcript.streaming().unwrap();

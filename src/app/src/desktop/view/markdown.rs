@@ -1,4 +1,6 @@
 use super::*;
+mod flow;
+use flow::Flow;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct MarkdownBlock {
@@ -6,6 +8,7 @@ pub(super) struct MarkdownBlock {
     end: usize,
     table: bool,
     version: u64,
+    flow: Option<Flow>,
     pub(super) text: SharedString,
     pub(super) heading: Option<(u8, SharedString)>,
     pub(super) gap: Pixels,
@@ -24,8 +27,73 @@ fn version(s: &str) -> u64 {
     hash.finish()
 }
 
-fn parse(text: &str, offset: usize, prior: Option<&MarkdownBlock>) -> Vec<MarkdownBlock> {
+// markdown-rs can end a table early when the optional first pipe is
+// missing and the first cell starts with emphasis or inline code. Retry
+// just that case using the same GFM parser. Keep the original byte positions
+// for copying, incremental parsing and the stream fade.
+fn document(text: &str) -> Option<::markdown::mdast::Root> {
     use ::markdown::{ParseOptions, mdast::Node};
+    let options = ParseOptions::gfm();
+    let Node::Root(root) = ::markdown::to_mdast(text, &options).ok()? else {
+        return None;
+    };
+    let mut pipes = Vec::new();
+    for pair in root.children.windows(2) {
+        let [Node::Table(table), Node::Paragraph(p)] = pair else {
+            continue;
+        };
+        let pos = p.position.as_ref()?;
+        let mut at = pos.start.offset;
+        let rows = &text[at..pos.end.offset];
+        if pos.start.line != table.position.as_ref()?.end.line + 1
+            || !rows.starts_with(['`', '*', '_'])
+            || !rows.lines().all(|line| line.contains('|'))
+        {
+            continue;
+        }
+        for line in rows.split_inclusive('\n') {
+            if line.starts_with(['`', '*', '_']) {
+                pipes.push(at);
+            }
+            at += line.len();
+        }
+    }
+    if pipes.is_empty() {
+        return Some(root);
+    }
+    let mut normalized = String::with_capacity(text.len() + pipes.len());
+    let mut from = 0;
+    for (n, at) in pipes.iter_mut().enumerate() {
+        normalized.push_str(&text[from..*at]);
+        normalized.push('|');
+        from = *at;
+        *at += n;
+    }
+    normalized.push_str(&text[from..]);
+    fn restore(node: &mut Node, pipes: &[usize]) {
+        if let Some(pos) = node.position_mut() {
+            for point in [&mut pos.start, &mut pos.end] {
+                point.offset -= pipes.partition_point(|&at| at < point.offset);
+            }
+        }
+        if let Some(children) = node.children_mut() {
+            for child in children {
+                restore(child, pipes);
+            }
+        }
+    }
+    let Ok(mut adjusted) = ::markdown::to_mdast(&normalized, &options) else {
+        return Some(root);
+    };
+    restore(&mut adjusted, &pipes);
+    match adjusted {
+        Node::Root(fixed) => Some(fixed),
+        _ => Some(root),
+    }
+}
+
+fn parse(text: &str, offset: usize, prior: Option<&MarkdownBlock>) -> Vec<MarkdownBlock> {
+    use ::markdown::mdast::Node;
     // Some replies use apostrophes for a text fence. Normalize those markers
     // only for display. Never rewrite quoted text inside a Markdown code block.
     let normalized;
@@ -65,12 +133,13 @@ fn parse(text: &str, offset: usize, prior: Option<&MarkdownBlock>) -> Vec<Markdo
             end: offset + text.len(),
             table: false,
             version: version(text),
+            flow: None,
             text: text.to_owned().into(),
             gap: px(0.),
             heading: None,
         }]
     };
-    let Ok(Node::Root(root)) = ::markdown::to_mdast(text, &ParseOptions::gfm()) else {
+    let Some(root) = document(text) else {
         return whole();
     };
     let mut blocks = Vec::new();
@@ -111,6 +180,7 @@ fn parse(text: &str, offset: usize, prior: Option<&MarkdownBlock>) -> Vec<Markdo
             end: offset + pos.end.offset,
             table: matches!(node, Node::Table(_)),
             version: version(&text[start..pos.end.offset]),
+            flow: Flow::parse(node, offset),
             heading,
             text: text[start..pos.end.offset].to_owned().into(),
             gap: px(gap),
@@ -197,17 +267,21 @@ impl MarkdownCache {
         entries.push_front(entry);
         entries.truncate(64);
         let blocks = entries[0].1.update(text);
+        let fade: Vec<_> = message
+            .fade
+            .into_iter()
+            .flat_map(|a| a.samples(std::time::Instant::now()))
+            .collect();
+        if !fade.is_empty() {
+            window.request_animation_frame();
+        }
         let mut reply = stack().w_full().min_w_0().line_height(relative(1.65));
         for (n, block) in blocks.iter().enumerate() {
             // TextView debounces edits until the stream pauses. Give only a
             // changed block a fresh identity so open fences render immediately.
             let key = SharedString::from(format!("{id}-{n}-{}", block.version));
-            let content = block.heading.as_ref().map_or(&block.text, |(_, text)| text);
-            let mut view = TextView::markdown(key, content.clone(), window, cx)
-                .w_full()
-                .min_w_0()
-                .mt(block.gap)
-                .selectable(true);
+            let mut frame = div().w_full().min_w_0().mt(block.gap);
+            let mut weight = FontWeight::NORMAL;
             if let Some((level, _)) = block.heading {
                 let size = match level {
                     1 => 28.,
@@ -216,16 +290,38 @@ impl MarkdownCache {
                     4 => 16.,
                     _ => 15.,
                 };
-                view = view
+                weight = if level == 1 {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::SEMIBOLD
+                };
+                frame = frame
                     .text_size(px(size))
                     .line_height(relative(1.35))
-                    .font_weight(if level == 1 {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::SEMIBOLD
-                    });
+                    .font_weight(weight);
             }
-            reply = reply.child(message.markdown(n, view, cx));
+            let child = if let Some(flow) = &block.flow {
+                flow.render(
+                    inline::Paint {
+                        message,
+                        number: n,
+                        id: &key,
+                        plain: &flow.plain,
+                        weight,
+                        selection: message.selected(n, flow.plain.text.len()),
+                        fade: &fade,
+                    },
+                    cx,
+                )
+            } else {
+                let content = block.heading.as_ref().map_or(&block.text, |(_, text)| text);
+                let view = TextView::markdown(key, content.clone(), window, cx)
+                    .w_full()
+                    .min_w_0()
+                    .selectable(true);
+                message.markdown(n, view, cx)
+            };
+            reply = reply.child(frame.child(child));
         }
         reply
     }

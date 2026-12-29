@@ -7113,6 +7113,8 @@ dependencies = [
  "syzygy-plain",
  "tempfile",
  "tiktoken-rs",
+ "unicode-properties",
+ "unicode-segmentation",
  "uuid",
  "windows-sys 0.61.2",
 ]

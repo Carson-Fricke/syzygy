@@ -10,9 +10,50 @@ use super::super::{
     chats::{display_result, retrying},
     settings::describe,
 };
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+/// Only the last request can be streaming. Keep byte offsets for its short
+/// fade window, independent of which panes happen to be visible.
+#[derive(Default)]
+pub(super) struct Arrivals {
+    pub turn: usize,
+    pub group: usize,
+    chunks: VecDeque<(usize, Instant)>,
+}
+
+const FADE: Duration = Duration::from_millis(180);
+
+impl Arrivals {
+    fn push(&mut self, turn: usize, group: usize, start: usize, at: Instant) {
+        if self.turn != turn || self.group != group || start == 0 {
+            self.turn = turn;
+            self.group = group;
+            self.chunks.clear();
+        }
+        while self
+            .chunks
+            .front()
+            .is_some_and(|(_, time)| at.saturating_duration_since(*time) >= FADE)
+        {
+            self.chunks.pop_front();
+        }
+        self.chunks.push_back((start, at));
+    }
+
+    pub fn samples(&self, now: Instant) -> impl Iterator<Item = (usize, f32)> + '_ {
+        self.chunks.iter().filter_map(move |&(start, at)| {
+            let t = now.saturating_duration_since(at).as_secs_f32() / FADE.as_secs_f32();
+            (t < 1.).then(|| (start, 1. - 0.82 * (1. - t).powi(2)))
+        })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Transcript {
+    pub arrivals: Arrivals,
     pub turns: Vec<Turn>,
     pub inherited: usize,
     pub usage: super::context_usage::Usage,
@@ -238,9 +279,6 @@ fn work_label(work: &[Work], thinking: &str, live: bool) -> Option<String> {
         .count();
     if calls + tasks > 0 {
         let mut parts = Vec::new();
-        if live {
-            parts.push("Working".to_owned());
-        }
         for (count, name) in [(calls, "tool call"), (tasks, "background task")] {
             if count != 0 {
                 let plural = if count == 1 { "" } else { "s" };
@@ -249,10 +287,8 @@ fn work_label(work: &[Work], thinking: &str, live: bool) -> Option<String> {
         }
         return Some(parts.join(" · "));
     }
-    if !thinking.is_empty() {
+    if !thinking.is_empty() || live && work.iter().any(|w| matches!(w, Work::Reasoning(_))) {
         Some("Thinking…".into())
-    } else if live && work.iter().any(|w| matches!(w, Work::Reasoning(_))) {
-        Some("Working…".into())
     } else if !live && !work.is_empty() {
         Some("Work details".into())
     } else {
@@ -323,22 +359,41 @@ impl Transcript {
 
     /// A loaded suffix has already been tokenized on the reader thread.
     pub(super) fn replay(&mut self, events: Vec<Event>, streaming: bool) {
+        let live = self.position > 0;
         for event in events {
             self.apply_counted(&event);
-            if streaming
-                && let Fact::Output(output) = event.fact
-                && let Some(turn) = self.streaming()
-            {
-                let text = match output.channel {
-                    super::OutputChannel::Text => &mut turn.partial,
-                    super::OutputChannel::Reasoning => &mut turn.thinking,
-                };
-                if output.offset == 0 {
-                    text.clear()
-                }
-                text.push_str(&output.text);
+            if streaming && let Fact::Output(output) = event.fact {
+                self.append_output(output.channel, &output.text, output.offset == 0, live);
             }
         }
+    }
+
+    pub fn append_output(
+        &mut self,
+        channel: super::OutputChannel,
+        delta: &str,
+        reset: bool,
+        live: bool,
+    ) {
+        let Some(index) = self.read.current() else {
+            return;
+        };
+        let i = index + self.inherited;
+        let Some(turn) = self.turns.get_mut(i).filter(|t| t.summary.is_none()) else {
+            return;
+        };
+        let text = match channel {
+            super::OutputChannel::Text => &mut turn.partial,
+            super::OutputChannel::Reasoning => &mut turn.thinking,
+        };
+        if reset {
+            text.clear();
+        }
+        if live && !delta.is_empty() && matches!(channel, super::OutputChannel::Text) {
+            self.arrivals
+                .push(i, turn.work.len() + 1, text.len(), Instant::now());
+        }
+        text.push_str(delta);
     }
 
     fn apply_counted(&mut self, event: &Event) {
@@ -413,6 +468,7 @@ impl Transcript {
     }
 
     /// The turn that streamed output from the running request belongs to.
+    #[cfg(test)]
     pub fn streaming(&mut self) -> Option<&mut Turn> {
         let index = self.read.current()?;
         self.turns.get_mut(index + self.inherited)

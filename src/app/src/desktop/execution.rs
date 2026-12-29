@@ -247,16 +247,8 @@ impl Desktop {
             }
             Update::Output(delta) => {
                 chat.transcript.retry = None;
-                if let Some(turn) = chat
-                    .transcript
-                    .streaming()
-                    .filter(|turn| turn.summary.is_none())
-                {
-                    match delta.channel {
-                        OutputChannel::Text => turn.partial.push_str(&delta.text),
-                        OutputChannel::Reasoning => turn.thinking.push_str(&delta.text),
-                    }
-                }
+                chat.transcript
+                    .append_output(delta.channel, &delta.text, false, true);
             }
             Update::Approval(pending) => {
                 if chat.stopping || !chat.busy {

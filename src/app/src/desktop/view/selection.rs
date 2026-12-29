@@ -1,5 +1,5 @@
-//! One selection per pane. TextView handles precise selections inside a
-//! Markdown block. A drag across blocks uses their order in the transcript.
+//! One selection per pane. Shaped text uses byte positions in the displayed
+//! block. A drag across blocks uses their order in the transcript.
 use super::*;
 use crate::desktop::tabs::WorkKey;
 use std::ops::Range;
@@ -24,6 +24,7 @@ struct Endpoint(Block, usize);
 pub(in crate::desktop) struct Selection {
     pub(in crate::desktop) focus: FocusHandle,
     ends: Option<(Endpoint, Endpoint)>,
+    local: Option<Arc<inline::Plain>>,
     pub(in crate::desktop) dragging: bool,
 }
 
@@ -32,18 +33,18 @@ impl Selection {
         Self {
             focus: cx.focus_handle(),
             ends: None,
+            local: None,
             dragging: false,
         }
     }
 
-    // For a single Markdown block, leave the selection and Copy to TextView.
     fn range(&self, block: Block, len: usize) -> Option<Range<usize>> {
         let (a, b) = self.ends?;
         let (from, to) = (a.min(b), a.max(b));
         if !(from.0..=to.0).contains(&block) {
             return None;
         }
-        if block.part != Part::Prompt {
+        if block.part != Part::Prompt && (from.0 != to.0 || self.local.is_none()) {
             return (from.0 != to.0).then_some(0..len);
         }
         let start = if block == from.0 { from.1 } else { 0 };
@@ -69,6 +70,7 @@ impl Desktop {
             .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                 let selection = &mut this.tabs.get_mut(&id).unwrap().selection;
                 if selection.ends.take().is_some() {
+                    selection.local = None;
                     selection.dragging = false;
                     cx.notify();
                 }
@@ -78,6 +80,7 @@ impl Desktop {
                 cx.listener(move |this, _, _, cx| {
                     let selection = &mut this.tabs.get_mut(&id).unwrap().selection;
                     if !selection.dragging && selection.ends.take().is_some() {
+                        selection.local = None;
                         cx.notify();
                     }
                 }),
@@ -101,7 +104,9 @@ impl Desktop {
         let selection = &tab.selection;
         let (a, b) = selection.ends?;
         if a.0 == b.0 && a.0.part != Part::Prompt {
-            return None;
+            // TextView owns selections in fallback blocks such as fenced code.
+            let text = selection.local.as_ref()?;
+            return text.copy(selection.range(a.0, text.text.len())?);
         }
         let view = self.chat_view(id);
         if !view.turns.contains(&a.0.turn) || !view.turns.contains(&b.0.turn) {
@@ -168,6 +173,7 @@ pub(super) struct Message<'a> {
     pub turn: usize,
     pub part: Part,
     pub selection: &'a Selection,
+    pub fade: Option<&'a crate::desktop::transcript::Arrivals>,
 }
 
 impl Message<'_> {
@@ -180,16 +186,7 @@ impl Message<'_> {
     }
 
     pub(super) fn prompt(self, bubble: Div, text: &str, cx: &mut Context<Desktop>) -> Div {
-        let mut content = StyledText::new(text.to_owned());
-        if let Some(range) = self.selection.range(self.block(0), text.len()) {
-            content = content.with_highlights([(
-                range,
-                HighlightStyle {
-                    background_color: Some(cx.theme().selection),
-                    ..Default::default()
-                },
-            )]);
-        }
+        let content = inline::literal(text, self.selection.range(self.block(0), text.len()), cx);
         let layout = content.layout().clone();
         // Keep tracking across the row when a drag crosses the edge of a
         // short bubble. The text layout clamps either side to a byte offset.
@@ -199,9 +196,26 @@ impl Message<'_> {
         self.block(0).listen(
             row().justify_end().child(bubble),
             self.pane,
-            Some(layout),
+            Some((layout, 0, None)),
             cx,
         )
+    }
+
+    pub(super) fn selected(self, n: usize, len: usize) -> Option<Range<usize>> {
+        self.selection.range(self.block(n), len)
+    }
+
+    pub(super) fn listen_text(
+        self,
+        n: usize,
+        div: Div,
+        layout: TextLayout,
+        start: usize,
+        plain: Arc<inline::Plain>,
+        cx: &mut Context<Desktop>,
+    ) -> Div {
+        self.block(n)
+            .listen(div, self.pane, Some((layout, start, Some(plain))), cx)
     }
 
     pub(super) fn markdown(self, n: usize, view: TextView, cx: &mut Context<Desktop>) -> Div {
@@ -218,15 +232,16 @@ impl Block {
         self,
         div: Div,
         id: usize,
-        layout: Option<TextLayout>,
+        layout: Option<(TextLayout, usize, Option<Arc<inline::Plain>>)>,
         cx: &mut Context<Desktop>,
     ) -> Div {
+        let local = layout.as_ref().and_then(|(_, _, text)| text.clone());
         let endpoint = move |position| {
             Endpoint(
                 self,
-                layout
-                    .as_ref()
-                    .map_or(0, |l| l.index_for_position(position).unwrap_or_else(|i| i)),
+                layout.as_ref().map_or(0, |(l, offset, _)| {
+                    offset + l.index_for_position(position).unwrap_or_else(|i| i)
+                }),
             )
         };
         let start = endpoint.clone();
@@ -238,8 +253,9 @@ impl Block {
                     let state = &mut this.tabs.get_mut(&id).unwrap().selection;
                     let at = start(event.position);
                     state.ends = Some((at, at));
+                    state.local = local.clone();
                     state.dragging = true;
-                    if self.part == Part::Prompt {
+                    if self.part == Part::Prompt || local.is_some() {
                         window.focus(&state.focus);
                     }
                     cx.notify();
