@@ -2,6 +2,33 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Account observations are independent of a model invocation. These never
+/// enter the transcript, the provider request, or the context estimate.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AccountMetric {
+    Window {
+        label: String,
+        used_percent: f64,
+        /// Unix seconds. Absence means the provider supplied no reset time.
+        resets_at: Option<u64>,
+    },
+    Amount {
+        label: String,
+        value: f64,
+        unit: String,
+    },
+}
+
+impl AccountMetric {
+    pub fn window(label: impl Into<String>, used: f64, resets_at: Option<u64>) -> Option<Self> {
+        (used.is_finite() && used >= 0.).then(|| Self::Window {
+            label: label.into(),
+            used_percent: used,
+            resets_at,
+        })
+    }
+}
+
 /// A provider's terminal outcome. Host cancellation is recorded separately.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +67,9 @@ pub struct TokenUsage {
     pub cached_input_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<u64>,
+    /// Reported charge, in billionths of a US dollar. Never inferred from token prices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd_nanos: Option<u64>,
 }
 
 impl TokenUsage {

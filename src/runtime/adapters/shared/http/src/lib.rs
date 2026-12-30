@@ -56,6 +56,21 @@ pub fn client(connect_timeout: Duration, read_timeout: Duration) -> reqwest::Cli
         .read_timeout(read_timeout)
 }
 
+/// One bounded JSON lookup outside inference. Keep credentials and error
+/// bodies out of diagnostics and never retry a rejected account read.
+pub fn read_json(request: RequestBuilder) -> Result<serde_json::Value, ProviderError> {
+    let request = request
+        .header("accept", "application/json")
+        .timeout(Duration::from_secs(10));
+    let response =
+        send(request, None).map_err(|_| ProviderError::disconnected("provider lookup failed"))?;
+    if !response.status().is_success() {
+        return Err(ProviderError::rejected("provider lookup declined"));
+    }
+    serde_json::from_reader(response.take(1024 * 1024))
+        .map_err(|_| ProviderError::invalid("invalid provider response"))
+}
+
 /// Send the request `build` makes. Only a request known never to have
 /// reached the provider is built and sent again. Failures name the provider
 /// as `label` and keep the transport's own text out of the message.

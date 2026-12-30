@@ -25,7 +25,7 @@ pub(super) struct Preview {
 pub(super) struct ImageSlot {
     number: usize,
     // A removed marker may be reused while its original decoder is running.
-    key: Uuid,
+    pub(super) key: Uuid,
     pub preview: Option<Result<Preview, String>>,
 }
 

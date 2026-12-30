@@ -29,7 +29,14 @@ fn stop_before_a_draft_is_saved_keeps_the_prompt(cx: &mut gpui::TestAppContext) 
                 home: desktop.home.clone(),
                 chat: chat.id.clone(),
                 draft: Some((chat.options.clone().unwrap(), None)),
-                prompt: Some(Prompt::new("id", "pending")),
+                prompt: Some(
+                    desktop
+                        .store
+                        .input_filters()
+                        .unwrap()
+                        .prepare(Prompt::new("id", "pending"))
+                        .unwrap(),
+                ),
                 starting: chat.starting.clone(),
             };
             desktop.stop(i, cx);

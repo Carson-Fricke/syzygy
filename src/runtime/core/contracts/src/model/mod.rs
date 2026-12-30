@@ -27,7 +27,7 @@ pub use tools::{
     FunctionTool, Tool, ToolNamespace, freeform_object, freeform_schema, valid_tool_name,
     validate_tools,
 };
-pub use usage::{ProviderOutcome, TokenUsage};
+pub use usage::{AccountMetric, ProviderOutcome, TokenUsage};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -150,6 +150,15 @@ pub struct ProviderBinding {
     pub provider: String,
     pub account: String,
     pub model_id: String,
+}
+
+impl ProviderBinding {
+    pub fn account(&self) -> Account {
+        Account {
+            provider: self.provider.clone(),
+            fingerprint: self.account.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

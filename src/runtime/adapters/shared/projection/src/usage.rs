@@ -30,6 +30,7 @@ pub fn token_usage(value: &Value) -> Option<TokenUsage> {
             .or_else(|| count("cached_input_tokens")),
         cache_creation_input_tokens: written
             .or_else(|| detail("prompt_tokens_details", "cache_write_tokens")),
+        ..TokenUsage::default()
     }
     .normalized()
 }

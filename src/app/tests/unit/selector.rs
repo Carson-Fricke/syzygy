@@ -247,6 +247,83 @@ fn active_chat_applies_permissions_to_its_own_waiting_approval(cx: &mut gpui::Te
 }
 
 #[gpui::test]
+fn wheel_only_queries_the_selected_account_and_skips_forks(cx: &mut gpui::TestAppContext) {
+    use runtime::engine::Lifecycle;
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    let primary = support::binding(dir.path());
+    store.create("chat", &primary).unwrap();
+    let mut start =
+        Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
+    let root = start.active;
+    for (name, fork_at) in [("Reviewer", None), ("Sibling", Some(1))] {
+        let mut session = support::binding(dir.path());
+        session.account.fingerprint = name.into();
+        start.store.create(name, &session).unwrap();
+        let mut child = Chat {
+            id: name.into(),
+            title: name.into(),
+            parent: Some(root),
+            agent: fork_at.is_none(),
+            agent_status: Some(Lifecycle::Running),
+            busy: true,
+            fork_at,
+            ..Chat::default()
+        };
+        let projection = &mut child.transcript.usage.requests;
+        projection.refresh(start.store.engine(), name).unwrap();
+        assert_eq!(projection.active().unwrap().account(), session.account);
+        let index = start.chats.len();
+        start.chats[root].children.push(index);
+        start.chats.push(child);
+    }
+    let (view, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    click(cx, "context-meter-1");
+    assert!(cx.debug_bounds("usage-account-2").is_none());
+    view.read_with(cx, |d, _| {
+        assert_eq!(d.account_reports.len(), 1);
+        assert!(d.account_reports.contains_key(&primary.account));
+    });
+    click(cx, "usage-account-1");
+    view.read_with(cx, |d, _| {
+        assert_eq!(d.account_reports.len(), 2);
+        assert!(
+            d.account_reports
+                .keys()
+                .any(|a| a.fingerprint == "Reviewer")
+        );
+    });
+}
+
+#[gpui::test]
+fn agent_wheel_inspects_accounts_without_exposing_settings(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    store.create("chat", &support::binding(dir.path())).unwrap();
+    let start = Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            d.chats[d.active].agent = true;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "context-meter-1");
+    assert!(cx.debug_bounds("usage-account-0").is_some());
+    assert!(cx.debug_bounds("panel-done").is_none());
+    click(cx, "usage-context");
+    assert!(cx.debug_bounds("panel-window").is_none());
+    assert!(cx.debug_bounds("panel-compaction").is_none());
+    click(cx, "usage-providers");
+    click(cx, "usage-account-0");
+    assert!(cx.debug_bounds("provider-usage").is_some());
+}
+
+#[gpui::test]
 fn saved_chat_settings_keep_controls_on_screen_and_commit_together(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
     let home = support::home(dir.path());
@@ -257,6 +334,11 @@ fn saved_chat_settings_keep_controls_on_screen_and_commit_together(cx: &mut gpui
     cx.simulate_resize(size(px(396.), px(540.)));
     cx.run_until_parked();
     click(cx, "context-meter-1");
+    assert!(cx.debug_bounds("provider-usage").is_some());
+    click(cx, "usage-context");
+    assert!(cx.debug_bounds("panel-window").is_some());
+    click(cx, "usage-providers");
+    assert!(cx.debug_bounds("provider-usage").is_some());
     click(cx, "panel-done");
     let panel = cx.debug_bounds("chat-settings").unwrap();
     let apply = cx.debug_bounds("panel-apply").unwrap();

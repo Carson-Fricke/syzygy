@@ -254,21 +254,13 @@ impl Session {
         Self {
             config: saved.config.clone(),
             facts: saved.facts.clone(),
-            account: Account {
-                provider: binding.provider.clone(),
-                fingerprint: binding.account.clone(),
-            },
+            account: binding.account(),
         }
     }
     /// Open the provider for `chat`, still signed in as the account or key
     /// it was bound to.
     fn open(&self, accounts: &AccountStore, chat: &str) -> Result<Arc<dyn Transport>> {
-        let name = &self.account.provider;
-        let provider = providers::open(name, self.config.model(), chat, accounts)?;
-        if provider.connection() != self.account.fingerprint {
-            return Err(format!("this chat belongs to a different {name} account or key").into());
-        }
-        Ok(provider)
+        providers::open_bound(&self.account, self.config.model(), chat, accounts)
     }
 }
 

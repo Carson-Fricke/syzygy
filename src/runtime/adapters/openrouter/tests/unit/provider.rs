@@ -41,6 +41,36 @@ fn provider(server: &Server) -> ChatCompletions {
     ChatCompletions::new("fixture-key", "provider/model", settings(server)).unwrap()
 }
 
+#[test]
+fn account_read_keeps_key_limits_when_credit_balance_is_denied() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let client = provider(&server);
+    let worker = thread::spawn(move || client.account_usage());
+    for (path, status, body) in [
+        ("/api/v1/key", 200, r#"{"data":{"limit_remaining":0}}"#),
+        ("/api/v1/credits", 403, "not authorized"),
+    ] {
+        let req = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("account GET");
+        assert_eq!(req.method(), &tiny_http::Method::Get);
+        assert_eq!(req.url(), path);
+        assert_eq!(req.body_length().unwrap_or(0), 0);
+        assert_eq!(header(&req, "authorization"), Some("Bearer fixture-key"));
+        req.respond(Response::from_string(body).with_status_code(status))
+            .unwrap();
+    }
+    assert_eq!(
+        worker.join().unwrap().unwrap(),
+        [syzygy_runtime_contracts::model::AccountMetric::Amount {
+            label: "Key budget left".into(),
+            value: 0.,
+            unit: "USD".into()
+        }]
+    );
+}
+
 /// A loopback address where nothing listens.
 fn closed_port() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -184,7 +214,7 @@ fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
             second,
             &[
                 json!({"id":"r2","choices":[{"index":0,"delta":{"content":"Read "}}]}),
-                json!({"id":"r2","choices":[{"index":0,"delta":{"content":"it."},"finish_reason":"stop"}],"usage":{"completion_tokens":2}}),
+                json!({"id":"r2","choices":[{"index":0,"delta":{"content":"it."},"finish_reason":"stop"}],"usage":{"completion_tokens":2,"cost":0.00001234}}),
             ],
             true,
         );
@@ -208,6 +238,7 @@ fn streaming_replays_namespaced_calls_results_and_reasoning_across_requests() {
     assert_eq!(reply.text, "Read it.");
     assert_eq!(text, reply.text);
     assert_eq!(reply.replay["usage"]["completion_tokens"], 2);
+    assert_eq!(reply.usage.as_ref().unwrap().cost_usd_nanos, Some(12340));
     assert_eq!(reply.usage.unwrap().output_tokens, Some(2));
     worker.join().unwrap();
 

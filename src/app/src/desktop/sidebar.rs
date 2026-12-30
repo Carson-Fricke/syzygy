@@ -707,22 +707,6 @@ impl Desktop {
                     .child(icon(IconName::Plus, 16.))
                     .child(div().text_size(px(14.)).child("Open workspace")),
             )
-            .child(
-                row()
-                    .id("open-settings")
-                    .debug_selector(|| "open-settings".into())
-                    .px_2()
-                    .py_1()
-                    .gap_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|el| el.bg(rgb(HOVER)))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings(&super::OpenSettings, window, cx)
-                    }))
-                    .child(icon(IconName::Settings2, 16.))
-                    .child(div().text_size(px(14.)).child("Settings")),
-            )
     }
 
     pub(super) fn divider(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {

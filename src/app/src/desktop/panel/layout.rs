@@ -174,7 +174,13 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let anchor = self.tabs[&self.focused].composer_bounds.get();
-        let width = px(464.).min((viewport.width - px(16.)).max(px(1.)));
+        let usage = panel.page == Page::Usage;
+        let accounts = if usage {
+            self.usage_groups(panel)
+        } else {
+            vec![]
+        };
+        let width = px(if usage { 392. } else { 464. }).min((viewport.width - px(16.)).max(px(1.)));
         let margin = if width < px(400.) { px(14.) } else { px(20.) };
         let right = (viewport.width - anchor.right() + px(26.))
             .clamp(px(8.), (viewport.width - width - px(8.)).max(px(8.)));
@@ -189,7 +195,7 @@ impl Desktop {
             .px(margin)
             .flex_none()
             .gap_2()
-            .when(page != Page::Settings, |el| {
+            .when(page != Page::Settings && !usage, |el| {
                 el.child(
                     Button::new("panel-back")
                         .small()
@@ -199,22 +205,32 @@ impl Desktop {
                         .on_click(cx.listener(|this, _, w, cx| this.back_panel(w, cx))),
                 )
             })
-            .child(
-                label(page.title(), TEXT)
-                    .flex_1()
-                    .text_size(px(17.))
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
+            .when(!usage, |el| {
+                el.child(
+                    label(page.title(), TEXT)
+                        .flex_1()
+                        .text_size(px(17.))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+            })
+            .when(usage, |el| {
+                el.child(self.usage_tabs(panel, accounts.len(), cx))
+            })
             .child(
                 Button::new("panel-close")
                     .small()
                     .ghost()
                     .icon(IconName::Close)
-                    .tooltip("Cancel changes")
+                    .tooltip(if usage {
+                        "Close usage"
+                    } else {
+                        "Cancel changes"
+                    })
                     .on_click(cx.listener(|this, _, w, cx| this.close_panel(w, cx))),
             );
         let body = match page {
             Page::Settings => self.settings_page(panel, &changed, cx),
+            Page::Usage if panel.usage.providers => self.providers_page(panel, &accounts, cx),
             Page::Usage => self.usage_page(panel, &changed, cx),
             _ => self.choices_page(panel, cx),
         };
@@ -256,7 +272,14 @@ impl Desktop {
             })
             .child(
                 stack()
-                    .id(("settings-body", page as usize))
+                    .id((
+                        "settings-body",
+                        if usage && panel.usage.providers {
+                            usize::MAX
+                        } else {
+                            page as usize
+                        },
+                    ))
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(margin)
@@ -272,7 +295,10 @@ impl Desktop {
                         .child(err),
                 )
             })
-            .child(self.panel_footer(panel, &changed, cx).px(margin));
+            .when(
+                !usage || self.chats[self.pane_index(self.focused)].can_edit_settings(),
+                |el| el.child(self.panel_footer(panel, &changed, cx).px(margin)),
+            );
         div()
             .id("panel-backdrop")
             .absolute()
@@ -348,6 +374,7 @@ impl Desktop {
                 )
             }
             Page::Agents => "Choosing an agent loads its defaults.".into(),
+            Page::Usage if panel.usage.providers => "Only accounts active in this chat".into(),
             Page::Usage => "Estimated next input".into(),
             _ => "For this chat".into(),
         };
@@ -369,8 +396,18 @@ impl Desktop {
                 )
             })
             .child(
-                control("panel-done", if done { "Done" } else { "Back" }, done)
-                    .on_click(cx.listener(|this, _, w, cx| this.show_page(Page::Settings, w, cx))),
+                control(
+                    "panel-done",
+                    if page == Page::Usage {
+                        "Settings"
+                    } else if done {
+                        "Done"
+                    } else {
+                        "Back"
+                    },
+                    done && page != Page::Usage,
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.show_page(Page::Settings, w, cx))),
             )
     }
 
@@ -586,6 +623,10 @@ impl Desktop {
         stack()
             .gap_3()
             .child(self.usage_meter(self.focused).details())
-            .child(self.context_rows(panel, changed, cx))
+            .when(
+                self.chats[self.pane_index(self.focused)].can_edit_settings(),
+                |el| el.child(self.context_rows(panel, changed, cx)),
+            )
+            .pb_2()
     }
 }

@@ -578,7 +578,7 @@ impl Desktop {
             .child(message(Part::Prompt).prompt(prompt, text, cx));
 
         let container = stack().w_full().flex_none().items_center().py_4();
-        let working = (chat.busy || (chat.agent && chat.status == "running"))
+        let working = (chat.busy || chat.agent_status == Some(runtime::engine::Lifecycle::Running))
             && !chat.stopping
             && chat.approvals.is_empty()
             && chat.transcript.retry.is_none();

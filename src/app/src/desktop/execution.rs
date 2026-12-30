@@ -10,34 +10,105 @@ impl Desktop {
         };
         self.focus_tab(id, cx);
         let tab = &self.tabs[&id];
+        let active = &self.chats[self.active];
+        if active.loading() || active.configuring || active.stopping || active.submitted.is_some() {
+            return;
+        }
         let Some(mut prompt) = tab.prompt(cx) else {
             return;
         };
-        if tab
-            .draft_target
-            .as_ref()
-            .is_some_and(|old| *old != destination)
+        if tab.checking_input
+            || tab
+                .draft_target
+                .as_ref()
+                .is_some_and(|old| *old != destination)
         {
             return;
         }
+        if prompt.text.trim().is_empty() {
+            if let Destination::Chat(i) = destination
+                && self.chats[i].resumable
+                && !self.chats[i].busy
+            {
+                self.send_checked(destination, None, window, cx);
+            }
+            return;
+        }
+        if let Destination::Parent(_, name) = &destination {
+            prompt.text = format!(
+                "Regarding {name} ({}):\n{}",
+                self.chats[self.active].id, prompt.text
+            );
+        }
+        let filters = match self.store.input_filters() {
+            Ok(filters) => filters,
+            Err(e) => {
+                self.chats[self.active].error = Some(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if filters.is_empty() {
+            self.send_checked(
+                destination,
+                Some(filters.prepare(prompt).expect("no input hooks")),
+                window,
+                cx,
+            );
+            return;
+        }
+
+        // Keep the unsent draft in the editor. Only approved text can become
+        // a provisional turn, a sidebar title, a steering message or a log entry.
+        let index = self.active;
+        let draft = tab.input.read(cx).value();
+        let images = tab.images.iter().map(|slot| slot.key).collect::<Vec<_>>();
+        self.tabs.get_mut(&id).unwrap().checking_input = true;
+        self.chats[index].error = None;
+        let task = cx
+            .background_executor()
+            .spawn(async move { filters.prepare(prompt).map_err(|e| e.to_string()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(tab) = this.tabs.get_mut(&id) else {
+                    return;
+                };
+                tab.checking_input = false;
+                cx.notify();
+                if tab.input.read(cx).value() != draft
+                    || tab.images.iter().map(|slot| slot.key).ne(images)
+                    || this.focused != id
+                    || this.active != index
+                    || this.destination(id).as_ref() != Some(&destination)
+                {
+                    return;
+                }
+                match result {
+                    Ok(prompt) => this.send_checked(destination, Some(prompt), window, cx),
+                    Err(error) => this.chats[index].error = Some(error),
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn send_checked(
+        &mut self,
+        destination: Destination,
+        prompt: Option<PreparedPrompt>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let index = match destination {
-            Destination::Chat(i) => i,
             Destination::Agent(i, term) => {
-                if !prompt.text.trim().is_empty() {
+                if let Some(prompt) = prompt {
                     self.steer_agent(i, term, prompt, window, cx)
                 }
                 return;
             }
-            Destination::Parent(i, name) => {
-                if prompt.text.trim().is_empty() {
-                    return;
-                }
-                prompt.text = format!(
-                    "Regarding {name} ({}):\n{}",
-                    self.chats[self.active].id, prompt.text
-                );
-                i
-            }
+            Destination::Chat(i) | Destination::Parent(i, _) => i,
         };
         let chat = &mut self.chats[index];
         if chat.loading()
@@ -50,7 +121,7 @@ impl Desktop {
             return;
         }
         if chat.busy {
-            if !prompt.text.trim().is_empty() {
+            if let Some(prompt) = prompt {
                 match self.store.send_prompt(&chat.id, &prompt, None) {
                     Ok(()) => {
                         chat.error = chat.refresh(&self.store).err().map(|e| e.to_string());
@@ -62,14 +133,6 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let prompt = if prompt.text.trim().is_empty() {
-            if !chat.resumable {
-                return;
-            }
-            None
-        } else {
-            Some(prompt)
-        };
         self.start(index, prompt, window, cx);
     }
 
@@ -98,7 +161,7 @@ impl Desktop {
     pub(super) fn start(
         &mut self,
         index: usize,
-        prompt: Option<Prompt>,
+        prompt: Option<PreparedPrompt>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

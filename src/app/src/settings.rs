@@ -113,10 +113,7 @@ pub(crate) fn plan(
         providers::learn(&provider, config.model(), &home.accounts);
     }
     let account = if provider == now.provider {
-        Account {
-            provider,
-            fingerprint: now.account.clone(),
-        }
+        now.account()
     } else {
         providers::account(&provider, &home.accounts)?
     };

@@ -92,3 +92,68 @@ fn meter_formats_small_shares_and_zero_counts() {
     assert_eq!(percent(1, 1000), "<1%");
     assert_eq!(percent(950, 1000), "95%");
 }
+
+#[test]
+fn group_active_accounts_across_agents_and_settings_without_charging_history_twice() {
+    use crate::chats::usage::{Participant, group};
+    use runtime::engine::read::{Event, Fact, RequestUsage};
+    let add = |ledger: &mut RequestUsage, position, fact| {
+        ledger.apply(&Event {
+            position,
+            conversation: "chat".into(),
+            id: format!("event-{position}"),
+            fact,
+        });
+    };
+    let request = |id: &str, key: &str, model: &str| {
+        let mut s = start(id, None);
+        s.binding.account = key.into();
+        s.binding.model_id = model.into();
+        Fact::RequestStarted(s)
+    };
+    let mut primary = RequestUsage::default();
+    add(&mut primary, 1, request("one", "a", "first"));
+    add(&mut primary, 2, request("two", "b", "second"));
+    add(&mut primary, 3, Fact::RequestEnded(end("one", Some(900))));
+    let mut reply = end("two", Some(12));
+    reply.usage.as_mut().unwrap().cached_input_tokens = Some(7);
+    reply.usage.as_mut().unwrap().reasoning_tokens = Some(3);
+    add(&mut primary, 4, Fact::RequestEnded(reply.clone()));
+    add(&mut primary, 4, Fact::RequestEnded(reply));
+    let mut child = RequestUsage::default();
+    add(&mut child, 1, request("one", "b", "third"));
+    add(&mut child, 2, Fact::RequestEnded(end("one", Some(0))));
+    let mut other = RequestUsage::default();
+    add(&mut other, 1, request("one", "a", "first"));
+    let actor = |role, usage, active| Participant {
+        role,
+        usage,
+        active,
+        fallback: None,
+    };
+    let accounted = group(&[
+        actor("Primary", &primary, true),
+        actor("Reviewer", &child, true),
+        actor("Verifier", &other, true),
+    ]);
+    assert_eq!(accounted.len(), 2);
+    assert_eq!(accounted[0].models, ["second", "third"]);
+    assert_eq!(accounted[0].roles, ["Primary", "Reviewer"]);
+    let t = &accounted[0].totals;
+    assert_eq!(
+        (t.requests, t.total.value, t.input.value, t.output.value),
+        (2, 52, 12, 40)
+    );
+    assert_eq!(
+        (t.cached.value, t.cached.reports, t.input.reports),
+        (7, 1, 2)
+    );
+    assert_eq!(accounted[1].totals.input.value, 900);
+    let closed = group(&[
+        actor("Primary", &primary, true),
+        actor("Reviewer", &child, false),
+        actor("Verifier", &other, false),
+    ]);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].totals, *t);
+}

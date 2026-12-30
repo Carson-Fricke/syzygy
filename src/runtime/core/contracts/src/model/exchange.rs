@@ -187,6 +187,12 @@ impl Codec for SessionCodec {
     }
 }
 pub trait Transport: Send + Sync {
+    /// Optional read-only account lookup. A host may request this explicitly
+    /// outside generation. Empty means no account metrics are available.
+    fn account_usage(&self) -> Result<Vec<super::AccountMetric>, ProviderError> {
+        Ok(Vec::new())
+    }
+
     /// Providers with connection-local continuation state must be opened per conversation.
     fn conversation_scoped(&self) -> bool {
         false
@@ -252,10 +258,7 @@ pub fn dispatch<T: Transport + ?Sized>(
         return Err(ProviderError::invalid("admitted binding or wire changed"));
     }
     row.support.check(request.options)?;
-    let account = Account {
-        provider: binding.provider.clone(),
-        fingerprint: binding.account.clone(),
-    };
+    let account = binding.account();
     let codec = transport.codec(request)?;
     let body = codec.render(request, row)?;
     let stream = transport.send(body, &account)?;

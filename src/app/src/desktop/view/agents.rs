@@ -73,15 +73,16 @@ impl Desktop {
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        use runtime::engine::Lifecycle;
         let status = self
             .conversation_index(&agent.child)
-            .map(|i| self.chats[i].status.as_str());
+            .and_then(|i| self.chats[i].agent_status);
         let (caption, color, symbol) = match status {
-            Some("running") => ("Running", RUNNING_CHAT, None),
-            Some("needs input") => ("Needs input", 0xe9bc79, Some(IconName::Bell)),
-            Some("completed") => ("Done", MUTED, Some(IconName::Check)),
-            Some("failed") => ("Failed", 0xf28b82, Some(IconName::CircleX)),
-            Some("cancelled") => ("Cancelled", MUTED, Some(IconName::CircleX)),
+            Some(Lifecycle::Running) => ("Running", RUNNING_CHAT, None),
+            Some(Lifecycle::NeedsInput) => ("Needs input", 0xe9bc79, Some(IconName::Bell)),
+            Some(Lifecycle::Completed) => ("Done", MUTED, Some(IconName::Check)),
+            Some(Lifecycle::Failed) => ("Failed", 0xf28b82, Some(IconName::CircleX)),
+            Some(Lifecycle::Cancelled) => ("Cancelled", MUTED, Some(IconName::CircleX)),
             _ => ("Pending", MUTED, Some(IconName::Dash)),
         };
         let marker = row().size(px(14.)).justify_center().flex_none();

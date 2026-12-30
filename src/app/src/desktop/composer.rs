@@ -75,6 +75,9 @@ impl Desktop {
         let retry = chat.transcript.retry.as_ref().filter(|_| chat.busy);
         let container = stack().w_full().flex_none().items_center();
         let mut panel = stack().w(column).min_w_0().gap_2();
+        if tab.checking_input {
+            panel = panel.child(label("Running input hooks…", MUTED));
+        }
         if let Some(error) = &chat.error {
             panel = panel.child(notice("chat-error", error, 0xf0aaa2));
         }
@@ -172,6 +175,7 @@ impl Desktop {
                 })
                 .disabled(
                     read_only
+                        || tab.checking_input
                         || chat.loading()
                         || chat.submitted.is_some()
                         || !tab.images_ready()
@@ -338,6 +342,9 @@ impl Desktop {
                 .flex_1()
                 .debug_selector(|| format!("location-title-{id}")),
             );
+        let status = chat
+            .agent_status
+            .map_or_else(|| chat.status.clone(), |s| s.as_str().replace('_', " "));
         let location = row()
             // Leave a pixel for fractional rounding across nested split panes.
             .pr(px(1.))
@@ -351,9 +358,9 @@ impl Desktop {
                     .flex_none(),
             )
             .child(path)
-            .when(view.current && !chat.status.is_empty(), |el| {
+            .when(view.current && !status.is_empty(), |el| {
                 el.child(
-                    label(chat.status.clone(), 0x80d1ae)
+                    label(status, 0x80d1ae)
                         .debug_selector(|| format!("location-status-{id}"))
                         .flex_none(),
                 )

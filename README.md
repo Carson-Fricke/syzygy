@@ -78,7 +78,7 @@ the window to collapse it, then drag the slim grip to the right to reopen it.
 
 ### Application settings
 
-Click **Settings** at the bottom of the sidebar or press **Ctrl+,**
+Click the **Settings** gear in the window header or press **Ctrl+,**
 (**Cmd+,** on macOS). Settings fills the window. **Back** or **Esc** returns
 to the previous page and then to your tabs, with unsent text intact.
 Use **List** or **Grid** in each category. Select an item to inspect it,
@@ -87,21 +87,29 @@ details one at a time.
 
 - **User settings** sets default permissions and harness for new chats.
   Explicit launch options and saved agent choices take precedence.
-- **Providers** starts browser sign-in, links Codex CLI or Claude Code,
-  and lists models. API keys entered here last until removed or the app
-  exits. Environment variables remain the persistent option.
+- **Providers** opens account usage, local activity and available models
+  together. The provider supplies account limits or balances when available.
+  Syzygy groups recorded requests across workspaces by account and model.
+  Use **Manage connection** to change sign-in or a session key. API keys
+  entered here last until removed or the app exits. Environment variables
+  remain the persistent option.
 - **Agents** uses the current catalog, including an explicit `--config`.
   Use **Access** to assign tools and skills. **Tools** and **Skills** let
   you turn off defaults for new chats without changing saved assignments.
   These defaults do not enforce a security policy on existing chats.
-- **Skills** edits personal Markdown files and `skills/<name>/SKILL.md`
-  bundles. **Plugins** manages local packages of Markdown skills in
-  `plugins.json`. A skill from a package is named `package/skill`.
-- **MCP servers** edits entries in `mcp.json`. An empty `allowed_tools`
+- **Skills** renders Markdown for reading. **Edit** opens the source of
+  personal files and `skills/<name>/SKILL.md` bundles. **Plugins** manages
+  local packages of Markdown skills in `plugins.json`. A skill from a
+  package is named `package/skill`.
+- **Tools** describes each agent grant. **Run commands** links to
+  **MCP servers**, where you edit `mcp.json`. An empty `allowed_tools`
   list permits resources only. MCP still uses the Run commands grant.
-- **Hooks** defines completion commands in `hooks.json`. Each `argv` starts
-  with an absolute executable path. After a successful desktop run, review
-  the workspace and command and choose **Skip** or **Run once**.
+- **Hooks** runs local commands from `hooks.json`. **User input** and
+  **Model output** scripts can pass, replace or block message text in
+  desktop and terminal chats. The editor shows the [JSON contract](docs/integrations.md#message-hooks).
+  Enable only trusted scripts. An enabled output hook holds the reply
+  until it passes, so text appears all at once. **After run** commands
+  still require approval for each successful desktop run.
 - **Workflows** edits saved definitions in `workflows.json`. Built-in
   workflows are available for inspection.
 
@@ -247,6 +255,15 @@ context window is unknown. The meter uses the last reported input count when ava
 and estimates the breakdown locally from the system prompt, tool schemas,
 messages, calls and results. Other input accounts for any excess the provider
 reported. The window is the one chosen for the chat, or the model's own.
+
+Click the ring to open **Providers**. Choose the primary account or one
+used by an active agent. **Account usage** shows the limits, reset times or
+balances available from that connection. Refresh checks the provider without
+sending a prompt. **This chat** counts completed requests for that account
+across the chat and its agents, excluding inherited history and separate forks.
+Cached input and reasoning are included in input and output respectively.
+A dash means no count was reported. An asterisk marks a partial subtotal.
+Switch to **Context** for the estimated input breakdown and window settings.
 
 A chat that no longer fits its model is summarized and continues. Use
 `syzygy configure CHAT --compaction off` to stop that, or `on` for a chat

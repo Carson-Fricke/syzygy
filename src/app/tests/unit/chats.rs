@@ -22,6 +22,8 @@ use tempfile::tempdir;
 mod codex;
 #[path = "../../../runtime/adapters/anthropic-messages/tests/unit/compare.rs"]
 mod compare;
+#[path = "message_hooks.rs"]
+mod message_hooks;
 
 fn texts(history: &[ModelItem]) -> Vec<String> {
     history

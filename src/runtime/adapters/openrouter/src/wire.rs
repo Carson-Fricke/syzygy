@@ -349,6 +349,18 @@ impl Catalog {
         self.scope().seal(fields)
     }
 
+    fn usage(&self, value: &Value) -> Option<syzygy_runtime_contracts::model::TokenUsage> {
+        let mut usage = token_usage(value).unwrap_or_default();
+        if self.dialect == Dialect::OpenRouter {
+            usage.cost_usd_nanos = value["cost"]
+                .as_f64()
+                .map(|usd| (usd * 1e9).round())
+                .filter(|n| (0.0..u64::MAX as f64).contains(n))
+                .map(|n| n as u64);
+        }
+        usage.normalized()
+    }
+
     /// Preserve the provider's final reason even if the transport failed
     /// after that event but before [DONE].
     pub(crate) fn failure(&self, error: ProviderError, body: Value) -> ProviderError {
@@ -361,7 +373,7 @@ impl Catalog {
             _ => error,
         };
         error
-            .with_usage(token_usage(&body["usage"]))
+            .with_usage(self.usage(&body["usage"]))
             .with_evidence(evidence)
     }
 
@@ -432,7 +444,7 @@ impl Catalog {
             id: id.to_owned(),
             text: text.to_owned(),
             calls,
-            usage: token_usage(&body["usage"]).map(Box::new),
+            usage: self.usage(&body["usage"]).map(Box::new),
             replay: self.evidence(body),
         })
     }

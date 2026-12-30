@@ -6,7 +6,7 @@ impl Chats {
     pub(crate) fn send_prompt(
         &self,
         chat: &str,
-        prompt: &Prompt,
+        prompt: &PreparedPrompt,
         term: Option<u64>,
     ) -> Result<(), Error> {
         let mut stored = Vec::new();
@@ -47,6 +47,14 @@ impl Chats {
         run: Run,
         input: Option<Prompt>,
     ) -> Result<Finish, Error> {
+        let input = match input
+            .map(|prompt| self.input_filters()?.prepare(prompt))
+            .transpose()
+        {
+            Ok(input) => input,
+            Err(Error::Invalid(message)) => return Ok(Finish::Blocked(message)),
+            Err(error) => return Err(error),
+        };
         self.drive_with_start(chat, run, input, || Ok(()))
     }
 
@@ -57,7 +65,7 @@ impl Chats {
         &self,
         chat: &str,
         run: Run,
-        input: Option<Prompt>,
+        input: Option<PreparedPrompt>,
         ready: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Finish, Error> {
         // A turn hold ends between requests and while waiting for children.

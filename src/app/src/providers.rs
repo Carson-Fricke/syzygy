@@ -241,6 +241,31 @@ fn completion_client(
     ChatCompletions::new(key, model, settings)
 }
 
+/// Inference and account inspection must both honor a saved account binding.
+pub(crate) fn open_bound(
+    account: &Account,
+    model: &str,
+    chat: &str,
+    accounts: &AccountStore,
+) -> crate::Result<Arc<dyn Transport>> {
+    let name = &account.provider;
+    let provider = open(name, model, chat, accounts)?;
+    if provider.connection() != account.fingerprint {
+        return Err(format!("this chat belongs to a different {name} account or key").into());
+    }
+    Ok(provider)
+}
+
+/// Read the account without borrowing a chat's inference session. As for model
+/// discovery, these local transport keys never go into a generation request.
+#[cfg(feature = "desktop")]
+pub(crate) fn account_usage(
+    account: &Account,
+    accounts: &AccountStore,
+) -> crate::Result<Vec<runtime::contracts::model::AccountMetric>> {
+    Ok(open_bound(account, "usage", "usage", accounts)?.account_usage()?)
+}
+
 /// Open `provider` for the requests `chat` makes of `model`.
 pub(crate) fn open(
     provider: &str,

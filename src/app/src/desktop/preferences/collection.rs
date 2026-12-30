@@ -109,7 +109,7 @@ impl Desktop {
             .child(scroll(("settings-list", section as usize), list))
     }
 
-    fn settings_detail(&self, item: &Item, cx: &mut Context<Self>) -> Div {
+    fn settings_detail(&self, item: &Item, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = &self.settings_page;
         let section = p.section;
         let mut title = row()
@@ -150,9 +150,19 @@ impl Desktop {
                 Switch::new("settings-enabled")
                     .checked(on)
                     .label(if on { "Enabled" } else { "Disabled" })
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         let p = &mut this.settings_page;
                         if let Some(item) = p.item() {
+                            if item.enabled == Some(false)
+                                && matches!(
+                                    item.hook_event,
+                                    Some(HookEvent::UserInput | HookEvent::ModelOutput)
+                                )
+                            {
+                                let item = item.clone();
+                                this.confirm_hook(item, window, cx);
+                                return;
+                            }
                             match this.home.toggle(p.section, item) {
                                 Ok(()) => this.reload_settings(None, cx),
                                 Err(error) => {
@@ -176,6 +186,14 @@ impl Desktop {
             .p_5()
             .gap_4()
             .child(title)
+            .when(section == Section::Tools, |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "tool-description".into())
+                        .child(item.content.clone()),
+                )
+                .child(note(format!("Grant ID · {}", item.key)))
+            })
             .child(note(item.summary.clone()))
             .child(actions);
         if matches!(section, Section::Skills | Section::Tools) {
@@ -196,10 +214,37 @@ impl Desktop {
                     ),
                 );
         }
+        if let Some(event) = item.hook_event {
+            detail = detail.child(hooks::help(event));
+        }
+        if section == Section::Tools && item.key == "shell" {
+            detail = detail.child(
+                row().child(
+                    Button::new("manage-servers")
+                        .small()
+                        .icon(symbol(Section::Servers))
+                        .label("Manage MCP servers")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.settings_section(Section::Servers, w, cx)
+                        })),
+                ),
+            );
+        }
         if section == Section::Servers {
+            let grant = Button::new("view-command-grant")
+                .small()
+                .icon(symbol(Section::Tools))
+                .label("View Run commands")
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.settings_page
+                        .selected
+                        .insert(Section::Tools, "shell".into());
+                    this.settings_section(Section::Tools, w, cx);
+                    this.settings_page.expanded = w.viewport_size().width < px(SPLIT_WIDTH);
+                }));
             detail = detail.child(note(
                 "MCP access uses the agent’s Run commands grant. Enabling allows connections on the next approved call."
-            ));
+            )).child(row().child(grant));
             if let Ok(server) = serde_json::from_str::<serde_json::Value>(&item.content) {
                 let tools = match server["allowed_tools"].as_array().map(Vec::as_slice) {
                     None => "All server tools".to_owned(),
@@ -223,10 +268,9 @@ impl Desktop {
                     .child(field("Tool access", note(tools)));
             }
         }
-        if !item.content.is_empty() && section != Section::Servers {
+        if !item.content.is_empty() && !matches!(section, Section::Servers | Section::Tools) {
             let caption = match section {
                 Section::Skills | Section::Agents => "Instructions",
-                Section::Tools => "Tool",
                 _ => "Definition",
             };
             detail = detail
@@ -240,7 +284,23 @@ impl Desktop {
                             section != Section::Skills && section != Section::Agents,
                             |s| s.font_family(".SystemMonoFont"),
                         )
-                        .child(item.content.clone()),
+                        .map(|container| {
+                            if section == Section::Skills {
+                                container.debug_selector(|| "skill-markdown".into()).child(
+                                    gpui_component::text::TextView::markdown(
+                                        SharedString::from(format!("skill-{}", item.key)),
+                                        item.content.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                    .selectable(true)
+                                    .w_full()
+                                    .min_w_0(),
+                                )
+                            } else {
+                                container.child(item.content.clone())
+                            }
+                        }),
                 );
         }
         if item.source == "Personal" {
@@ -254,7 +314,12 @@ impl Desktop {
         detail
     }
 
-    pub(super) fn collection(&self, wide: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn collection(
+        &self,
+        wide: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let page = &self.settings_page;
         let section = page.section;
         let mut head = row()
@@ -311,7 +376,7 @@ impl Desktop {
             {
                 area = area.child(stack().flex_1().min_w_0().child(scroll(
                     SharedString::from(format!("settings-detail-{}-{}", section.title(), item.key)),
-                    self.settings_detail(item, cx),
+                    self.settings_detail(item, window, cx),
                 )));
             }
         }

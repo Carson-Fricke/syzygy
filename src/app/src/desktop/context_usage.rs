@@ -13,7 +13,7 @@ use gpui_component::{
 use runtime::engine::configuration::Resolution;
 use runtime::engine::{
     StoredMessage,
-    read::{Fact, RequestEnd, RequestStart},
+    read::{Event, Fact, ReportedCount, RequestEnd, RequestStart, RequestUsage},
 };
 
 #[cfg(test)]
@@ -26,6 +26,8 @@ pub(super) fn tokens(text: &str) -> usize {
 
 #[derive(Clone, Default)]
 pub(super) struct Usage {
+    pub requests: RequestUsage,
+    window: Option<u32>,
     model: String,
     base: [usize; 2],
     messages: usize,
@@ -36,14 +38,16 @@ pub(super) struct Usage {
 }
 
 impl Usage {
-    pub fn record(&mut self, fact: &Fact) {
+    pub fn record(&mut self, event: &Event) {
+        self.requests.apply(event);
+        let fact = &event.fact;
+        if let Some(resolution) = fact.resolution() {
+            self.resolve(resolution);
+        }
         if let Some(message) = fact.message() {
             self.message(message);
         }
         match fact {
-            Fact::ConfigCreated(c) => self.resolve(&c.effective),
-            Fact::ConfigChanged(c) => self.resolve(&c.effective),
-            Fact::ConfigResolved(c) => self.resolve(c),
             Fact::RequestStarted(start) => self.begin(start),
             Fact::RequestEnded(end) => self.finish(end),
             _ => {}
@@ -63,6 +67,11 @@ impl Usage {
     }
 
     pub fn resolve(&mut self, snapshot: &Resolution) {
+        self.window = snapshot
+            .resolved
+            .context_window
+            .or(Some(snapshot.catalog.context_window))
+            .filter(|n| *n > 0);
         let base = [
             // Estimate static overhead until the first measured input is available.
             snapshot.prompt_bytes.div_ceil(4),
@@ -200,7 +209,44 @@ pub(super) struct Meter {
     color: u32,
 }
 
+pub(super) fn meter_bar(ratio: f32, color: u32) -> Div {
+    div()
+        .w_full()
+        .h(px(5.))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(rgb(LINE))
+        .child(
+            div()
+                .h_full()
+                .rounded_full()
+                .min_w(px(if ratio > 0. { 2. } else { 0. }))
+                .w(relative(ratio.clamp(0., 1.)))
+                .bg(rgb(color)),
+        )
+}
+
+pub(super) fn count_text(count: ReportedCount, requests: u64, money: bool) -> String {
+    if count.reports == 0 {
+        return "—".into();
+    }
+    let mut value = if money {
+        format!("${:.4}", count.value as f64 / 1e9)
+    } else {
+        number(count.value as usize)
+    };
+    if count.reports < requests {
+        value.push('*');
+    }
+    value
+}
+
 impl Meter {
+    pub(super) fn share(&self) -> String {
+        self.limit
+            .map(|n| percent(self.used, n))
+            .unwrap_or_else(|| "—".into())
+    }
     pub(super) fn details(&self) -> Div {
         let Self {
             counts,
@@ -222,21 +268,7 @@ impl Meter {
         };
         panel = panel.child(label(summary, TEXT).text_size(px(13.)));
         if let Some(limit) = limit {
-            panel = panel.child(
-                div()
-                    .w_full()
-                    .h(px(5.))
-                    .rounded_full()
-                    .overflow_hidden()
-                    .bg(rgb(LINE))
-                    .child(
-                        div()
-                            .h_full()
-                            .min_w(px(if used > 0 { 2. } else { 0. }))
-                            .w(relative((used as f32 / limit as f32).min(1.)))
-                            .bg(rgb(color)),
-                    ),
-            );
+            panel = panel.child(meter_bar(used as f32 / limit as f32, color));
         }
         panel = panel.child(label("Estimated breakdown", MUTED).mt_1());
         let mut bar = row().w_full().h(px(7.)).rounded_full().overflow_hidden();
@@ -285,9 +317,15 @@ impl Desktop {
         let measured = usage.measured.map(|(_, n)| n);
         let used = counts.iter().sum::<usize>();
         let (config, served) = self.preview(id);
-        let model = config.model().clone();
-        let size = config.values().map(|values| values.context);
-        let limit = options::window(served, size.unwrap_or_default());
+        let (model, limit) = if chat.agent {
+            (usage.model.clone(), usage.window)
+        } else {
+            let size = config.values().map(|values| values.context);
+            (
+                config.model().clone(),
+                options::window(served, size.unwrap_or_default()),
+            )
+        };
         let limit = limit.map(|n| n as usize);
         let color = match limit {
             Some(n) if used >= n => 0xf0aaa2,
@@ -309,18 +347,15 @@ impl Desktop {
         id: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let chat = &self.chats[self.pane_index(id)];
         let meter = self.usage_meter(id);
         row()
             .id(("context", id))
             .debug_selector(|| format!("context-meter-{id}"))
-            .when(chat.can_edit_settings(), |el| {
-                el.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.focus_tab(id, cx);
-                        this.open_panel(true, w, cx)
-                    }))
-            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, w, cx| {
+                this.focus_tab(id, cx);
+                this.open_panel(true, w, cx)
+            }))
             .size(px(28.))
             .justify_center()
             .rounded_md()
@@ -346,6 +381,7 @@ impl Desktop {
                                 ),
                         )
                         .child(meter.details())
+                        .child(label("Click for provider usage", MUTED))
                 })
                 .p_3()
                 .build(window, cx)

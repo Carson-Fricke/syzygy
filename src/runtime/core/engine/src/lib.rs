@@ -63,7 +63,7 @@ pub use conversations::{
 };
 pub use entries::{StoredEffect, StoredMessage, ids, kinds, sources};
 pub use files::FILE_KEY;
-pub use host::{Denial, Host, HostError, Interruption, Model};
+pub use host::{Denial, Host, HostError, Interruption, Model, ReplyFilter};
 pub use jobs::{Job, JobEnd, JobStart, JobState, Tracked};
 pub use schedules::{Schedule, SchedulePolicy};
 pub use state::Activity;

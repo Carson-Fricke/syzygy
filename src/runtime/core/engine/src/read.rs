@@ -16,6 +16,8 @@
 
 mod model;
 pub use model::*;
+mod usage;
+pub use usage::{AccountTotals, ReportedCount, RequestUsage};
 mod calls;
 pub use calls::*;
 mod notices;
@@ -171,6 +173,16 @@ pub enum Fact {
 }
 
 impl Fact {
+    /// The configuration selected by this event, when it sets one.
+    pub fn resolution(&self) -> Option<&crate::configuration::Resolution> {
+        match self {
+            Self::ConfigCreated(c) => Some(&c.effective),
+            Self::ConfigChanged(c) => Some(&c.effective),
+            Self::ConfigResolved(c) => Some(c),
+            _ => None,
+        }
+    }
+
     /// The message a message entry holds: input, a reply, a call result, a
     /// return or a notice.
     pub fn message(&self) -> Option<&StoredMessage> {

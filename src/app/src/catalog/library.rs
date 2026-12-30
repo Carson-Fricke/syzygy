@@ -2,12 +2,16 @@
 //! to an endpoint. The editor keeps the original value for conflict checks.
 use super::{
     Home, Result,
+    hooks::{HOOKS_FILE, Hook},
     preferences::{self, Plugin, Preferences, read},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io, path::Path};
-use syzygy_app_definitions::{tools::GRANTS, workflows::Workflow};
+use syzygy_app_definitions::{
+    tools::{GRANTS, Grant},
+    workflows::Workflow,
+};
 use syzygy_local_tools::mcp;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,7 +50,7 @@ impl Section {
         match self {
             Plugins => "plugins.json",
             Servers => "mcp.json",
-            Hooks => "hooks.json",
+            Hooks => HOOKS_FILE,
             Workflows => "workflows.json",
             Skills => "skills",
             Agents => "agents.json",
@@ -63,6 +67,7 @@ pub(crate) struct Item {
     pub summary: String,
     pub content: String,
     pub enabled: Option<bool>,
+    pub hook_event: Option<super::hooks::HookEvent>,
     pub editable: bool,
 }
 impl Item {
@@ -73,27 +78,6 @@ impl Item {
             source: source.into(),
             ..Self::default()
         }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Hook {
-    pub disabled: bool,
-    pub argv: Vec<String>,
-}
-
-impl Hook {
-    fn check(&self) -> Result<()> {
-        if !self
-            .argv
-            .first()
-            .is_some_and(|p| Path::new(p).is_absolute())
-            || self.argv.iter().any(|a| a.chars().any(char::is_control))
-        {
-            return Err("Use an absolute executable path and one string per argument.".into());
-        }
-        Ok(())
     }
 }
 
@@ -123,14 +107,6 @@ impl Home {
         update(&mut prefs);
         write(&self.directory.join("settings.json"), &prefs)?;
         Ok(prefs)
-    }
-
-    pub fn hooks(&self) -> Result<BTreeMap<String, Hook>> {
-        let hooks: BTreeMap<String, Hook> = read(&self.directory.join(Hooks.file()))?;
-        for hook in hooks.values() {
-            hook.check()?
-        }
-        Ok(hooks)
     }
 
     pub fn items(&self, section: Section) -> Result<Vec<Item>> {
@@ -202,16 +178,23 @@ impl Home {
                         }
                     }
                     let summary = if names.is_empty() {
-                        "No explicit agent catalog assignments".into()
+                        "No saved agents assigned".into()
                     } else {
                         format!("In the tool set of {}", names.join(", "))
                     };
                     items.push(Item {
                         title: title.into(),
                         summary,
-                        content: format!("Grant ID  ·  {key}"),
+                        content: grant.description().into(),
                         enabled: Some(!prefs.disabled_tools.contains(key)),
-                        ..Item::named(key, "Built in")
+                        ..Item::named(
+                            key,
+                            match grant {
+                                Grant::Hosted(_) => "Provider",
+                                Grant::Local(_) => "Local",
+                                Grant::Application(_) => "Syzygy",
+                            },
+                        )
                     });
                 }
             }
@@ -251,15 +234,14 @@ impl Home {
     }
 
     fn entry(&self, section: Section, key: &str, mut value: Value) -> Result<Item> {
+        let mut hook_event = None;
         let (summary, enabled) = match section {
             Servers => (mcp::validate_server(&value)?, value["disabled"] != true),
             Hooks => {
                 let hook: Hook = serde_json::from_value(value.clone())?;
                 hook.check()?;
-                (
-                    "After a successful desktop run · Requires approval every time".into(),
-                    !hook.disabled,
-                )
+                hook_event = Some(hook.event);
+                (hook.event.description().into(), !hook.disabled)
             }
             Plugins => {
                 let plugin: Plugin = serde_json::from_value(value.clone())?;
@@ -278,6 +260,7 @@ impl Home {
         let content = serde_json::to_string_pretty(&value)?;
         Ok(Item {
             summary,
+            hook_event,
             enabled: Some(enabled),
             content,
             editable: true,

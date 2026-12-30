@@ -2,6 +2,8 @@
 //! confirmation path once, regardless of how many pages the user visited.
 mod choices;
 mod layout;
+mod usage;
+pub(super) use usage::Reports;
 
 use super::motion::{Button, HoverExt};
 use super::{
@@ -74,6 +76,7 @@ impl Page {
 
 pub(super) struct Panel {
     page: Page,
+    usage: usage::Inspector,
     focus: FocusHandle,
     agents: Result<crate::catalog::AgentChoices, String>,
     draft: AgentConfig,
@@ -166,11 +169,12 @@ pub(super) fn chips<T: Clone + 'static>(
 
 impl Desktop {
     pub(super) fn open_panel(&mut self, usage: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let chat = &self.chats[self.active];
+        let chat = &self.chats[self.pane_index(self.focused)];
         let focus = cx.focus_handle();
         window.focus(&focus);
         self.panel = Some(Panel {
             page: if usage { Page::Usage } else { Page::Settings },
+            usage: usage::Inspector::new(usage.then_some(chat), &self.home.accounts),
             focus,
             agents: Agents::available(&self.home).map_err(|err| err.to_string()),
             draft: chat.shown(),
@@ -179,6 +183,9 @@ impl Desktop {
             edits: vec![],
             error: None,
         });
+        if usage {
+            self.inspect_providers(cx);
+        }
         cx.notify();
     }
 
@@ -193,6 +200,10 @@ impl Desktop {
     }
 
     pub(super) fn back_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.as_ref().is_some_and(|p| p.page == Page::Usage) {
+            self.close_panel(window, cx);
+            return;
+        }
         if self
             .panel
             .as_ref()
@@ -273,31 +284,45 @@ impl Desktop {
     /// on screen meanwhile.
     pub(super) fn list_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for provider in providers::names() {
-            let known = self.lists.get(&provider);
-            if matches!(known, Some(Listing::Loading)) {
-                continue;
-            }
-            if !matches!(known, Some(Listing::Ready(_))) {
-                self.lists.insert(provider, Listing::Loading);
-            }
-            let (accounts, asked) = (self.home.accounts.clone(), provider);
-            let task = cx
-                .background_executor()
-                .spawn(async move { providers::models(asked, &accounts) });
-            cx.spawn_in(window, async move |this, cx| {
-                let listed = match task.await {
-                    Ok(models) => Listing::Ready(models),
-                    Err(error) => Listing::Failed(error.to_string()),
-                };
-                let _ = this.update(cx, |this, cx| {
-                    this.lists.insert(provider, listed);
-                    let home = this.home.clone();
-                    this.chats[this.active].prepare(&home);
-                    cx.notify();
-                });
-            })
-            .detach();
+            self.list_provider_models(provider, window, cx);
         }
+    }
+
+    pub(super) fn list_provider_models(
+        &mut self,
+        provider: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let known = self.lists.get(&provider);
+        if matches!(known, Some(Listing::Loading)) {
+            return;
+        }
+        if !matches!(known, Some(Listing::Ready(_))) {
+            self.lists.insert(provider, Listing::Loading);
+        }
+        let home = self.home.clone();
+        let task = cx.background_executor().spawn(async move {
+            let account = home.account(provider).ok();
+            (account, providers::models(provider, &home.accounts))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (account, result) = task.await;
+            let listed = match result {
+                Ok(models) => Listing::Ready(models),
+                Err(error) => Listing::Failed(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.home.account(provider).ok() != account {
+                    return;
+                }
+                this.lists.insert(provider, listed);
+                let home = this.home.clone();
+                this.chats[this.active].prepare(&home);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Change the open chat's settings. A saved chat asks first when its next

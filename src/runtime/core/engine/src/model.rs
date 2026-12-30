@@ -53,6 +53,8 @@ pub(crate) struct Invocation {
     own: bool,
     /// Whether any reply text streamed.
     streamed: bool,
+    /// A whole-message policy must see the answer before any publication.
+    filter: Option<crate::ReplyFilter>,
     buffer: OutputBuffer,
     fragments: usize,
     flushed: Instant,
@@ -67,6 +69,7 @@ impl Invocation {
             binding: start.binding.clone(),
             own: start.purpose.is_none(),
             streamed: false,
+            filter: None,
             buffer: OutputBuffer::default(),
             fragments: 0,
             flushed: Instant::now(),
@@ -302,6 +305,10 @@ impl Turn<'_> {
         {
             return Ok(next);
         }
+        let filter = match answer(self.engine.host().reply_filter(&self.conversation))? {
+            Ok(filter) => filter,
+            Err(failure) => return self.interrupted(state, failure),
+        };
         self.journal = Some(journal);
         let mut start = RequestStart {
             invocation: entries::ids::invocation(through + 1),
@@ -321,6 +328,7 @@ impl Turn<'_> {
             .observe_operator_inputs(operator.map(|message| message.id().to_owned()).collect());
         self.offered = Some((start.invocation.clone(), Arc::clone(&tools)));
         let mut invocation = Invocation::new(&start);
+        invocation.filter = filter;
         match self.stream(&mut invocation, model.provider, history, options)? {
             Streamed::Completed(reply) => self.complete(state, invocation, reply),
             Streamed::Failed(error) => self.fail(state, invocation, error),
@@ -367,6 +375,7 @@ impl Turn<'_> {
                 self.alive()?;
             }
             match frame {
+                Some(Ok(Frame::Delta(_))) if invocation.filter.is_some() => {}
                 Some(Ok(Frame::Delta(delta))) => {
                     if invocation.own {
                         invocation.streamed |= delta.channel == OutputChannel::Text;
@@ -375,7 +384,11 @@ impl Turn<'_> {
                     invocation.record(delta);
                 }
                 Some(Ok(Frame::Completed(reply))) => {
-                    if invocation.own && !invocation.streamed && !reply.text.is_empty() {
+                    if invocation.own
+                        && invocation.filter.is_none()
+                        && !invocation.streamed
+                        && !reply.text.is_empty()
+                    {
                         let whole = OutputDelta {
                             channel: OutputChannel::Text,
                             text: reply.text.clone(),
@@ -384,7 +397,14 @@ impl Turn<'_> {
                     }
                     return Ok(Streamed::Completed(reply));
                 }
-                Some(Err(error)) => return Ok(Streamed::Failed(error)),
+                Some(Err(mut error)) => {
+                    // Failed responses may contain the entire unapproved answer.
+                    if invocation.filter.is_some() && !error.evidence.is_null() {
+                        *error.evidence = Value::Null;
+                        error.message = "Provider response failed before output filtering".into();
+                    }
+                    return Ok(Streamed::Failed(error));
+                }
                 None if frames.ended() => {
                     return Ok(Streamed::Failed(ProviderError::transient(
                         "the provider stream ended before its reply completed",
@@ -437,12 +457,13 @@ impl Turn<'_> {
     fn complete(
         &mut self,
         state: &State,
-        invocation: Invocation,
-        reply: ModelReply,
+        mut invocation: Invocation,
+        mut reply: ModelReply,
     ) -> Result<Next, Error> {
         // checked_stream verifies the supplied history. Also check calls
         // from the conversation's retired history before dispatch.
         let used = state.requested();
+        let filtered = invocation.filter.is_some();
         if reply
             .calls
             .iter()
@@ -453,14 +474,57 @@ impl Turn<'_> {
                 invocation,
                 ProviderError::invalid("provider reused a tool call identity")
                     .with_usage(reply.usage.as_deref().copied())
-                    .with_evidence(reply.replay),
+                    .with_evidence(if filtered { Value::Null } else { reply.replay }),
             );
+        }
+        if let Some(filter) = invocation.filter.take() {
+            self.observe()?;
+            if let Some(interrupt) = self.seen.interrupt() {
+                return self.interrupt(invocation, None, interrupt);
+            }
+            let result = filter(&reply.text);
+            self.observe()?;
+            if let Some(interrupt) = self.seen.interrupt() {
+                return self.interrupt(invocation, None, interrupt);
+            }
+            match result {
+                Ok(text) if text != reply.text => {
+                    reply.text = text;
+                    // Provider-native replay can contain the original words.
+                    // Use canonical text and the original structured calls.
+                    reply.replay = Value::Null;
+                }
+                Ok(_) => {}
+                Err(message) => {
+                    let failure = json!({"kind":"reply_blocked", "message":message});
+                    let mut end = RequestEnd::new(&invocation.id, RequestOutcome::Failed);
+                    end.usage = reply.usage.as_deref().copied();
+                    end.blocked = true;
+                    end.failure = Some(failure.clone().into());
+                    return self.block(
+                        state,
+                        invocation.through,
+                        failure,
+                        vec![entries::model_end(&end)],
+                    );
+                }
+            }
         }
         let message = reply_message(&invocation, &reply)?;
         let mut end = RequestEnd::new(&invocation.id, RequestOutcome::Completed);
         end.usage = reply.usage.as_deref().copied();
         end.reply = Some(message.message_id().to_owned());
         let own = [self.model_message(&message)?, entries::model_end(&end)];
+        if filtered && !reply.text.is_empty() {
+            self.engine.host().output(
+                &self.conversation,
+                &invocation.id,
+                &OutputDelta {
+                    channel: OutputChannel::Text,
+                    text: reply.text.clone(),
+                },
+            );
+        }
         loop {
             if let Some(interrupt) = self.seen.interrupt() {
                 return self.interrupt(invocation, Some(&reply), interrupt);

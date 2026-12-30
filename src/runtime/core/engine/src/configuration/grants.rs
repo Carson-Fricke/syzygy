@@ -104,10 +104,7 @@ impl Resources {
                     default_fast: false,
                 },
             );
-            let account = Account {
-                provider: provider.clone(),
-                fingerprint: binding.account.clone(),
-            };
+            let account = binding.account();
             if !registry.accounts.contains(&account) {
                 registry.accounts.push(account);
             }

@@ -207,6 +207,31 @@ pub fn run(argv: &[String], cwd: &Path, timeout: Duration, limit: usize) -> io::
     run_until(argv, cwd, timeout, limit, Stdio::null(), || false)
 }
 
+/// Feed a bounded command through a private pipe, without putting its input
+/// in a command line or temporary file. Drain both outputs while writing.
+pub fn run_with_input(
+    argv: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    limit: usize,
+    input: Vec<u8>,
+    stopped: impl Fn() -> bool,
+) -> io::Result<Ran> {
+    let (reader, mut writer) = io::pipe()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        let result = writer.write_all(&input);
+        drop(writer);
+        let _ = tx.send(result);
+    })?;
+    let ran = run_until(argv, cwd, timeout, limit, reader.into(), stopped)?;
+    if ran.code == Some(0) && !ran.timed_out {
+        rx.recv_timeout(DRAIN)
+            .map_err(|_| io::Error::other("Command did not consume input"))??;
+    }
+    Ok(ran)
+}
+
 pub(crate) fn run_until(
     argv: &[String],
     cwd: &Path,

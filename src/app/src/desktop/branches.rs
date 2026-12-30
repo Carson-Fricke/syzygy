@@ -1,5 +1,5 @@
 //! Chat actions keep stable sidebar indices even while another run streams.
-use super::{Chat, Desktop, Prompt, Result, Uuid};
+use super::{Chat, Desktop, PreparedPrompt, Result, Uuid};
 use gpui::{Context, Window, div, prelude::*, px};
 use gpui_component::{
     WindowExt,
@@ -54,7 +54,7 @@ impl Desktop {
         &mut self,
         index: usize,
         term: u64,
-        prompt: Prompt,
+        prompt: PreparedPrompt,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

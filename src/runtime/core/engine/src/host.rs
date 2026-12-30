@@ -14,6 +14,10 @@ use crate::{Agent, Conversation, Definition, EvidenceRanker};
 
 pub type HostError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Transform a completed assistant message, or withhold the entire reply
+/// (including its tool calls). Only the error string is shown on rejection.
+pub type ReplyFilter = Box<dyn FnOnce(&str) -> Result<String, String> + Send>;
+
 /// What a host port answers when it cannot answer now but may later, such
 /// as a tool catalog whose service is unreachable. A turn that asks for the
 /// conversation's model or tools and meets it continues automatically
@@ -97,6 +101,13 @@ pub trait Host: Send + Sync {
     /// An unsuccessful claim may retry without consuming the reservation.
     fn reserve_request(&self, _conversation: &Conversation) -> Result<(), HostError> {
         Ok(())
+    }
+
+    /// Select a policy before the request starts. With a filter, provisional
+    /// frames stay out of live output and durable history. Internal compaction
+    /// requests do not produce assistant messages and bypass this port.
+    fn reply_filter(&self, _conversation: &Conversation) -> Result<Option<ReplyFilter>, HostError> {
+        Ok(None)
     }
 
     /// Each fragment of a conversation's own reply as it streams, for a host

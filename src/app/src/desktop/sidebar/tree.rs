@@ -113,19 +113,16 @@ impl Changes {
                 continue;
             }
             let workflow = created.kind == Kind::Workflow;
-            let (title, status) = if workflow {
-                (id.clone(), String::new())
+            let (title, agent_status) = if workflow {
+                (id.clone(), None)
             } else {
                 let agent = engine.agent(&id)?;
-                (
-                    agent.config.spec().name.clone(),
-                    agent.status.as_str().replace('_', " "),
-                )
+                (agent.config.spec().name.clone(), Some(agent.status))
             };
             let mut child = Chat {
                 id,
                 title,
-                status,
+                agent_status,
                 agent: !workflow,
                 workflow: workflow.then(Default::default),
                 ..Chat::default()

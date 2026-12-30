@@ -983,6 +983,34 @@ fn subscription_server_for(model: &str) -> (Server, Claude) {
 }
 
 #[test]
+fn subscription_quota_is_a_separate_read_and_api_keys_skip_it() {
+    let (_server, key_client) = server();
+    assert!(key_client.account_usage().unwrap().is_empty());
+    let (server, claude) = subscription_server_for(MODEL);
+    let worker = thread::spawn(move || {
+        let req = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("account read");
+        assert_eq!(req.method(), &tiny_http::Method::Get);
+        assert_eq!(req.url(), "/api/oauth/usage");
+        assert_eq!(header(&req, "authorization"), Some("Bearer fixture-token"));
+        assert_eq!(header(&req, "x-api-key"), None);
+        assert_eq!(req.body_length().unwrap_or(0), 0);
+        req.respond(tiny_http::Response::from_string(
+            r#"{"seven_day":{"utilization":42}}"#,
+        ))
+        .unwrap();
+    });
+    let metrics = claude.account_usage().unwrap();
+    worker.join().unwrap();
+    assert_eq!(
+        metrics,
+        [syzygy_runtime_contracts::model::AccountMetric::window("Weekly", 42., None).unwrap()]
+    );
+}
+
+#[test]
 fn subscription_requests_use_claude_codes_bearer_headers_and_endpoint() {
     let (server, claude) = subscription_server_for(MODEL);
     let stream = events(fixture()["streams"][0].as_array().unwrap());

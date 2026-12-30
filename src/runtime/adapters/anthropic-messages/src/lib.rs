@@ -18,6 +18,7 @@ pub mod catalog;
 pub mod claude_subscription;
 mod schema;
 mod stream;
+mod usage;
 mod wire;
 
 use std::{
@@ -416,6 +417,12 @@ impl Codec for Messages<'_> {
 }
 
 impl Transport for Claude {
+    fn account_usage(
+        &self,
+    ) -> Result<Vec<syzygy_runtime_contracts::model::AccountMetric>, ProviderError> {
+        usage::read(self)
+    }
+
     fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
         use syzygy_runtime_contracts::model::WireKind;
         WireKind::AnthropicMessages

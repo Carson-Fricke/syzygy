@@ -10,6 +10,7 @@ mod codex_account;
 mod native;
 mod pool;
 mod stream;
+mod usage;
 mod wire;
 
 use std::{error::Error as StdError, fmt, io::Read, sync::Arc, time::Duration};
@@ -126,24 +127,33 @@ impl Codec for Responses<'_> {
         }))
     }
 }
+impl ResponsesProvider {
+    fn authorized(&self) -> Result<Access, ProviderError> {
+        let access = self.accounts.access(&self.client).map_err(account_error)?;
+        if access.scope != self.connection {
+            return Err(ProviderError::auth("the signed-in ChatGPT account changed"));
+        }
+        Ok(access)
+    }
+}
+
 impl Transport for ResponsesProvider {
+    fn account_usage(
+        &self,
+    ) -> Result<Vec<syzygy_runtime_contracts::model::AccountMetric>, ProviderError> {
+        usage::read(&self.client, || self.authorized())
+    }
+
     fn conversation_scoped(&self) -> bool {
         self.client.backend == Backend::Codex
     }
     fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError> {
-        let authorize = || -> Result<Access, ProviderError> {
-            if account.fingerprint != self.connection {
-                return Err(ProviderError::auth("the signed-in ChatGPT account changed"));
-            }
-            let access = self.accounts.access(&self.client).map_err(account_error)?;
-            if access.scope != self.connection {
-                return Err(ProviderError::auth("the signed-in ChatGPT account changed"));
-            }
-            Ok(access)
-        };
+        if account.fingerprint != self.connection {
+            return Err(ProviderError::auth("the signed-in ChatGPT account changed"));
+        }
         if self.client.backend == Backend::Codex {
             body.deliver_json_stream(account, |payload, cancellation, binding| {
-                let access = authorize()?;
+                let access = self.authorized()?;
                 let stream = self.client.native.stream(
                     &self.client,
                     &access,
@@ -155,7 +165,9 @@ impl Transport for ResponsesProvider {
             })
         } else {
             body.deliver(account, |payload, cancellation| {
-                Ok(self.client.post(&authorize()?, payload, cancellation)?)
+                Ok(self
+                    .client
+                    .post(&self.authorized()?, payload, cancellation)?)
             })
         }
     }

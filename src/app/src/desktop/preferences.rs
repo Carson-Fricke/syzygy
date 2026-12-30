@@ -10,6 +10,7 @@ use super::{
     },
 };
 use crate::catalog::{
+    hooks::HookEvent,
     library::{Item, Section},
     preferences::Preferences,
 };
@@ -27,6 +28,7 @@ mod accounts;
 mod collection;
 mod hooks;
 mod server;
+const SPLIT_WIDTH: f32 = 875.;
 #[cfg(all(test, feature = "desktop-tests"))]
 #[path = "../../tests/unit/preferences.rs"]
 mod tests;
@@ -36,11 +38,15 @@ struct Draft {
     name: Entity<InputState>,
     body: Entity<InputState>,
     server: Option<server::ServerForm>,
+    hook: Option<HookEvent>,
     initial: String,
 }
 
 impl Draft {
     fn contents(&self, cx: &App) -> crate::Result<String> {
+        if let Some(event) = self.hook {
+            return hooks::encode(event, &self.body.read(cx).value());
+        }
         match &self.server {
             Some(server) => server.encode(cx),
             None => Ok(self.body.read(cx).value().to_string()),
@@ -61,6 +67,7 @@ pub(super) struct Page {
     error: Option<String>,
     message: Option<String>,
     provider: Option<&'static str>,
+    details: Option<accounts::Details>,
     busy: Option<&'static str>,
     key: Option<Entity<InputState>>,
     connected: BTreeMap<&'static str, bool>,
@@ -86,6 +93,7 @@ impl Page {
             error: None,
             message: None,
             provider: None,
+            details: None,
             busy: None,
             key: None,
             connected: BTreeMap::new(),
@@ -135,7 +143,7 @@ fn description(section: Section) -> &'static str {
             "Local plugins bundle Markdown instructions. Each enabled skill appears as plugin/skill. Saving disables the package until you enable it."
         }
         Section::Hooks => {
-            "After a desktop run finishes successfully, Syzygy asks before running this command in the workspace. Use an absolute executable path. Saving disables the hook."
+            "Run a command on user input, model output or desktop completion. Use an absolute executable path. Saving leaves the hook disabled."
         }
         Section::Workflows => {
             "Edit the workflow definition. Each phase must refer to a saved agent or a supported outcome."
@@ -152,7 +160,7 @@ fn template(section: Section) -> String {
             json!({"skills":{"review":"Review the change and report actionable findings."}})
         }
         Section::Servers => json!({"url":"https://example.org/mcp","allowed_tools":[]}),
-        Section::Hooks => json!({"argv":["","--version"]}),
+        Section::Hooks => json!({"argv":[""]}),
         Section::Workflows => {
             json!({"version":"1","initial":"review","phases":[{"name":"review","agent":"primary","assignment":"Review the request.","routes":{"submit":["done"]}},{"name":"done","outcome":"completed"}]})
         }
@@ -220,6 +228,7 @@ impl Desktop {
         let page = &mut self.settings_page;
         page.expanded = false;
         page.provider = None;
+        page.details = None;
         page.key = None;
         page.section = section;
         w.focus(&page.focus);
@@ -251,7 +260,10 @@ impl Desktop {
             page.error = None;
         } else if page.provider.is_some() {
             page.provider = None;
+            page.details = None;
             page.key = None;
+            page.message = None;
+            page.error = None;
         } else if page.expanded {
             page.expanded = false;
         } else {
@@ -292,6 +304,11 @@ impl Desktop {
             .as_ref()
             .map_or_else(|| template(section), |i| i.content.clone());
         let name = cx.new(|cx| InputState::new(w, cx).placeholder("Name"));
+        let hook = (section == Section::Hooks).then(|| {
+            item.as_ref()
+                .and_then(|item| item.hook_event)
+                .unwrap_or(HookEvent::UserInput)
+        });
         let (server, body) = if section == Section::Servers {
             let form = match server::ServerForm::new(item.as_ref(), w, cx) {
                 Ok(f) => f,
@@ -309,8 +326,19 @@ impl Desktop {
             };
             (Some(form), focus)
         } else {
-            let body = cx.new(|cx| InputState::new(w, cx).auto_grow(10, 28));
-            body.update(cx, |input, cx| input.set_value(initial.clone(), w, cx));
+            let source = if let Some(event) = hook {
+                let definition: serde_json::Value =
+                    serde_json::from_str(&initial).expect("validated hook");
+                let argv = serde_json::to_string_pretty(&definition["argv"]).expect("JSON array");
+                initial = hooks::encode(event, &argv).expect("validated arguments");
+                argv
+            } else {
+                initial.clone()
+            };
+            let body = cx.new(|cx| {
+                InputState::new(w, cx).auto_grow(if hook.is_some() { 4 } else { 10 }, 28)
+            });
+            body.update(cx, |input, cx| input.set_value(source, w, cx));
             (None, body)
         };
         let original = item.filter(|item| item.editable);
@@ -321,6 +349,7 @@ impl Desktop {
             name,
             body,
             server,
+            hook,
             initial,
         });
         page.error = None;
@@ -515,6 +544,11 @@ impl Desktop {
         }
         if let Some(server) = &d.server {
             form = form.child(server.fields(cx));
+        } else if let Some(event) = d.hook {
+            form = form.child(self.hook_fields(event, cx)).child(field(
+                "Command and arguments · JSON array",
+                Input::new(&d.body),
+            ));
         } else {
             form = form.child(field(
                 if section == Section::Skills {
@@ -607,37 +641,67 @@ impl Desktop {
                                 .border_b_1()
                                 .border_color(rgb(LINE)),
                         )
-                        .child(scroll(("settings-general", page.section as usize), details))
+                        .child(scroll(
+                            page.provider.unwrap_or(page.section.title()),
+                            details,
+                        ))
                         .into_any_element()
                 }
-                _ => self.collection(width >= px(875.), cx).into_any_element(),
+                _ => self
+                    .collection(width >= px(SPLIT_WIDTH), w, cx)
+                    .into_any_element(),
             }
+        };
+        // Only buttons should intercept title-bar presses. Leave the heading
+        // and remaining width in the native drag region on every page.
+        let control = |button: Button| {
+            row()
+                .flex_none()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(button)
         };
         let title = TitleBar::new().bg(rgb(SIDEBAR)).h(HEADER_HEIGHT).child(
             row()
+                .flex_1()
+                .h_full()
                 .gap_3()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
+                .child(control(
                     Button::new("settings-back")
                         .ghost()
                         .small()
                         .icon(IconName::ArrowLeft)
                         .tooltip("Back · Esc")
                         .on_click(cx.listener(|this, _, w, cx| this.settings_back(w, cx))),
-                )
+                ))
                 .child(icon(IconName::Settings, 16.))
                 .child(label("Settings", TEXT).text_size(px(15.)))
                 .when(!editing, |el| {
-                    el.child(
+                    el.child(control(
                         Button::new("settings-reload")
                             .small()
                             .ghost()
                             .icon(IconName::Redo2)
-                            .tooltip("Reload from disk")
-                            .on_click(cx.listener(|this, _, _, cx| this.reload_settings(None, cx))),
-                    )
-                }),
+                            .tooltip(if page.provider.is_some() {
+                                "Refresh provider"
+                            } else {
+                                "Reload from disk"
+                            })
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.reload_settings(None, cx);
+                                if let Some(id) = this.settings_page.provider {
+                                    this.load_provider(id, true, w, cx);
+                                }
+                            })),
+                    ))
+                })
+                .child(
+                    div()
+                        .debug_selector(|| "settings-drag".into())
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                ),
         );
         let mut main = stack().flex_1().min_w_0().h_full().child(panel);
         if page.discard {

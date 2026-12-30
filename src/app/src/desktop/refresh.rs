@@ -3,7 +3,7 @@
 //! transcript (including inherited turns and token counts) on a worker.
 use super::*;
 use runtime::engine::{
-    Capabilities,
+    Capabilities, Lifecycle,
     configuration::Configuration,
     read::{Event, Fact},
 };
@@ -33,14 +33,14 @@ struct Feed {
     usage: context_usage::Usage,
     title: Option<String>,
     capabilities: Option<Capabilities>,
-    status: Option<String>,
+    status: Option<Lifecycle>,
     settings: Option<Configuration>,
 }
 
 enum Changes {
     Chat(Box<Feed>),
     Workflow(Box<runtime::engine::WorkflowGraph>),
-    Status(String),
+    Status(Lifecycle, Option<runtime::engine::read::RequestUsage>),
 }
 
 impl Read {
@@ -57,7 +57,13 @@ impl Read {
         }
     }
 
-    fn fetch(self, store: &Chats, status_only: bool, settings: bool) -> Result<Changes> {
+    fn fetch(
+        self,
+        store: &Chats,
+        status_only: bool,
+        settings: bool,
+        inspect: bool,
+    ) -> Result<Changes> {
         let id = &self.id;
         if self.workflow {
             return Ok(Changes::Workflow(Box::new(
@@ -67,10 +73,16 @@ impl Read {
         let status = self
             .agent
             .then(|| store.engine().agent_status(id))
-            .transpose()?
-            .map(|s| s.as_str().replace('_', " "));
+            .transpose()?;
         if status_only && let Some(status) = status {
-            return Ok(Changes::Status(status));
+            let requests = if inspect {
+                let mut requests = self.usage.requests;
+                requests.refresh(store.engine(), id)?;
+                Some(requests)
+            } else {
+                None
+            };
+            return Ok(Changes::Status(status, requests));
         }
         let events = store.events(id, self.cursor)?;
         let capabilities = (!self.busy || self.agent)
@@ -96,7 +108,7 @@ impl Read {
             }
         }
         for event in &events {
-            usage.record(&event.fact);
+            usage.record(event);
         }
         let history = if self.initial {
             initial.replay(events, self.agent || !self.busy);
@@ -129,14 +141,19 @@ impl Chat {
     /// Also called synchronously before mounting the window, and at ordered
     /// local worker barriers where later stream fragments depend on this read.
     pub(super) fn refresh(&mut self, store: &Chats) -> Result<()> {
-        let changes = Read::new(self).fetch(store, false, false)?;
+        let changes = Read::new(self).fetch(store, false, false, false)?;
         self.install(changes);
         Ok(())
     }
 
     fn install(&mut self, changes: Changes) {
         match changes {
-            Changes::Status(status) => self.status = status,
+            Changes::Status(status, requests) => {
+                self.agent_status = Some(status);
+                if let Some(requests) = requests {
+                    self.transcript.usage.requests = requests;
+                }
+            }
             Changes::Workflow(changes) => {
                 if let Some(workflow) = &mut self.workflow {
                     self.title = workflow.update(*changes);
@@ -160,9 +177,7 @@ impl Chat {
             self.can_configure = c.can_configure;
             self.resumable = c.can_resume;
         }
-        if let Some(status) = feed.status {
-            self.status = status;
-        }
+        self.agent_status = feed.status;
         if let Some(settings) = feed.settings {
             self.show_settings(settings);
         }
@@ -228,6 +243,7 @@ impl Desktop {
             if visible.contains(&i)
                 || c.workflow.is_some()
                 || c.agent && c.parent.is_some_and(|p| visible.contains(&p))
+                || self.inspecting_agent(i)
             {
                 self.request_refresh(i, false, cx);
             }
@@ -236,6 +252,7 @@ impl Desktop {
 
     pub(super) fn request_refresh(&mut self, index: usize, settings: bool, cx: &mut Context<Self>) {
         let status_only = self.chats[index].agent && !self.visible_chats().contains(&index);
+        let inspect = status_only && self.inspecting_agent(index);
         let chat = &mut self.chats[index];
         if chat.removed || chat.busy || chat.options.is_some() {
             return;
@@ -247,7 +264,7 @@ impl Desktop {
         let cursor = read.cursor;
         let store = self.store.clone();
         let task = cx.background_executor().spawn(async move {
-            read.fetch(&store, status_only, settings)
+            read.fetch(&store, status_only, settings, inspect)
                 .map_err(|e| e.to_string())
         });
         cx.spawn(async move |this, cx| {
@@ -308,7 +325,8 @@ impl Desktop {
         for i in start..self.chats.len() {
             if self.chats[i].agent
                 && (visible.contains(&i)
-                    || self.chats[i].parent.is_some_and(|p| visible.contains(&p)))
+                    || self.chats[i].parent.is_some_and(|p| visible.contains(&p))
+                    || self.inspecting_agent(i))
             {
                 self.request_refresh(i, false, cx);
             }

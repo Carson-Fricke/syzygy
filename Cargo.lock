@@ -7137,6 +7137,7 @@ name = "syzygy-adapter-anthropic-messages"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "getrandom 0.4.3",
  "reqwest",
  "serde",
@@ -7288,6 +7289,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "reqwest",
+ "serde_json",
  "syzygy-runtime-contracts",
  "tokio",
 ]

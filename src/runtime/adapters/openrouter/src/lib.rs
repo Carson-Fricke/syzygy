@@ -2,6 +2,7 @@
 
 pub mod catalog;
 mod family;
+mod usage;
 mod wire;
 
 use std::{collections::VecDeque, io::Read, sync::Arc, time::Duration};
@@ -268,6 +269,12 @@ impl Codec for Completions<'_> {
 }
 
 impl Transport for ChatCompletions {
+    fn account_usage(
+        &self,
+    ) -> Result<Vec<syzygy_runtime_contracts::model::AccountMetric>, ProviderError> {
+        usage::read(self)
+    }
+
     fn wire(&self) -> WireKind {
         WireKind::ChatCompletions(self.settings.dialect)
     }

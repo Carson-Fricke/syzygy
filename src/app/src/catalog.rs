@@ -1,4 +1,5 @@
 //! Storage, validation and registration of the operator's saved agents and skills.
+pub(crate) mod hooks;
 #[cfg(feature = "desktop")]
 pub(crate) mod library;
 pub(crate) mod preferences;

@@ -184,6 +184,11 @@ impl Turn<'_> {
             .and_then(Value::as_str)
             .unwrap_or("the provider rejected the request")
             .to_owned();
+        if failure["kind"] == "reply_blocked" {
+            let text = format!("{message}. Send a new message to continue.");
+            self.stand(state, covered, failure, own, text, &message, true)?;
+            return Ok(Next::Continue);
+        }
         if failure["kind"] == "provider_filtered" {
             let text = format!(
                 "The provider filtered this response. {message} The conversation will resume when a new message arrives."

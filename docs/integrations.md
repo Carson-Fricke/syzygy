@@ -1,6 +1,6 @@
 # Settings and integrations in Syzygy
 
-The [desktop Settings page](../README.md#application-settings) is implemented as a full-window view. It uses the existing agent editor, provider accounts and MCP transport. The first release supports local skill packages, approved desktop completion hooks, and new-chat defaults. List and grid choices live in `settings.json`. The [current MCP setup](../src/definitions/harness/README.md#web-search-and-mcp) still uses the shared command grant.
+The [desktop Settings page](../README.md#application-settings) is implemented as a full-window view. It uses the existing agent editor, provider accounts and MCP transport. It supports local skill packages, message hooks, approved desktop completion commands and new-chat defaults. List and grid choices live in `settings.json`. The [current MCP setup](../src/definitions/harness/README.md#web-search-and-mcp) still uses the shared command grant.
 
 The rest of this document describes the target design. In particular, named MCP grants, inline MCP Apps, a package browser, per-skill invocation modes, and workspace overrides are future work.
 
@@ -10,7 +10,7 @@ The rest of this document describes the target design. In particular, named MCP 
 
 ## The Settings page
 
-Open **Settings** from the main sidebar. Preserve the layout of the underlying tabs and keep the current chat and draft intact. On first visit show **User settings**. Remember the last section for subsequent visits. A link from an agent, MCP result or skill opens the corresponding item directly. Back returns to the originating view.
+Open **Settings** from the window header. Keep the title bar draggable across pages and editors. Preserve the layout of the underlying tabs and keep the current chat and draft intact. On first visit show **User settings**. Remember the last section for subsequent visits. A link from an agent, MCP result or skill opens the corresponding item directly. Back returns to the originating view.
 
 Group the Settings sidebar into **General** and **Configuration**. Give every category its own entry. Show **Application** and the resolved home path together at the foot of the sidebar. Keep that label static while only one scope exists.
 
@@ -19,7 +19,7 @@ Group the Settings sidebar into **General** and **Configuration**. Give every ca
 | Section | What changes here |
 | --- | --- |
 | User settings | Desktop preferences and defaults for new chats. Show the active home and any explicit configuration path. |
-| Providers | Show each provider's connection method, account status and available models. Offer **Connect**, **Reconnect** or **Disconnect** where applicable. |
+| Providers | Open a connection to see its account limits or balances, recorded Syzygy activity and model list together. Show the most-used models first. Keep connection actions under **Manage connection**. |
 
 **Connect** opens the selected provider's setup in the page. Reuse the [existing account flows](../README.md#run-the-coding-app). ChatGPT opens browser sign-in. Codex links the signed-in Codex CLI. Claude supports a subscription grant or an API key. For API keys, show the expected environment variable name and a way to check the connection without displaying its value. Show pending, canceled and failed attempts with a retry path. Refresh models after success. Disconnecting a link leaves the external CLI signed in. Changing a provider never rebinds an existing chat.
 
@@ -42,6 +42,54 @@ Select an item to see its details on the right. Put **Enabled** and the appropri
 | Workflows | Saved workflows, phase assignments and required skills. Link to the existing workflow inspector for runs. |
 
 The page calls the same host operations as other editors. A chat's **More → Tools** changes that chat. A link from it to Settings makes the wider effect explicit. App-wide changes cannot silently expand an existing chat or an agent's grants. Revocations still apply before the next action.
+
+### Tools and MCP servers
+
+**Tools** answers “What can an agent do?” Each entry describes a grant, which may expose several functions depending on the harness. **MCP servers** answers “Where does the capability come from?” One connection can provide tools, resources and app views. Keep transport settings, credentials and allowed tool names on the server. Today **Run commands** provides MCP access. Link that grant to its server settings in both directions. Inspecting a grant must never launch a server.
+
+Once discovery is available, show individual tools with their server name and description in **Tools** and link back to the connection. Use the same grant and server policy from both pages. A server with only resources still belongs in **MCP servers**.
+
+### Message hooks
+
+In **Settings → Hooks → New hook**, choose an event and enter a JSON array containing an absolute executable path and its arguments. Saving or editing disables the hook. Review the command and the message access before enabling it. Message hooks run automatically with your user permissions in the Syzygy home directory, across workspaces in desktop and terminal chats. They can see private message text and can run arbitrary code. Use only scripts you trust.
+
+| Event | When it runs | Allowed result |
+| --- | --- | --- |
+| User input · `user_input` | Before a submitted prompt or steering message is previewed, saved or sent to the model | Pass, replace text or block delivery |
+| Model output · `model_output` | Once per completed assistant reply, including agent replies, before publication, storage or tool dispatch | Pass, replace text or block the entire reply and its calls |
+| After run · `after_run` | After a successful desktop run, in its workspace | Run a command with per-run approval and no message input |
+
+For example, a disabled entry in `~/.syzygy/hooks.json` can reference a script that normalizes whitespace. Replace both paths with your own.
+
+```json
+{
+  "10-trim": {
+    "event": "user_input",
+    "argv": ["C:\\Tools\\python.exe", "C:\\Tools\\trim.py"],
+    "disabled": true
+  }
+}
+```
+
+Each invocation receives one UTF-8 JSON line on standard input, such as `{"event":"user_input","text":"Hello  "}`. Return one JSON object on standard output and exit successfully. A script that only observes messages should explicitly return `{"action":"pass"}`.
+
+```python
+import json
+import sys
+
+message = json.load(sys.stdin.buffer)
+text = message["text"].rstrip()
+if text == message["text"]:
+    print(json.dumps({"action": "pass"}))
+elif text:
+    print(json.dumps({"action": "replace", "text": text}))
+else:
+    print(json.dumps({"action": "block"}))
+```
+
+Enabled hooks run in name order within each event. Each sees the prior hook’s result. A block stops the chain. Invalid decisions, blank replacements, process failures, timeouts (10 seconds per command) or oversized input or output (1 MiB per stream) also stop delivery. The desktop keeps a rejected draft for editing. After an output block, send a new message to continue. Script diagnostics are never copied into the chat.
+
+An output hook holds provisional output until the complete reply is available. Text replacements discard the original provider replay data and keep structured calls and usage counts. Scripts receive text only. Attachments, tool arguments and results, reasoning, and internal compaction requests are outside this contract. Saved history is never filtered again. Entries without an event retain the original `after_run` behavior.
 
 ### Editing a skill
 
@@ -116,7 +164,7 @@ Use one catalog reader and writer across desktop and terminal. The following lay
 | Location | Authoritative data |
 | --- | --- |
 | `settings.json` (proposed) | Personal preferences, new-chat defaults, agent and workflow availability, tool defaults and skill invocation limits. Keep window layout and each category's view preference in the existing `desktop-layout.json`. |
-| `hooks.json` (proposed) | Personal hook definitions for supported host events. Preserve the existing [Claude worktree hooks](../src/definitions/harness/claude_code/worktree.rs) in their project settings. Reuse shared [worktree permission checks](../src/definitions/tools/worktree.rs) for that operation. No automatic import or execution of package scripts. |
+| `hooks.json` | Personal input, output and completion commands. Preserve the existing [Claude worktree hooks](../src/definitions/harness/claude_code/worktree.rs) in their project settings. Reuse shared [worktree permission checks](../src/definitions/tools/worktree.rs) for that operation. No automatic import or execution of package scripts. |
 | `workflows.json` | Existing application workflow catalog. |
 | `mcp.json` | Standalone server definitions in the existing top-level name map, including command or URL, arguments, bearer environment reference and tool limits. Keep the strict existing decoder. |
 | `integrations.json` (new) | Versioned installation index with package IDs, sources, pinned revisions, enabled flags, links to server definitions, stable instance IDs, account references, reviewed fingerprints and inline display choices. No duplicate endpoints or secret values. |

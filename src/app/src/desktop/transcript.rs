@@ -384,7 +384,7 @@ impl Transcript {
         if event.position <= self.position {
             return;
         }
-        self.usage.record(&event.fact);
+        self.usage.record(event);
         self.apply_counted(event);
     }
 
@@ -438,15 +438,15 @@ impl Transcript {
                     .get("workflow")
                     .and_then(|v| serde_json::from_value(v.clone()).ok()),
             }),
-            Fact::ConfigCreated(c) => self.resolve(&c.effective),
             Fact::ConfigChanged(c) => {
                 if let (Some(last), Some(turn)) = (&self.settings, self.turns.last_mut()) {
                     turn.notes.extend(describe(last, &c.effective));
                 }
-                self.resolve(&c.effective);
             }
-            Fact::ConfigResolved(c) => self.resolve(c),
             _ => {}
+        }
+        if let Some(resolution) = event.fact.resolution() {
+            self.resolve(resolution);
         }
         let mut closed = Vec::new();
         let touched = self

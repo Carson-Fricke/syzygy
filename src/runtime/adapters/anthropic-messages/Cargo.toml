@@ -7,6 +7,7 @@ rust-version.workspace = true
 [dependencies]
 syzygy-local-home.workspace = true
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 getrandom = "0.4"
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 serde.workspace = true

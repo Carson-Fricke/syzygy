@@ -8,6 +8,157 @@ use core::prelude::v1::test;
 use std::fs;
 use tempfile::tempdir;
 
+#[gpui::test]
+fn enabling_a_message_hook_requires_review_and_a_failure_keeps_the_draft(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    let options = ChatOptions {
+        workspace: dir.path().to_owned(),
+        ..Default::default()
+    };
+    let start = Startup::load(home, options, None, store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.open_settings(&OpenSettings, w, cx);
+            d.settings_section(Section::Hooks, w, cx);
+            d.start_definition(true, w, cx);
+            let draft = d.settings_page.draft.as_ref().unwrap();
+            assert_eq!(draft.hook, Some(HookEvent::UserInput));
+            draft.name.update(cx, |s, cx| s.set_value("review", w, cx));
+            let argv = serde_json::json!([dir.path().join("missing-hook.exe")]);
+            draft
+                .body
+                .update(cx, |s, cx| s.set_value(argv.to_string(), w, cx));
+            d.save_definition(w, cx);
+            let item = d.settings_page.item().unwrap().clone();
+            assert_eq!(item.enabled, Some(false));
+            d.confirm_hook(item, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Enable hook");
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            assert_eq!(d.settings_page.item().unwrap().enabled, Some(true));
+            d.settings_back(w, cx);
+            d.set_input("Draft stays here".into(), w, cx);
+            d.send(d.focused, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |d, cx| {
+        let chat = &d.chats[d.active];
+        assert!(
+            chat.error.as_deref().is_some_and(|e| e.contains("review")),
+            "{:?}",
+            chat.error
+        );
+        assert!(!chat.busy && chat.submitted.is_none() && chat.transcript.turns.is_empty());
+        assert_eq!(
+            d.tabs[&d.focused].input.read(cx).value().as_ref(),
+            "Draft stays here"
+        );
+    });
+}
+
+#[test]
+fn provider_activity_counts_recorded_requests_by_account_and_model() {
+    use runtime::contracts::model::TokenUsage;
+    use std::sync::Arc;
+    let dir = tempdir().unwrap();
+    let store = support::chats_with(&support::home(dir.path()));
+    let binding = support::binding(dir.path());
+    let script = Arc::new(support::Script::default());
+    for chat in ["first", "second"] {
+        store.create(chat, &binding).unwrap();
+        let mut reply = support::reply(chat, "Done", &[]);
+        reply.usage = Some(Box::new(TokenUsage {
+            input_tokens: Some(200),
+            cached_input_tokens: Some(80),
+            output_tokens: Some(13),
+            cost_usd_nanos: (chat == "first").then_some(200_000),
+            ..Default::default()
+        }));
+        script.then(vec![support::Step::Complete(reply)]);
+        let run = support::run(&binding, &script, &Arc::default(), false);
+        store
+            .drive(chat, run, Some(crate::chats::Prompt::new("p", "Hello")))
+            .unwrap();
+    }
+    let activity = store.account_activity(&binding.account).unwrap();
+    assert_eq!(activity.total.requests, 2);
+    assert_eq!(activity.total.input.value, 400);
+    assert_eq!(activity.total.cached.value, 160);
+    assert_eq!(activity.total.total.value, 426);
+    assert_eq!(activity.total.cost_usd_nanos.reports, 1);
+    assert_eq!(activity.models["claude-scripted"], activity.total);
+    let mut other = binding.account.clone();
+    other.fingerprint = "another-key".into();
+    assert!(store.account_activity(&other).unwrap().models.is_empty());
+}
+
+#[gpui::test]
+fn selecting_provider_loads_usage_and_models_even_if_discovery_fails(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempdir().unwrap();
+    let mut home = support::home(dir.path());
+    // Supply a test binding but no saved ChatGPT login. Discovery fails
+    // locally and never sends credentials or a model request.
+    home.transports.insert(
+        "chatgpt".into(),
+        std::sync::Arc::new(support::Script::serving("gpt-test")),
+    );
+    let store = support::chats_with(&home);
+    let options = ChatOptions {
+        workspace: dir.path().to_owned(),
+        ..Default::default()
+    };
+    let start = Startup::load(home, options, None, store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.open_settings(&OpenSettings, w, cx);
+            d.settings_section(Section::Providers, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    let provider = cx.debug_bounds("provider-chatgpt").unwrap();
+    cx.simulate_click(provider.center(), Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| {
+        assert_eq!(d.settings_page.provider, Some("chatgpt"));
+        assert!(d.settings_page.details.is_some());
+        assert!(matches!(d.lists.get("chatgpt"), Some(Listing::Failed(_))));
+        assert!(
+            d.account_reports
+                .contains_key(&d.home.account("chatgpt").unwrap())
+        );
+    });
+    assert!(cx.debug_bounds("settings-activity").is_some());
+    assert!(cx.debug_bounds("settings-models").is_some());
+    // Models arriving while this page is open should appear immediately.
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            let model = runtime::responses::catalog::model("gpt-test");
+            d.lists.insert("chatgpt", Listing::Ready(vec![model]));
+            cx.notify();
+        })
+    });
+    cx.simulate_resize(size(px(640.), px(680.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-model-gpt-test").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| assert!(d.settings_page.details.is_none()));
+}
+
 #[test]
 fn preferences_persist_without_rewriting_the_catalog_or_project() {
     let dir = tempdir().unwrap();
@@ -53,12 +204,16 @@ fn preferences_persist_without_rewriting_the_catalog_or_project() {
     );
 
     home.toggle(Section::Skills, &item).unwrap();
-    let command = home
-        .items(Section::Tools)
-        .unwrap()
-        .into_iter()
-        .find(|i| i.key == "shell")
-        .unwrap();
+    let tools = home.items(Section::Tools).unwrap();
+    for item in &tools {
+        assert!(
+            item.content.contains(' ')
+                && item.content != item.title
+                && !item.content.contains("Grant ID")
+        );
+    }
+    let command = tools.into_iter().find(|i| i.key == "shell").unwrap();
+    assert!(command.content.contains("MCP servers"));
     home.toggle(Section::Tools, &command).unwrap();
     home.change_preferences(|p| {
         p.permissions = Some("ask".into());
@@ -171,6 +326,9 @@ fn settings_replaces_the_workspace_and_preserves_the_draft(cx: &mut gpui::TestAp
     cx.simulate_resize(size(px(1140.), px(780.)));
     cx.run_until_parked();
     let open = cx.debug_bounds("open-settings").unwrap();
+    let presets = cx.debug_bounds("pane-presets").unwrap();
+    assert_eq!(open.center().y, presets.center().y);
+    assert!(open.left() >= presets.right());
     cx.simulate_click(open.center(), Modifiers::default());
     cx.run_until_parked();
     view.read_with(cx, |d, _| {
@@ -182,10 +340,18 @@ fn settings_replaces_the_workspace_and_preserves_the_draft(cx: &mut gpui::TestAp
         cx.debug_bounds("settings-window").unwrap().size,
         size(px(1140.), px(780.))
     );
+    let drag = cx.debug_bounds("settings-drag").unwrap();
+    assert!(
+        drag.size.width > px(450.) && drag.size.height > px(20.),
+        "{drag:?}"
+    );
     for section in Section::ALL {
         let pos = cx.debug_bounds(section.title()).unwrap();
         cx.simulate_click(pos.center(), Modifiers::default());
         cx.run_until_parked();
+        if section == Section::Tools {
+            assert!(cx.debug_bounds("tool-description").is_some());
+        }
         view.read_with(cx, |d, _| {
             assert_eq!(d.settings_page.section, section);
             assert!(
@@ -201,9 +367,9 @@ fn settings_replaces_the_workspace_and_preserves_the_draft(cx: &mut gpui::TestAp
             d.start_definition(true, w, cx);
             let draft = d.settings_page.draft.as_ref().unwrap();
             draft.name.update(cx, |s, cx| s.set_value("sample", w, cx));
-            draft
-                .body
-                .update(cx, |s, cx| s.set_value("Test content", w, cx));
+            draft.body.update(cx, |s, cx| {
+                s.set_value("# Test\n\n**Bold** and `code`", w, cx)
+            });
         })
     });
     cx.simulate_resize(size(px(640.), px(490.)));
@@ -213,9 +379,15 @@ fn settings_replaces_the_workspace_and_preserves_the_draft(cx: &mut gpui::TestAp
             d.settings_back(w, cx);
             assert!(d.settings_page.discard);
             d.save_definition(w, cx);
-            assert_eq!(d.settings_page.item().unwrap().content, "Test content");
+            assert_eq!(
+                d.settings_page.item().unwrap().content,
+                "# Test\n\n**Bold** and `code`"
+            );
         })
     });
+    cx.simulate_resize(size(px(1140.), px(780.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("skill-markdown").unwrap().size.width > px(100.));
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     view.read_with(cx, |d, cx| {

@@ -21,7 +21,11 @@ use syzygy_app_definitions::Operator;
 use syzygy_harness::profiles::Local;
 use syzygy_local_tools::{Approval, Approve};
 
-use crate::{Session, catalog::Home, providers};
+use crate::{
+    Session,
+    catalog::{Home, hooks::HookEvent},
+    providers,
+};
 
 #[cfg(feature = "desktop")]
 impl Chats {
@@ -32,11 +36,11 @@ impl Chats {
         argv: &[String],
         workspace: &std::path::Path,
     ) -> std::result::Result<(), String> {
-        let current = self.home.hooks().map_err(|e| e.to_string())?;
-        if !current
-            .get(name)
-            .is_some_and(|h| !h.disabled && h.argv == argv)
-        {
+        let current = self
+            .home
+            .hooks(HookEvent::AfterRun)
+            .map_err(|e| e.to_string())?;
+        if !current.get(name).is_some_and(|h| h.argv == argv) {
             return Err("The definition changed after approval.".to_string());
         }
         let ran = syzygy_local_tools::process::run(
@@ -264,6 +268,20 @@ impl AppHost {
 }
 
 impl Host for AppHost {
+    fn reply_filter(
+        &self,
+        conversation: &Conversation,
+    ) -> Result<Option<runtime::engine::ReplyFilter>, HostError> {
+        let filters = super::hooks::Filters::load(&self.home, HookEvent::ModelOutput)?;
+        if filters.is_empty() {
+            return Ok(None);
+        }
+        let cancel = self.run(conversation)?.cancel.clone();
+        Ok(Some(Box::new(move |text| {
+            filters.apply(text, || cancel.cancelled())
+        })))
+    }
+
     fn workflow(&self, id: &str) -> Result<Option<Arc<runtime::engine::Definition>>, HostError> {
         Ok(self.home.workflows().map_err(|e| e.to_string())?.remove(id))
     }

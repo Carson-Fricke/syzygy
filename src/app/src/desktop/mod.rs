@@ -31,7 +31,7 @@ mod worker;
 use super::{
     ChatOptions, Result,
     catalog::Home,
-    chats::{Chats, Finish, Prompt, blocked_message},
+    chats::{Chats, Finish, PreparedPrompt, Prompt, blocked_message},
     providers,
     settings::{self, Edit},
 };
@@ -142,8 +142,9 @@ struct Chat {
     id: String,
     title: String,
     renamed: bool,
-    /// A subagent's state.
+    /// A workflow's summary. Keep agent state typed for activity and usage.
     status: String,
+    agent_status: Option<runtime::engine::Lifecycle>,
     /// The settings in effect. A draft has none while its account's first
     /// model is unknown.
     config: Option<AgentConfig>,
@@ -386,6 +387,7 @@ struct Desktop {
     searching: bool,
     search: Entity<InputState>,
     panel: Option<Panel>,
+    account_reports: panel::Reports,
     /// Each provider's models, as last read.
     lists: BTreeMap<&'static str, Listing>,
     /// Narrows model and tool choices.
@@ -547,6 +549,7 @@ impl Startup {
             unreadable,
             active,
             panel: None,
+            account_reports: Default::default(),
             lists: BTreeMap::new(),
             filter,
             editor: None,

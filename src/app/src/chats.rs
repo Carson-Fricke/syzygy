@@ -32,12 +32,16 @@ use syzygy_local_tools::process::LocalShell;
 use crate::{Session, catalog::Home};
 
 mod drive;
+mod hooks;
 mod host;
 mod observed;
 #[cfg(any(feature = "desktop", test))]
 mod sidebar;
 mod text;
+#[cfg(feature = "desktop")]
+pub(crate) mod usage;
 
+pub(crate) use hooks::PreparedPrompt;
 pub(crate) use host::Run;
 use host::{AppHost, Open, OpenProvider, Runs, registry, tasks, unasked};
 use observed::Observed;
