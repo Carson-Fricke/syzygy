@@ -1,5 +1,5 @@
 //! Terminal states accepted from a host that implements a completion interface.
-use syzygy_runtime_contracts::model::ProviderError;
+use syzygy_runtime_contracts::model::{ErrorKind, ProviderError};
 
 const UNUSABLE: &str = "provider completion was truncated or contained no answer/tool requests; continue with a smaller actionable step";
 
@@ -17,7 +17,7 @@ pub fn completion_failure(finish: Option<&str>, empty: bool) -> Option<ProviderE
         }
         None
         | Some("stop" | "end_turn" | "tool_calls" | "tool_use" | "completed" | "stop_sequence") => {
-            empty.then(|| ProviderError::transient(UNUSABLE))
+            empty.then(|| ProviderError::new(ErrorKind::Empty, UNUSABLE))
         }
         _ => Some(ProviderError::rejected(
             "provider ended without a complete reply",

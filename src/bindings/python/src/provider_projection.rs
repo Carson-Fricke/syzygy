@@ -203,12 +203,11 @@ impl<'py> Projection<'py> {
             strip_native_replay(&fields)?;
             canonical_json(&self.json, fields.as_any())?
         } else if message.value.direction() == MessageDirection::Outgoing && interrupted(&data)? {
-            let reasoning = field(&data, "reasoning")?
-                .extract::<String>()
-                .unwrap_or_default();
+            // An interrupted Python message has no bound provider continuation.
+            // Only the partial answer can cross this replay boundary.
             let partial = runtime::projection::interrupted_text(
                 content.value.text(),
-                &reasoning,
+                "",
                 !field(&data, "failure")?.is_none(),
                 field(&data, "stopped")?
                     .extract::<bool>()

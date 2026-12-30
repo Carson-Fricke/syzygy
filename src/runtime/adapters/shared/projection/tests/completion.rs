@@ -2,8 +2,24 @@
 //! partial arguments, and a malformed or truncated stream never completes.
 
 use serde_json::{Value, json};
-use syzygy_provider_projection::{CompletionStream, StreamCompletion};
+use syzygy_provider_projection::{CompletionStream, StreamCompletion, completion_failure};
+use syzygy_runtime_contracts::model::ErrorKind;
 use syzygy_runtime_contracts::{OutputChannel, OutputDelta};
+
+#[test]
+fn empty_hosted_replies_keep_their_kind_for_summary_recovery() {
+    for finish in [None, Some("stop"), Some("end_turn")] {
+        assert_eq!(
+            completion_failure(finish, true).unwrap().kind,
+            ErrorKind::Empty
+        );
+        assert!(completion_failure(finish, false).is_none());
+    }
+    assert_eq!(
+        completion_failure(Some("length"), true).unwrap().kind,
+        ErrorKind::Truncated
+    );
+}
 
 /// Feed every event; the completion if the stream produced one.
 fn complete(events: &[&str]) -> (Option<StreamCompletion>, Vec<OutputDelta>) {
