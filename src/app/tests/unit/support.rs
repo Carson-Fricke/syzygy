@@ -86,6 +86,7 @@ pub(crate) enum Step {
 /// A model that plays queued responses and records every request.
 #[derive(Default)]
 pub(crate) struct Script {
+    provider: Option<&'static str>,
     scoped: bool,
     /// The model it serves, when not the one `binding` names.
     model: Option<String>,
@@ -96,6 +97,11 @@ pub(crate) struct Script {
 }
 
 impl Script {
+    pub(crate) fn on(mut self, provider: &'static str) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
     pub(crate) fn scoped(mut self) -> Self {
         self.scoped = true;
         self
@@ -132,6 +138,16 @@ impl Script {
 impl Transport for Script {
     fn conversation_scoped(&self) -> bool {
         self.scoped
+    }
+    fn codec(&self) -> Box<dyn runtime::contracts::model::Codec + '_> {
+        let provider = if self.model.as_deref().is_some_and(|m| m.starts_with("gpt-")) {
+            "chatgpt"
+        } else {
+            "claude"
+        };
+        Box::new(runtime::contracts::model::SessionCodec(
+            crate::providers::wire_contract(self.provider.unwrap_or(provider)).ok(),
+        ))
     }
     fn wire(&self) -> runtime::contracts::model::WireKind {
         if self.model.as_deref().is_some_and(|m| m.starts_with("gpt-")) {
@@ -209,6 +225,7 @@ pub(crate) fn reply(id: &str, text: &str, calls: &[(&str, &str, &str)]) -> Model
         calls: calls
             .iter()
             .map(|(call_id, name, arguments)| ToolCall {
+                assignment: None,
                 call_id: (*call_id).to_owned(),
                 namespace: None,
                 name: (*name).to_owned(),

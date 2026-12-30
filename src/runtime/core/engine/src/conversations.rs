@@ -868,22 +868,14 @@ impl Engine {
     }
 
     fn append_one(&self, conversation: &str, entry: NewEntry) -> Result<Delivered, Error> {
-        let appended = self
-            .log()
-            .append(
-                self.workspace(),
-                &[Write {
-                    conversation,
-                    after: None,
-                    entries: &[entry],
-                }],
-            )
-            .map_err(|error| match error {
-                LogError::Invalid(message) if message.contains("does not exist") => {
-                    Error::NotFound(format!("conversation {conversation:?}"))
-                }
-                error => error.into(),
-            })?;
+        let appended = self.log().append(
+            self.workspace(),
+            &[Write {
+                conversation,
+                after: None,
+                entries: &[entry],
+            }],
+        )?;
         let landed = appended[0];
         Ok(Delivered {
             position: landed.position,

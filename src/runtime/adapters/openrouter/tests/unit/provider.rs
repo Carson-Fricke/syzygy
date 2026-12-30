@@ -507,6 +507,7 @@ fn request_bodies_carry_each_requests_options() {
 #[test]
 fn a_call_to_an_unoffered_tool_replays_under_the_name_the_model_used() {
     let call = ToolCall {
+        assignment: None,
         call_id: "c".into(),
         namespace: None,
         name: "unsupported".into(),
@@ -535,6 +536,7 @@ fn a_call_to_an_unoffered_tool_replays_under_the_name_the_model_used() {
 #[test]
 fn tool_messages_carry_a_result_as_text_and_its_media_follows() {
     let call = ToolCall {
+        assignment: None,
         call_id: "c".into(),
         namespace: Some("workspace".into()),
         name: "read".into(),

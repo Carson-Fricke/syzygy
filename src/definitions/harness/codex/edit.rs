@@ -5,11 +5,11 @@ use runtime::engine::ToolOutcome;
 use serde_json::{Map, Value, json};
 
 use runtime::workspace::Workspace;
-use syzygy_local_tools::{Approve, patch};
+use syzygy_local_tools::Approve;
 
 /// The grammar-constrained format the free-form tool is offered with.
 pub(super) fn format() -> Value {
-    json!({"type": "grammar", "syntax": "lark", "definition": patch::GRAMMAR})
+    json!({"type": "grammar", "syntax": "lark", "definition": GRAMMAR})
 }
 
 /// How the tool is described to a provider without free-form tools, which
@@ -29,5 +29,16 @@ pub fn apply_patch(
     approve: &dyn Approve,
     arguments: &Map<String, Value>,
 ) -> ToolOutcome {
-    crate::files::apply_with(workspace, approve, arguments, patch::applied)
+    crate::files::apply_with(workspace, approve, arguments, crate::patch_output::applied)
 }
+
+/// The tool's name.
+pub const NAME: &str = "apply_patch";
+
+/// The freeform tool's description, as Codex offers it.
+pub const FREEFORM_DESCRIPTION: &str = "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.";
+
+/// The Lark grammar of the freeform tool's input, as Codex offers it with a
+/// single environment. The tool's format is
+/// `{"type": "grammar", "syntax": "lark", "definition": GRAMMAR}`.
+pub const GRAMMAR: &str = include_str!("apply_patch.lark");

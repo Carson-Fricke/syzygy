@@ -109,8 +109,20 @@ fn function(
     }
 }
 fn renamed(mut tool: NativeTool, name: &str) -> RegisteredTool {
-    if let Declaration::Function { name: n, .. } = &mut tool.declaration {
-        *n = name.to_owned()
+    if let Declaration::Function {
+        name: n,
+        description,
+        schema,
+        ..
+    } = &mut tool.declaration
+    {
+        *n = name.to_owned();
+        if name == "read_file" {
+            *description="Read a workspace file. Use a one-based offset and line limit for text. Images and PDFs are returned whole.".into();
+            *schema = json!({"type":"object","properties":{
+                "file_path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},
+                "required":["file_path"],"additionalProperties":false});
+        }
     }
     tool.into()
 }

@@ -74,6 +74,14 @@ impl Log for Observed {
         self.log.hold(key)
     }
 
+    fn hold_many_in(
+        &self,
+        workspace: &str,
+        keys: &[String],
+    ) -> Result<Option<Vec<Hold>>, LogError> {
+        self.log.hold_many_in(workspace, keys)
+    }
+
     fn watch(&self) -> Result<Box<dyn Watch>, LogError> {
         self.log.watch()
     }

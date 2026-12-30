@@ -97,3 +97,17 @@ pub fn text_page(text: &str, offset: usize, budget: usize) -> Result<TextPage, P
         cost,
     })
 }
+
+/// An image's share of a request estimate, a conservative default for unmeasured images.
+pub const IMAGE_TOKENS: usize = 1_600;
+
+/// A document's share of a request estimate: a text document like any text,
+/// a third of its bytes, and another, such as a PDF, a tenth of its bytes,
+/// about what a PDF's pages cost as text and page images.
+pub fn document_tokens(media_type: &str, size: usize) -> usize {
+    if media_type.starts_with("text/") {
+        size / 3
+    } else {
+        size / 10
+    }
+}

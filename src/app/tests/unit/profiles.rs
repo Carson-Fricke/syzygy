@@ -88,8 +88,16 @@ fn one_model_can_be_registered_for_both_responses_providers() {
         };
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].wire, WireKind::OpenAiResponses);
+        assert_eq!(
+            rows[0].contract,
+            Some(providers::wire_contract(provider).unwrap())
+        );
         assert!(registry.accounts.contains(&account));
     }
+    assert_ne!(
+        providers::wire_contract("codex").unwrap(),
+        providers::wire_contract("chatgpt").unwrap()
+    );
     assert_eq!(registry.providers.len(), 2);
     assert_eq!(registry.accounts.len(), 2);
 }

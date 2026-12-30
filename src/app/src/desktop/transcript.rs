@@ -148,27 +148,6 @@ pub(super) struct ToolActivity {
     pub result: Option<String>,
 }
 
-fn tool_caption(name: String, arguments: &str) -> String {
-    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(arguments) else {
-        return name;
-    };
-    let description = [
-        "description",
-        "title",
-        "summary",
-        "purpose",
-        "file_path",
-        "path",
-    ]
-    .into_iter()
-    .filter_map(|key| fields.get(key)?.as_str())
-    .find(|text| !text.trim().is_empty());
-    match description {
-        Some(text) => format!("{name} · {}", preview(text)),
-        None => name,
-    }
-}
-
 impl Turn {
     fn save_update(&mut self, text: String, through: u64) {
         self.work.push(Work::Message("Assistant", text));
@@ -462,7 +441,11 @@ impl Transcript {
                 id: opened.input.id().to_owned(),
                 through: None,
                 latest_update: None,
-                prompt: opened.input.message.content().text().to_owned(),
+                prompt: syzygy_harness::presentation::prompt_with_settings(
+                    &opened.input,
+                    self.settings.as_deref(),
+                )
+                .into_owned(),
                 work: Vec::new(),
                 summary: None,
                 ending: None,
@@ -546,10 +529,15 @@ impl Transcript {
                 turn.partial.clear();
                 turn.thinking.clear();
                 for call in &reply.calls {
+                    let arguments = syzygy_harness::presentation::arguments(call).into_owned();
                     turn.work.push(Work::Tool(ToolActivity {
                         id: call.id.clone(),
-                        caption: tool_caption(call.qualified(), &call.arguments),
-                        arguments: call.arguments.clone(),
+                        caption: syzygy_harness::presentation::tool_caption(
+                            call.qualified(),
+                            &arguments,
+                            preview,
+                        ),
+                        arguments,
                         started: false,
                         result: None,
                     }));
@@ -560,25 +548,18 @@ impl Transcript {
                     tool.started = true;
                 }
             }
-            Fact::Awaiting(pending) if pending.kind == "agent" && !pending.handle.contains('#') => {
-                // Later terms use child#term and continue the existing agent.
+            Fact::Awaiting(pending) if pending.initial_agent().is_some() => {
                 let Some(id) = pending.call_id.as_deref() else {
                     return;
                 };
-                let detail = |key: &str| pending.detail.get(key)?.as_str();
-                let name = detail("task_name")
-                    .or_else(|| detail("role"))
-                    .unwrap_or("Agent");
+                let name = pending.agent_name().unwrap_or("Agent");
                 let task = self
                     .read
                     .call(id)
                     .and_then(|call| call.result.as_ref())
                     .and_then(|result| result.message.result("task"))
                     .and_then(serde_json::Value::as_str);
-                let assignment = detail("description")
-                    .filter(|text| *text != name)
-                    .or(task)
-                    .unwrap_or_default();
+                let assignment = syzygy_harness::presentation::spawn_summary(pending, task);
                 *turn.call(id) = Work::Spawn(Spawn {
                     call: id.to_owned(),
                     child: pending.handle.clone(),

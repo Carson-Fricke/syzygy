@@ -53,6 +53,7 @@ pub(crate) fn history(messages: &Bound<'_, PyAny>) -> PyResult<Vec<ModelItem>> {
                 for call in message.getattr("tool_calls")?.try_iter()? {
                     let call = call?;
                     calls.push(ToolCall {
+                        assignment: None,
                         call_id: call.getattr("id")?.extract()?,
                         namespace: Some(namespace().into()),
                         name: call.getattr("name")?.extract()?,

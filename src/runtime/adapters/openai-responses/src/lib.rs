@@ -76,10 +76,8 @@ impl ResponsesProvider {
     ) -> Result<Self, ProviderError> {
         let settings = Settings {
             prompt_cache_key: Some(chat.into()),
-            ..match backend {
-                Backend::Codex => Settings::app_server(model),
-                Backend::ChatGpt => Settings::codex(model),
-            }
+            protocol: backend.protocol(),
+            ..Settings::codex(model)
         };
         Self::bind(accounts, model, settings, backend, |accounts, scope| {
             accounts.clients.get(backend, scope, model, chat)
@@ -111,8 +109,31 @@ impl ResponsesProvider {
 use syzygy_runtime_contracts::model::{Account, ProviderModel};
 use syzygy_runtime_contracts::model::{Body, Codec, EventStream, Prepared};
 
+impl Backend {
+    pub fn protocol(self) -> Protocol {
+        match self {
+            Self::Codex => Protocol::AppServer,
+            Self::ChatGpt => Protocol::Standard,
+        }
+    }
+}
+impl Protocol {
+    pub const fn contract(self) -> WireContract {
+        WireContract::new(
+            match self {
+                Self::AppServer => "Codex App Server",
+                Self::Standard => "OpenAI Responses",
+            },
+            1,
+        )
+    }
+}
+
 pub struct Responses<'a>(pub &'a Settings);
 impl Codec for Responses<'_> {
+    fn contract(&self) -> Option<WireContract> {
+        Some(self.0.protocol.contract())
+    }
     fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
         let (_, payload) = wire::render(
             &model.id,
@@ -137,6 +158,7 @@ impl ResponsesProvider {
     }
 }
 
+use syzygy_runtime_contracts::model::WireContract;
 impl Transport for ResponsesProvider {
     fn account_usage(
         &self,
@@ -171,6 +193,7 @@ impl Transport for ResponsesProvider {
             })
         }
     }
+
     fn wire(&self) -> syzygy_runtime_contracts::model::WireKind {
         use syzygy_runtime_contracts::model::WireKind;
         WireKind::OpenAiResponses
@@ -188,8 +211,8 @@ impl Transport for ResponsesProvider {
         catalog::model(&self.model).support
     }
 
-    fn codec(&self, _: &Prepared<'_>) -> Result<Box<dyn Codec + '_>, ProviderError> {
-        Ok(Box::new(Responses(&self.settings)))
+    fn codec(&self) -> Box<dyn Codec + '_> {
+        Box::new(Responses(&self.settings))
     }
 }
 

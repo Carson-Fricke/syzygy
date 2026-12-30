@@ -10,7 +10,7 @@
 pub(crate) mod collaboration;
 pub use collaboration::MAX_WORKERS;
 pub(crate) use collaboration::report;
-mod edit;
+pub mod edit;
 mod exec;
 pub mod models;
 pub(crate) mod project;
@@ -166,7 +166,7 @@ pub(crate) fn nested<'a>(
             "additionalProperties": false
         }))),
         // Codex gives a script an empty object once a patch is applied.
-        syzygy_local_tools::patch::NAME => Returns::Object(None),
+        edit::NAME => Returns::Object(None),
         _ => Returns::Text,
     };
     Nested {
@@ -196,8 +196,8 @@ fn build(setup: Setup, nested: bool) -> Result<ToolSet, Error> {
     };
     if setup.custom_tools {
         tools.add_freeform(
-            syzygy_local_tools::patch::NAME,
-            syzygy_local_tools::patch::FREEFORM_DESCRIPTION,
+            edit::NAME,
+            edit::FREEFORM_DESCRIPTION,
             Some(edit::format()),
             Operation::Write,
             patch,
@@ -205,7 +205,7 @@ fn build(setup: Setup, nested: bool) -> Result<ToolSet, Error> {
     } else {
         tools.add(
             ToolSpec {
-                name: syzygy_local_tools::patch::NAME.into(),
+                name: edit::NAME.into(),
                 description: edit::FUNCTION_DESCRIPTION.into(),
                 parameters: edit::function_parameters(),
                 operation: Operation::Write,

@@ -38,13 +38,10 @@ fn names_of(ctx: &ToolContext, conversation: &str) -> Result<BTreeMap<String, St
         .map_err(|e| e.to_string())?
     {
         if let Fact::Awaiting(wait) = event.fact
-            && wait.kind == "agent"
-            && let Some(name) = wait.detail.get("task_name").and_then(Value::as_str)
+            && let Some(child) = wait.initial_agent()
+            && let Some(name) = wait.agent_name()
         {
-            names.insert(
-                name.to_owned(),
-                wait.handle.split('#').next().unwrap_or_default().to_owned(),
-            );
+            names.insert(name.to_owned(), child.to_owned());
         }
     }
     Ok(names)
@@ -97,13 +94,31 @@ fn envelope(kind: &str, author: &str, recipient: &str, text: &str) -> String {
 
 // Preserve the provider's opaque tool argument byte-for-byte. Only the
 // header is readable input. Final reports use ordinary text throughout.
-fn assignment(kind: &str, author: &str, recipient: &str, body: &str) -> (String, Value) {
+fn assignment(
+    ctx: &ToolContext,
+    kind: &str,
+    author: &str,
+    recipient: &str,
+    body: &str,
+) -> Result<(String, Value)> {
+    use runtime::contracts::model::Assignment;
     let mut address = route(author, recipient);
+    let encoding = ctx.assignment.unwrap_or(Assignment::Encrypted);
+    address["assignment"] = json!(encoding);
+    if encoding == Assignment::Encrypted {
+        let request = ctx
+            .configuration()
+            .map_err(|e| e.to_string())?
+            .last_request
+            .ok_or("missing assignment origin")?;
+        address["binding"] = json!(request.resolved.binding);
+        address["contract"] = json!(request.provider_model.contract);
+    }
     address["header"] = envelope(kind, author, recipient, "").into();
-    (body.to_owned(), json!({"agent_route":address}))
+    Ok((body.to_owned(), json!({"agent_route":address})))
 }
 
-pub const MAX_WORKERS: usize = 3;
+pub use syzygy_coding_agent::builtins::MAX_WORKERS;
 
 fn check_slot(ctx: &ToolContext) -> Result<()> {
     use runtime::engine::Participant;
@@ -117,8 +132,37 @@ fn check_slot(ctx: &ToolContext) -> Result<()> {
     Ok(())
 }
 
+/// Explicitly configured delegates also support portable, text-only requests.
+/// They share all native task naming, budget, delivery and completion paths.
+pub fn portable(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
+    let mut ctx = ctx.clone();
+    ctx.assignment = Some(runtime::contracts::model::Assignment::Plaintext);
+    let mut request = Map::from_iter([("message".into(), field(args, "task")?.into())]);
+    if ctx.tool == "delegate_task" {
+        request.insert("task_name".into(), field(args, "task_name")?.into());
+        request.insert("fork_turns".into(), "none".into());
+        dispatch(
+            &ctx,
+            "spawn_agent",
+            &request,
+            Some(field(args, "role")?.to_owned()),
+        )
+    } else {
+        request.insert("target".into(), field(args, "target")?.into());
+        dispatch(&ctx, "followup_task", &request, None)
+    }
+}
+
 pub fn invoke(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
-    let name = ctx.tool.as_str();
+    dispatch(ctx, &ctx.tool, args, None)
+}
+
+fn dispatch(
+    ctx: &ToolContext,
+    name: &str,
+    args: &Args,
+    selected: Option<String>,
+) -> Result<ToolOutcome> {
     match name {
         "request_user_input_async" | "send_message_to_user_async" => {
             let message = if name == "request_user_input_async" {
@@ -197,10 +241,11 @@ pub fn invoke(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
                 .last_request
                 .ok_or("missing offer")?
                 .delegates;
-            let role = roles.into_iter().find(|r| r == task);
+            let role = selected.or_else(|| roles.into_iter().find(|r| r == task));
             let parent = path(ctx, &ctx.conversation)?;
             let child = format!("{parent}/{task}");
-            let (message, data) = assignment("NEW_TASK", &parent, &child, field(args, "message")?);
+            let (message, data) =
+                assignment(ctx, "NEW_TASK", &parent, &child, field(args, "message")?)?;
             let mut outcome = DelegateTool::launch(
                 ctx,
                 role,
@@ -216,6 +261,7 @@ pub fn invoke(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
             )?;
             if let Some(p) = &mut outcome.pending {
                 p.detail["task_name"] = task.into();
+                p.detail["assignment"] = json!(ctx.assignment);
                 p.detail["report_format"] = "codex".into();
                 p.detail["agent_route"] = route(&child, &parent);
                 outcome.text = json!({"task_name":child}).to_string();
@@ -259,7 +305,8 @@ pub fn invoke(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
                 && !parent.is_empty()
                 && target == parent
             {
-                let (text, data) = assignment("MESSAGE", &caller, parent, field(args, "message")?);
+                let (text, data) =
+                    assignment(ctx, "MESSAGE", &caller, parent, field(args, "message")?)?;
                 return delegation::parent(ctx, data, |_| text, "Message delivered.");
             }
             let target = target.strip_prefix(&format!("{caller}/")).unwrap_or(target);
@@ -299,7 +346,7 @@ pub fn invoke(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
             } else {
                 "MESSAGE"
             };
-            let (text, data) = assignment(kind, &caller, &child, field(args, "message")?);
+            let (text, data) = assignment(ctx, kind, &caller, &child, field(args, "message")?)?;
             let mut outcome = DelegateTool::steer_with(ctx, &id, &text, data)?;
             if outcome.ok {
                 outcome.text.clear();

@@ -758,7 +758,7 @@ fn truncation_retries_a_smaller_step_without_dispatching_partial_calls() {
     assert!(
         texts_of(history)
             .iter()
-            .any(|text| text.contains("smaller step"))
+            .any(|text| text.contains("output limit"))
     );
     assert_eq!(f.runs.load(Ordering::SeqCst), 0);
 }
@@ -781,7 +781,7 @@ fn a_truncated_last_request_schedules_a_smaller_continuation() {
     assert!(
         texts_of(&f.script.requests()[1])
             .iter()
-            .any(|text| text.contains("smaller step"))
+            .any(|text| text.contains("output limit"))
     );
 }
 

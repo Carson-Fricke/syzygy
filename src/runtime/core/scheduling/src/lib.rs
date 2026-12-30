@@ -3,6 +3,7 @@
 //! This queue may be rebuilt from durable notifications and snapshots. The
 //! worker's ownership port remains authoritative for claims and state changes.
 
+pub mod cron;
 use std::{collections::HashSet, hash::Hash};
 
 use indexmap::IndexMap;

@@ -329,6 +329,7 @@ impl From<LogError> for Error {
                 Self::Conflict("an entry id was reused for different content".into())
             }
             LogError::Lost => Self::Lost,
+            LogError::Missing(id) => Self::NotFound(format!("conversation {id:?}")),
             LogError::Stale => Self::Conflict("the conversation changed since it was read".into()),
             LogError::Invalid(message) => Self::Invalid(message),
             error @ LogError::Store(_) => Self::Store(error),

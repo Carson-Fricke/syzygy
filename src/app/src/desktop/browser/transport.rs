@@ -274,12 +274,19 @@ mod tests {
         Geometry::default().place(&host, 1, Some([0, 0, 800, 600, 1000]));
         wait("loaded");
         let (reply, answer) = mpsc::sync_channel(1);
-        let command = automation::command("snapshot", &Map::new(), 1).unwrap();
+        let command = automation::command(&PageAction::Snapshot, 1).unwrap();
         host.send
             .send(Message::Command(command, Some(reply)))
             .unwrap();
         let data = answer.recv_timeout(TIMEOUT).unwrap().unwrap();
-        let result = automation::output("snapshot", data).unwrap();
+        let result = automation::output(
+            &BrowserRequest::Tab {
+                id: 1,
+                action: PageAction::Snapshot,
+            },
+            data,
+        )
+        .unwrap();
         assert!(result.contains("about:blank"), "{result}");
         host.send
             .send(Message::Command(json!({"id":1,"op":"close"}), None))

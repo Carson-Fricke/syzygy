@@ -136,7 +136,10 @@ fn content(parts: &[Part], files: Option<&Files>) -> Result<Value, ProviderError
     let mut content = Vec::new();
     for part in parts {
         content.push(match (part, media(part, files)?) {
-            (Part::Text { text } | Part::TaskPayload { text }, _) => {
+            (Part::TaskPayload { .. }, _) => {
+                return Err(ProviderError::invalid("unsupported encrypted assignment"));
+            }
+            (Part::Text { text }, _) => {
                 json!({"type":"text","text":text})
             }
             (Part::Json { .. } | Part::ToolReference { .. }, _) => {
@@ -427,6 +430,7 @@ impl Catalog {
                 None => (None, wire),
             };
             calls.push(ToolCall {
+                assignment: None,
                 call_id: field(call, "id")?,
                 namespace,
                 name,

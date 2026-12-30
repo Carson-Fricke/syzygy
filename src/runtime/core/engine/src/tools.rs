@@ -302,6 +302,7 @@ impl ToolSet {
     ) -> Result<ToolOutcome, ToolError> {
         let mut ctx = parent.clone();
         ctx.tool = name.into();
+        ctx.assignment = Some(syzygy_runtime_contracts::model::Assignment::Plaintext);
         ctx.idempotency_key = format!("{}:{index}", parent.idempotency_key);
         let value = if self.freeform(name) && value.is_string() {
             json!({"input":value})
@@ -391,6 +392,7 @@ impl ToolSet {
 /// Trusted facts about a call, from the engine rather than the model.
 #[derive(Clone)]
 pub struct ToolContext {
+    pub assignment: Option<syzygy_runtime_contracts::model::Assignment>,
     /// The engine running the call, for tools that act on conversations.
     pub engine: Engine,
     pub workspace: String,

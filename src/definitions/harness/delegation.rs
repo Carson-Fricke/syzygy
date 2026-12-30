@@ -72,6 +72,13 @@ pub(crate) fn parent(
             contracts::MessageDirection,
             engine::{Append, Delivery},
         };
+        let target = ctx
+            .engine
+            .configuration_at(parent, u64::MAX)
+            .map_err(|e| e.to_string())?;
+        if !target.effective.accepts_delivery(&data) {
+            return Err("A different destination requires a fresh plaintext task.".into());
+        }
         let message = runtime::contracts::session::SessionMessage::new(
             format!("child-message-{}", ctx.idempotency_key),
             MessageDirection::Incoming,

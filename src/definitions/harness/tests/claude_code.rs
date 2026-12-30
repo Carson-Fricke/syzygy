@@ -178,6 +178,7 @@ fn every_captured_call_gets_the_result_claude_code_sent() {
                 id: format!("msg_{step}"),
                 text: String::new(),
                 calls: vec![ToolCall {
+                    assignment: None,
                     call_id: id.into(),
                     namespace: None,
                     name: tool.into(),

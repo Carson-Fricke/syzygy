@@ -203,7 +203,10 @@ fn historical(message: &StoredMessage, index: usize) -> Result<StoredMessage, Er
     let requests = content
         .requests()
         .iter()
-        .map(|call| ToolRequest::new(qualify(call.id()), call.name(), call.arguments()))
+        .map(|call| {
+            ToolRequest::new(qualify(call.id()), call.name(), call.arguments())
+                .map(|r| r.with_assignment(call.assignment()))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut result = content.result().cloned();
     if let Some(fields) = &mut result {
@@ -237,6 +240,12 @@ fn historical(message: &StoredMessage, index: usize) -> Result<StoredMessage, Er
         answers: None,
         source: message.source.clone(),
         actor: message.actor.clone(),
-        data: serde_json::Value::Null,
+        // Opaque assignments need their original route to stay encrypted.
+        // Copy no other host metadata or authority from the source chat.
+        data: if message.encrypted_assignment().is_some() {
+            serde_json::json!({"agent_route":message.agent_route()})
+        } else {
+            serde_json::Value::Null
+        },
     })
 }

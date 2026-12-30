@@ -174,6 +174,7 @@ fn signed_plan_session_matches_codex_http_tool_replay_and_streaming() {
     assert_eq!(
         first.calls,
         vec![ToolCall {
+            assignment: None,
             call_id: "call_fixture".into(),
             namespace: Some("research".into()),
             name: "read_trial".into(),
@@ -967,4 +968,68 @@ fn familiar_names_do_not_select_script_mode_and_hosted_collisions_are_rejected()
             blocked_domains: vec![],
         });
     assert!(render(&options).is_err());
+}
+
+#[test]
+fn direct_collaboration_needs_an_explicit_plaintext_marker() {
+    use syzygy_runtime_contracts::model::{Assignment, ProviderBinding};
+    let binding = ProviderBinding {
+        provider: "test".into(),
+        account: "mock".into(),
+        model_id: "mock".into(),
+    };
+    for name in ["spawn_agent", "send_message", "followup_task"] {
+        for (marker, expected) in [
+            (None, Assignment::Encrypted),
+            (Some(json!(null)), Assignment::Encrypted),
+            (Some(json!(["message"])), Assignment::Encrypted),
+            (Some(json!([])), Assignment::Plaintext),
+        ] {
+            let mut item = json!({"type":"function_call","name":name,"namespace":"collaboration","call_id":"call","arguments":"{}"});
+            if let Some(value) = marker {
+                item["encrypted_function_args"] = value;
+            }
+            let reply = crate::wire::reply(&binding, "r".into(), vec![item], None).unwrap();
+            assert_eq!(reply.calls[0].assignment, Some(expected));
+        }
+    }
+}
+
+#[test]
+fn opaque_assignments_only_appear_in_an_encrypted_agent_block() {
+    let payload = Part::TaskPayload {
+        text: "opaque-fixture".into(),
+    };
+    let history = [ModelItem::Agent {
+        author: "/root".into(),
+        recipient: "/root/helper".into(),
+        parts: vec![
+            Part::Text {
+                text: "Task header".into(),
+            },
+            payload.clone(),
+        ],
+    }];
+    for settings in [Settings::default(), Settings::app_server("gpt-6.3-astra")] {
+        let options = RequestOptions::default();
+        let body = request_body("gpt-6.3-astra", "mock", &history, &options, &settings).unwrap();
+        let request: Value = serde_json::from_str(&body).unwrap();
+        let item = &request["input"][0];
+        assert_eq!(item["type"], "agent_message");
+        assert_eq!(
+            item["content"][1],
+            json!({"type":"encrypted_content","encrypted_content":"opaque-fixture"})
+        );
+        assert_eq!(body.matches("opaque-fixture").count(), 1);
+        assert!(
+            request_body(
+                "gpt-6.3-astra",
+                "mock",
+                &[ModelItem::User(vec![payload.clone()])],
+                &options,
+                &settings
+            )
+            .is_err()
+        );
+    }
 }

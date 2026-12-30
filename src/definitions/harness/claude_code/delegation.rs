@@ -16,15 +16,6 @@ pub const MODELS: [(&str, &str); 4] = [
     ("fable", "claude-fable-5-2"),
 ];
 
-pub fn builtins() -> &'static std::collections::BTreeMap<String, String> {
-    static ROLES: std::sync::OnceLock<std::collections::BTreeMap<String, String>> =
-        std::sync::OnceLock::new();
-    ROLES.get_or_init(|| {
-        serde_json::from_str(include_str!("../../agents/claude_code.json"))
-            .expect("pinned agent descriptions")
-    })
-}
-
 pub(crate) fn launch(
     context: &ToolContext,
     args: &Map<String, Value>,

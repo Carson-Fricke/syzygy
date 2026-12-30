@@ -31,6 +31,7 @@ pub fn context() -> ToolContext {
         .create_chat("chat", Default::default(), Map::new())
         .unwrap();
     ToolContext {
+        assignment: None,
         engine,
         workspace: "tests".into(),
         chat: "chat".into(),

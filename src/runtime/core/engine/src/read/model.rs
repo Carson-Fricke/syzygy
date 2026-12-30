@@ -39,6 +39,7 @@ impl Reply {
                     name: request.name().to_owned(),
                     namespace: string(shape("namespace")),
                     arguments: request.arguments().to_owned(),
+                    assignment: request.assignment(),
                     custom: shape("custom").and_then(Value::as_bool) == Some(true),
                 }
             })
@@ -90,6 +91,8 @@ pub struct CallRequest {
     pub namespace: Option<String>,
     /// The model's arguments, unparsed.
     pub arguments: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<syzygy_runtime_contracts::model::Assignment>,
     /// Freeform input rather than JSON arguments.
     pub custom: bool,
 }
@@ -178,6 +181,8 @@ impl Failure {
 /// entry's body.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RequestStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<crate::configuration::WireContract>,
     pub binding: syzygy_runtime_contracts::model::ProviderBinding,
     /// The request's name: the position its `model` entry holds.
     pub invocation: String,

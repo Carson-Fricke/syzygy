@@ -90,7 +90,7 @@ pub fn read(
     file_path: &str,
     offset: Option<usize>,
     limit: Option<usize>,
-) -> Result<Read, String> {
+) -> Result<Read, FileIssue> {
     read_inner(ws, file_path, offset, limit, None::<fn(&[u8])>)
 }
 
@@ -102,7 +102,7 @@ pub fn read_snapshot(
     offset: Option<usize>,
     limit: Option<usize>,
     observe: impl FnOnce(&[u8]),
-) -> Result<Read, String> {
+) -> Result<Read, FileIssue> {
     read_inner(ws, file_path, offset, limit, Some(observe))
 }
 
@@ -112,9 +112,9 @@ fn read_inner(
     offset: Option<usize>,
     limit: Option<usize>,
     observe: Option<impl FnOnce(&[u8])>,
-) -> Result<Read, String> {
+) -> Result<Read, FileIssue> {
     let path = resolve(ws, file_path)?;
-    let mut file = open(&path)?.ok_or_else(|| missing(ws))?;
+    let mut file = open(&path)?.ok_or_else(|| FileIssue::Missing(shown(ws.root())))?;
     let mut bytes = Vec::with_capacity(SNIFFED);
     (&mut file)
         .take(SNIFFED as u64)
@@ -124,12 +124,8 @@ fn read_inner(
     let pdf = extension(&path).as_deref() == Some("pdf");
     let wide = bytes.starts_with(&UTF16_BOM);
     if image.is_none() && !pdf && !wide && bytes.contains(&0) {
-        let kind = path
-            .extension()
-            .map(|extension| format!(".{} ", extension.to_string_lossy()))
-            .unwrap_or_default();
-        return Err(format!(
-            "This tool cannot read binary files. The file appears to be a binary {kind}file."
+        return Err(FileIssue::Binary(
+            path.extension().map(|s| s.to_string_lossy().into_owned()),
         ));
     }
     let observe_full = observe.is_some() || image.is_some() || pdf || wide;
@@ -167,7 +163,9 @@ fn read_inner(
     } else {
         numbered(header.chain(BufReader::new(file)), offset, limit)
     };
-    result.map(Read::Text).map_err(|e| e.to_string())
+    result
+        .map(Read::Text)
+        .map_err(|e| FileIssue::Failure(e.to_string()))
 }
 
 /// An existing file must match the version the caller actually read.
@@ -273,9 +271,7 @@ pub fn edit_checked(
     previous: Previous<'_>,
 ) -> Result<Edited, FileIssue> {
     if old_string == new_string {
-        return Err(refused(
-            "No changes to make: old_string and new_string are exactly the same.",
-        ));
+        return Err(FileIssue::Unchanged);
     }
     let path = resolve(ws, file_path)?;
     let old = old_string.replace("\r\n", "\n");
@@ -283,7 +279,7 @@ pub fn edit_checked(
 
     let Some(bytes) = previous.contents(&path)? else {
         if !old.is_empty() {
-            return Err(refused(&missing(ws)));
+            return Err(FileIssue::Missing(shown(ws.root())));
         }
         let change = Change {
             file_path,
@@ -301,20 +297,19 @@ pub fn edit_checked(
     let body = stored.text.replace("\r\n", "\n");
     let changed = if old.is_empty() {
         if !body.trim().is_empty() {
-            return Err(refused("Cannot create new file - file already exists."));
+            return Err(FileIssue::Exists);
         }
         new
     } else {
         let found = body.matches(old.as_str()).count();
         if found == 0 {
-            return Err(refused(&format!(
-                "String to replace not found in file.\nString: {old_string}"
-            )));
+            return Err(FileIssue::NoMatch(old_string.into()));
         }
         if found > 1 && !replace_all {
-            return Err(refused(&format!(
-                "Found {found} matches of the string to replace, but replace_all is false. To replace all occurrences, set replace_all to true. To replace only one occurrence, please provide more context to uniquely identify the instance.\nString: {old_string}"
-            )));
+            return Err(FileIssue::Ambiguous {
+                count: found,
+                needle: old_string.into(),
+            });
         }
         replace(&body, &old, &new, replace_all)
     };
@@ -655,22 +650,22 @@ fn absent(error: &io::Error) -> bool {
     )
 }
 
-/// Claude Code's result for a file that does not exist.
-fn missing(ws: &Workspace) -> String {
-    format!("File does not exist. {}", cwd_note(ws))
-}
-
-/// The note Claude Code adds when a path does not exist: where relative
-/// paths start.
-pub(crate) fn cwd_note(ws: &Workspace) -> String {
-    format!(
-        "Note: your current working directory is {}.",
-        shown(ws.root())
-    )
-}
-
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum FileIssue {
+    Missing(String),
+    SearchPath {
+        root: String,
+        path: String,
+        directory: bool,
+    },
+    Binary(Option<String>),
+    Unchanged,
+    Exists,
+    NoMatch(String),
+    Ambiguous {
+        count: usize,
+        needle: String,
+    },
     Refused(String),
     Failure(String),
 }
@@ -683,6 +678,13 @@ impl FileIssue {
     pub fn message(self) -> String {
         match self {
             Self::Refused(s) | Self::Failure(s) => s,
+            Self::Missing(root) => format!("File missing in {root}."),
+            Self::SearchPath { path, root, .. } => format!("No such path {path} in {root}."),
+            Self::Binary(_) => "Binary file.".into(),
+            Self::Unchanged => "Replacement leaves the file unchanged.".into(),
+            Self::Exists => "File already exists.".into(),
+            Self::NoMatch(_) => "No matching text.".into(),
+            Self::Ambiguous { count, .. } => format!("Expected one match, found {count}."),
         }
     }
 }

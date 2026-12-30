@@ -41,6 +41,8 @@ pub struct Prepared<'a> {
 }
 
 pub trait Codec: Send + Sync {
+    /// The convention implemented by this codec. Opaque sessions have no native replay.
+    fn contract(&self) -> Option<super::WireContract>;
     fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError>;
     fn read(&self, stream: EventStream, binding: &ProviderBinding) -> Reply {
         if binding != &stream.binding {
@@ -176,8 +178,12 @@ impl Body {
     }
 }
 
-struct SessionCodec;
+/// A session host or test double that accepts canonical requests directly.
+pub struct SessionCodec(pub Option<super::WireContract>);
 impl Codec for SessionCodec {
+    fn contract(&self) -> Option<super::WireContract> {
+        self.0.clone()
+    }
     fn render(&self, request: &Prepared<'_>, _: &ProviderModel) -> Result<Body, ProviderError> {
         Ok(Body::Session(Box::new((
             request.binding.clone(),
@@ -206,8 +212,13 @@ pub trait Transport: Send + Sync {
     fn model_id(&self) -> Option<&str> {
         None
     }
-    fn codec(&self, _: &Prepared<'_>) -> Result<Box<dyn Codec + '_>, ProviderError> {
-        Ok(Box::new(SessionCodec))
+    /// Constructing a codec and inspecting its contract never performs I/O.
+    fn codec(&self) -> Box<dyn Codec + '_> {
+        Box::new(SessionCodec(None))
+    }
+    /// Uploads and other side effects run only after contract and grant checks.
+    fn prepare(&self, _request: &Prepared<'_>) -> Result<(), ProviderError> {
+        Ok(())
     }
     fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError>;
     fn audit(&self, _: &[ModelItem], _: &RequestOptions) -> Option<serde_json::Value> {
@@ -224,6 +235,7 @@ pub trait Transport: Send + Sync {
                 model: id.into(),
                 id: id.into(),
                 wire: self.wire(),
+                contract: self.codec().contract(),
                 support: self.support(),
             };
             &direct
@@ -250,16 +262,18 @@ pub fn dispatch<T: Transport + ?Sized>(
     row: &ProviderModel,
 ) -> Reply {
     let binding = request.binding;
+    let codec = transport.codec();
     if row.id != binding.model_id
         || transport.model_id().is_some_and(|id| id != row.id)
         || row.wire != transport.wire()
+        || !super::WireContract::accepts(codec.contract().as_ref(), row.contract.as_ref())
         || binding.account != transport.connection()
     {
         return Err(ProviderError::invalid("admitted binding or wire changed"));
     }
     row.support.check(request.options)?;
     let account = binding.account();
-    let codec = transport.codec(request)?;
+    transport.prepare(request)?;
     let body = codec.render(request, row)?;
     let stream = transport.send(body, &account)?;
     Ok(checked_request(

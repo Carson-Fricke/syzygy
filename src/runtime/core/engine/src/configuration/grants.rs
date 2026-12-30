@@ -78,6 +78,7 @@ impl Resources {
                 model: key.clone(),
                 id: binding.model_id.clone(),
                 wire: model.provider.wire(),
+                contract: model.provider.codec().contract(),
                 support: Support {
                     reasoning: reasoning.clone(),
                     ..support

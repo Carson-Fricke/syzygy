@@ -383,6 +383,12 @@ impl DelegateTool {
         {
             return Ok(rejected("recipient is not an active delegated task"));
         }
+        let previous = engine.configuration_at(id, u64::MAX).map_err(tool_error)?;
+        if !previous.effective.accepts_delivery(&data) {
+            return Ok(rejected(
+                "A different destination requires a fresh plaintext task.",
+            ));
+        }
         let key = derived("parent", &ctx.conversation, &ctx.idempotency_key);
         let message = super::incoming(&key, text, sources::PARENT).map_err(tool_error)?;
         let mut delivery = Delivery::new(message, sources::PARENT)
@@ -406,7 +412,6 @@ impl DelegateTool {
             }
             let caller = engine.conversation(&ctx.conversation).map_err(tool_error)?;
             let resources = Self::admitted(ctx, &caller, &saved, role)?;
-            let previous = engine.configuration_at(id, u64::MAX).map_err(tool_error)?;
             if previous.facts.permissions > saved.facts.permissions {
                 return Ok(rejected("the delegate's permissions exceed its parent's"));
             }
@@ -527,6 +532,24 @@ impl DelegateTool {
         if let Some(effort) = choices.reasoning {
             delegate = delegate.with_reasoning(effort).map_err(|e| e.to_string())?;
         }
+        let opaque = choices
+            .data
+            .get("agent_route")
+            .and_then(|route| route.get("binding"))
+            .is_some();
+        if opaque || choices.inherit_history {
+            let target = delegate
+                .resolve(&resources.registry, resources.policy.as_ref())
+                .map_err(|e| e.to_string())?;
+            let row = resources.registry.row(&target).map_err(|e| e.to_string())?;
+            if target.binding != offered.resolved.binding
+                || row.contract != offered.provider_model.contract
+            {
+                return Ok(rejected(
+                    "A different destination requires a fresh plaintext task.",
+                ));
+            }
+        }
         let mut detail = json!({"role":role});
         let settings = || {
             let mut facts = saved.facts.clone();
@@ -568,7 +591,9 @@ impl DelegateTool {
         let mut result = Map::new();
         result.insert("sub_agent_id".into(), child.id.clone().into());
         result.insert("role".into(), role.clone().into());
-        result.insert("task".into(), task.into());
+        if !opaque {
+            result.insert("task".into(), task.into());
+        }
         result.insert("status".into(), Lifecycle::Pending.as_str().into());
         if let Some(description) = choices.description {
             detail["description"] = description.into();

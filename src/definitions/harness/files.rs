@@ -1,4 +1,5 @@
 //! File operations for profiles using the shared, unversioned file contract.
+use crate::patch_output as output;
 use base64::Engine as _;
 use runtime::{
     contracts::model::Part,
@@ -10,41 +11,40 @@ use std::{path::Path, sync::Arc};
 use syzygy_local_tools::{
     Approve, diff,
     files::{self, Read},
-    patch,
-    search::{self, Matches, Shown},
+    patch, search,
 };
+
+pub(crate) fn read_issue(error: files::FileIssue) -> String {
+    use files::FileIssue;
+    match error {
+        FileIssue::Binary(ext) => {
+            let kind = ext.map(|s| format!(".{s} ")).unwrap_or_default();
+            format!(
+                "This tool cannot read binary files. The file appears to be a binary {kind}file."
+            )
+        }
+        FileIssue::Missing(root) => {
+            format!("File does not exist. Note: your current working directory is {root}.")
+        }
+        FileIssue::SearchPath {
+            root,
+            path,
+            directory,
+        } => {
+            let what = if directory { "Directory" } else { "Path" };
+            format!(
+                "{what} does not exist: {path}. Note: your current working directory is {root}."
+            )
+        }
+        error => error.message(),
+    }
+}
 
 pub(crate) struct FileTool {
     pub workspace: Workspace,
     pub approve: Arc<dyn Approve>,
     pub name: String,
     pub dsh: bool,
-}
-
-fn matches_text(lines: Matches, numbers: bool, info: String) -> String {
-    let mut last = None;
-    let mut count = 0;
-    let mut body = String::new();
-    for (path, line) in &lines {
-        if let (Some(file), Shown::Line { number, text, .. }) = (path, line) {
-            if last != Some(file) {
-                body.push_str(&format!("\n\n{file}"));
-                last = Some(file);
-            }
-            body.push_str(&format!("\nLine {number}: {text}"));
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return search::render_content(lines, numbers, info);
-    }
-    if !info.is_empty() {
-        body.push_str(&format!("\n\n[Showing results with pagination = {info}]"));
-    }
-    format!(
-        "Found {count} match{}{body}",
-        if count == 1 { "" } else { "es" }
-    )
 }
 
 impl Tool for FileTool {
@@ -93,7 +93,7 @@ impl Tool for FileTool {
                 }
                 Ok(Read::Image { media_type, data }) => Ok(image(media_type, data)),
                 Ok(Read::Document { media_type, data }) => Ok(document(name, media_type, data)),
-                Err(e) => Ok(failure(e)),
+                Err(e) => Ok(failure(read_issue(e))),
             },
             "write" | "edit" => {
                 let editing = self.name == "edit";
@@ -139,29 +139,20 @@ impl Tool for FileTool {
                     }
                     options.insert("output_mode".into(), json!("content"));
                 }
-                let options =
-                    serde_json::from_value(Value::Object(options)).map_err(|e| e.to_string())?;
-                Ok(search::grep_with(
-                    ws,
-                    &options,
-                    if self.dsh {
-                        matches_text
-                    } else {
-                        search::render_content
-                    },
-                )
-                .map(ToolOutcome::ok)
-                .unwrap_or_else(|e| failure(e.message())))
+                let options = grep_options(options).map_err(|e| e.to_string())?;
+                Ok(crate::search::grep(ws, &options, self.dsh)
+                    .map(ToolOutcome::ok)
+                    .unwrap_or_else(|e| failure(read_issue(e))))
             }
-            "glob" => Ok(search::glob(
+            "glob" => Ok(crate::search::glob(
                 ws,
                 field("pattern"),
                 args.get("path").and_then(Value::as_str),
             )
             .map(ToolOutcome::ok)
-            .unwrap_or_else(failure)),
+            .unwrap_or_else(|issue| failure(read_issue(issue)))),
             "apply_patch" => Ok(apply_with(ws, self.approve.as_ref(), args, |changes, _| {
-                patch::summary_with(changes, |p| path(p).unwrap_or_else(|_| p.into()))
+                output::summary_with(changes, |p| path(p).unwrap_or_else(|_| p.into()))
                     .trim_end()
                     .into()
             })),
@@ -212,14 +203,14 @@ pub(crate) fn apply_with(
         Ok(changes) => changes,
         Err(reason) => {
             let message = match reason {
-                ApplyError::Rejected(error) => patch::refused(&error),
-                ApplyError::Declined => patch::DECLINED.into(),
+                ApplyError::Rejected(error) => output::refused(&error),
+                ApplyError::Declined => output::DECLINED.into(),
                 ApplyError::Permission(error) => format!("apply_patch failed: {error}"),
                 ApplyError::Unavailable(reason) => reason,
                 ApplyError::Changed => {
                     "Patch targets changed during approval. Read them again.".into()
                 }
-                ApplyError::Commit(error) => patch::not_applied(&error, started.elapsed()),
+                ApplyError::Commit(error) => output::not_applied(&error, started.elapsed()),
             };
             return ToolOutcome::failed(ToolFailure::new("apply_patch", message));
         }
@@ -232,3 +223,27 @@ pub(crate) fn apply_with(
             ToolOutcome::with_effect,
         )
 }
+
+/// Both the plain tools and Claude expose ripgrep-style flags.
+pub(crate) fn grep_options(
+    mut args: serde_json::Map<String, Value>,
+) -> serde_json::Result<search::GrepOptions> {
+    for (flag, key) in [
+        ("-B", "before"),
+        ("-A", "after"),
+        ("-C", "context_lines"),
+        ("-n", "line_numbers"),
+        ("-i", "case_insensitive"),
+        ("-o", "only_matching"),
+        ("type", "file_type"),
+    ] {
+        if let Some(value) = args.remove(flag) {
+            args.insert(key.into(), value);
+        }
+    }
+    serde_json::from_value(Value::Object(args))
+}
+
+#[cfg(test)]
+#[path = "tests/unit/grep_options.rs"]
+mod tests;

@@ -203,20 +203,18 @@ impl<'py> Projection<'py> {
             strip_native_replay(&fields)?;
             canonical_json(&self.json, fields.as_any())?
         } else if message.value.direction() == MessageDirection::Outgoing && interrupted(&data)? {
-            let headline = if field(&data, "failure")?.is_none() {
-                "Model output interrupted by operator steering.\n"
-            } else {
-                "Model output interrupted by provider failure; partial evidence only.\n"
-            };
-            PyString::new(py, "").call_method1(
-                "join",
-                ((
-                    headline,
-                    "Partial answer:
-",
-                    text,
-                ),),
-            )?
+            let reasoning = field(&data, "reasoning")?
+                .extract::<String>()
+                .unwrap_or_default();
+            let partial = runtime::projection::interrupted_text(
+                content.value.text(),
+                &reasoning,
+                !field(&data, "failure")?.is_none(),
+                field(&data, "stopped")?
+                    .extract::<bool>()
+                    .unwrap_or_default(),
+            );
+            PyString::new(py, &partial).into_any()
         } else {
             text.clone().into_any()
         };

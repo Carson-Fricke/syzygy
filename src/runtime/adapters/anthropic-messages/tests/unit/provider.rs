@@ -449,6 +449,7 @@ fn replies_without_native_evidence_carry_their_text_and_calls() {
         id: "checkpoint:1".into(),
         text: "Summary so far.".into(),
         calls: vec![ToolCall {
+            assignment: None,
             call_id: "host_call".into(),
             namespace: Some("research".into()),
             name: "read_trial".into(),
@@ -483,6 +484,7 @@ fn replies_without_native_evidence_carry_their_text_and_calls() {
 #[test]
 fn results_send_their_images_and_data_and_say_when_a_call_failed() {
     let call = |id: &str| ToolCall {
+        assignment: None,
         call_id: id.into(),
         namespace: Some("research".into()),
         name: "read_trial".into(),
@@ -1507,6 +1509,7 @@ fn another_models_free_form_call_replays_as_its_input() {
         id: "resp_1".into(),
         text: String::new(),
         calls: vec![ToolCall {
+            assignment: None,
             call_id: "call_1".into(),
             namespace: None,
             name: "apply_patch".into(),

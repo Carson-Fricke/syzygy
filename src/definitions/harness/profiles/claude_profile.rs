@@ -256,10 +256,13 @@ impl Profile for Claude {
                 .iter()
                 .filter(|name| *name != "fork")
                 .map(|name| {
-                    claude_code::delegation::builtins().get(name).map_or_else(
-                        || name.clone(),
-                        |description| format!("{name}: {description}"),
-                    )
+                    syzygy_coding_agent::builtins::CLAUDE_ROLES
+                        .get(name)
+                        .and_then(|role| role.description.as_ref())
+                        .map_or_else(
+                            || name.clone(),
+                            |description| format!("{name}: {description}"),
+                        )
                 })
                 .collect();
             roles.sort_by_key(|name| name.to_ascii_lowercase());

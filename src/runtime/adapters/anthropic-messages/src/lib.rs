@@ -369,12 +369,15 @@ use syzygy_runtime_contracts::model::ProviderModel;
 use syzygy_runtime_contracts::model::{Account, Body, Codec, EventStream, Prepared};
 
 pub struct Messages<'a> {
-    transport: &'a Claude,
+    post: continuation::Post,
     pub settings: &'a Settings,
     pub until: u64,
     billing: bool,
 }
 impl Codec for Messages<'_> {
+    fn contract(&self) -> Option<WireContract> {
+        Some(contract(self.billing))
+    }
     fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
         let sources = Sources {
             files: request.options.files.as_ref(),
@@ -393,7 +396,7 @@ impl Codec for Messages<'_> {
         )?;
         let payload = body.to_string();
         let continuation = (!request.options.provider_tools.is_empty()).then(|| Continuation {
-            transport: self.transport.clone(),
+            post: self.post.clone(),
             body,
             cancellation: request.options.cancellation.clone(),
             prior: Vec::new(),
@@ -416,6 +419,17 @@ impl Codec for Messages<'_> {
     }
 }
 
+use syzygy_runtime_contracts::model::WireContract;
+pub const fn contract(subscription: bool) -> WireContract {
+    WireContract::new(
+        if subscription {
+            "Claude Code Messages"
+        } else {
+            "Anthropic Messages"
+        },
+        1,
+    )
+}
 impl Transport for Claude {
     fn account_usage(
         &self,
@@ -440,16 +454,19 @@ impl Transport for Claude {
         SUPPORT
     }
 
-    fn codec(&self, request: &Prepared<'_>) -> Result<Box<dyn Codec + '_>, ProviderError> {
-        let until = until(&self.settings);
-        self.upload_files(request.history, request.options, until);
-        Ok(Box::new(Messages {
-            transport: self,
+    fn prepare(&self, request: &Prepared<'_>) -> Result<(), ProviderError> {
+        self.upload_files(request.history, request.options, until(&self.settings));
+        Ok(())
+    }
+    fn codec(&self) -> Box<dyn Codec + '_> {
+        let client = self.clone();
+        Box::new(Messages {
+            post: std::sync::Arc::new(move |body, cancel| client.post(body, cancel)),
             settings: &self.settings,
-            until,
+            until: until(&self.settings),
             // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
             billing: matches!(self.auth, Authentication::Subscription(_)),
-        }))
+        })
     }
     fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError> {
         if account.fingerprint != self.connection {

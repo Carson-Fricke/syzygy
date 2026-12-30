@@ -127,10 +127,8 @@ impl Chats {
                 observe(event);
                 if event.conversation == parent
                     && let Fact::Awaiting(wait) = &event.fact
-                    && matches!(wait.kind.as_str(), "agent" | "workflow")
-                    && wait.detail.get("request_message").is_none()
+                    && let Some(id) = wait.asynchronous_child()
                 {
-                    let id = wait.handle.split('#').next().unwrap_or_default();
                     let _ = send.send(id.to_owned());
                 }
             }),

@@ -210,6 +210,9 @@ impl Desktop {
                         .on_click(cx.listener(|this, _, w, cx| this.settings_back(w, cx))),
                 )
                 .child(heading(providers::label(id)).flex_1().min_w(px(148.)));
+            if let Ok(contract) = providers::wire_contract(id) {
+                header = header.child(note(contract.to_string()));
+            }
             let Some(details) = &page.details else {
                 return view.child(header).child(self.connection_controls(id, cx));
             };

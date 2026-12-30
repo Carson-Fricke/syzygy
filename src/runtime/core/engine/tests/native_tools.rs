@@ -87,6 +87,7 @@ fn engine(tools: ToolSet) -> (Engine, Arc<Script>) {
 
 fn call(id: &str, name: &str, input: ToolInput) -> ToolCall {
     ToolCall {
+        assignment: None,
         call_id: id.into(),
         namespace: None,
         name: name.into(),

@@ -456,6 +456,9 @@ impl Desktop {
                             agent.fast = None;
                             agent.context_window = None;
                         }
+                        if agent.provider != provider {
+                            agent.wire_contract = None;
+                        }
                         (agent.provider, agent.model) = (provider, model);
                     },
                     cx,
@@ -525,6 +528,24 @@ impl Desktop {
             };
             this.change_agent(|agent| agent.harness = id, cx);
         });
+        if let Ok(contract) = providers::wire_contract(&agent.provider) {
+            let choices = vec![
+                options::Choice {
+                    label: "Automatic".into(),
+                    value: None,
+                    selected: agent.wire_contract.is_none(),
+                },
+                options::Choice {
+                    label: contract.to_string(),
+                    value: Some(contract.clone()),
+                    selected: agent.wire_contract.as_ref() == Some(&contract),
+                },
+            ];
+            let control = chips("agent-wire", choices, cx, |this, _, pick, _, cx| {
+                this.change_agent(|agent| agent.wire_contract = pick, cx);
+            });
+            page = page.child(field("Wire contract", control));
+        }
         let when = agent.compaction.as_deref().unwrap_or("on");
         let when = match agents::summaries(when) {
             Ok(Compaction::Summary { threshold }) => Some(*threshold.initial()),

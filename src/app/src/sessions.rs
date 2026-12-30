@@ -237,7 +237,10 @@ fn listen(
         for row in rows {
             cursor = row.position;
             if row.kind == kinds::CONTROL {
-                if matches!(row.body["action"].as_str(), Some("cancel" | "stop")) {
+                use runtime::engine::read::{ControlAction, Event, Fact};
+                if let Fact::Control(control) = Event::read(row).fact
+                    && matches!(control.action, ControlAction::Cancel | ControlAction::Stop)
+                {
                     shell.shutdown();
                 }
             } else if sender.send(row).is_err() {

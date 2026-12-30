@@ -165,16 +165,10 @@ fn matches_rule(pattern: &str, name: &str) -> bool {
 }
 
 fn rule_files(ws: &Workspace, target: Option<&str>) -> Vec<(PathBuf, String)> {
-    let Ok(dir) = ws.resolve(".claude/rules") else {
-        return vec![];
-    };
-    ignore::WalkBuilder::new(dir)
-        .standard_filters(false)
-        .sort_by_file_path(Path::cmp)
-        .build()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
-        .filter_map(|e| file(ws, e.path()))
+    runtime::workspace::project::recursive_files(ws, Path::new(".claude/rules"))
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .filter_map(|path| file(ws, &path))
         .filter_map(|(path, text)| {
             let (front, body) = front_matter(&text)?;
             let wanted = match (front.get("paths"), target) {
@@ -383,12 +377,9 @@ pub fn skills(
     bundled: bool,
 ) -> Option<(String, RegisteredTool)> {
     static DEFAULTS: LazyLock<BTreeMap<String, Skill>> = LazyLock::new(|| {
-        let defaults: BTreeMap<String, String> =
-            serde_json::from_str(include_str!("../../skills/claude_code.json"))
-                .expect("local skills");
-        defaults
-            .into_iter()
-            .map(|(name, text)| (name, Skill::parse(None, &text)))
+        syzygy_coding_agent::builtins::CLAUDE_SKILLS
+            .iter()
+            .map(|(name, text)| (name.clone(), Skill::parse(None, text)))
             .collect()
     });
     let mut skills = if bundled {

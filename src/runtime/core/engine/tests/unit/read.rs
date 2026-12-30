@@ -104,6 +104,7 @@ fn the_engine_reads_what_it_schedules_from_strictly_and_the_rest_as_it_can() {
 #[test]
 fn stored_bodies_read_back_as_written() {
     let start = RequestStart {
+        contract: None,
         binding: serde_json::from_value(
             serde_json::json!({"provider":"test","account":"test","model_id":"test"}),
         )
@@ -482,4 +483,28 @@ fn the_fold_applies_each_position_once_and_keeps_lifecycle_facts_apart() {
             position: 3,
         })
     );
+}
+
+#[test]
+fn only_trusted_legacy_assignments_recover_the_delivery_binding() {
+    let destination = crate::configuration::ProviderBinding {
+        account: "original".into(),
+        provider: "test".into(),
+        model_id: "model".into(),
+    };
+    for source in [sources::PARENT, sources::OPERATOR] {
+        let entry = stored(1, message("initial", source, "payload", Value::Null));
+        let mut input = crate::StoredMessage::read(&entry).unwrap();
+        input.data = json!({"agent_route":{"author":"a","recipient":"b","payload_start":0}});
+        input.bind_legacy_assignment(&destination);
+        let mut changed = destination.clone();
+        changed.account = "different".into();
+        input.bind_legacy_assignment(&changed);
+        if source == sources::PARENT {
+            assert_eq!(input.data["agent_route"]["binding"], json!(destination));
+        } else {
+            assert!(input.data["agent_route"].get("binding").is_none());
+            assert!(input.encrypted_assignment().is_none());
+        }
+    }
 }

@@ -36,28 +36,14 @@ use crate::{
     state::{Run, State},
 };
 
-const STEERED: &str = "Model output interrupted by operator steering.\n";
-const FAILED: &str = "Model output interrupted by provider failure; partial evidence only.\n";
-const STOPPED: &str = "Model output stopped before it completed.\n";
-
-/// An image's share of a request estimate, about what a large image costs
-/// with Claude or GPT. Providers count an image by its size, not its bytes.
-pub(crate) const IMAGE_TOKENS: usize = 1_600;
-
-/// A document's share of a request estimate: a text document like any text,
-/// a third of its bytes, and another, such as a PDF, a tenth of its bytes,
-/// about what a PDF's pages cost as text and page images.
-fn document_tokens(media_type: &str, size: usize) -> usize {
-    if media_type.starts_with("text/") {
-        size / 3
-    } else {
-        size / 10
-    }
-}
+use syzygy_tool_dispatch::{IMAGE_TOKENS, document_tokens};
 
 /// Exact destination, including account identity.
 #[derive(Clone, Copy)]
-pub(crate) struct Origin<'a>(pub &'a syzygy_runtime_contracts::model::ProviderBinding);
+pub(crate) struct Origin<'a>(
+    pub &'a syzygy_runtime_contracts::model::ProviderBinding,
+    pub Option<&'a crate::configuration::WireContract>,
+);
 
 /// The model's order of a conversation's messages: each reply right after
 /// the input its request covered, everything else by position. A message's
@@ -215,6 +201,17 @@ pub(crate) fn assemble_matching(
         .filter(|m| usage_notices || !m.usage_notice())
         .collect();
     scope.sort_by_key(|message| order.key(message));
+    for message in &scope {
+        if let Some(route) = message.agent_route()
+            && message.encrypted_assignment().is_some()
+            && !origin.matches(route)
+        {
+            return Err(Error::Invalid(
+                "encrypted assignment requires its original account, model and wire contract"
+                    .into(),
+            ));
+        }
+    }
     let mut items = Vec::new();
     let mut handoff = None;
     if let Some(checkpoint) = checkpoint {
@@ -293,11 +290,41 @@ fn planned(message: &StoredMessage) -> Message {
     }
 }
 
+impl Origin<'_> {
+    fn matches(self, record: &Value) -> bool {
+        if record["binding"] != json!(self.0) {
+            return false;
+        }
+        // Legacy native records did not have a contract field.
+        match record.get("contract") {
+            Some(contract) => *contract == json!(self.1),
+            None => crate::configuration::WireContract::accepts(self.1, None),
+        }
+    }
+}
+
+impl crate::configuration::Resolution {
+    /// Check before committing a message to a running or reopened agent.
+    /// Assembly repeats the check in case its destination changed in the meantime.
+    pub fn accepts_delivery(&self, data: &Value) -> bool {
+        let Some(route) = data
+            .get("agent_route")
+            .filter(|r| r.get("binding").is_some())
+        else {
+            return true;
+        };
+        Origin(
+            &self.resolved.binding,
+            self.provider_model.contract.as_ref(),
+        )
+        .matches(route)
+    }
+}
+
 fn replayable(message: &StoredMessage, origin: Origin<'_>) -> bool {
     message
         .result("native")
-        .and_then(|native| native.get("binding"))
-        .is_some_and(|binding| binding == &json!(origin.0))
+        .is_some_and(|native| origin.matches(native))
 }
 
 fn reply(
@@ -341,12 +368,9 @@ fn ordinary(message: &StoredMessage, origin: Origin<'_>, host: &dyn Host) -> Mod
             let mut output = ToolOutput::default();
             shown(&mut output, message, host.render(&message.message, None));
             // Only trusted deliveries can supply routing. User text is never parsed as an envelope.
-            if let Some(route) = match message.source.as_str() {
-                crate::sources::AGENT | crate::sources::PARENT => message.data.get("agent_route"),
-                crate::sources::CHILD => message.result("agent_route"),
-                _ => None,
-            } && let (Some(author), Some(recipient)) =
-                (route["author"].as_str(), route["recipient"].as_str())
+            if let Some(route) = message.agent_route()
+                && let (Some(author), Some(recipient)) =
+                    (route["author"].as_str(), route["recipient"].as_str())
             {
                 // Old histories combined the header and payload in one string.
                 // New deliveries store the header on the route and the body as message text.
@@ -358,11 +382,16 @@ fn ordinary(message: &StoredMessage, origin: Origin<'_>, host: &dyn Host) -> Mod
                             text.split_at_checked(route["payload_start"].as_u64()?.try_into().ok()?)
                         });
                     if let Some((header, body)) = task {
+                        let payload = if message.encrypted_assignment().is_some() {
+                            Part::TaskPayload { text: body.into() }
+                        } else {
+                            Part::Text { text: body.into() }
+                        };
                         output.parts = vec![
                             Part::Text {
                                 text: header.into(),
                             },
-                            Part::TaskPayload { text: body.into() },
+                            payload,
                         ];
                     }
                 }
@@ -391,22 +420,17 @@ fn ordinary(message: &StoredMessage, origin: Origin<'_>, host: &dyn Host) -> Mod
 
 /// A partial reply as evidence: what streamed before it was cut off.
 fn interrupted(message: &StoredMessage) -> String {
-    let headline = if message
-        .result("failure")
-        .is_some_and(|failure| !failure.is_null())
-    {
-        FAILED
-    } else if message.result("stopped").and_then(Value::as_bool) == Some(true) {
-        STOPPED
-    } else {
-        STEERED
-    };
-    let reasoning = message
-        .result("reasoning")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let text = message.message.content().text();
-    format!("{headline}Reasoning so far:\n{reasoning}\nPartial answer:\n{text}")
+    syzygy_provider_projection::interrupted_text(
+        message.message.content().text(),
+        message
+            .result("reasoning")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        message
+            .result("failure")
+            .is_some_and(|failure| !failure.is_null()),
+        message.result("stopped").and_then(Value::as_bool) == Some(true),
+    )
 }
 
 fn incomplete(message: &StoredMessage, reason: IncompleteReason) -> ModelItem {
@@ -449,7 +473,16 @@ fn group(
                 .and_then(|shape| shape.get("namespace"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let arguments = request.arguments().to_owned();
+            let arguments = if request.assignment()
+                == Some(syzygy_runtime_contracts::model::Assignment::Encrypted)
+                && !replayable(message, origin)
+            {
+                // An opaque argument is provider state, even when native replay
+                // itself is omitted. Keep the call/result pair correlated.
+                "{}".into()
+            } else {
+                request.arguments().to_owned()
+            };
             let input = if shape
                 .and_then(|shape| shape.get("custom"))
                 .and_then(Value::as_bool)
@@ -460,6 +493,7 @@ fn group(
                 ToolInput::Function { arguments }
             };
             ToolCall {
+                assignment: request.assignment(),
                 call_id: request.id().to_owned(),
                 namespace,
                 name: request.name().to_owned(),

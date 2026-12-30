@@ -201,6 +201,16 @@ impl Log for MemoryLog {
         })))
     }
 
+    fn hold_many_in(
+        &self,
+        workspace: &str,
+        keys: &[String],
+    ) -> Result<Option<Vec<Hold>>, LogError> {
+        keys.iter()
+            .map(|key| self.hold_in(workspace, key))
+            .collect()
+    }
+
     fn watch(&self) -> Result<Box<dyn Watch>, LogError> {
         let feed = Arc::new(Feed::default());
         lock(&self.watchers).push(Arc::downgrade(&feed));

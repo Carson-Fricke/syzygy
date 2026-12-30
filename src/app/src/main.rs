@@ -501,7 +501,8 @@ fn show_event(event: &Event) -> Result<()> {
         }
         fact => {
             if let Some(message) = fact.message() {
-                let text = printable(message.message.content().text());
+                let prompt = syzygy_harness::presentation::prompt(message);
+                let text = printable(&prompt);
                 if message.source == sources::OPERATOR {
                     println!("You: {text}");
                 } else {

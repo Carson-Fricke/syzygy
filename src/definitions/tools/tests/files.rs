@@ -170,9 +170,7 @@ fn read_refuses_binary_files_and_returns_images_and_pdfs_whole() {
     fs::write(dir.path().join("blob.bin"), b"ab\0cd").unwrap();
     assert_eq!(
         files::read(&ws, &path(&ws, "blob.bin"), None, None),
-        Err(
-            "This tool cannot read binary files. The file appears to be a binary .bin file.".into()
-        )
+        Err(files::FileIssue::Binary(Some("bin".into())))
     );
     fs::write(dir.path().join("doc.pdf"), b"%PDF-1.7\n\0").unwrap();
     assert_eq!(
@@ -200,9 +198,11 @@ fn paths_outside_the_workspace_are_refused() {
     let file = outside.path().join("secret.txt");
     fs::write(&file, "secret").unwrap();
     let file = file.display().to_string();
-    let error = files::read(&ws, &file, None, None).unwrap_err();
+    let error = files::read(&ws, &file, None, None).unwrap_err().message();
     assert!(error.contains("outside the workspace"), "{error}");
-    let error = files::read(&ws, "../escape.txt", None, None).unwrap_err();
+    let error = files::read(&ws, "../escape.txt", None, None)
+        .unwrap_err()
+        .message();
     assert!(error.contains("outside the workspace"), "{error}");
     let error = files::write(&ws, &file, "x", &allow).unwrap_err();
     assert!(error.contains("outside the workspace"), "{error}");
@@ -281,19 +281,17 @@ fn edit_refuses_what_claude_code_refuses() {
     let name = path(&ws, "a.txt");
     assert_eq!(
         files::edit(&ws, &name, "x", "x", false, &allow),
-        Err("No changes to make: old_string and new_string are exactly the same.".into())
+        Err("Replacement leaves the file unchanged.".into())
     );
     assert_eq!(
         files::edit(&ws, &name, "", "y", false, &allow),
-        Err("Cannot create new file - file already exists.".into())
+        Err("File already exists.".into())
     );
     let root = ws.root().display().to_string();
     let root = root.strip_prefix(r"\\?\").unwrap_or(&root);
     assert_eq!(
         files::edit(&ws, &path(&ws, "gone.txt"), "x", "y", false, &allow),
-        Err(format!(
-            "File does not exist. Note: your current working directory is {root}."
-        ))
+        Err(format!("File missing in {root}."))
     );
     fs::create_dir(dir.path().join("sub")).unwrap();
     let error = files::edit(&ws, &path(&ws, "sub"), "x", "y", false, &allow).unwrap_err();
@@ -376,10 +374,7 @@ fn read_of_a_missing_file_names_the_working_directory() {
     let error = files::read(&ws, &path(&ws, "nope.txt"), None, None).unwrap_err();
     let root = ws.root().display().to_string();
     let root = root.strip_prefix(r"\\?\").unwrap_or(&root);
-    assert_eq!(
-        error,
-        format!("File does not exist. Note: your current working directory is {root}.")
-    );
+    assert_eq!(error, files::FileIssue::Missing(root.into()));
 }
 
 /// A write through such a link would make its target.

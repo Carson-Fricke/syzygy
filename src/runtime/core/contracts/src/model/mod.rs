@@ -3,7 +3,9 @@
 mod exchange;
 mod files;
 mod provider;
-pub use exchange::{Body, Codec, EventStream, Prepared, Response, Transport, dispatch};
+pub use exchange::{
+    Body, Codec, EventStream, Prepared, Response, SessionCodec, Transport, dispatch,
+};
 mod results;
 mod tools;
 mod usage;
@@ -29,8 +31,18 @@ pub use tools::{
 };
 pub use usage::{AccountMetric, ProviderOutcome, TokenUsage};
 
+/// Only the source codec can classify an opaque argument received from a provider.
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Assignment {
+    Plaintext,
+    Encrypted,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<Assignment>,
     pub call_id: String,
     pub namespace: Option<String>,
     pub name: String,
@@ -223,13 +235,49 @@ pub struct Account {
     pub fingerprint: String,
 }
 
+/// A versioned request, response and native replay convention. Adapters publish
+/// supported identities. They confer neither credentials nor access to another account.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireContract {
+    pub name: std::borrow::Cow<'static, str>,
+    pub revision: u16,
+}
+
+impl WireContract {
+    /// A pre-contract record used the original default. Never silently
+    /// reinterpret it under a later revision.
+    pub fn accepts(current: Option<&Self>, recorded: Option<&Self>) -> bool {
+        match recorded {
+            Some(contract) => current == Some(contract),
+            None => current.is_none_or(|contract| contract.revision == 1),
+        }
+    }
+
+    pub const fn new(name: &'static str, revision: u16) -> Self {
+        Self {
+            name: std::borrow::Cow::Borrowed(name),
+            revision,
+        }
+    }
+}
+
+impl std::fmt::Display for WireContract {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} v{}", self.name, self.revision)
+    }
+}
+
 /// One model as one provider serves it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderModel {
     pub model: String,
-    pub id: String,     // "anthropic/claude-opus-5-5" on OpenRouter
-    pub wire: WireKind, // chosen per model: Copilot differs by family
+    pub id: String, // "anthropic/claude-opus-5-5" on OpenRouter
+    pub wire: WireKind,
+    /// Absent on pre-contract records and opaque host sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<WireContract>,
     pub support: Support,
 }
 

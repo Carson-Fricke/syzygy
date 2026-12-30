@@ -13,7 +13,8 @@ use std::{
 };
 
 type Args = Map<String, Value>;
-pub type Browser = fn(&ToolContext, &Args) -> Result<String, ToolError>;
+mod browser;
+pub use browser::{Browser, BrowserRequest, PageAction};
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const PAGE: usize = 16_000;
 
@@ -48,8 +49,9 @@ impl Action {
             Self::Browser(browser) => {
                 let call =
                     browser.ok_or("Browser automation requires Syzygy Desktop on Windows.")?;
+                let request = BrowserRequest::parse(args)?;
                 ask(&json!(args).to_string())?;
-                call(ctx, args)
+                call(&ctx.chat, &request)
             }
         }
     }

@@ -140,6 +140,8 @@ pub struct Appended {
 
 #[derive(Debug)]
 pub enum LogError {
+    /// A write targeted a conversation that has not been created.
+    Missing(String),
     /// An entry id already landed with different content.
     Reused,
     /// A conversation's newest position differs from the expected one.
@@ -155,6 +157,10 @@ pub enum LogError {
 impl fmt::Display for LogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Missing(id) => write!(
+                f,
+                "conversation {id:?} does not exist; its first entry must create it"
+            ),
             Self::Reused => f.write_str("a log entry id was reused for different content"),
             Self::Stale => f.write_str("the conversation changed since it was read"),
             Self::Lost => f.write_str("the log hold ended before the append"),
@@ -421,20 +427,8 @@ pub trait Log: Send + Sync {
 
     /// Acquire all guards or release every one on contention. A database
     /// adapter can keep the complete set on a single session.
-    fn hold_many_in(
-        &self,
-        workspace: &str,
-        keys: &[String],
-    ) -> Result<Option<Vec<Hold>>, LogError> {
-        let mut held = Vec::new();
-        for key in keys {
-            let Some(guard) = self.hold_in(workspace, key)? else {
-                return Ok(None);
-            };
-            held.push(guard);
-        }
-        Ok(Some(held))
-    }
+    fn hold_many_in(&self, workspace: &str, keys: &[String])
+    -> Result<Option<Vec<Hold>>, LogError>;
 
     /// Changes from now on.
     fn watch(&self) -> Result<Box<dyn Watch>, LogError>;
@@ -663,10 +657,7 @@ pub fn plan(write: &Write<'_>, found: &Found) -> Result<Plan, LogError> {
         return Err(LogError::Stale);
     }
     if found.newest == 0 && write.entries[0].kind != CONVERSATION {
-        return Err(invalid(format!(
-            "conversation {:?} does not exist; its first entry must create it",
-            write.conversation
-        )));
+        return Err(LogError::Missing(write.conversation.to_owned()));
     }
     let mut known: HashSet<&str> = stored.keys().copied().collect();
     for entry in write.entries {

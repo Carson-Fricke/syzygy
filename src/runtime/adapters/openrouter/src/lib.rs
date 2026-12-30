@@ -220,6 +220,9 @@ use syzygy_runtime_contracts::model::{Account, Body, Codec, EventStream, Prepare
 
 pub struct Completions<'a>(pub &'a Settings);
 impl Codec for Completions<'_> {
+    fn contract(&self) -> Option<WireContract> {
+        Some(contract(self.0.dialect))
+    }
     fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
         let (catalog, body) = wire::prepare(
             &model.id,
@@ -268,6 +271,18 @@ impl Codec for Completions<'_> {
     }
 }
 
+use syzygy_runtime_contracts::model::WireContract;
+pub const fn contract(dialect: Dialect) -> WireContract {
+    WireContract::new(
+        match dialect {
+            Dialect::OpenRouter => "OpenRouter Chat Completions",
+            Dialect::DeepSeek => "DeepSeek Chat Completions",
+            Dialect::Plain => "Chat Completions",
+        },
+        1,
+    )
+}
+
 impl Transport for ChatCompletions {
     fn account_usage(
         &self,
@@ -291,8 +306,8 @@ impl Transport for ChatCompletions {
         SUPPORT
     }
 
-    fn codec(&self, _: &Prepared<'_>) -> Result<Box<dyn Codec + '_>, ProviderError> {
-        Ok(Box::new(Completions(&self.settings)))
+    fn codec(&self) -> Box<dyn Codec + '_> {
+        Box::new(Completions(&self.settings))
     }
     fn send(&self, body: Body, account: &Account) -> Result<EventStream, ProviderError> {
         let transport = KeyTransport {

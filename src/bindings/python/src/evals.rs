@@ -11,7 +11,7 @@ use runtime::evals::{self, Target};
 
 struct Callbacks<'a, 'py> {
     context: &'a Bound<'py, PyAny>,
-    target: &'a Bound<'py, PyAny>,
+    target: Bound<'py, PyAny>,
     record: bool,
 }
 
@@ -26,7 +26,7 @@ impl Target for Callbacks<'_, '_> {
     }
     fn step(&mut self) -> PyResult<bool> {
         self.context
-            .call_method1("step", (self.target, self.record))?
+            .call_method1("step", (&self.target, self.record))?
             .extract()
     }
     fn close(&mut self) -> PyResult<()> {
@@ -43,9 +43,56 @@ fn drive<'py>(
 ) -> PyResult<bool> {
     evals::drive(&mut Callbacks {
         context,
-        target,
+        target: target.clone(),
         record,
     })
+}
+
+#[pyfunction]
+fn run_trial<'py>(
+    context: &Bound<'py, PyAny>,
+    applicable: bool,
+    arrange: &Bound<'py, PyAny>,
+    snapshot: &Bound<'py, PyAny>,
+    score: &Bound<'py, PyAny>,
+    cancellation: &Bound<'py, PyAny>,
+) -> PyResult<(&'static str, Vec<String>)> {
+    let py = context.py();
+    let budget = context.getattr("budget")?;
+    let report = evals::run_trial(
+        applicable,
+        || {
+            Ok(Callbacks {
+                context,
+                target: arrange.call0()?,
+                record: true,
+            })
+        },
+        || budget.call_method0("check").map(drop),
+        || {
+            budget
+                .getattr("reason")
+                .and_then(|r| r.is_truthy())
+                .unwrap_or(false)
+        },
+        |t| snapshot.call1((&t.target,)).map(drop),
+        |_, _| score.call0().map(drop),
+    );
+    let mut faults = Vec::new();
+    for (stage, err) in report.faults {
+        if !err.is_instance_of::<pyo3::exceptions::PyException>(py)
+            && !err.matches(py, cancellation)?
+        {
+            return Err(err);
+        }
+        let name = if stage.is_empty() {
+            err.get_type(py).name()?.to_string()
+        } else {
+            stage.to_owned()
+        };
+        faults.push(format!("{name}: {}", err.value(py)));
+    }
+    Ok((report.status.name(), faults))
 }
 
 #[pyfunction]
@@ -86,6 +133,7 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     api.add("__package__", &name)?;
     modules.set_item(&name, &api)?;
     api.add_function(wrap_pyfunction!(drive, &api)?)?;
+    api.add_function(wrap_pyfunction!(run_trial, &api)?)?;
     api.add_function(wrap_pyfunction!(plan, &api)?)?;
     api.add_function(wrap_pyfunction!(compare, &api)?)?;
     native::register(&api)?;

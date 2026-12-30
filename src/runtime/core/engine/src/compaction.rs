@@ -299,6 +299,7 @@ fn rejection(reason: &str, reply: &ModelReply, size: usize, limit: usize) -> Val
 }
 
 pub(crate) struct SummaryContext<'a> {
+    pub contract: Option<&'a crate::configuration::WireContract>,
     pub compaction: Compaction,
     pub threshold: f32,
     pub binding: &'a crate::configuration::ProviderBinding,

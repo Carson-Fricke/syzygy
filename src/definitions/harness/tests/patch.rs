@@ -9,6 +9,7 @@ use std::{fs, io, path::MAIN_SEPARATOR, time::Duration};
 use base64::Engine;
 use runtime::workspace::Workspace;
 use serde_json::Value;
+use syzygy_harness::patch_output as output;
 use syzygy_local_tools::patch::{self, Change, Kind, display_path};
 use tempfile::{TempDir, tempdir};
 
@@ -27,10 +28,10 @@ fn workspace() -> (TempDir, Workspace) {
 /// Plans and commits `patch`, and returns what the freeform tool returns to
 /// the model, as a success or a failure.
 fn run(workspace: &Workspace, patch: &str) -> Result<String, String> {
-    let changes = patch::plan(workspace, patch).map_err(|error| patch::refused(&error))?;
+    let changes = patch::plan(workspace, patch).map_err(|error| output::refused(&error))?;
     match patch::commit(&changes) {
-        Ok(()) => Ok(patch::applied(&changes, Duration::ZERO)),
-        Err(error) => Err(patch::not_applied(&error, Duration::ZERO)),
+        Ok(()) => Ok(output::applied(&changes, Duration::ZERO)),
+        Err(error) => Err(output::not_applied(&error, Duration::ZERO)),
     }
 }
 
@@ -64,10 +65,7 @@ fn capture_project(root: &std::path::Path) {
 
 #[test]
 fn the_captured_codex_results_are_reproduced() {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../harness/tests/fixtures/codex_results.json"
-    ))
-    .unwrap();
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/codex_results.json")).unwrap();
     let (dir, workspace) = workspace();
     capture_project(dir.path());
     let root = display_path(workspace.root());
@@ -415,7 +413,7 @@ fn a_plan_lists_each_change_and_writes_nothing() {
 
     patch::commit(&changes).unwrap();
     assert_eq!(
-        patch::summary(&changes),
+        output::summary(&changes),
         "Success. Updated the following files:\nA new/deep.txt\nM moved/other.txt\nD remove.txt\n"
     );
     assert_eq!(
@@ -549,7 +547,7 @@ fn a_failed_commit_reads_as_codex_reports_it() {
     assert_eq!(error.to_string(), format!("Failed to write file {path}"));
     assert!(std::error::Error::source(&error).is_some());
     assert_eq!(
-        patch::not_applied(&error, Duration::ZERO),
+        output::not_applied(&error, Duration::ZERO),
         format!("Exit code: 1\nWall time: 0 seconds\nOutput:\nFailed to write file {path}\n")
     );
 }
@@ -557,7 +555,7 @@ fn a_failed_commit_reads_as_codex_reports_it() {
 #[test]
 fn wall_time_is_rounded_to_a_tenth_of_a_second() {
     let wall = |millis| {
-        patch::exec_output(0, Duration::from_millis(millis), "")
+        output::exec_output(0, Duration::from_millis(millis), "")
             .lines()
             .nth(1)
             .unwrap()
@@ -567,18 +565,6 @@ fn wall_time_is_rounded_to_a_tenth_of_a_second() {
     assert_eq!(wall(40), "Wall time: 0 seconds");
     assert_eq!(wall(1250), "Wall time: 1.3 seconds");
     assert_eq!(wall(2000), "Wall time: 2 seconds");
-}
-
-#[test]
-fn the_tool_is_offered_as_codex_offers_it() {
-    assert_eq!(patch::NAME, "apply_patch");
-    assert_eq!(
-        patch::FREEFORM_DESCRIPTION,
-        "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON."
-    );
-    assert!(patch::GRAMMAR.starts_with("start: begin_patch hunk+ end_patch\n"));
-    assert!(patch::GRAMMAR.ends_with("%import common.LF\n"));
-    assert_eq!(patch::DECLINED, "patch rejected by user");
 }
 
 #[test]

@@ -558,6 +558,20 @@ next request process the conversation again. The CLI accepts `--harness` and `--
 `Host::resources` supplies the actor, grants, registries, policy and facts.
 The compiler resolves a `ProviderSpec` model row, including its `Support`
 and wire format. The engine selects a transport by the full `ProviderBinding`.
+Each provider model advertises its wire contract and revision. Settings → Providers
+shows the installed convention. Settings → Agents → Wire contract defaults to
+Automatic. Pinning the displayed revision requires that exact convention before
+the request can run. The harness can be selected separately. Existing chats
+without a contract record use their original provider’s v1 convention.
+
+Codex delegates can receive either plaintext or provider-encrypted assignments.
+The latter are shown by task and sender. The underlying value is reserved for
+the matching account, model and contract. To delegate across providers, add a
+saved agent to the primary agent’s delegates. The Codex harness then offers
+`delegate_task` and `delegate_followup` for plaintext handoffs. Send only the
+context that belongs with the destination. Native tools keep their existing
+names and the new child starts with a fresh conversation.
+
 The wire codec renders a `Prepared` request and reads the response as checked
 frames. The transport owns authentication and delivery. Failures carry a
 kind that says whether to retry, sign in again, or give up. Dropping a stream

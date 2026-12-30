@@ -72,6 +72,8 @@ pub(crate) struct State {
     newest_id: String,
     origin: Option<(String, u64)>,
     pub configuration_term: Option<u64>,
+    // Pre-contract logs kept the destination in the active configuration only.
+    legacy_destination: Option<crate::configuration::ProviderBinding>,
     pub last_config_change: u64,
     pub last_permission_change: u64,
     /// History for projection and compaction only. Never schedules a call or wakes a turn.
@@ -212,6 +214,13 @@ impl State {
         let Some(fact) = read::decode(entry)? else {
             return Ok(());
         };
+        if let Some(resolution) = fact.resolution() {
+            self.legacy_destination = resolution
+                .provider_model
+                .contract
+                .is_none()
+                .then(|| resolution.resolved.binding.clone());
+        }
         if let Some(handle) = fact.answers() {
             self.awaited.retain(|a| a.handle != handle);
             self.answered.insert(handle.to_owned());
@@ -281,7 +290,10 @@ impl State {
                 _ => {}
             },
             fact => {
-                if let Some(message) = fact.into_message() {
+                if let Some(mut message) = fact.into_message() {
+                    if let Some(binding) = &self.legacy_destination {
+                        message.bind_legacy_assignment(binding);
+                    }
                     if message.outgoing() {
                         self.requested.extend(
                             message

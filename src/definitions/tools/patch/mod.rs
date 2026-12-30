@@ -1,18 +1,11 @@
 // Ported from openai/codex at `rust-v0.179.0` (def35dc), Apache License 2.0;
-// see `../third_party/codex/LICENSE` and `NOTICE`. The tool's name, description
-// and grammar are from `codex-rs/core/src/tools/handlers/apply_patch_spec.rs`
-// and `codex-rs/core/assets/tools/apply_patch.lark` (copied unchanged to
-// `apply_patch.lark`); the error texts are from `codex-rs/apply-patch/src/`.
-
-//! Codex's `apply_patch`: its patch format, parser, matcher and applier,
-//! vendored from Codex so a patch does here exactly what it does there.
+// see the Codex LICENSE and NOTICE in third_party.
+//! Workspace patch parsing, planning and application.
 //!
 //! A patch is applied in two steps. [`plan`] parses it, resolves its paths
 //! in the workspace, reads the files and works out each file's text before
 //! and after, writing nothing; [`commit`] then writes those changes. Between
-//! them a host can show and approve each [`Change`]. The texts Codex returns
-//! to the model for each outcome come from [`applied`], [`not_applied`],
-//! [`refused`] and [`DECLINED`].
+//! them a host can show and approve each [`Change`].
 //!
 //! Where this differs from Codex:
 //! - Paths resolve through [`crate::Workspace`], which refuses any outside
@@ -29,7 +22,6 @@ mod apply;
 mod execute;
 mod file_update;
 mod local_fs;
-mod output;
 mod parser;
 mod seek;
 mod streaming;
@@ -42,20 +34,8 @@ use std::{
 
 pub use apply::{commit, plan};
 pub use execute::{ApplyError, effects, execute};
-pub use output::{DECLINED, applied, exec_output, not_applied, refused, summary, summary_with};
 pub use parser::{Hunk, ParseError, Patch, UpdateFileChunk, parse};
 pub use streaming::StreamingParser;
-
-/// The tool's name.
-pub const NAME: &str = "apply_patch";
-
-/// The freeform tool's description, as Codex offers it.
-pub const FREEFORM_DESCRIPTION: &str = "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.";
-
-/// The Lark grammar of the freeform tool's input, as Codex offers it with a
-/// single environment. The tool's format is
-/// `{"type": "grammar", "syntax": "lark", "definition": GRAMMAR}`.
-pub const GRAMMAR: &str = include_str!("apply_patch.lark");
 
 /// One file a patch changes, planned but not yet written.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -96,8 +76,7 @@ pub struct Destination {
     pub written: String,
 }
 
-/// Why a patch was not planned. Its text is what Codex reports after
-/// `apply_patch verification failed: `; see [`refused`].
+/// Why a patch was not planned.
 #[derive(Debug)]
 pub enum PatchError {
     /// The patch does not parse, or names one file twice.

@@ -188,9 +188,6 @@ fn tool_descriptors<'py>(
     Ok((!tools.is_empty()).then_some(tools))
 }
 
-/// A reply cut short or with no usable output.
-const UNUSABLE: &str = "provider completion was truncated or contained no answer/tool requests; continue with a smaller actionable step";
-
 /// A Python provider's completion: the reply, and the reasoning it carries
 /// that did not stream.
 struct Completed {
@@ -216,6 +213,7 @@ fn completed(completion: &Bound<'_, PyAny>) -> PyResult<Result<Completed, Provid
             .requests()
             .iter()
             .map(|request| ToolCall {
+                assignment: None,
                 call_id: request.id().to_owned(),
                 namespace: Some(namespace().into()),
                 name: request.name().to_owned(),
@@ -239,18 +237,15 @@ fn completed(completion: &Bound<'_, PyAny>) -> PyResult<Result<Completed, Provid
                 || result.get("interrupted") == Some(&Value::Bool(true))
                 || reason.is_some_and(|v| v != "completed")
             {
-                let error = match reason {
-                    Some("filtered" | "provider_filtered") => {
-                        ProviderError::filtered("the provider withheld its reply")
-                    }
-                    Some("truncated" | "provider_truncated") => ProviderError::truncated(UNUSABLE),
-                    _ => ProviderError::rejected("provider returned an interrupted message"),
-                };
-                return Ok(Err(error.with_usage(usage)));
+                return Ok(Err(
+                    runtime::projection::session_failure(reason).with_usage(usage)
+                ));
             }
         }
-        if blank(content.text()) && calls.is_empty() {
-            return Ok(Err(ProviderError::transient(UNUSABLE).with_usage(usage)));
+        if let Some(error) =
+            runtime::projection::completion_failure(None, blank(content.text()) && calls.is_empty())
+        {
+            return Ok(Err(error.with_usage(usage)));
         }
         let reasoning = content
             .result()
@@ -273,6 +268,7 @@ fn completed(completion: &Bound<'_, PyAny>) -> PyResult<Result<Completed, Provid
     for call in message.getattr("tool_calls")?.try_iter()? {
         let call = call?;
         calls.push(ToolCall {
+            assignment: None,
             call_id: call.getattr("id")?.extract()?,
             namespace: Some(namespace().into()),
             name: call.getattr("name")?.extract()?,
@@ -320,25 +316,10 @@ fn completed(completion: &Bound<'_, PyAny>) -> PyResult<Result<Completed, Provid
         .output_tokens
         .or_else(|| evidence["metadata"]["completion_tokens"].as_u64());
     let usage = counts.normalized();
-    let failure = match finish.as_deref() {
-        Some(
-            "length"
-            | "max_tokens"
-            | "max_output_tokens"
-            | "model_context_window_exceeded"
-            | "truncated",
-        ) => Some(ProviderError::truncated(UNUSABLE)),
-        Some("content_filter" | "filtered" | "refusal") => {
-            Some(ProviderError::filtered("the provider withheld its reply"))
-        }
-        None
-        | Some("stop" | "end_turn" | "tool_calls" | "tool_use" | "completed" | "stop_sequence") => {
-            (blank(&text) && calls.is_empty()).then(|| ProviderError::transient(UNUSABLE))
-        }
-        _ => Some(ProviderError::rejected(
-            "provider ended without a complete reply",
-        )),
-    };
+    let failure = runtime::projection::completion_failure(
+        finish.as_deref(),
+        blank(&text) && calls.is_empty(),
+    );
     if let Some(error) = failure {
         return Ok(Err(error.with_usage(usage).with_evidence(evidence)));
     }

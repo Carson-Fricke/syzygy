@@ -118,6 +118,20 @@ impl Log for InterruptedLog {
             .map(|hold| Hold::new(Connection(hold, Arc::clone(&self.disconnected)))))
     }
 
+    fn hold_many_in(
+        &self,
+        workspace: &str,
+        keys: &[String],
+    ) -> Result<Option<Vec<Hold>>, LogError> {
+        self.log.hold_many_in(workspace, keys).map(|holds| {
+            holds.map(|v| {
+                v.into_iter()
+                    .map(|hold| Hold::new(Connection(hold, Arc::clone(&self.disconnected))))
+                    .collect()
+            })
+        })
+    }
+
     fn watch(&self) -> Result<Box<dyn Watch>, LogError> {
         self.log.watch()
     }
@@ -349,6 +363,7 @@ pub fn reply(id: &str, text: &str, calls: &[(&str, &str, &str)]) -> ModelReply {
         calls: calls
             .iter()
             .map(|(call_id, name, arguments)| ToolCall {
+                assignment: None,
                 call_id: (*call_id).to_owned(),
                 namespace: Some("test".into()),
                 name: (*name).to_owned(),

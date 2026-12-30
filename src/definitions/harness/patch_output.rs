@@ -11,7 +11,7 @@
 
 use std::{io, time::Duration};
 
-use super::{Change, Kind, PatchError};
+use syzygy_local_tools::patch::{Change, Kind, PatchError};
 
 /// What the tool returns when the host declines a patch.
 pub const DECLINED: &str = "patch rejected by user";
@@ -56,13 +56,13 @@ pub fn applied(changes: &[Change], wall_time: Duration) -> String {
     exec_output(0, wall_time, &summary(changes))
 }
 
-/// What the tool returns when [`super::commit`] fails after `wall_time`:
+/// What the tool returns when [`syzygy_local_tools::patch::commit`] fails after `wall_time`:
 /// the error's message, without its cause, as Codex prints it.
 pub fn not_applied(error: &io::Error, wall_time: Duration) -> String {
     exec_output(1, wall_time, &format!("{error}\n"))
 }
 
-/// What the tool returns for a patch [`super::plan`] refused.
+/// What the tool returns for a patch [`syzygy_local_tools::patch::plan`] refused.
 pub fn refused(error: &PatchError) -> String {
     match error {
         PatchError::Empty => format!("patch rejected: {error}"),

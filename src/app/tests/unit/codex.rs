@@ -230,7 +230,7 @@ fn claude_on_responses_uses_the_local_fetch_policy() {
     binding.config = agent.definition(None).unwrap();
     binding.account.provider = "codex".into();
     chats.create("chat", &binding).unwrap();
-    let script = Arc::new(Script::serving(MODEL));
+    let script = Arc::new(Script::serving(MODEL).on("codex"));
     script.reply(
         "load",
         "",
@@ -801,7 +801,7 @@ fn nested_worker_routes_and_replays_only_trusted_envelopes() {
         "outer",
         "collaboration",
         "spawn_agent",
-        json!({"task_name":"review","message":"review","fork_turns":"none"}),
+        json!({"task_name":"review","message":"opaque-outer-task","fork_turns":"none"}),
     );
     let worker_call = |id: &str, name: &str, args: &str| {
         let mut reply = support::reply(&format!("r{id}"), "", &[(id, name, args)]);
@@ -811,7 +811,7 @@ fn nested_worker_routes_and_replays_only_trusted_envelopes() {
     worker_call(
         "inner",
         "spawn_agent",
-        r#"{"task_name":"check","message":"verify","fork_turns":"none"}"#,
+        r#"{"task_name":"check","message":"verify","fork_turns":"all"}"#,
     );
     worker_call("wait_inner", "wait_agent", "{}");
     script.child(vec![Step::Complete(support::reply(
@@ -844,7 +844,16 @@ fn nested_worker_routes_and_replays_only_trusted_envelopes() {
     );
     let requests = script.requests();
     let mut routes = std::collections::BTreeSet::new();
+    let mut checked_fork = false;
     for (history, options) in requests {
+        if history.iter().any(
+            |item| matches!(item,ModelItem::Agent{recipient,..} if recipient=="/root/review/check"),
+        ) {
+            checked_fork = true;
+            assert!(history.iter().any(|item|matches!(item,ModelItem::Agent{parts,..}
+                if parts.iter().any(|part|matches!(part,Part::TaskPayload{text} if text=="opaque-outer-task")))));
+            assert!(!texts(&history).join("\n").contains("opaque-outer-task"));
+        }
         let payload = runtime::responses::request_body(
             MODEL,
             "test-connection",
@@ -864,6 +873,7 @@ fn nested_worker_routes_and_replays_only_trusted_envelopes() {
             }
         }
     }
+    assert!(checked_fork);
     for (parent, child) in [
         ("/root", "/root/review"),
         ("/root/review", "/root/review/check"),
@@ -990,9 +1000,21 @@ fn interrupted_worker_can_be_reopened_without_losing_its_history() {
     );
     assert_eq!(chats.engine().agents("chat").unwrap().len(), 1);
     assert!(requests.iter().any(|(h, _)| {
-        let text = texts(h).join("\n");
+        let text = h
+            .iter()
+            .filter_map(|item| match item {
+                ModelItem::Agent { parts, .. } => Some(parts),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|part| match part {
+                Part::TaskPayload { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         text.contains("Please continue.")
-            && text.contains("Check the initial request.")
+            && texts(h).join("\n").contains("Check the initial request.")
             && text.contains("Look at the diff.")
     }));
 }
@@ -1347,4 +1369,152 @@ fn live_web_tools() {
         );
         assert!(output.contains("Example Domain"), "{profile}: {output}");
     }
+}
+
+const CLAUDE: (&str, &str) = ("claude", "claude-opus-5-6");
+const GPT: (&str, &str) = ("chatgpt", MODEL);
+fn cross_family_session(
+    dir: &std::path::Path,
+    from: (&str, &str),
+    to: (&str, &str),
+) -> (Chats, Session, Arc<Script>, Arc<Script>) {
+    let mut home = support::home(dir);
+    let catalog = json!({"agents":{
+        "primary":{"provider":from.0,"model":from.1,"delegates":["reviewer"]},
+        "reviewer":{"provider":to.0,"model":to.1,"instructions":"Report in one line."}
+    }});
+    fs::write(&home.catalog, catalog.to_string()).unwrap();
+    let parent = Arc::new(Script::serving(from.1));
+    let child = Arc::new(Script::serving(to.1));
+    home.transports.insert(to.0.into(), child.clone());
+    let chats = support::chats_with(&home);
+    let mut binding = support::binding(dir);
+    binding.account.provider = from.0.into();
+    binding.config = crate::catalog::Agents::available(&home)
+        .unwrap()
+        .get("primary")
+        .unwrap()
+        .definition(Some("primary"))
+        .unwrap();
+    chats.create("chat", &binding).unwrap();
+    (chats, binding, parent, child)
+}
+
+#[test]
+fn claude_agent_can_call_a_named_codex_delegate_and_receive_the_report() {
+    let dir = tempdir().unwrap();
+    let (chats, binding, parent, child) = cross_family_session(dir.path(), CLAUDE, GPT);
+    parent.reply("ask", "", &[("call","Agent",r#"{"subagent_type":"reviewer","description":"Inspect change","prompt":"review this fixture","run_in_background":false}"#)]);
+    child.reply("report", "fixture reviewed", &[]);
+    parent.reply("answer", "Complete.", &[]);
+    let run = support::run(&binding, &parent, &Arc::default(), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("start", "parent-only prompt"))
+            .unwrap(),
+        Finish::Done
+    );
+    let requests = child.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = texts(&requests[0].0).join("\n");
+    assert!(sent.contains("review this fixture") && !sent.contains("parent-only prompt"));
+    assert!(
+        outputs(&parent.requests()[1].0)
+            .join("\n")
+            .contains("fixture reviewed")
+    );
+}
+
+#[test]
+fn named_delegate_crosses_contracts_only_with_fresh_plaintext() {
+    let dir = tempdir().unwrap();
+    let (chats, binding, parent, child) = cross_family_session(dir.path(), GPT, CLAUDE);
+    let mut native = support::reply(
+        "native",
+        "",
+        &[(
+            "opaque",
+            "spawn_agent",
+            r#"{"task_name":"reviewer","message":"private-fixture","fork_turns":"none"}"#,
+        )],
+    );
+    native.calls[0].namespace = Some("collaboration".into());
+    native.calls[0].assignment = Some(runtime::contracts::model::Assignment::Encrypted);
+    parent.then(vec![Step::Complete(native)]);
+    call(
+        &parent,
+        "fresh",
+        "functions",
+        "exec",
+        json!(
+            "text(await tools.delegate_task({role:'reviewer',task_name:'review',task:'inspect fixture'}))"
+        ),
+    );
+    child.reply("report", "reviewed", &[]);
+    call(&parent, "wait", "collaboration", "wait_agent", json!({}));
+    let mut blocked = support::reply(
+        "follow-up",
+        "",
+        &[(
+            "blocked",
+            "followup_task",
+            r#"{"target":"review","message":"opaque follow-up"}"#,
+        )],
+    );
+    blocked.calls[0].namespace = Some("collaboration".into());
+    blocked.calls[0].assignment = Some(runtime::contracts::model::Assignment::Encrypted);
+    parent.then(vec![Step::Complete(blocked)]);
+    call(
+        &parent,
+        "again",
+        "functions",
+        "exec",
+        json!("text(await tools.delegate_followup({target:'review',task:'check again'}))"),
+    );
+    child.reply("followed", "checked", &[]);
+    call(
+        &parent,
+        "wait-again",
+        "collaboration",
+        "wait_agent",
+        json!({}),
+    );
+    parent.reply("done", "Complete.", &[]);
+    let run = support::run(&binding, &parent, &Arc::default(), false);
+    assert_eq!(
+        chats
+            .drive(
+                "chat",
+                run,
+                input("start", "only the parent should receive this")
+            )
+            .unwrap(),
+        Finish::Done
+    );
+    let requests = child.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "parent replies: {:?}",
+        parent
+            .requests()
+            .iter()
+            .map(|(h, _)| outputs(h))
+            .collect::<Vec<_>>()
+    );
+    let body = texts(&requests[1].0).join("\n");
+    assert!(body.contains("check again") && !body.contains("opaque follow-up"));
+    assert!(parent.requests().last().is_some_and(|(history, _)| {
+        outputs(history)
+            .iter()
+            .filter(|s| s.contains("fresh plaintext task"))
+            .count()
+            == 2
+    }));
+    assert!(
+        body.contains("inspect fixture")
+            && !body.contains("private-fixture")
+            && !body.contains("only the parent")
+    );
+    assert_eq!(chats.engine().agents("chat").unwrap().len(), 1);
 }

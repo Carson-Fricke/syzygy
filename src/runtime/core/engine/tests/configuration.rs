@@ -198,6 +198,7 @@ fn registry() -> Registries {
             );
         }
         rows.push(ProviderModel {
+            contract: None,
             model: name.into(),
             id: name.into(),
             wire: WireKind::OpenAiResponses,
@@ -1069,4 +1070,29 @@ fn family_names_round_trip_old_and_new_catalogs() {
         let decoded: Family = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
     }
+}
+
+#[test]
+fn contract_revision_is_admitted_independently_of_harness() {
+    let mut r = registry();
+    let ModelSource::Listed(rows) = &mut r.providers.get_mut("test").unwrap().models else {
+        unreachable!()
+    };
+    for row in rows {
+        row.contract = Some(WireContract::new("fixture", 1));
+    }
+    let mut spec = config().spec().clone();
+    let ModelSetting::Any { overrides, .. } = &mut spec.model else {
+        unreachable!()
+    };
+    overrides.entry("a".into()).or_default().wire_contract = Some(WireContract::new("fixture", 2));
+    let pinned = Arc::new(spec).default_config();
+    assert!(
+        pinned
+            .resolve(&r, &Policy)
+            .unwrap_err()
+            .to_string()
+            .contains("wire contract")
+    );
+    assert!(config().resolve(&r, &Policy).is_ok());
 }

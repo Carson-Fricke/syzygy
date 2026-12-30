@@ -55,6 +55,7 @@ impl Turn<'_> {
             .map(|group| group.iter().map(SessionMessage::message_id).collect())
             .collect();
         let start = RequestStart {
+            contract: None,
             invocation: invocation.clone(),
             through: plan.boundary.1,
             snapshot: format!(

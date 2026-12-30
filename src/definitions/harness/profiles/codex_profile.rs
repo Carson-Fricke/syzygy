@@ -133,6 +133,29 @@ impl Profile for Codex {
             }
         }
         let Some(agent) = agent else { return tools };
+        if c.contains(Capability::SubAgents)
+            && !agent.delegates().is_empty()
+            && agent.spec().metadata.get("builtin_delegates").is_none()
+        {
+            for (name, description, properties, required) in [
+                (
+                    "delegate_task",
+                    "Start a configured delegate with a fresh context. Use for tasks across providers. Send only task text suitable for that delegate.",
+                    json!({"role":{"type":"string","enum":agent.delegates()},"task_name":{"type":"string","pattern":"^[a-z0-9_]{1,64}$"},"task":{"type":"string"}}),
+                    json!(["role", "task_name", "task"]),
+                ),
+                (
+                    "delegate_followup",
+                    "Send a plaintext follow-up to an existing named delegate, including one on another provider.",
+                    json!({"target":{"type":"string"},"task":{"type":"string"}}),
+                    json!(["target", "task"]),
+                ),
+            ] {
+                tools.push(function(Capability::SubAgents,Operation::Interact,
+                    &json!({"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}),
+                    codex::collaboration::portable));
+            }
+        }
         if agent.spec().completion.is_some() {
             tools.retain(|t| !t.declaration.name().starts_with("goals__"));
         }

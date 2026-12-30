@@ -45,14 +45,14 @@ Scope: `src/definitions/agents/`, `src/definitions/skills/`
 
 Uses: `Runtime facade[workspace,evals]`
 
-Owns reusable agent specifications, roles and skill content. Product defaults and operator-specific grants belong to the application.
+Owns reusable agent specifications, role capabilities and skill content. The coding agent library publishes role and skill catalogs to the harness. Only this owner reads their bundled source documents. Product defaults and operator-specific grants belong to the application.
 
 ### Harness
 Scope: `src/definitions/harness/`
 
-Uses: `Runtime facade[workspace,evals]`, `Shared tools`, `Model conventions`
+Uses: `Runtime facade[workspace,evals]`, `Shared tools`, `Coding agents and skills`, `Model conventions`
 
-Owns model-facing behavior, prompts, tool names, descriptions, offered schemas, working preferences, delegation conventions and presentation of structured results. Uses runtime contracts, shared tools and workspace discovery. No filesystem, search or shell implementation, authorization bypass, provider transport or provider schema workaround.
+Owns model-facing behavior, prompts, tool names, descriptions, offered schemas, working preferences, delegation conventions and presentation of structured results. This includes recovery instructions, tool captions, profile argument names and safe assignment previews. The harness consumes declared role capabilities and cannot infer privileges from role names. Uses runtime contracts, shared tools and workspace discovery. No filesystem, search or shell implementation, authorization bypass, provider transport or provider schema workaround.
 
 #### Shared profiles
 Scope: `src/definitions/harness/profiles.rs`, `src/definitions/harness/profiles/`, `src/definitions/harness/catalog.rs`
@@ -71,7 +71,7 @@ Scope: `src/definitions/tools/`
 
 Uses: `Runtime facade[workspace,evals]`, `Provider HTTP`
 
-Owns actual reads, edits, search, shell and PTY operations, web and browser operations, MCP integration, structured results, effect classification and local permission checks. Uses runtime ports and reusable transport utilities. Excludes model-specific prose and provider-specific schemas. Report effects accurately so the runtime can enforce policy.
+Owns actual reads, edits, search, shell and PTY operations, web and browser operations, MCP integration, structured results, effect classification and local permission checks. Browser tools validate and authorize typed operations. Presentation implements the browser port with native tabs and CEF. Uses runtime ports and reusable transport utilities. Excludes model-specific prose and provider-specific schemas. Report effects accurately so the runtime can enforce policy.
 
 ## Runtime
 Scope: `src/runtime/core/`
@@ -88,7 +88,7 @@ Exposes public runtime crates and feature-gated adapters. Composition only. No v
 ### Contracts
 Scope: `src/runtime/core/contracts/`
 
-Owns canonical records, model and tool types, capability descriptions, neutral schema semantics, validation and transport interfaces. A tool’s required permissions and its operation are independent. Local dispatch validates the original argument contract. Excludes vendor-specific compatibility and serialization decisions.
+Owns canonical records, model and tool types, capability descriptions, neutral schema semantics, validation and transport interfaces. Defines wire contract identity and revision, codec interfaces, assignment encodings and binding checks. A shared wire contract grants no permission to replay another account’s data. A tool’s required permissions and its operation are independent. Local dispatch validates the original argument contract. Excludes vendor-specific compatibility and serialization decisions.
 
 ### Conversation engine
 Scope: `src/runtime/core/engine/`
@@ -100,7 +100,7 @@ Owns admission, conversation lifecycle, authorization enforcement, context assem
 #### Configuration
 Scope: `src/runtime/core/engine/src/configuration/`
 
-Owns canonical grant validation, registered capability resolution, immutable request settings and configuration history. Uses facts, host registries and supplied profile behavior. Does not pick the user's account or invent a provider limit.
+Owns canonical grant validation, registered capability resolution, immutable request settings and configuration history. Resolves a pinned or automatic wire contract against the available model rows and records it in the request snapshot. Uses facts, host registries and supplied profile behavior. Does not pick the user's account or invent a provider limit.
 
 #### Delegation and workflow execution
 Scope: `src/runtime/core/engine/src/agents/`, `src/runtime/core/engine/src/workflows/`
@@ -112,7 +112,7 @@ Scope: `src/runtime/core/scheduling/`, `src/runtime/core/sessions/`, `src/runtim
 
 Uses: `Contracts`
 
-Scheduling orders work. Sessions own retry and dispatch policy. Tools own canonical validation and authorized dispatch. Subagents own tree algorithms. Workflows own topology validation and deterministic activation replay. These components depend on neutral inputs. The engine coordinates their results and commits effects.
+Scheduling orders work and owns local calendar and cron matching. Reading policies supply conservative media token estimates for unmeasured inputs. Sessions own retry and dispatch policy. Tools own canonical validation and authorized dispatch. Subagents own tree algorithms. Workflows own topology validation and deterministic activation replay. These components depend on neutral inputs. The engine coordinates their results and commits effects.
 
 ### Storage and workspace
 Scope: `src/runtime/core/storage/`, `src/runtime/core/src/workspace.rs`, `src/runtime/core/src/workspace/`
@@ -124,21 +124,26 @@ Scope: `src/runtime/core/evals/`
 
 Uses: `Conversation engine`, `Storage and workspace`
 
-Owns generic trial execution and comparison. Hosts supply cases, credentials and grading criteria.
+Owns generic trial execution and comparison, including admission, execution, grading, partial evidence recovery and cleanup. Hosts supply cases, credentials and grading criteria.
 
 ## Provider adapters
 Scope: `src/runtime/adapters/openai-responses/`, `src/runtime/adapters/anthropic-messages/`, `src/runtime/adapters/openrouter/`
 
 Uses: `Contracts`, `Storage and workspace`, `Replay and schema projection`, `Provider HTTP`, `Local application data`
 
-Each adapter owns its provider's request serialization, schema compatibility, authentication, transport, streaming, native replay, limits, supported models and conversion of vendor errors into canonical failures. May use contracts and shared provider utilities. Excludes harness design, operator account selection and conversation retry scheduling.
+Each adapter advertises the wire contracts it supports and composes its codec with authentication, transport, streaming, limits, model discovery and conversion of vendor errors into canonical failures. The provider performs uploads and sends continuation requests. The codec owns their wire representation. May use contracts and shared provider utilities. Excludes harness design, operator account selection and conversation retry scheduling.
 
 For example, the OpenAI adapter maps `server_is_overloaded` to a transient error. The engine and session policy schedule recovery. The application displays progress.
+
+### Wire codecs
+Scope: `src/runtime/adapters/openai-responses/src/wire.rs`, `src/runtime/adapters/anthropic-messages/src/wire.rs`, `src/runtime/adapters/openrouter/src/wire.rs`
+
+Own request compilation, response decoding, schema compatibility, structured assignment classification and native replay representation for each versioned contract. Provider adapters bind these functions to the codec interface. Codecs cannot select credentials or run uploads. Replay requires the original provider, account, model and compatible contract revision.
 
 ## Shared provider utilities
 Scope: `src/runtime/adapters/shared/`
 
-Owns shared schema projections, HTTP plumbing, SSE decoding, serialization helpers, replay correlation and reusable projection mechanics. Contracts identify subschema positions for both dispatch and projection. Uses neutral contracts. Concrete adapters select vendor-specific options. Never reach into the app, a harness or the conversation engine.
+Owns shared schema projections, HTTP plumbing, SSE decoding, serialization helpers, replay correlation and reusable projection mechanics including interrupted message text and hosted completion normalization. Contracts identify subschema positions for both dispatch and projection. Uses neutral contracts. Concrete adapters select vendor-specific options. Never reach into the app, a harness or the conversation engine.
 
 ### Provider HTTP
 Scope: `src/runtime/adapters/shared/http/`

@@ -7224,6 +7224,7 @@ name = "syzygy-coding-agent"
 version = "0.1.0"
 dependencies = [
  "runtime",
+ "serde",
  "serde_json",
 ]
 
@@ -7234,12 +7235,12 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "globset",
- "ignore",
  "regex",
  "rquickjs",
  "runtime",
  "serde_json",
  "sha2 0.10.9",
+ "syzygy-coding-agent",
  "syzygy-local-tools",
  "syzygy-plain",
  "tempfile",
@@ -7398,6 +7399,7 @@ dependencies = [
 name = "syzygy-worker-execution"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "indexmap",
 ]
 

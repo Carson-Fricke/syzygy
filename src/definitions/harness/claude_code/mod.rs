@@ -28,7 +28,6 @@ use runtime::workspace::{Workspace, plain};
 use syzygy_local_tools::{
     Approve, diff,
     files::{self, Read},
-    search::{self, GrepOptions},
 };
 
 /// How the agent is told to work, in our own words.
@@ -127,10 +126,25 @@ fn count(arguments: &Map<String, Value>, key: &str) -> Option<usize> {
 }
 
 fn issue(issue: files::FileIssue) -> String {
-    match issue {
-        files::FileIssue::Refused(message) => format!("<tool_use_error>{message}</tool_use_error>"),
-        files::FileIssue::Failure(message) => message,
-    }
+    use files::FileIssue;
+    let message = match issue {
+        FileIssue::Failure(message) => return message,
+        FileIssue::Refused(message) => message,
+        issue @ (FileIssue::Missing(_) | FileIssue::SearchPath { .. } | FileIssue::Binary(_)) => {
+            crate::files::read_issue(issue)
+        }
+        FileIssue::Unchanged => {
+            "No changes to make: old_string and new_string are exactly the same.".into()
+        }
+        FileIssue::Exists => "Cannot create new file - file already exists.".into(),
+        FileIssue::NoMatch(needle) => {
+            format!("String to replace not found in file.\nString: {needle}")
+        }
+        FileIssue::Ambiguous { count, needle } => format!(
+            "Found {count} matches of the string to replace, but replace_all is false. To replace all occurrences, set replace_all to true. To replace only one occurrence, please provide more context to uniquely identify the instance.\nString: {needle}"
+        ),
+    };
+    format!("<tool_use_error>{message}</tool_use_error>")
 }
 fn answer(tool: &str, result: Result<String, String>) -> ToolOutcome {
     match result {
@@ -210,7 +224,9 @@ fn read_versioned(
             }
             crate::files::document(path, media_type, data)
         }
-        Err(text) => ToolOutcome::failed(ToolFailure::new("Read", text)),
+        Err(issue) => {
+            ToolOutcome::failed(ToolFailure::new("Read", crate::files::read_issue(issue)))
+        }
     }
 }
 
@@ -301,7 +317,7 @@ fn edit_versioned(
 pub fn glob(setup: &Setup, arguments: &Map<String, Value>) -> ToolOutcome {
     answer(
         "Glob",
-        search::glob_checked(
+        crate::search::glob(
             &setup.workspace,
             string(arguments, "pattern").unwrap_or_default(),
             string(arguments, "path"),
@@ -312,10 +328,10 @@ pub fn glob(setup: &Setup, arguments: &Map<String, Value>) -> ToolOutcome {
 
 /// Claude Code's Grep.
 pub fn grep(setup: &Setup, arguments: &Map<String, Value>) -> ToolOutcome {
-    match serde_json::from_value::<GrepOptions>(Value::Object(arguments.clone())) {
+    match crate::files::grep_options(arguments.clone()) {
         Ok(options) => answer(
             "Grep",
-            search::grep_with(&setup.workspace, &options, search::render_content).map_err(issue),
+            crate::search::grep(&setup.workspace, &options, false).map_err(issue),
         ),
         Err(error) => answer(
             "Grep",

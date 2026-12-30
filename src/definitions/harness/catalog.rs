@@ -71,13 +71,8 @@ pub enum DelegateModels {
     Pinned(&'static [(&'static str, &'static str)]),
     Inherit,
 }
-pub struct Role {
-    pub description: Option<String>,
-    pub specialized: bool,
-    pub read_only: bool,
-    pub files_only: bool,
-    pub workers: Option<u64>,
-}
+pub use syzygy_coding_agent::builtins::Role;
+use syzygy_coding_agent::builtins::{CLAUDE_ROLES, CODEX_ROLES};
 impl ProfileKind {
     pub fn supports_plan_mode(self) -> bool {
         self == Self::Codex
@@ -98,14 +93,14 @@ impl ProfileKind {
     }
     pub fn builtins(self, explicit_tools: bool) -> Vec<String> {
         match self {
-            Self::Codex => vec!["worker".into()],
+            Self::Codex => CODEX_ROLES.keys().cloned().collect(),
             Self::ClaudeCode if !explicit_tools => {
-                let roles = crate::claude_code::delegation::builtins();
+                let roles = &*CLAUDE_ROLES;
                 let mut names = vec!["general-purpose".into()];
                 names.extend(
                     roles
                         .keys()
-                        .filter(|name| *name != "general-purpose")
+                        .filter(|name| !matches!(name.as_str(), "general-purpose" | "fork"))
                         .cloned(),
                 );
                 names.push("fork".into());
@@ -115,23 +110,11 @@ impl ProfileKind {
         }
     }
     pub fn role(self, name: &str) -> Option<Role> {
-        if !self.builtins(false).iter().any(|s| s == name) {
-            return None;
+        match self {
+            Self::Codex => CODEX_ROLES.get(name),
+            Self::ClaudeCode => CLAUDE_ROLES.get(name),
+            Self::Other => None,
         }
-        let read_only = matches!(name, "Plan" | "Explore");
-        let files_only = name == "statusline-setup";
-        Some(Role {
-            read_only,
-            files_only,
-            specialized: read_only || files_only,
-            description: if self == Self::ClaudeCode {
-                crate::claude_code::delegation::builtins()
-                    .get(name)
-                    .cloned()
-            } else {
-                None
-            },
-            workers: (self == Self::Codex).then_some(crate::codex::MAX_WORKERS as u64),
-        })
+        .cloned()
     }
 }

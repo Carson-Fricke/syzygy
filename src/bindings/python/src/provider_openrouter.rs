@@ -489,6 +489,11 @@ struct Engine {
 use runtime::contracts::model::{Account, Body, Codec, EventStream, Prepared, ProviderModel};
 
 impl Codec for &Engine {
+    fn contract(&self) -> Option<runtime::contracts::model::WireContract> {
+        Some(runtime::openrouter::contract(
+            runtime::contracts::model::Dialect::OpenRouter,
+        ))
+    }
     fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
         let (id, settings, options) = Python::attach(|py| self.prepared(py, request.options))
             .map_err(|e| ProviderError::invalid(e.to_string()))?;
@@ -506,13 +511,14 @@ impl Codec for &Engine {
 }
 
 impl Transport for Engine {
-    fn codec(&self, _: &Prepared<'_>) -> Result<Box<dyn Codec + '_>, ProviderError> {
-        Ok(Box::new(self))
+    fn codec(&self) -> Box<dyn Codec + '_> {
+        Box::new(self)
     }
 
     fn connection(&self) -> &str {
         &self.account
     }
+
     fn wire(&self) -> runtime::contracts::model::WireKind {
         use runtime::contracts::model::WireKind;
         WireKind::ChatCompletions(runtime::contracts::model::Dialect::OpenRouter)

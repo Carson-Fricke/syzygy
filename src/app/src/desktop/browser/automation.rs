@@ -26,42 +26,31 @@ return {title: document.title.slice(0,256),url:location.href.slice(0,2048),state
   text:(document.body?.innerText||'').slice(0,12000),controls};
 "#;
 
-pub(super) fn command(action: &str, args: &Args, id: Id) -> std::result::Result<Value, String> {
-    let mut command = json!({"id":id,"op":action});
-    match action {
-        "back" | "forward" | "reload" | "console" | "network" => (),
-        "navigate" => command["url"] = json!(url(args)?),
-        "screenshot" => {
-            command = json!({"id":id,"op":"cdp","method":"Page.captureScreenshot","params":{"format":"png","captureBeyondViewport":false}})
+pub(super) fn command(action: &PageAction, id: Id) -> std::result::Result<Value, String> {
+    use PageAction::*;
+    let operation = match action {
+        Navigate(url) => return Ok(json!({"id":id,"op":"navigate","url":url.as_str()})),
+        Back => "back",
+        Forward => "forward",
+        Reload => "reload",
+        Console => "console",
+        Network => "network",
+        Close => return Err("Close is a tab operation".into()),
+        Screenshot => {
+            return Ok(
+                json!({"id":id,"op":"cdp","method":"Page.captureScreenshot","params":{"format":"png","captureBeyondViewport":false}}),
+            );
         }
-        _ => {
+        Snapshot | Scroll(_) | Click(_) | Fill { .. } => {
             let body = match action {
-                "snapshot" => INSPECT.to_owned(),
-                "scroll" => format!(
-                    "scrollBy(0,{}); return scrollY;",
-                    args.get("delta")
-                        .and_then(Value::as_i64)
-                        .ok_or("Expected delta")?
-                        .clamp(-100000, 100000)
-                ),
-                "click" | "fill" => {
-                    let selector = args
-                        .get("selector")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty() && s.len() <= 2048)
-                        .ok_or("Expected CSS selector")?;
+                Snapshot => INSPECT.to_owned(),
+                Scroll(delta) => format!("scrollBy(0,{delta}); return scrollY;"),
+                Click(selector) | Fill { selector, .. } => {
                     let mut body = format!(
                         "const e=document.querySelector({}); if(!e) throw Error('No matching element'); e.scrollIntoView({{block:'nearest'}}); e.focus(); ",
                         json!(selector)
                     );
-                    if action == "click" {
-                        body.push_str("e.click();")
-                    } else {
-                        let text = args
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .filter(|s| s.len() <= 32000)
-                            .ok_or("Expected text up to 32 KB")?;
+                    if let Fill { text, .. } = action {
                         body.push_str(&format!("const text={};", json!(text)));
                         body.push_str(r#"
 if (e.disabled || e.readOnly || ['file','password','hidden'].includes(e.type)) throw Error('Field cannot be filled');
@@ -72,28 +61,35 @@ else {
 }
 e.dispatchEvent(new Event('input',{bubbles:true}));
 e.dispatchEvent(new Event('change',{bubbles:true}));"#);
+                    } else {
+                        body.push_str("e.click();");
                     }
                     body.push_str("return 'OK';");
                     body
                 }
-                _ => return Err("Unknown browser action".into()),
+                _ => unreachable!(),
             };
-            command = json!({"id":id,"op":"cdp","method":"Runtime.evaluate",
-                "params":{"expression":format!("(()=>{{{body}}})()"),"returnByValue":true,"userGesture":matches!(action,"click"|"fill"),"timeout":5000}});
+            return Ok(json!({"id":id,"op":"cdp","method":"Runtime.evaluate",
+                "params":{"expression":format!("(()=>{{{body}}})()"),"returnByValue":true,"userGesture":matches!(action,Click(_)|Fill{..}),"timeout":5000}}));
         }
-    }
-    Ok(command)
+    };
+    Ok(json!({"id":id,"op":operation}))
 }
 
-pub(super) fn output(action: &str, data: String) -> std::result::Result<String, ToolError> {
-    if !matches!(
-        action,
-        "snapshot" | "click" | "fill" | "scroll" | "screenshot"
-    ) {
+pub(super) fn output(
+    request: &BrowserRequest,
+    data: String,
+) -> std::result::Result<String, ToolError> {
+    use PageAction::*;
+    let BrowserRequest::Tab {
+        action: action @ (Snapshot | Click(_) | Fill { .. } | Scroll(_) | Screenshot),
+        ..
+    } = request
+    else {
         return Ok(data);
-    }
+    };
     let result: Value = serde_json::from_str(&data).map_err(|_| "Invalid browser response")?;
-    if action == "screenshot" {
+    if matches!(action, Screenshot) {
         let image = STANDARD
             .decode(result["data"].as_str().ok_or("Missing screenshot")?)
             .map_err(|_| "Invalid screenshot")?;
@@ -121,9 +117,13 @@ mod tests {
     #[test]
     fn fixed_actions_quote_input_and_reject_scripts() {
         let text = "');alert(1);//\n\"";
-        let args = json!({"selector":"#a","text":text});
+        let args = json!({"selector":"#a","text":text,"tab":3,"action":"fill"});
         let args = args.as_object().unwrap();
-        let cmd = command("fill", args, 3).unwrap();
+        let request = BrowserRequest::parse(args).unwrap();
+        let BrowserRequest::Tab { id, action } = &request else {
+            panic!()
+        };
+        let cmd = command(action, *id).unwrap();
         assert!(
             cmd["params"]["expression"]
                 .as_str()
@@ -131,13 +131,16 @@ mod tests {
                 .contains(&json!(text).to_string())
         );
         assert_eq!(cmd["method"], "Runtime.evaluate");
-        assert!(command("evaluate", args, 3).is_err());
+        assert!(
+            BrowserRequest::parse(json!({"action":"evaluate","tab":3}).as_object().unwrap())
+                .is_err()
+        );
         assert_eq!(
             address("localhost:9000/app").unwrap(),
             "http://localhost:9000/app"
         );
         assert_eq!(address("example.com").unwrap(), "https://example.com/");
         assert!(address("file:///C:/").is_err());
-        assert!(output("fill", json!({"exceptionDetails":{}}).to_string()).is_err());
+        assert!(output(&request, json!({"exceptionDetails":{}}).to_string()).is_err());
     }
 }

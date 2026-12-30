@@ -114,6 +114,7 @@ fn reply(id: &str, calls: &[&str]) -> ModelReply {
         calls: calls
             .iter()
             .map(|id| ToolCall {
+                assignment: None,
                 call_id: (*id).to_owned(),
                 name: "write".into(),
                 namespace: Some("workspace".into()),
@@ -198,6 +199,14 @@ impl Log for LoseAck {
 
     fn hold_in(&self, workspace: &str, key: &str) -> Result<Option<Hold>, LogError> {
         self.inner.hold_in(workspace, key)
+    }
+
+    fn hold_many_in(
+        &self,
+        workspace: &str,
+        keys: &[String],
+    ) -> Result<Option<Vec<Hold>>, LogError> {
+        self.inner.hold_many_in(workspace, keys)
     }
 
     fn watch(&self) -> Result<Box<dyn Watch>, LogError> {

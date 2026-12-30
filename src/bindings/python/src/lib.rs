@@ -13,7 +13,6 @@ mod provider_capability;
 mod provider_chatgpt;
 mod provider_http;
 mod provider_invocations;
-mod provider_jev;
 mod provider_openrouter;
 mod provider_projection;
 mod provider_python;
@@ -130,7 +129,6 @@ pub fn register(module: &Bound<'_, PyModule>, config: Binding) -> PyResult<()> {
     provider_capability::register(module)?;
     provider_openrouter::register(module)?;
     provider_http::register(module)?;
-    provider_jev::register(module)?;
     model_families::register(module)?;
     provider_adapter::register(module)?;
     provider_chatgpt::register(module)?;

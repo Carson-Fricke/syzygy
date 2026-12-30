@@ -59,6 +59,7 @@ fn registry(f: &Facts, model: &str, freeform: bool) -> Registries {
             },
             endpoint: "http://127.0.0.1".parse().unwrap(),
             models: ModelSource::Listed(vec![ProviderModel {
+                contract: None,
                 model: model.into(),
                 id: model.into(),
                 wire: WireKind::OpenAiResponses,
@@ -187,6 +188,22 @@ fn model_families_and_explicit_choices_are_independent_of_the_endpoint() {
                 .iter()
                 .all(|b| b.block.role != Role::BasePrompt)
         );
+        let Declaration::Function { schema, .. } = plain
+            .tools
+            .iter()
+            .find(|tool| tool.name() == "read_file")
+            .unwrap()
+        else {
+            panic!("expected read_file function")
+        };
+        let fields = schema["properties"].as_object().unwrap();
+        assert_eq!(fields.len(), 3);
+        assert!(
+            ["file_path", "offset", "limit"]
+                .iter()
+                .all(|k| fields.contains_key(*k))
+        );
+        assert_eq!(schema["additionalProperties"], false);
         assert_eq!(
             names(&plain),
             [

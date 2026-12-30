@@ -28,7 +28,7 @@ impl Factory {
         let parent = Script::serving("gpt-6.3-astra").scoped();
         let gpt = Arc::new(Script::serving("gpt-6.3-astra"));
         home.transports.insert("chatgpt".into(), gpt.clone());
-        let claude = Arc::new(Script::serving("claude-opus-5-6"));
+        let claude = Arc::new(Script::serving("claude-opus-5-6").on("claude-subscription"));
         home.transports
             .insert("claude-subscription".into(), claude.clone());
         let chats = support::chats_with(&home);

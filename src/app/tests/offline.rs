@@ -312,6 +312,7 @@ fn registry(binding: &ProviderBinding, tools: &ToolSet) -> Registries {
     r.tool_calling
         .insert((binding.provider.clone(), binding.model_id.clone()));
     let row = ProviderModel {
+        contract: None,
         model: binding.model_id.clone(),
         id: binding.model_id.clone(),
         wire: WireKind::OpenAiResponses,
@@ -366,6 +367,7 @@ fn reply(text: &str, replay: Value, call: &str, arguments: &str) -> ModelReply {
         id: "reply".into(),
         text: text.into(),
         calls: vec![ToolCall {
+            assignment: None,
             call_id: "call".into(),
             namespace: None,
             name: call.into(),

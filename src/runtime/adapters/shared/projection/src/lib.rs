@@ -9,11 +9,15 @@ use std::fmt;
 use syzygy_runtime_contracts::ToolCorrelation;
 
 mod completion;
+mod finish;
 mod http;
+mod interruption;
 mod media;
 mod names;
 mod reasoning;
 pub mod schema;
+pub use finish::{completion_failure, session_failure};
+pub use interruption::interrupted_text;
 mod sse;
 mod usage;
 

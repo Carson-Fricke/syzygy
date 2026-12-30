@@ -87,7 +87,7 @@ fn switching_a_gpt_draft_to_opus_can_send_and_resume_with_claude_delegates() {
         .unwrap();
     assert_eq!(saved.config.delegates(), native.delegates());
     assert_eq!(saved.config.values().unwrap().skills, [ARCHITECTURE]);
-    let script = Arc::new(Script::serving("claude-opus-5-6"));
+    let script = Arc::new(Script::serving("claude-opus-5-6").on("claude-subscription"));
     script.reply("reply", "Hello.", &[]);
     let run = support::run(&saved, &script, &Arc::new(Seen::default()), false);
     chats

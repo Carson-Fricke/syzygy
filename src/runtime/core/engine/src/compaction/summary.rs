@@ -25,6 +25,7 @@ impl Turn<'_> {
         }
         let n = state.checkpoints.len() + 1;
         let mut start = RequestStart {
+            contract: summary.context.contract.cloned(),
             invocation: crate::entries::ids::invocation(self.newest + 1),
             through,
             snapshot: measured.snapshot,
@@ -138,7 +139,7 @@ impl Turn<'_> {
             invocation: start.invocation.clone(),
             position: 0,
         };
-        let origin = Origin(summary.context.binding);
+        let origin = Origin(summary.context.binding, summary.context.contract);
         let view = context::assemble_view(
             state,
             Some(&checkpoint),
@@ -292,7 +293,7 @@ impl Turn<'_> {
             let mut history = context::assemble_matching(
                 state,
                 state.checkpoints.last(),
-                Origin(summary.context.binding),
+                Origin(summary.context.binding, summary.context.contract),
                 host,
                 summary.context.profile,
                 &added[..added.partition_point(|(at, _)| *at <= through)],

@@ -13,13 +13,13 @@ use super::{
     *,
 };
 use gpui_component::{IconName, Sizable, WindowExt, button::ButtonVariants, input::Input};
-use runtime::engine::{ToolContext, ToolError};
-use serde_json::{Map, json};
+use runtime::engine::ToolError;
+use serde_json::json;
 use std::{sync::OnceLock, time::Duration};
 use syzygy_local_tools::web::http_url;
 use transport::{Connection, Geometry, Message};
 
-type Args = Map<String, Value>;
+use syzygy_local_tools::web::{BrowserRequest, PageAction};
 type Reply = mpsc::SyncSender<std::result::Result<String, String>>;
 const TIMEOUT: Duration = Duration::from_secs(25);
 static WINDOW: OnceLock<async_channel::Sender<Incoming>> = OnceLock::new();
@@ -27,7 +27,7 @@ static WINDOW: OnceLock<async_channel::Sender<Incoming>> = OnceLock::new();
 enum Incoming {
     Tool {
         chat: String,
-        args: Args,
+        args: BrowserRequest,
         reply: Reply,
     },
     Event(transport::Event),
@@ -35,13 +35,13 @@ enum Incoming {
     Stopped(String),
 }
 
-pub(crate) fn call(ctx: &ToolContext, args: &Args) -> std::result::Result<String, ToolError> {
+pub(crate) fn call(chat: &str, args: &BrowserRequest) -> std::result::Result<String, ToolError> {
     let (reply, rx) = mpsc::sync_channel(1);
     WINDOW
         .get()
         .ok_or("Open Syzygy Desktop to use the browser")?
         .send_blocking(Incoming::Tool {
-            chat: ctx.chat.clone(),
+            chat: chat.to_owned(),
             args: args.clone(),
             reply,
         })
@@ -49,17 +49,7 @@ pub(crate) fn call(ctx: &ToolContext, args: &Args) -> std::result::Result<String
     let data = rx
         .recv_timeout(TIMEOUT)
         .map_err(|_| "Browser unavailable or timed out")??;
-    automation::output(args["action"].as_str().unwrap_or_default(), data)
-}
-
-fn url(args: &Args) -> std::result::Result<String, String> {
-    let raw = args
-        .get("url")
-        .and_then(Value::as_str)
-        .ok_or("Expected URL")?;
-    http_url(raw)
-        .map(|url| url.to_string())
-        .map_err(|e| e.message)
+    automation::output(args, data)
 }
 
 fn address(text: &str) -> std::result::Result<String, String> {
@@ -419,21 +409,17 @@ impl Desktop {
     fn browser_tool(
         &mut self,
         chat: &str,
-        args: &Args,
+        args: &BrowserRequest,
         reply: Reply,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> std::result::Result<Option<String>, String> {
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .ok_or("Expected action")?;
         let index = self
             .chats
             .iter()
             .position(|c| c.id == chat && !c.removed)
             .ok_or("Chat unavailable")?;
-        if action == "open" {
+        if let BrowserRequest::Open(url) = args {
             let at = self
                 .layout
                 .visible()
@@ -441,26 +427,23 @@ impl Desktop {
                 .chain(self.layout.ids())
                 .find(|id| self.tabs[id].page.index == index)
                 .ok_or("Open this chat in a pane first")?;
-            let id = self.open_beside_chat(at, url(args)?, w, cx);
-            return Ok(Some(json!({"tab":id,"status":"opening","next":"Use list to check loading, then snapshot."}).to_string()));
+            let id = self.open_beside_chat(at, url.to_string(), w, cx);
+            return Ok(Some(json!({"tab":id,"status":"opening"}).to_string()));
         }
         let mut tabs = self
             .tabs
             .values()
             .filter(|t| t.page.index == index)
             .filter_map(|t| t.browser.as_ref());
-        if action == "list" {
+        let BrowserRequest::Tab { id, action } = args else {
             let rows=tabs.map(|p|json!({"tab":p.id,"url":p.url,"title":p.title,"loading":p.loading,"error":p.error})).collect::<Vec<_>>();
             return Ok(Some(json!(rows).to_string()));
-        }
-        let id = args
-            .get("tab")
-            .and_then(Value::as_u64)
-            .ok_or("Expected tab")? as Id;
+        };
+        let id = *id;
         let pane = tabs
             .find(|p| p.id == id)
             .ok_or("No such browser tab in this chat")?;
-        if action == "close" {
+        if matches!(action, PageAction::Close) {
             self.close_tab(id, w, cx);
             return Ok(Some("Closed".into()));
         }
@@ -470,7 +453,7 @@ impl Desktop {
                 .clone()
                 .unwrap_or_else(|| "Browser is starting. Check list shortly.".into()));
         }
-        let command = automation::command(action, args, id)?;
+        let command = automation::command(action, id)?;
         pane.connection
             .send
             .send(Message::Command(command, Some(reply)))

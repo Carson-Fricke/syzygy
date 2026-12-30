@@ -7,7 +7,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
-from . import drive
+from . import drive, run_trial
 from .bindings import Bindings, merge
 from .contracts import Case, Controls, Grade, Limits, Observation, Variant
 from .evidence import Journal, describe, digest, resource_metrics, write_json
@@ -209,18 +209,11 @@ def _evaluate(
         judge,
         replica,
     )
-    captured = False
     grade_started = None
     target_counts = None
     started = monotonic()
-    target, environment, outcome, faults, grade = (
-        None,
-        None,
-        {},
-        [],
-        Grade({"execution_finished": False}),
-    )
-    status = "incomplete"
+    environment, outcome = None, {}
+    grade = Grade({"execution_finished": False})
     variant_controls = (
         *variant.controls.prompts,
         *variant.controls.tools,
@@ -229,43 +222,30 @@ def _evaluate(
     applicable = not variant_controls or any(
         item.case in (None, case.name) for item in variant_controls
     )
-    try:
-        if applicable:
-            context.budget.check()
-            environment = case.arrange(context)
-            target = case.build(context, environment)
-            finished = context.drive(target, record=True)
-            context.budget.check()
-            observation = target.snapshot()
-            captured = True
-            outcome = deepcopy(observation)
-            target_counts = context.budget.counts
-            grade_started = monotonic()
-            status = "completed" if finished else "incomplete"
-            grade = case.score(
-                Observation(observation, tuple(journal.events)), environment
-            )
-            if not isinstance(grade, Grade):
-                raise TypeError("scorer must return Grade")
-            context.budget.check()
-        else:
-            status = "not_applicable"
-    except (Exception, BudgetExhausted) as error:
-        faults.append(f"{type(error).__name__}: {error}")
-        status = "incomplete" if context.budget.reason else "error"
-    finally:
-        if target:
-            try:
-                if not captured:
-                    outcome = target.snapshot()
-            except Exception as error:
-                faults.append(f"snapshot: {error}")
-                status = "error"
-            try:
-                target.close()
-            except Exception as error:
-                faults.append(f"cleanup: {error}")
-                status = "error"
+
+    def arrange():
+        nonlocal environment
+        environment = case.arrange(context)
+        return case.build(context, environment)
+
+    def snapshot(target):
+        nonlocal observation, outcome
+        observation = target.snapshot()
+        outcome = deepcopy(observation)
+
+    def score():
+        nonlocal grade, target_counts, grade_started
+        target_counts = context.budget.counts
+        grade_started = monotonic()
+        candidate = case.score(Observation(observation, tuple(journal.events)), environment)
+        if not isinstance(candidate, Grade):
+            raise TypeError("scorer must return Grade")
+        grade = candidate
+
+    observation = None
+    status, faults = run_trial(
+        context, applicable, arrange, snapshot, score, BudgetExhausted
+    )
     ended = monotonic()
     target_counts = target_counts or context.budget.counts
     rows = bindings.report()

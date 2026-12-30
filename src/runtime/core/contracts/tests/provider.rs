@@ -13,6 +13,7 @@ use syzygy_runtime_contracts::{
 
 fn call(call_id: &str, arguments: &str) -> ToolCall {
     ToolCall {
+        assignment: None,
         call_id: call_id.into(),
         namespace: Some("workspace".into()),
         name: "read".into(),
@@ -269,4 +270,54 @@ fn accounting_is_optional_for_old_replies_and_keeps_explicit_zero() {
         serde_json::to_value(&reply).unwrap()["usage"],
         json!({"output_tokens":0})
     );
+}
+
+#[test]
+fn a_changed_contract_fails_before_preparation_or_delivery() {
+    use syzygy_runtime_contracts::model::{
+        Account, Body, Codec, EventStream, Prepared, ProviderModel, SessionCodec, Transport,
+        WireContract,
+    };
+    struct Mock;
+    impl Transport for Mock {
+        fn connection(&self) -> &str {
+            "mock"
+        }
+        fn support(&self) -> Support {
+            Support::default()
+        }
+        fn codec(&self) -> Box<dyn Codec + '_> {
+            Box::new(SessionCodec(Some(WireContract::new("mock", 2))))
+        }
+        fn prepare(&self, _: &Prepared<'_>) -> Result<(), ProviderError> {
+            panic!("uploads must not start")
+        }
+        fn send(&self, _: Body, _: &Account) -> Result<EventStream, ProviderError> {
+            panic!("delivery must not start")
+        }
+    }
+    for contract in [
+        None,
+        Some(WireContract::new("mock", 1)),
+        Some(WireContract::new("other", 2)),
+    ] {
+        let options = RequestOptions {
+            provider_model: Some(
+                ProviderModel {
+                    model: "mock".into(),
+                    id: "mock".into(),
+                    wire: Mock.wire(),
+                    contract,
+                    support: Mock.support(),
+                }
+                .into(),
+            ),
+            ..Default::default()
+        };
+        assert!(Mock.request(&[ModelItem::user("hello")], &options).is_err());
+    }
+    assert!(WireContract::accepts(
+        Some(&WireContract::new("mock", 1)),
+        None
+    ));
 }

@@ -107,7 +107,8 @@ impl Turn<'_> {
                     reply: reply_id.clone(),
                     invocation: invocation.clone(),
                 };
-                let context = self.context(&claim)?;
+                let mut context = self.context(&claim)?;
+                context.assignment = request.assignment();
                 if !self.claim(entries::call(&claim))? {
                     // Finish the claimed prefix before re-reading the policy
                     // for the unstarted suffix, or marking it skipped.
@@ -317,6 +318,7 @@ impl Turn<'_> {
         let (chat, workflow) = self.scope()?;
         let conversation = &self.conversation;
         Ok(ToolContext {
+            assignment: None,
             engine: self.engine.clone(),
             workspace: conversation.workspace.clone(),
             chat,

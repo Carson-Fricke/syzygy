@@ -178,6 +178,14 @@ impl AgentConfig {
             )) else {
                 continue;
             };
+            if config
+                .wire_contract
+                .as_ref()
+                .is_some_and(|pin| Some(pin) != row.contract.as_ref())
+            {
+                failures.push("wire contract");
+                continue;
+            }
             let harness = match config.harness.value(selected.harness.as_ref()) {
                 HarnessPick::ModelDefault => &facts.default_harness,
                 HarnessPick::Named(id) => id,

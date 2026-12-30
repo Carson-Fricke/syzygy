@@ -270,6 +270,7 @@ fn decode(
                     return Err(invalid("Claude tool input is not an object"));
                 }
                 calls.push(ToolCall {
+                    assignment: None,
                     call_id: field(block, "id")?.to_owned(),
                     namespace,
                     name,
@@ -392,9 +393,10 @@ impl Sources<'_> {
         for part in parts {
             match part {
                 Part::Text { text } if text.trim().is_empty() => {}
-                Part::Text { text } | Part::TaskPayload { text } => {
-                    blocks.push(json!({"type":"text","text":text}))
+                Part::TaskPayload { .. } => {
+                    return Err(ProviderError::invalid("unsupported encrypted assignment"));
                 }
+                Part::Text { text } => blocks.push(json!({"type":"text","text":text})),
                 Part::Json { .. } | Part::ToolReference { .. } => {
                     blocks.push(json!({"type":"text","text":part.to_text()}))
                 }

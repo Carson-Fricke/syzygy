@@ -29,6 +29,7 @@ pub(super) struct Usage {
     pub requests: RequestUsage,
     window: Option<u32>,
     model: String,
+    contract: Option<String>,
     base: [usize; 2],
     messages: usize,
     calls: usize,
@@ -78,10 +79,16 @@ impl Usage {
             snapshot.declaration_bytes.div_ceil(4),
         ];
         let model = &snapshot.resolved.model;
+        let contract = snapshot
+            .provider_model
+            .contract
+            .as_ref()
+            .map(ToString::to_string);
         // Other settings leave what was measured as it is.
-        if base == self.base && *model == self.model {
+        if base == self.base && *model == self.model && self.contract == contract {
             return;
         }
+        self.contract = contract;
         self.base = base;
         self.model.clone_from(model);
         self.measured = None;
@@ -202,6 +209,7 @@ fn usage_ring(used: usize, limit: Option<usize>, color: u32) -> impl IntoElement
 #[derive(Clone)]
 pub(super) struct Meter {
     model: String,
+    contract: Option<String>,
     counts: [usize; 7],
     measured: Option<usize>,
     used: usize,
@@ -333,6 +341,9 @@ impl Desktop {
             _ => 0x80c3b2,
         };
         Meter {
+            contract: (model == usage.model)
+                .then(|| usage.contract.clone())
+                .flatten(),
             model,
             counts,
             measured,
@@ -380,6 +391,9 @@ impl Desktop {
                                     label(meter.model.clone(), MUTED).max_w(px(165.)).truncate(),
                                 ),
                         )
+                        .when_some(meter.contract.clone(), |el, contract| {
+                            el.child(label(contract, MUTED))
+                        })
                         .child(meter.details())
                         .child(label("Click for provider usage", MUTED))
                 })

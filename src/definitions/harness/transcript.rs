@@ -11,6 +11,24 @@ use serde_json::Value;
 /// notices as their text, and a tool result as what the tool reported.
 pub fn render(message: &SessionMessage) -> String {
     let content = message.content();
+    if content.source() == sources::RUNTIME
+        && let Some(fields) = content.result()
+        && let Some(failure) = fields
+            .get("providerRecovery")
+            .map(|item| &item["failure"])
+            .or_else(|| {
+                fields.get("failure").filter(|failure| {
+                    fields.contains_key("continuation") && failure["kind"] == "provider_truncated"
+                })
+            })
+    {
+        let guidance = if failure["kind"] == "provider_truncated" {
+            "Continue with a smaller step and a shorter response."
+        } else {
+            "Continue the existing task from retained messages and tool results. Reconcile retained job IDs before resubmitting work. If the response was unusable, take a smaller actionable step."
+        };
+        return format!("{} {guidance}", content.text());
+    }
     // New results identify the renderer. Legacy results used the calling tool.
     let report = content.result().and_then(|fields| {
         if content.source() != sources::CHILD {
@@ -77,15 +95,23 @@ pub fn record_message(
 ) -> std::io::Result<()> {
     use serde_json::json;
     let (role, content) = match &event.fact {
-        Fact::Input(input) => ("user", json!(render(&input.message))),
+        Fact::Input(input) => (
+            "user",
+            if input.encrypted_assignment().is_some() {
+                json!(crate::presentation::prompt(input))
+            } else {
+                json!(render(&input.message))
+            },
+        ),
         Fact::Reply(reply) => {
             let mut blocks = Vec::new();
             if !reply.text().is_empty() {
                 blocks.push(json!({"type":"text","text":reply.text()}));
             }
             for call in &reply.calls {
-                let input = serde_json::from_str::<Value>(&call.arguments)
-                    .unwrap_or_else(|_| json!(call.arguments));
+                let arguments = crate::presentation::arguments(call);
+                let input =
+                    serde_json::from_str::<Value>(&arguments).unwrap_or_else(|_| json!(arguments));
                 blocks.push(json!({"type":"tool_use","id":call.id,"name":call.name,"input":input}));
             }
             ("assistant", Value::Array(blocks))

@@ -7,6 +7,7 @@ use runtime::{
 
 fn start(invocation: &str, purpose: Option<&str>) -> RequestStart {
     RequestStart {
+        contract: None,
         binding: serde_json::from_value(
             serde_json::json!({"provider":"test","account":"test","model_id":"test"}),
         )

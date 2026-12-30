@@ -269,6 +269,38 @@ pub struct StoredMessage {
 }
 
 impl StoredMessage {
+    /// Routing is trusted delivery metadata, never inferred from the message text.
+    pub(crate) fn agent_route(&self) -> Option<&Value> {
+        match self.source.as_str() {
+            crate::sources::AGENT | crate::sources::PARENT => self.data.get("agent_route"),
+            crate::sources::CHILD => self.result("agent_route"),
+            _ => None,
+        }
+    }
+    /// Project the destination at delivery without editing the journal.
+    pub(crate) fn bind_legacy_assignment(
+        &mut self,
+        binding: &crate::configuration::ProviderBinding,
+    ) {
+        if self.encrypted_assignment().is_some()
+            && let Some(route) = self.data.get_mut("agent_route")
+            && route.get("binding").is_none()
+        {
+            route["binding"] = serde_json::json!(binding);
+        }
+    }
+    /// Older routed assignments had no encoding field. Treat them as opaque.
+    pub fn encrypted_assignment(&self) -> Option<(&str, &str)> {
+        let route = self.agent_route()?;
+        if route.get("header").is_none() && route.get("payload_start").is_none() {
+            return None;
+        }
+        if route["assignment"] == "plaintext" {
+            return None;
+        }
+        Some((route["author"].as_str()?, route["recipient"].as_str()?))
+    }
+
     /// The message a `message` entry holds, such as one read with
     /// `Engine::entries` or seen as it landed.
     pub fn read(entry: &Entry) -> Result<Self, Error> {

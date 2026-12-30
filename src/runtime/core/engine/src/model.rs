@@ -36,7 +36,7 @@ use crate::{
     turn::{Interrupt, Next, Turn, blank, notice},
 };
 
-pub(crate) const TRUNCATED: &str = "The provider cut off the previous response at its output limit. Continue with a smaller step and a shorter response. No tool call from that response ran.";
+pub(crate) const TRUNCATED: &str = "The provider cut off the previous response at its output limit. No tool call from that response ran.";
 
 /// The source a reply's content names: the agent's own words. Its entry's
 /// `source` is the model.
@@ -44,6 +44,7 @@ pub(crate) const REPLY_SOURCE: &str = "agent";
 
 /// One request in flight and the output it has streamed.
 pub(crate) struct Invocation {
+    contract: Option<crate::configuration::WireContract>,
     pub id: String,
     pub through: u64,
     pub profile: String,
@@ -66,6 +67,7 @@ impl Invocation {
             id: start.invocation.clone(),
             through: start.through,
             profile: start.profile.clone(),
+            contract: start.contract.clone(),
             binding: start.binding.clone(),
             own: start.purpose.is_none(),
             streamed: false,
@@ -253,7 +255,7 @@ impl Turn<'_> {
                 .collect::<Vec<_>>()
                 .join("\n\n")
         });
-        let origin = Origin(&binding);
+        let origin = Origin(&binding, snapshot.provider_model.contract.as_ref());
         if conversation.kind == crate::Kind::Agent
             && !phase
             && let Some(prompt) = profile.child_prompt(&resources.config.spec().instructions)
@@ -295,6 +297,7 @@ impl Turn<'_> {
         let summary = summary.map(|(policy, threshold)| crate::compaction::SummaryContext {
             compaction: policy,
             threshold,
+            contract: snapshot.provider_model.contract.as_ref(),
             binding: &binding,
             profile,
             added: &added,
@@ -311,6 +314,7 @@ impl Turn<'_> {
         };
         self.journal = Some(journal);
         let mut start = RequestStart {
+            contract: snapshot.provider_model.contract.clone(),
             invocation: entries::ids::invocation(through + 1),
             through,
             snapshot: measured.snapshot,
@@ -711,6 +715,7 @@ fn reply_message(invocation: &Invocation, reply: &ModelReply) -> Result<SessionM
                 call.name.as_str(),
                 arguments.as_str(),
             )
+            .map(|request| request.with_assignment(call.assignment))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut result = Map::new();
@@ -719,7 +724,7 @@ fn reply_message(invocation: &Invocation, reply: &ModelReply) -> Result<SessionM
     result.insert("reply".into(), reply.id.clone().into());
     result.insert(
         "native".into(),
-        json!({"binding":invocation.binding,"data":reply.replay}),
+        json!({"binding":invocation.binding,"contract":invocation.contract,"data":reply.replay}),
     );
     if !invocation.reasoning().is_empty() {
         result.insert("reasoning".into(), invocation.reasoning().into());
@@ -839,9 +844,7 @@ fn recovery_notice(
         format!("{TRUNCATED} Retrying in {seconds}s (recovery {attempt}/{limit}).")
     } else {
         format!(
-            "Model provider interrupted generation. Automatically continuing this agent in {seconds}s (recovery {attempt}/{limit}). \
-            Continue the existing task from retained messages and tool results; reconcile retained job IDs rather than repeating submissions. \
-            If the response was unusable, take a smaller actionable step; author incrementally rather than reasoning through the entire program again."
+            "Model provider interrupted generation. Automatically continuing this agent in {seconds}s (recovery {attempt}/{limit})."
         )
     };
     let mut result = Map::new();

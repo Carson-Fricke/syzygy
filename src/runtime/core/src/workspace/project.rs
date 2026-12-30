@@ -76,6 +76,39 @@ pub fn entries(ws: &Workspace, dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Deterministic, bounded discovery. Do not follow directory links or permit
+/// an unbounded read of even a single very wide directory.
+pub fn recursive_files(ws: &Workspace, dir: &Path) -> Vec<PathBuf> {
+    let Some(root) = dir.to_str().and_then(|s| ws.resolve(s).ok()) else {
+        return Vec::new();
+    };
+    let mut remaining = 4096usize;
+    let mut dirs = vec![(root, 0)];
+    let mut files = Vec::new();
+    while let Some((path, depth)) = dirs.pop() {
+        if remaining == 0 {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(path) else {
+            continue;
+        };
+        for entry in entries.take(remaining) {
+            remaining -= 1;
+            let Ok(entry) = entry else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() {
+                files.push(entry.path());
+            } else if kind.is_dir() && depth < 16 {
+                dirs.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 /// A skill read under a discovery root. Profiles decide how its metadata,
 /// directory name, body and original Markdown should be presented.
 pub struct SkillFile {

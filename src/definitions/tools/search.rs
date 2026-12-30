@@ -1,12 +1,5 @@
-//! Finding files by glob and lines by regular expression as Claude Code's
-//! Glob and Grep tools do, down to the text each sends back as its result.
-//!
-//! Claude Code runs ripgrep for both. These use ripgrep's own crates with
-//! the options Claude Code gives it, so globs, regular expressions, ignore
-//! files and binary files work as they do there. Paths in results are
-//! relative to the workspace root, with the platform's separators. As in
-//! [`crate::files`], `Err` is the text of an error result.
-
+//! Workspace glob and regular expression search. Results carry typed paths,
+//! counts and lines. Callers choose how to present or paginate them.
 use std::{
     cmp::Reverse,
     collections::BinaryHeap,
@@ -23,7 +16,7 @@ use serde::Deserialize;
 
 use crate::{
     Workspace,
-    files::{FileIssue, cwd_note, refused, resolve, shown},
+    files::{FileIssue, refused, resolve, shown},
 };
 
 /// The most files [`glob`] lists.
@@ -39,27 +32,27 @@ pub const MAX_COLUMNS: usize = 500;
 /// Version control directories [`grep`] never searches.
 const VCS: [&str; 6] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
 
-/// Claude Code's result when no file is found.
-const NO_FILES: &str = "No files found";
-
-/// Claude Code's result when no line is found.
-const NO_MATCHES: &str = "No matches found";
-
-/// Claude Code's Glob: the files under `path` (the workspace root when
-/// `None`) that `pattern` matches, oldest modified first, at most
-/// [`GLOB_LIMIT`] of them. The pattern is a ripgrep `--glob`, matched
-/// against paths relative to the directory searched, so one without a `/`
-/// matches a file name at any depth; an absolute pattern names its own
-/// directory, up to its first wildcard. Hidden files are listed and ignore
-/// files are not followed, as in Claude Code.
-pub fn glob(ws: &Workspace, pattern: &str, path: Option<&str>) -> Result<String, String> {
-    glob_checked(ws, pattern, path).map_err(FileIssue::message)
+/// A page records the limit only if more results existed.
+#[derive(Debug)]
+pub struct Page<T> {
+    pub items: T,
+    pub cut: Option<usize>,
 }
-pub fn glob_checked(
+
+pub type Matches = Vec<(Option<String>, Shown)>;
+#[derive(Debug)]
+pub enum Hits {
+    Paths(Vec<String>),
+    Counts(Vec<(Option<String>, u64)>),
+    Lines(Matches),
+}
+
+/// Files matching a ripgrep glob, oldest first, relative to the workspace.
+pub fn glob(
     ws: &Workspace,
     pattern: &str,
     path: Option<&str>,
-) -> Result<String, FileIssue> {
+) -> Result<Page<Vec<String>>, FileIssue> {
     let (dir, pattern) = if Path::new(pattern).is_absolute() {
         let (base, rest) = split_base(pattern);
         (resolve(ws, &base)?, rest)
@@ -71,7 +64,10 @@ pub fn glob_checked(
         (dir, pattern.to_owned())
     };
     if !dir.is_dir() {
-        return Ok(NO_FILES.to_owned());
+        return Ok(Page {
+            items: Vec::new(),
+            cut: None,
+        });
     }
     let mut overrides = OverrideBuilder::new(&dir);
     overrides.add(&pattern).map_err(|error| error.to_string())?;
@@ -84,20 +80,14 @@ pub fn glob_checked(
         .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
         .map(|entry| (modified(entry.path()), entry.into_path()));
     let found = first_by_order(candidates, GLOB_LIMIT + 1);
-    if found.is_empty() {
-        return Ok(NO_FILES.to_owned());
-    }
-    let mut lines: Vec<String> = found
-        .iter()
-        .take(GLOB_LIMIT)
-        .map(|(_, file)| relative(ws, file))
-        .collect();
-    if found.len() > GLOB_LIMIT {
-        lines.push(
-            "(Results are truncated. Consider using a more specific path or pattern.)".to_owned(),
-        );
-    }
-    Ok(lines.join("\n"))
+    Ok(Page {
+        cut: (found.len() > GLOB_LIMIT).then_some(GLOB_LIMIT),
+        items: found
+            .into_iter()
+            .take(GLOB_LIMIT)
+            .map(|(_, file)| relative(ws, &file))
+            .collect(),
+    })
 }
 
 /// What [`grep`] shows of what it finds.
@@ -113,8 +103,7 @@ pub enum OutputMode {
     Count,
 }
 
-/// The input of a Grep call, under the names Claude Code's schema gives
-/// it, so a call's arguments deserialize into it.
+/// Search parameters after the caller resolves flag names and defaults.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct GrepOptions {
@@ -129,29 +118,22 @@ pub struct GrepOptions {
     /// counts.
     pub output_mode: OutputMode,
     /// Lines of context before each match, in content mode (`-B`).
-    #[serde(rename = "-B")]
     pub before: Option<usize>,
     /// Lines of context after each match, in content mode (`-A`).
-    #[serde(rename = "-A")]
     pub after: Option<usize>,
     /// Lines of context on both sides, in content mode (`-C`). `context`
     /// takes precedence over it, and either over `-A` and `-B`.
-    #[serde(rename = "-C")]
     pub context_lines: Option<usize>,
     /// Lines of context on both sides, in content mode.
     pub context: Option<usize>,
     /// Whether content mode numbers its lines (`-n`); it does when `None`.
-    #[serde(rename = "-n")]
     pub line_numbers: Option<bool>,
     /// Match letters in either case (`-i`).
-    #[serde(rename = "-i")]
     pub case_insensitive: bool,
     /// Show only the non-empty matched parts of lines, one per line, in
     /// content mode (`-o`).
-    #[serde(rename = "-o")]
     pub only_matching: bool,
     /// A ripgrep file type to search, such as `rust` or `py` (`--type`).
-    #[serde(rename = "type")]
     pub file_type: Option<String>,
     /// The most entries (lines, paths or counts) to show: [`HEAD_LIMIT`]
     /// when `None`, all of them when 0.
@@ -163,33 +145,23 @@ pub struct GrepOptions {
     pub multiline: bool,
 }
 
-/// Claude Code's Grep: the files, lines or counts of lines that match
+/// The files, lines or counts of lines that match
 /// `options.pattern` under `options.path`.
 ///
 /// A directory is searched as ripgrep searches it: hidden files included
 /// (but not version control directories), `.gitignore` rules followed in a
 /// git repository, binary files skipped, files in path order. Files mode
-/// lists the most recently modified first. Searching one file shows no
-/// path before its lines or count. Content lines are `path:N:line`, with
-/// `-` for `:` on context lines and `--` between groups of lines.
-pub fn grep(ws: &Workspace, options: &GrepOptions) -> Result<String, String> {
-    grep_with(ws, options, render_content).map_err(FileIssue::message)
-}
-/// Render a page of matching lines without having to parse path separators or text.
-pub type Matches = Vec<(Option<String>, Shown)>;
-pub fn grep_with(
-    ws: &Workspace,
-    options: &GrepOptions,
-    render: impl FnOnce(Matches, bool, String) -> String,
-) -> Result<String, FileIssue> {
+/// lists the most recently modified first. A single file omits path prefixes.
+pub fn grep(ws: &Workspace, options: &GrepOptions) -> Result<Page<Hits>, FileIssue> {
     let target = match &options.path {
         Some(path) => {
             let target = resolve(ws, path)?;
             if !target.exists() {
-                return Err(refused(&format!(
-                    "Path does not exist: {path}. {}",
-                    cwd_note(ws)
-                )));
+                return Err(FileIssue::SearchPath {
+                    path: path.clone(),
+                    root: shown(ws.root()),
+                    directory: false,
+                });
             }
             target
         }
@@ -249,53 +221,28 @@ pub fn grep_with(
                 needed,
             );
             let (files, limit) = page(ordered, limit, skip);
-            if files.is_empty() {
-                return Ok(NO_FILES.to_owned());
+            Page {
+                items: Hits::Paths(
+                    files
+                        .into_iter()
+                        .map(|(_, file)| relative(ws, &file))
+                        .collect(),
+                ),
+                cut: limit,
             }
-            let info = pagination(limit, skip);
-            let mut text = format!("Found {} {}", files.len(), plural(files.len(), "file"));
-            if !info.is_empty() {
-                text.push(' ');
-                text.push_str(&info);
-            }
-            for (_, file) in &files {
-                text.push('\n');
-                text.push_str(&relative(ws, file));
-            }
-            text
         }
         OutputMode::Count => {
-            let (counts, limit) = page(found.take(needed).collect(), limit, skip);
-            let total: u64 = counts.iter().map(|(_, count, _)| count).sum();
-            let lines: Vec<String> = counts
-                .iter()
-                .map(|(file, count, _)| {
-                    if single {
-                        count.to_string()
-                    } else {
-                        format!("{}:{count}", relative(ws, file))
-                    }
-                })
+            let (counts, cut) = page(found.take(needed).collect(), limit, skip);
+            let items = counts
+                .into_iter()
+                .map(|(file, count, _)| ((!single).then(|| relative(ws, &file)), count))
                 .collect();
-            let body = if lines.is_empty() {
-                NO_MATCHES.to_owned()
-            } else {
-                lines.join("\n")
-            };
-            let info = pagination(limit, skip);
-            let mut text = format!(
-                "{body}\n\nFound {total} total {} across {} {}.",
-                plural(total as usize, "occurrence"),
-                counts.len(),
-                plural(counts.len(), "file")
-            );
-            if !info.is_empty() {
-                text.push_str(&format!(" with pagination = {info}"));
+            Page {
+                items: Hits::Counts(items),
+                cut,
             }
-            text
         }
         OutputMode::Content => {
-            let numbers = options.line_numbers.unwrap_or(true);
             let mut lines = Vec::new();
             for (file, _, shown) in found {
                 if (before > 0 || after > 0) && !lines.is_empty() {
@@ -310,13 +257,17 @@ pub fn grep_with(
                 }
             }
             let (lines, limit) = page(lines, limit, skip);
-            render(lines, numbers, pagination(limit, skip))
+            Page {
+                items: Hits::Lines(lines),
+                cut: limit,
+            }
         }
     })
 }
 
 /// A line of content-mode output from one file, before its path is put in
 /// front.
+#[derive(Debug)]
 pub enum Shown {
     /// A matching line (or a part of one, with `-o`) or a context line.
     Line {
@@ -326,34 +277,6 @@ pub enum Shown {
     },
     /// The break between groups of lines that are not next to each other.
     Break,
-}
-
-impl Shown {
-    /// The line as ripgrep prints it: the path (if any) and line number (if
-    /// wanted), each followed by `:` on matching lines and `-` on context
-    /// lines, then the text.
-    fn render(&self, path: Option<&str>, numbers: bool) -> String {
-        let Shown::Line {
-            number,
-            matched,
-            text,
-        } = self
-        else {
-            return "--".to_owned();
-        };
-        let separator = if *matched { ':' } else { '-' };
-        let mut line = String::new();
-        if let Some(path) = path {
-            line.push_str(path);
-            line.push(separator);
-        }
-        if numbers {
-            line.push_str(&number.to_string());
-            line.push(separator);
-        }
-        line.push_str(text);
-        line
-    }
 }
 
 /// What one file's search found: a sink for ripgrep's searcher.
@@ -575,10 +498,11 @@ fn directory(ws: &Workspace, path: &str) -> Result<PathBuf, FileIssue> {
     match fs::metadata(&dir) {
         Ok(metadata) if metadata.is_dir() => Ok(dir),
         Ok(_) => Err(refused(&format!("Path is not a directory: {path}"))),
-        Err(_) => Err(refused(&format!(
-            "Directory does not exist: {path}. {}",
-            cwd_note(ws)
-        ))),
+        Err(_) => Err(FileIssue::SearchPath {
+            path: path.to_owned(),
+            root: shown(ws.root()),
+            directory: true,
+        }),
     }
 }
 
@@ -605,27 +529,6 @@ fn page<T>(items: Vec<T>, limit: usize, skip: usize) -> (Vec<T>, Option<usize>) 
     (items.into_iter().skip(skip).take(limit).collect(), cut)
 }
 
-/// How Claude Code describes a page of results: the limit that cut them
-/// short and the entries skipped, where there are any.
-fn pagination(limit: Option<usize>, skip: usize) -> String {
-    let mut parts = Vec::new();
-    if let Some(limit) = limit {
-        parts.push(format!("limit: {limit}"));
-    }
-    if skip > 0 {
-        parts.push(format!("offset: {skip}"));
-    }
-    parts.join(", ")
-}
-
-/// `noun`, with an `s` unless there is one.
-fn plural(count: usize, noun: &str) -> String {
-    match count {
-        1 => noun.to_owned(),
-        _ => format!("{noun}s"),
-    }
-}
-
 /// When the file at `path` was last modified; the epoch if that is unknown.
 fn modified(path: &Path) -> SystemTime {
     fs::metadata(path)
@@ -642,22 +545,5 @@ fn relative(ws: &Workspace, path: &Path) -> String {
             .collect::<Vec<_>>()
             .join(MAIN_SEPARATOR_STR),
         Err(_) => shown(path),
-    }
-}
-pub fn render_content(lines: Matches, numbers: bool, info: String) -> String {
-    let lines: Vec<_> = lines
-        .into_iter()
-        .map(|(path, line)| line.render(path.as_deref(), numbers))
-        .collect();
-    let body = if lines.is_empty() {
-        NO_MATCHES.to_owned()
-    } else {
-        lines.join("\n")
-    };
-
-    if info.is_empty() {
-        body
-    } else {
-        format!("{body}\n\n[Showing results with pagination = {info}]")
     }
 }

@@ -239,55 +239,80 @@ fn background_tasks_stay_in_the_work_block_and_only_real_prompts_start_turns() {
 
 #[test]
 fn codex_agent_launch_shows_the_assignment_and_leaves_failed_calls_expandable() {
-    let dir = tempdir().unwrap();
-    let chats = support::chats_with(&support::home(dir.path()));
-    let mut binding = support::binding(dir.path());
-    let model = "gpt-6.3-astra";
-    binding.account.provider = "chatgpt".into();
-    binding.config = syzygy_app_definitions::agents::Agent::plain("chatgpt", model)
-        .definition(Some("primary"))
-        .unwrap();
-    chats.create("chat", &binding).unwrap();
-    let script = Arc::new(Script::serving(model));
-    let mut batch = support::reply(
-        "batch",
-        "",
-        &[
-            (
-                "a",
-                "spawn_agent",
-                r#"{"task_name":"scout","message":"Find the call sites","fork_turns":"none"}"#,
-            ),
-            (
-                "b",
-                "spawn_agent",
-                r#"{"task_name":"bad name","message":"Check the tests"}"#,
-            ),
-        ],
-    );
-    for call in &mut batch.calls {
-        call.namespace = Some("collaboration".into());
+    use runtime::contracts::model::Assignment;
+    for encoding in [Assignment::Encrypted, Assignment::Plaintext] {
+        let dir = tempdir().unwrap();
+        let chats = support::chats_with(&support::home(dir.path()));
+        let mut binding = support::binding(dir.path());
+        let model = "gpt-6.3-astra";
+        binding.account.provider = "chatgpt".into();
+        binding.config = syzygy_app_definitions::agents::Agent::plain("chatgpt", model)
+            .definition(Some("primary"))
+            .unwrap();
+        chats.create("chat", &binding).unwrap();
+        let script = Arc::new(Script::serving(model));
+        let mut batch = support::reply(
+            "batch",
+            "",
+            &[
+                (
+                    "a",
+                    "spawn_agent",
+                    r#"{"task_name":"scout","message":"Find the call sites","fork_turns":"none"}"#,
+                ),
+                (
+                    "b",
+                    "spawn_agent",
+                    r#"{"task_name":"bad name","message":"Check the tests"}"#,
+                ),
+            ],
+        );
+        for call in &mut batch.calls {
+            call.namespace = Some("collaboration".into());
+        }
+        batch.calls[0].assignment = Some(encoding);
+        batch.calls[1].assignment = Some(runtime::contracts::model::Assignment::Encrypted);
+        script.then(vec![Step::Complete(batch)]);
+        script.child(vec![Step::Complete(support::reply("child", "Two.", &[]))]);
+        let mut wait = support::reply("wait", "", &[("c", "wait_agent", "{}")]);
+        wait.calls[0].namespace = Some("collaboration".into());
+        script.then(vec![Step::Complete(wait)]);
+        script.reply("answer", "Done.", &[]);
+        let run = support::run(&binding, &script, &Arc::default(), false);
+        assert_eq!(
+            chats
+                .drive("chat", run, Some(Prompt::new("in", "Delegate")))
+                .unwrap(),
+            Finish::Done
+        );
+        let mut transcript = Transcript::default();
+        transcript.replay(chats.events("chat", 0).unwrap(), false);
+        let group = transcript.turn_work(0).groups().next().unwrap();
+        let [Work::Spawn(spawn)] = group.agents else {
+            panic!("missing scout")
+        };
+        assert_eq!(spawn.name, "scout");
+        let mut child = Transcript::default();
+        child.replay(chats.events(&spawn.child, 0).unwrap(), false);
+        let prompt = &child.turns[0].prompt;
+        if encoding == Assignment::Encrypted {
+            let placeholder = syzygy_harness::presentation::ENCRYPTED;
+            assert_eq!(spawn.assignment, placeholder);
+            assert!(
+                prompt.contains(placeholder)
+                    && prompt.contains("/root/scout")
+                    && prompt.contains(model)
+                    && !prompt.contains("Find the call sites"),
+                "{prompt}"
+            );
+        } else {
+            assert_eq!(spawn.assignment, "Find the call sites");
+            assert_eq!(prompt, "Find the call sites");
+        }
+        assert!(
+            matches!(group.details, [Work::Tool(t), ..] if t.id == "b" && t.result.is_some() && !t.arguments.contains("Check the tests") && t.arguments.contains("bad name"))
+        );
     }
-    script.then(vec![Step::Complete(batch)]);
-    script.child(vec![Step::Complete(support::reply("child", "Two.", &[]))]);
-    let mut wait = support::reply("wait", "", &[("c", "wait_agent", "{}")]);
-    wait.calls[0].namespace = Some("collaboration".into());
-    script.then(vec![Step::Complete(wait)]);
-    script.reply("answer", "Done.", &[]);
-    let run = support::run(&binding, &script, &Arc::default(), false);
-    assert_eq!(
-        chats
-            .drive("chat", run, Some(Prompt::new("in", "Delegate")))
-            .unwrap(),
-        Finish::Done
-    );
-    let mut transcript = Transcript::default();
-    transcript.replay(chats.events("chat", 0).unwrap(), false);
-    let group = transcript.turn_work(0).groups().next().unwrap();
-    assert!(
-        matches!(group.agents, [Work::Spawn(s)] if s.name == "scout" && s.assignment == "Find the call sites")
-    );
-    assert!(matches!(group.details, [Work::Tool(t), ..] if t.id == "b" && t.result.is_some()));
 }
 
 #[test]

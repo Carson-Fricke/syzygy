@@ -39,8 +39,12 @@ impl Claude {
     }
 }
 
+pub(super) type Post = std::sync::Arc<
+    dyn Fn(String, Option<&Cancellation>) -> Result<Response, ProviderError> + Send + Sync,
+>;
+
 pub(super) struct Continuation {
-    pub(super) transport: Claude,
+    pub(super) post: Post,
     pub(super) cancellation: Option<Cancellation>,
     pub(super) body: Value,
     pub(super) prior: Vec<Value>,
@@ -68,9 +72,7 @@ impl Continuation {
                 self.body["container"] = id.into();
             }
             self.prior.push(message.take());
-            let response = self
-                .transport
-                .post(self.body.to_string(), self.cancellation.as_ref())?;
+            let response = (self.post)(self.body.to_string(), self.cancellation.as_ref())?;
             return validate_stream(response).map(Some);
         }
         if !self.prior.is_empty() {

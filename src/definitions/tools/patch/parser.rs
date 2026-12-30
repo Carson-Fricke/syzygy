@@ -6,7 +6,7 @@
 //! Parses a patch into its hunks. It does not check that the patch can be
 //! applied to any file.
 //!
-//! The format is the one [`super::GRAMMAR`] gives the model:
+//! The format is defined by the following patch syntax:
 //!
 //! ```text
 //! start: begin_patch hunk+ end_patch

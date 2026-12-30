@@ -1,103 +1,20 @@
 //! Scheduled prompts are log entries. A tick and its next deadline commit
 //! together, so multiple hosts can safely observe the same durable timer.
 use super::{Append, Delivery, Engine, Error, Kind, ToolContext, agents, entries::sources};
-use chrono::{DateTime, Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 use syzygy_runtime_storage::{LogError, NewEntry, Query, Write};
+use syzygy_worker_execution::cron::{Cron, local};
 
 const TIMER: &str = "schedule";
 fn process_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
-}
-
-struct Cron([BTreeSet<u32>; 5]);
-impl Cron {
-    fn parse(expression: &str) -> Result<Self, Error> {
-        let invalid = || Error::Invalid("Expected a five-field local-time cron expression.".into());
-        let fields: Vec<_> = expression.split_whitespace().collect();
-        if fields.len() != 5 {
-            return Err(invalid());
-        }
-        let mut sets: [BTreeSet<u32>; 5] = Default::default();
-        for (i, (lo, hi)) in [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)]
-            .into_iter()
-            .enumerate()
-        {
-            let num = |s: &str| s.parse::<u32>().map_err(|_| invalid());
-            for item in fields[i].split(',') {
-                let (range, step) = item.split_once('/').unwrap_or((item, "1"));
-                let step = num(step)?;
-                let (start, end) = if range == "*" {
-                    (lo, hi)
-                } else if let Some((a, b)) = range.split_once('-') {
-                    (num(a)?, num(b)?)
-                } else {
-                    (
-                        num(range)?,
-                        if item.contains('/') { hi } else { num(range)? },
-                    )
-                };
-                if step == 0 || start < lo || end > hi || end < start {
-                    return Err(invalid());
-                }
-                sets[i].extend(
-                    (start..=end)
-                        .step_by(step as usize)
-                        .map(|n| if i == 4 { n % 7 } else { n }),
-                );
-            }
-        }
-        Ok(Self(sets))
-    }
-    fn next(&self, after: u64) -> Result<u64, Error> {
-        let start = local(after)?.date_naive();
-        let [minutes, hours, days, months, weekdays] = &self.0;
-        for date in start.iter_days().take(366 * 8) {
-            if !months.contains(&date.month()) {
-                continue;
-            }
-            let day = days.contains(&date.day());
-            let weekday = weekdays.contains(&date.weekday().num_days_from_sunday());
-            let matches = if days.len() < 31 && weekdays.len() < 7 {
-                day || weekday
-            } else {
-                day && weekday
-            };
-            if !matches {
-                continue;
-            }
-            for &hour in hours {
-                for &minute in minutes {
-                    let Some(time) = date.and_hms_opt(hour, minute, 0) else {
-                        continue;
-                    };
-                    if let Some(when) = Local.from_local_datetime(&time).earliest()
-                        && let Ok(ms) = u64::try_from(when.timestamp_millis())
-                        && ms > after
-                    {
-                        return Ok(ms);
-                    }
-                }
-            }
-        }
-        Err(Error::Invalid(
-            "Cron expression has no upcoming match.".into(),
-        ))
-    }
-}
-
-fn local(ms: u64) -> Result<DateTime<Local>, Error> {
-    Local
-        .timestamp_millis_opt(ms as i64)
-        .single()
-        .ok_or_else(|| Error::Invalid("invalid time".into()))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -179,7 +96,9 @@ impl ToolContext {
             prompt: prompt.into(),
             recurring,
             session: (!durable).then(|| process_id().into()),
-            next: Cron::parse(cron)?.next(now)?,
+            next: Cron::parse(cron)
+                .and_then(|c| c.next(now))
+                .map_err(Error::Invalid)?,
             expires: policy
                 .lifetime
                 .map(|d| now.saturating_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))),
@@ -265,7 +184,9 @@ impl Engine {
             )?;
             let mut append = Append::delivery(&id, &Delivery::new(message, sources::TOOL))?;
             if task.recurring {
-                task.next = Cron::parse(&task.cron)?.next(now)?;
+                task.next = Cron::parse(&task.cron)
+                    .and_then(|c| c.next(now))
+                    .map_err(Error::Invalid)?;
             }
             append.entries.push(task.entry(&key, !task.recurring));
             let write = Write {
@@ -295,27 +216,5 @@ impl Engine {
                 std::thread::sleep(Duration::from_millis(delay));
             }
         });
-    }
-}
-
-#[test]
-fn cron_respects_steps_lists_ranges_and_invalid_dates() {
-    let ms = |h, m| {
-        Local
-            .with_ymd_and_hms(2026, 12, 21, h, m, 0)
-            .single()
-            .unwrap()
-            .timestamp_millis() as u64
-    };
-    assert_eq!(
-        Cron::parse("*/15 8,10 * * 1-5")
-            .unwrap()
-            .next(ms(8, 45))
-            .unwrap(),
-        ms(10, 0)
-    );
-    assert!(Cron::parse("0 10 31 2 *").unwrap().next(ms(8, 0)).is_err());
-    for bad in ["* *", "*/0 * * * *", "60 * * * *", "* * * * 9"] {
-        assert!(Cron::parse(bad).is_err());
     }
 }

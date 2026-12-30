@@ -49,7 +49,8 @@ impl Part {
     /// naming it.
     pub fn to_text(&self) -> String {
         match self {
-            Self::Text { text } | Self::TaskPayload { text } => text.clone(),
+            Self::Text { text } => text.clone(),
+            Self::TaskPayload { .. } => "[Encrypted assignment]".into(),
             Self::Image { media_type, .. } => format!("[{media_type} image not shown]"),
             Self::Document {
                 media_type, name, ..

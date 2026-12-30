@@ -122,6 +122,9 @@ pub struct ModelConfig {
     pub reasoning: Setting<ReasoningEffort>,
     pub provider: Setting<ProviderPick>,
     pub harness: Setting<HarnessPick>,
+    /// Pin a contract for this agent. None selects the model's advertised default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_contract: Option<WireContract>,
     pub provider_tools: Setting<Vec<ProviderTool>>,
     // Left out while they keep their first values, so a definition stored
     // before they existed keeps its hash.
@@ -137,6 +140,7 @@ impl Default for ModelConfig {
             reasoning: Setting::parameter(String::new()),
             provider: Setting::parameter(ProviderPick::HostPreferred),
             harness: Setting::parameter(HarnessPick::ModelDefault),
+            wire_contract: None,
             provider_tools: Setting::parameter(vec![]),
             speed: Setting::default(),
             context: Setting::default(),
@@ -657,5 +661,6 @@ pub enum ModelSource {
 }
 
 pub use syzygy_runtime_contracts::model::{
-    Account, Dialect, Increment, MediaKind, Placement, ProviderModel, Support, WireKind,
+    Account, Dialect, Increment, MediaKind, Placement, ProviderModel, Support, WireContract,
+    WireKind,
 };

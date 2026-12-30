@@ -406,7 +406,10 @@ impl Resolution {
     /// through the same harness.
     fn continues(&self, next: &Self) -> bool {
         let (a, b) = (&self.resolved, &next.resolved);
-        a.model == b.model && a.binding == b.binding && a.harness == b.harness
+        a.model == b.model
+            && a.binding == b.binding
+            && a.harness == b.harness
+            && self.provider_model.contract == next.provider_model.contract
     }
     fn appends(&self, next: &Self, change: Increment) -> bool {
         self.continues(next) && next.provider_model.support.incremental.contains(&change)
@@ -497,7 +500,9 @@ impl Resolution {
         let causes = [
             (
                 Reprocess::Destination,
-                a.binding.provider != b.binding.provider || a.binding.account != b.binding.account,
+                a.binding.provider != b.binding.provider
+                    || a.binding.account != b.binding.account
+                    || self.provider_model.contract != next.provider_model.contract,
             ),
             (Reprocess::Model, a.model != b.model),
             (Reprocess::Harness, a.harness != b.harness),

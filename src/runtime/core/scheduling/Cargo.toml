@@ -5,4 +5,5 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+chrono="0.4"
 indexmap.workspace = true

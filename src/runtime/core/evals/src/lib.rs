@@ -71,16 +71,8 @@ pub fn drive<T: Target>(target: &mut T) -> Result<bool, T::Fault> {
     Ok(true)
 }
 
-/// Run one target through scoring and always release its resources.
-/// Python hosts use drive with their own finally block to retain partial evidence.
-pub fn evaluate<T: Target, R>(
-    target: &mut T,
-    score: impl FnOnce(&T, bool) -> Result<R, T::Fault>,
-) -> Result<R, T::Fault> {
-    let result = drive(target).and_then(|finished| score(target, finished));
-    let closed = target.close();
-    result.and_then(|value| closed.map(|()| value))
-}
+mod trial;
+pub use trial::{TrialResult, TrialStatus, evaluate, run_trial};
 
 /// Per-trial committed facts only. The evidence writer advances its own cursor
 /// after publishing each event. Independent forks never contribute usage.

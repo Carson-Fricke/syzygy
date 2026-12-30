@@ -16,7 +16,9 @@ mod schema;
 
 pub use dispatch::{Certainty, Dispatched, Operation, Refusal, Registered, Settlement};
 pub use json_recovery::{balanced_objects, first_document};
-pub use reading::{PageError, TOKENIZER, TextPage, count_tokens, text_page};
+pub use reading::{
+    IMAGE_TOKENS, PageError, TOKENIZER, TextPage, count_tokens, document_tokens, text_page,
+};
 pub use schema::{ArgumentSchema, SchemaError, Violation, render_violations};
 
 /// A serial call is a barrier on both sides. Only inspect arguments if

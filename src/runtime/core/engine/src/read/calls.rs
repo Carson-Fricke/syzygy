@@ -104,7 +104,31 @@ pub struct Awaiting {
     pub detail: Value,
 }
 
+fn child_term(handle: &str) -> (&str, u64) {
+    handle
+        .rsplit_once('#')
+        .and_then(|(child, term)| Some((child, term.parse().ok()?)))
+        .unwrap_or((handle, 1))
+}
+
 impl Awaiting {
+    pub fn asynchronous_child(&self) -> Option<&str> {
+        (matches!(self.kind.as_str(), "agent" | "workflow")
+            && self.detail.get("request_message").is_none())
+        .then(|| child_term(&self.handle).0)
+    }
+    pub fn initial_agent(&self) -> Option<&str> {
+        (self.kind == "agent" && child_term(&self.handle).0 == self.handle).then_some(&self.handle)
+    }
+    pub fn agent_name(&self) -> Option<&str> {
+        self.detail["task_name"]
+            .as_str()
+            .or_else(|| self.detail["role"].as_str())
+    }
+    pub fn agent_description(&self) -> Option<&str> {
+        self.detail["description"].as_str()
+    }
+
     /// A synchronous delegation resumes the parent only when the child
     /// answers the original request. Older asynchronous handles have no id.
     pub(crate) fn request_message(&self) -> Option<&str> {
@@ -161,12 +185,8 @@ pub struct Returned {
 
 impl Returned {
     pub(super) fn read(message: StoredMessage, handle: String) -> Self {
-        let (child, term) = match handle.rsplit_once('#') {
-            Some((child, term)) if term.parse::<u64>().is_ok() => {
-                (child.to_owned(), term.parse().unwrap_or(1))
-            }
-            _ => (handle.clone(), 1),
-        };
+        let (id, term) = child_term(&handle);
+        let child = id.to_owned();
         Self {
             status: message
                 .result("status")

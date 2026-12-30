@@ -59,6 +59,19 @@ fn responses_backend(auth: &AuthKind) -> Result<Backend, ProviderError> {
     }
 }
 
+pub(crate) fn wire_contract(id: &str) -> Result<WireContract, ProviderError> {
+    let (spec, wire) = definition(id)?;
+    match wire {
+        WireKind::OpenAiResponses => Ok(responses_backend(&spec.auth)?.protocol().contract()),
+        WireKind::AnthropicMessages => Ok(anthropic::contract(matches!(
+            spec.auth,
+            AuthKind::SignIn(_)
+        ))),
+        WireKind::ChatCompletions(dialect) => Ok(openrouter::contract(dialect)),
+        WireKind::Other(id) => Err(ProviderError::invalid(format!("no contract for {id}"))),
+    }
+}
+
 fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
     let api = |env: &str| AuthKind::ApiKey { env: env.into() };
     let base = || anthropic_settings().base_url;
@@ -520,7 +533,8 @@ pub(crate) fn add(
     {
         return Ok(());
     }
-    let (facts, row) = match recorded {
+    let contract = wire_contract(&id).map_err(invalid)?;
+    let (facts, mut row) = match recorded {
         Some(recorded) => (recorded.catalog.clone(), recorded.provider_model.clone()),
         None => {
             let served = served(account, model).map_err(invalid)?;
@@ -528,11 +542,19 @@ pub(crate) fn add(
                 model: model.into(),
                 id: model.into(),
                 wire,
+                contract: None,
                 support: served.support.clone(),
             };
             (syzygy_harness::catalog::model_facts(&served), row)
         }
     };
+    // Pre-contract snapshots used this provider's original v1 default.
+    if recorded.is_some() && !WireContract::accepts(Some(&contract), row.contract.as_ref()) {
+        return Err(runtime::engine::Error::Invalid(format!(
+            "stored wire contract unavailable for {id}/{model}"
+        )));
+    }
+    row.contract = Some(contract);
     if let Some(existing) = rows.iter().find(|existing| existing.model == row.model) {
         if *existing != row {
             return Err(runtime::engine::Error::Invalid(format!(

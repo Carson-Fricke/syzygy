@@ -12,7 +12,7 @@ path = "lib.rs"
 base64 = "0.22"
 chrono = "0.4"
 globset = "0.4"
-ignore = "0.4"
+syzygy-coding-agent.workspace = true
 regex = "1"
 rquickjs = "0.11.0"
 runtime = { workspace = true, features = ["workspace"] }

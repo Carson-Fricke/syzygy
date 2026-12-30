@@ -40,6 +40,7 @@ fn due_prompts_coalesce_across_hosts_and_never_become_operator_input() {
     let other = fixture(log.clone());
     for (key, repeat) in [("once", false), ("repeat", true)] {
         let ctx = ToolContext {
+            assignment: None,
             engine: f.engine.clone(),
             workspace: "tests".into(),
             chat: "chat".into(),

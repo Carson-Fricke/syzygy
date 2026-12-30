@@ -52,6 +52,8 @@ pub struct ToolRequest {
     id: String,
     name: String,
     arguments: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assignment: Option<crate::model::Assignment>,
 }
 
 impl ToolRequest {
@@ -64,6 +66,7 @@ impl ToolRequest {
             id: nonblank(id.into(), "request id")?,
             name: nonblank(name.into(), "request name")?,
             arguments: arguments.into(),
+            assignment: None,
         })
     }
 
@@ -75,6 +78,13 @@ impl ToolRequest {
         &self.name
     }
 
+    pub fn with_assignment(mut self, assignment: Option<crate::model::Assignment>) -> Self {
+        self.assignment = assignment;
+        self
+    }
+    pub fn assignment(&self) -> Option<crate::model::Assignment> {
+        self.assignment
+    }
     pub fn arguments(&self) -> &str {
         &self.arguments
     }
@@ -87,6 +97,8 @@ struct RequestFields {
     name: String,
     #[serde(default)]
     arguments: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assignment: Option<crate::model::Assignment>,
 }
 
 impl TryFrom<RequestFields> for ToolRequest {
@@ -94,6 +106,7 @@ impl TryFrom<RequestFields> for ToolRequest {
 
     fn try_from(fields: RequestFields) -> Result<Self, Self::Error> {
         Self::new(fields.id, fields.name, fields.arguments)
+            .map(|request| request.with_assignment(fields.assignment))
     }
 }
 

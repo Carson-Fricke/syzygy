@@ -81,7 +81,7 @@ fn numbering_and_joins(log: &dyn Log) {
 fn conversations_start_with_their_first_entry(log: &dyn Log) {
     assert!(matches!(
         log.append(WORKSPACE, &[write("missing", None, &[message("a", "a")])]),
-        Err(LogError::Invalid(_))
+        Err(LogError::Missing(id)) if id=="missing"
     ));
     assert!(matches!(
         log.append(
@@ -490,6 +490,22 @@ fn holds_are_exclusive(log: &dyn Log) {
         "dropping a hold releases it"
     );
     assert!(matches!(log.hold(" "), Err(LogError::Invalid(_))));
+    let keys = ["batch-first".to_owned(), "batch-second".to_owned()];
+    let second = log.hold_in(WORKSPACE, &keys[1]).unwrap().unwrap();
+    assert!(log.hold_many_in(WORKSPACE, &keys).unwrap().is_none());
+    assert!(
+        log.hold_in(WORKSPACE, &keys[0]).unwrap().is_some(),
+        "no partial hold after contention"
+    );
+    drop(second);
+    // PostgreSQL covers the entire set with a single session guard.
+    let mut both = log.hold_many_in(WORKSPACE, &keys).unwrap().unwrap();
+    assert!(!both.is_empty() && both.iter_mut().all(|guard| guard.alive()));
+    for key in &keys {
+        assert!(log.hold_in(WORKSPACE, key).unwrap().is_none());
+    }
+    drop(both);
+    assert!(log.hold_many_in(WORKSPACE, &keys).unwrap().is_some());
 }
 
 fn watches_report_changes(log: &dyn Log) {
@@ -535,7 +551,7 @@ fn removal_deletes_conversations(log: &dyn Log) {
     assert!(
         matches!(
             log.append(WORKSPACE, &[write("gone", None, &[message("b", "b")])]),
-            Err(LogError::Invalid(_))
+            Err(LogError::Missing(id)) if id == "gone"
         ),
         "a removed conversation no longer exists"
     );

@@ -124,7 +124,9 @@ pub(crate) fn render(
                 author,
                 recipient,
                 parts,
-            } if settings.protocol == Protocol::AppServer => {
+            } if settings.protocol == Protocol::AppServer
+                || parts.iter().any(|p| matches!(p, Part::TaskPayload { .. })) =>
+            {
                 let blocks = if let [header, Part::TaskPayload { text }] = parts.as_slice() {
                     let mut blocks = content(std::slice::from_ref(header), options.files.as_ref())?;
                     blocks.push(json!({"type":"encrypted_content","encrypted_content":text}));
@@ -192,9 +194,16 @@ pub(crate) fn native_output<'a>(
         .get("output")
         .and_then(Value::as_array)
         .ok_or(Error::Invalid("invalid native Responses replay"))?;
-    if native.get("id").and_then(Value::as_str) != Some(reply.id.as_str())
-        || decode_calls(output)? != reply.calls
-    {
+    if native.get("id").and_then(Value::as_str) != Some(reply.id.as_str()) || {
+        let mut decoded = decode_calls(output)?;
+        // Early Syzygy logs did not retain the delivery annotation on normalized calls.
+        for (call, saved) in decoded.iter_mut().zip(&reply.calls) {
+            if saved.assignment.is_none() {
+                call.assignment = None;
+            }
+        }
+        decoded != reply.calls
+    } {
         return Err(Error::Invalid(
             "native Responses reply differs from retained history",
         ));
@@ -251,7 +260,10 @@ fn content(parts: &[Part], files: Option<&Files>) -> Result<Vec<Value>, Error> {
     for part in parts {
         let media = media(part, files).map_err(|error| Error::Transport(error.to_string()))?;
         content.push(match (part, media) {
-            (Part::Text { text } | Part::TaskPayload { text }, _) => {
+            (Part::TaskPayload { .. }, _) => {
+                return Err(Error::Invalid("opaque assignment outside an agent message"));
+            }
+            (Part::Text { text }, _) => {
                 json!({"type":"input_text","text":text})
             }
             (Part::Json { .. } | Part::ToolReference { .. }, _) => {
@@ -436,7 +448,26 @@ fn decode_calls(output: &[Value]) -> Result<Vec<ToolCall>, Error> {
             })
             .transpose()?
             .map(str::to_owned);
+        let assignment = if namespace.as_deref() == Some("collaboration")
+            && matches!(name, "spawn_agent" | "send_message" | "followup_task")
+        {
+            use syzygy_runtime_contracts::model::Assignment;
+            // Only an explicitly empty list marks plaintext on a direct function call.
+            Some(
+                if item["encrypted_function_args"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+                {
+                    Assignment::Plaintext
+                } else {
+                    Assignment::Encrypted
+                },
+            )
+        } else {
+            None
+        };
         calls.push(ToolCall {
+            assignment,
             call_id: call_id.to_owned(),
             namespace,
             name: name.to_owned(),

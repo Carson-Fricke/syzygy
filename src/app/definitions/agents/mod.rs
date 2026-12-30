@@ -88,6 +88,8 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_contract: Option<WireContract>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<String>,
     /// Added to the harness's prompt, or used alone.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -174,7 +176,7 @@ pub fn builtin(
         0
     };
     let children = if budget > 0 {
-        vec!["worker".to_string()]
+        vec![name.to_string()]
     } else {
         vec![]
     };
@@ -206,10 +208,10 @@ pub fn builtin(
     } else {
         values.permissions.min(most)
     });
-    if let Some(desc) = role.description {
+    if let Some(desc) = &role.description {
         spec.description = desc.clone();
-        if role.specialized {
-            spec.instructions = Instructions::OnHarness(desc);
+        if role.specialized() {
+            spec.instructions = Instructions::OnHarness(desc.clone());
         }
     }
     Ok(Arc::new(spec)
@@ -306,6 +308,7 @@ impl Agent {
         spec.application_tools = Setting::parameter(application_tools(&grants));
         let (capabilities, provider_tools) = split(&grants);
         let model = ModelConfig {
+            wire_contract: self.wire_contract.clone(),
             reasoning: Setting::parameter(self.reasoning_effort.clone().unwrap_or_default()),
             provider: Setting::parameter(ProviderPick::Named(self.provider.clone())),
             harness: Setting::parameter(harness(self.harness.as_deref().unwrap_or("default"))),

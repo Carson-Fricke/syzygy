@@ -27,6 +27,11 @@ fn check_agent(agent: &Agent, name: &str, agents: &BTreeMap<String, Agent>) -> R
     if !providers::names().any(|known| known == agent.provider) {
         return Err(format!("unknown provider {}", agent.provider).into());
     }
+    if let Some(pin) = &agent.wire_contract
+        && *pin != providers::wire_contract(&agent.provider)?
+    {
+        return Err(format!("{} does not support {pin}", agent.provider).into());
+    }
     if agent.replace_prompt && agent.instructions.trim().is_empty() {
         return Err(format!("{name} replaces the harness prompt but has none").into());
     }
