@@ -483,6 +483,60 @@ fn text(output: Output) -> String {
 }
 
 #[test]
+fn cli_show_hides_runtime_estimates_but_keeps_prompts_and_other_notices() {
+    use runtime::{
+        contracts::session::{MessageContent, MessageDirection, SessionMessage},
+        engine::{Delivery, sources},
+    };
+    let schema = Schema::new();
+    let tmp = tempdir().unwrap();
+    let engine = schema.engine(reply("", Value::Null, "read", "{}"), stopping("read"));
+    let binding = json!({"provider": "chatgpt", "workspace": tmp.path(),
+        "connection": "test-connection", "model": "test-model"});
+    create(&engine, "local", binding, "read");
+    let estimate = "Context usage estimate; tokenization is approximate. The runtime checkpoints at its capacity threshold.";
+    engine.send("local", "turn", estimate, Value::Null).unwrap();
+    let usage = json!({"context_usage": {
+        "window_tokens": 1000, "estimated_input_tokens": 600, "estimated_used_percent": 60.0,
+        "reserved_output_tokens": 100, "reserved_safety_tokens": 50, "remaining_input_tokens": 250
+    }});
+    for (id, text, data) in [
+        ("estimate", estimate, usage),
+        ("status", "Waiting for input", Value::Null),
+    ] {
+        let content = MessageContent::new(
+            text,
+            sources::RUNTIME,
+            None,
+            data.as_object().cloned(),
+            vec![],
+        )
+        .unwrap();
+        let message =
+            SessionMessage::new(id, MessageDirection::Incoming, Arc::new(content), 0).unwrap();
+        engine
+            .deliver("local", Delivery::new(message, sources::RUNTIME))
+            .unwrap();
+    }
+    let displayed = text(
+        schema
+            .command(tmp.path())
+            .args(["show", "local"])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        displayed.contains(&format!("You: {estimate}")),
+        "{displayed}"
+    );
+    assert!(
+        displayed.contains("Notice: Waiting for input"),
+        "{displayed}"
+    );
+    assert_eq!(displayed.matches(estimate).count(), 1, "{displayed}");
+}
+
+#[test]
 fn cli_lists_and_shows_a_cut_off_turn_without_credentials() {
     let schema = Schema::new();
     let tmp = tempdir().unwrap();

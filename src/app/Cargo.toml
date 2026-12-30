@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [features]
 desktop-tests = ["desktop", "gpui/test-support"]
-desktop = ["dep:async-channel", "dep:embed-resource", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:image", "dep:latex-rust", "dep:markdown", "dep:tiktoken-rs", "dep:unicode-properties", "dep:unicode-segmentation", "dep:windows-sys"]
+desktop = ["dep:async-channel", "dep:embed-resource", "dep:gpui", "dep:gpui-component", "dep:gpui-component-assets", "dep:image", "dep:latex-rust", "dep:markdown", "dep:percent-encoding", "dep:tiktoken-rs", "dep:tiny_http", "dep:unicode-properties", "dep:unicode-segmentation", "dep:url", "dep:windows-sys"]
 
 [build-dependencies]
 embed-resource = { version = "3", optional = true }
@@ -34,9 +34,12 @@ unicode-segmentation = { version = "1", optional = true }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
+percent-encoding = { version = "2", optional = true }
+tiny_http = { version = "0.12", optional = true }
+url = { version = "2", optional = true }
 raw-window-handle = "0.6"
 base64 = "0.22"
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_System_Ole"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Power", "Win32_UI_Shell", "Win32_System_Ole"], optional = true }
 
 [dev-dependencies]
 syzygy-plain.workspace = true

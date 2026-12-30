@@ -57,7 +57,7 @@ impl Editor {
         self.name.read(cx).value().trim().to_owned()
     }
 
-    fn dirty(&self, cx: &App) -> bool {
+    pub(super) fn dirty(&self, cx: &App) -> bool {
         let Some(from) = &self.from else {
             return true;
         };
@@ -225,6 +225,11 @@ impl Desktop {
         let saved = editor.agent(cx).and_then(|agent| {
             // Someone may have edited the file since it was read.
             let mut agents = Agents::load(&path)?.unwrap_or_default();
+            if let Some(from) = editor.from.as_ref()
+                && agents.agents.get(from) != editor.saved.agents.get(from)
+            {
+                return Err("This agent changed on disk. Reopen it before saving.".into());
+            }
             agents.put(editor.from.as_deref(), &name, agent.clone(), &primary)?;
             agents.save(&path)?;
             Ok((agents, agent))
@@ -235,6 +240,11 @@ impl Desktop {
                 editor.from = Some(name.clone());
                 editor.agent = agent.clone();
                 editor.notice = Some(("Saved. New chats use it.".into(), 0x80c3b2));
+                if self.settings_page.open {
+                    self.editing = false;
+                    self.settings_page.finish_agent(window);
+                    self.reload_settings(Some(name.clone()), cx);
+                }
                 if apply {
                     self.editing = false;
                     self.use_agent(&name, &agent, window, cx);
@@ -259,8 +269,12 @@ impl Desktop {
                     .small()
                     .ghost()
                     .icon(IconName::ArrowLeft)
-                    .tooltip("Back to the chat")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .tooltip("Back")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.settings_page.open {
+                            this.settings_back(window, cx);
+                            return;
+                        }
                         this.editing = false;
                         cx.notify();
                     })),
@@ -345,17 +359,21 @@ impl Desktop {
                         })),
                 )
             })
-            .child(
-                Button::new("editor-use")
-                    .small()
-                    .label(if dirty {
-                        "Save and use in this chat"
-                    } else {
-                        "Use in this chat"
-                    })
-                    .disabled(!self.chats[self.active].can_edit_settings())
-                    .on_click(cx.listener(|this, _, window, cx| this.save_agent(true, window, cx))),
-            )
+            .when(!self.settings_page.open, |el| {
+                el.child(
+                    Button::new("editor-use")
+                        .small()
+                        .label(if dirty {
+                            "Save and use in this chat"
+                        } else {
+                            "Use in this chat"
+                        })
+                        .disabled(!self.chats[self.active].can_edit_settings())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_agent(true, window, cx)),
+                        ),
+                )
+            })
             .child(
                 Button::new("editor-save")
                     .small()

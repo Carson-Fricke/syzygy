@@ -1,5 +1,10 @@
 //! Browser tabs share the workspace layout. CEF owns input and presentation.
 mod automation;
+mod links;
+mod preview;
+#[cfg(all(test, feature = "desktop-tests"))]
+#[path = "../../tests/unit/browser.rs"]
+mod tests;
 mod transport;
 use super::{
     layout::{Axis, Placement},
@@ -7,8 +12,7 @@ use super::{
     workspace::button,
     *,
 };
-use gpui_component::{IconName, Sizable, WindowExt, input::Input};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use gpui_component::{IconName, Sizable, WindowExt, button::ButtonVariants, input::Input};
 use runtime::engine::{ToolContext, ToolError};
 use serde_json::{Map, json};
 use std::{sync::OnceLock, time::Duration};
@@ -27,6 +31,7 @@ enum Incoming {
         reply: Reply,
     },
     Event(transport::Event),
+    Refresh(String),
     Stopped(String),
 }
 
@@ -107,10 +112,24 @@ impl Host {
     }
 }
 
+pub(super) struct Location {
+    url: String,
+    preview: Option<preview::Preview>,
+}
+
+impl From<String> for Location {
+    fn from(url: String) -> Self {
+        Self { url, preview: None }
+    }
+}
+
 pub(super) struct Pane {
     id: Id,
+    /// Until opened beside the chat, a snippet lives above this tab's composer.
+    embedded_in: Option<Id>,
     pub title: String,
     pub url: String,
+    preview: Option<preview::Preview>,
     address: Entity<InputState>,
     _subscription: Subscription,
     connection: Rc<Connection>,
@@ -121,10 +140,23 @@ pub(super) struct Pane {
     error: Option<String>,
 }
 impl Pane {
+    fn preview_page(&self) -> Option<(String, bool)> {
+        let (path, source) = self.preview.as_ref()?.current(&self.url)?;
+        let name = path.split(['?', '#']).next().unwrap_or(path);
+        Some((
+            preview::decode(name).unwrap_or_default().into_owned(),
+            source,
+        ))
+    }
+
     fn send(&self, value: Value) {
         let _ = self.connection.send.send(Message::Command(value, None));
     }
     pub fn focus_address(&self, window: &mut Window, cx: &mut Context<Desktop>) {
+        if self.preview_page().is_some() {
+            self.send(json!({"op":"focus","id":self.id}));
+            return;
+        }
         if let Some(hwnd) = handle(window) {
             // SAFETY: this is the live GPUI window, on its owner thread.
             unsafe {
@@ -151,7 +183,15 @@ impl Drop for Pane {
     }
 }
 
+#[cfg(test)]
+fn handle(_: &Window) -> Option<isize> {
+    // GPUI's virtual window panics if asked for a native handle.
+    None
+}
+
+#[cfg(not(test))]
 fn handle(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
         _ => None,
@@ -159,31 +199,82 @@ fn handle(window: &Window) -> Option<isize> {
 }
 
 impl Desktop {
+    pub(super) fn embedded_browser(&self, owner: Id) -> Option<&Pane> {
+        self.tabs
+            .values()
+            .filter_map(|t| t.browser.as_ref())
+            .find(|p| p.embedded_in == Some(owner))
+    }
+
+    pub(super) fn remove_embedded(&mut self, owner: Id) {
+        if let Some(id) = self.embedded_browser(owner).map(|pane| pane.id) {
+            self.tabs.remove(&id);
+        }
+    }
+
+    fn detach_preview(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self
+            .tabs
+            .get_mut(&id)
+            .and_then(|t| t.browser.as_mut())
+            .and_then(|pane| pane.embedded_in.take())
+        else {
+            return;
+        };
+        let (at, placement) = self.browser_placement(owner);
+        self.layout.dock(id, at, placement);
+        self.open_tab(id, w, cx);
+    }
+
     pub(super) fn new_browser(&mut self, at: Id, w: &mut Window, cx: &mut Context<Self>) {
-        self.open_beside_chat(at, "about:blank".into(), w, cx);
+        self.open_beside_chat(at, "about:blank".to_owned(), w, cx);
     }
     fn open_beside_chat(
         &mut self,
         at: Id,
-        url: String,
+        location: impl Into<Location>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Id {
-        let placement = if self.tabs[&at].is_browser() {
-            Placement::InGroup
-        } else {
-            Placement::Edge(Axis::Across, false)
-        };
-        self.open_browser(at, url, placement, w, cx)
+        let (at, placement) = self.browser_placement(at);
+        self.open_browser(at, location, placement, w, cx)
+    }
+
+    fn browser_placement(&self, owner: Id) -> (Id, Placement) {
+        let chat = self.tabs[&owner].page.index;
+        std::iter::once(owner)
+            .chain(self.layout.visible())
+            .find(|id| {
+                let tab = &self.tabs[id];
+                tab.page.index == chat && tab.is_browser()
+            })
+            .map_or((owner, Placement::Edge(Axis::Across, false)), |id| {
+                (id, Placement::InGroup)
+            })
     }
     pub(super) fn open_browser(
         &mut self,
         at: Id,
-        url: String,
+        location: impl Into<Location>,
         placement: Placement,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Id {
+        let id = self.make_browser(at, location.into(), None, w, cx);
+        self.layout.dock(id, at, placement);
+        self.open_tab(id, w, cx);
+        id
+    }
+
+    fn make_browser(
+        &mut self,
+        at: Id,
+        location: Location,
+        embedded_in: Option<Id>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Id {
+        let Location { url, preview } = location;
         let id = self.make_tab(self.tabs[&at].page.index.into(), w, cx);
         let address = cx.new(|cx| InputState::new(w, cx).placeholder("Enter a URL"));
         let subscription = cx.subscribe_in(
@@ -205,7 +296,17 @@ impl Desktop {
             .clone();
         let mut pane = Pane {
             id,
+            embedded_in,
             title: "Browser".into(),
+            // Splits and same-site popups share the originating preview.
+            preview: preview.or_else(|| {
+                self.tabs[&at]
+                    .browser
+                    .as_ref()
+                    .and_then(|p| p.preview.as_ref())
+                    .filter(|p| url.starts_with(&p.base))
+                    .cloned()
+            }),
             url,
             address,
             _subscription: subscription,
@@ -222,13 +323,18 @@ impl Desktop {
             pane.error = Some("A native Windows window is required".into());
         }
         self.tabs.get_mut(&id).unwrap().browser = Some(pane);
-        self.layout.dock(id, at, placement);
-        self.open_tab(id, w, cx);
         id
     }
 
     fn browser_event(&mut self, msg: Incoming, w: &mut Window, cx: &mut Context<Self>) {
         match msg {
+            Incoming::Refresh(base) => {
+                for pane in self.tabs.values().filter_map(|tab| tab.browser.as_ref()) {
+                    if pane.url.starts_with(&base) {
+                        pane.send(json!({"op":"reload","id":pane.id}));
+                    }
+                }
+            }
             Incoming::Tool { chat, args, reply } => {
                 match self.browser_tool(&chat, &args, reply.clone(), w, cx) {
                     Ok(None) => {}
@@ -257,6 +363,7 @@ impl Desktop {
                     return;
                 };
                 let data = event.data;
+                let owner = pane.embedded_in.unwrap_or(id);
                 match event.event.as_str() {
                     "created" => pane.started = true,
                     "url" => {
@@ -273,7 +380,9 @@ impl Desktop {
                         });
                     }
                     "title" => {
-                        pane.title = if data.is_empty() || data == "about:blank" {
+                        pane.title = if let Some((name, _)) = pane.preview_page() {
+                            name
+                        } else if data.is_empty() || data == "about:blank" {
                             "Browser".into()
                         } else {
                             data
@@ -289,14 +398,14 @@ impl Desktop {
                         pane.loading = false;
                     }
                     "popup" => {
-                        self.open_browser(id, data, Placement::InGroup, w, cx);
+                        self.open_browser(owner, data, Placement::InGroup, w, cx);
                     }
-                    "focus" => self.focus_tab(id, cx),
+                    "focus" => self.focus_tab(owner, cx),
                     "shortcut" => match data.as_str() {
                         "L" => pane.focus_address(w, cx),
                         "R" => pane.send(json!({"id":id,"op":"reload"})),
                         "W" => self.close_tab(id, w, cx),
-                        "T" => self.new_browser(id, w, cx),
+                        "T" => self.new_browser(owner, w, cx),
                         _ => (),
                     },
                     "closed" => self.close_tab(id, w, cx),
@@ -329,8 +438,6 @@ impl Desktop {
                 .layout
                 .visible()
                 .into_iter()
-                .filter(|id| self.tabs[id].is_browser())
-                .chain(self.layout.visible())
                 .chain(self.layout.ids())
                 .find(|id| self.tabs[id].page.index == index)
                 .ok_or("Open this chat in a pane first")?;
@@ -375,14 +482,15 @@ impl Desktop {
         if self.browser.connection.is_none() {
             return;
         }
-        let covered = self.editing
+        let covered = self.settings_page.open
+            || self.editing
             || self.searching
             || self.panel.is_some()
             || cx.has_active_drag()
             || w.has_active_dialog(cx);
         for (&id, tab) in &mut self.tabs {
             if let Some(pane) = &mut tab.browser {
-                pane.hidden = covered || !self.mounted.contains(&id);
+                pane.hidden = covered || !self.mounted.contains(&pane.embedded_in.unwrap_or(id));
                 if pane.hidden || !pane.started {
                     pane.geometry.place(&pane.connection, id, None)
                 }
@@ -413,13 +521,46 @@ impl Desktop {
                 nav("stop", IconName::Close, "Stop")
             } else {
                 nav("reload", IconName::Redo, "Reload")
-            })
-            .child(
+            });
+        let bar = if let Some((name, source)) = pane.preview_page() {
+            bar.child(label(name, MUTED).flex_1().min_w_0().truncate())
+                .child(
+                    motion::Button::new("toggle-source")
+                        .ghost()
+                        .small()
+                        .label(if source {
+                            "Show preview"
+                        } else {
+                            "View source"
+                        })
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            if let Some(pane) =
+                                this.tabs.get(&id).and_then(|tab| tab.browser.as_ref())
+                                && let Some(url) =
+                                    pane.preview.as_ref().and_then(|p| p.toggle(&pane.url))
+                            {
+                                pane.send(json!({"op":"navigate","id":id,"url":url}));
+                            }
+                        })),
+                )
+        } else {
+            bar.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .child(Input::new(&pane.address).small()),
-            );
+            )
+        };
+        let bar = bar.when(pane.embedded_in.is_some(), |bar| {
+            bar.child(
+                button("detach", IconName::PanelRight, "Open beside chat")
+                    .on_click(cx.listener(move |this, _, w, cx| this.detach_preview(id, w, cx))),
+            )
+            .child(
+                button("close-preview", IconName::Close, "Close preview")
+                    .on_click(cx.listener(move |this, _, w, cx| this.close_tab(id, w, cx))),
+            )
+        });
         let page = stack().size_full().min_h_0().child(bar);
         if !pane.started {
             return page.child(div().p_4().child(label(

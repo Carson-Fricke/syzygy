@@ -8,9 +8,9 @@
 //! then on. Pending input and instructions are never retired, and only whole
 //! groups of requests and their results are. A summary that asks for tools,
 //! is empty, is longer than its budget or does not shrink the request is
-//! rejected and audited. A failed summary changes nothing, and context that
-//! cannot be made to fit blocks the conversation, visibly, until new input
-//! arrives: nothing is truncated and nothing retries by itself.
+//! rejected and audited. If an inline summary ignores the tool restriction,
+//! try once with no declarations. A failed summary changes nothing, and
+//! context that cannot be made to fit blocks the conversation until new input.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -284,7 +284,11 @@ fn failure(kind: &str, message: impl Into<String>) -> Value {
 fn rejection(reason: &str, reply: &ModelReply, size: usize, limit: usize) -> Value {
     let mut rejected = failure(
         "compaction_failed",
-        format!("Compaction summary rejected: {reason}."),
+        if reason == "tool_requests" {
+            "The model requested a tool instead of summarizing the chat. No tool ran.".to_owned()
+        } else {
+            format!("Compaction summary rejected: {reason}.")
+        },
     );
     rejected["validation_reason"] = reason.into();
     rejected["estimated_summary_tokens"] = size.into();

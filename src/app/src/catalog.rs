@@ -1,4 +1,7 @@
 //! Storage, validation and registration of the operator's saved agents and skills.
+#[cfg(feature = "desktop")]
+pub(crate) mod library;
+pub(crate) mod preferences;
 use runtime::{engine::configuration::*, responses::AccountStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -284,7 +287,19 @@ impl Home {
         Ok(catalog)
     }
     /// Saved skills take precedence over bundled versions of the same name.
-    pub(crate) fn skills(&self) -> io::Result<BTreeMap<String, String>> {
+    pub(crate) fn skills(&self) -> Result<BTreeMap<String, String>> {
+        let mut skills = self.unbundled_skills()?;
+        for (name, plugin) in self.plugins()? {
+            if !plugin.disabled {
+                for (key, contents) in plugin.skills {
+                    skills.entry(format!("{name}/{key}")).or_insert(contents);
+                }
+            }
+        }
+        Ok(skills)
+    }
+
+    fn unbundled_skills(&self) -> Result<BTreeMap<String, String>> {
         let mut skills = runtime::workspace::project::saved_skills(&self.directory.join("skills"))?;
         for &(name, body) in syzygy_app_definitions::skills::BUILTINS {
             skills.entry(name.into()).or_insert_with(|| body.into());

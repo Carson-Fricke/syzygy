@@ -47,6 +47,19 @@ impl Chats {
         run: Run,
         input: Option<Prompt>,
     ) -> Result<Finish, Error> {
+        self.drive_with_start(chat, run, input, || Ok(()))
+    }
+
+    /// Hand control to the caller after input is durable but before any
+    /// model or tool work can start. A stop written earlier than the input
+    /// would let that input wake the chat again.
+    pub(crate) fn drive_with_start(
+        &self,
+        chat: &str,
+        run: Run,
+        input: Option<Prompt>,
+        ready: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Finish, Error> {
         // A turn hold ends between requests and while waiting for children.
         // Only one app may drive the complete tree across those gaps.
         let _driver = self
@@ -69,6 +82,7 @@ impl Chats {
             let _open = Open::new(&self.runs, chat, run.clone());
             self.send_prompt(chat, &prompt, None)?;
         }
+        ready()?;
         self.advance(chat, &run)
     }
 

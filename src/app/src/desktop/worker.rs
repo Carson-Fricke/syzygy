@@ -20,6 +20,21 @@ use std::{
 };
 use syzygy_local_tools::Approval;
 
+/// The worker and Stop race to claim the first prompt. Until it is
+/// committed the worker owns cancellation, even for a still-unsaved chat.
+#[derive(Clone, Default)]
+pub(super) struct Start(Arc<std::sync::atomic::AtomicBool>);
+
+impl Start {
+    pub fn claim(&self) -> bool {
+        !self.0.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 pub(super) struct PendingApproval {
     pub id: uuid::Uuid,
     pub owner: String,
@@ -51,12 +66,16 @@ pub(super) struct Request {
     pub draft: Option<(ChatOptions, Option<AgentConfig>)>,
     /// The operator's message and its id, if any.
     pub prompt: Option<Prompt>,
+    pub starting: Option<Start>,
 }
 
 impl Request {
     /// Save the chat if it is new, then run its turns, with the prompt
     /// first. The provider is opened and checked before anything is sent.
     pub fn run(self, updates: &Sender<Update>) -> Result<Finish> {
+        if self.starting.as_ref().is_some_and(Start::cancelled) {
+            return Ok(Finish::Done);
+        }
         let binding = match self.draft {
             Some((options, config)) => {
                 let binding = match config {
@@ -103,6 +122,16 @@ impl Request {
                 }
             },
         )?;
-        Ok(self.chats.drive(&self.chat, run, self.prompt)?)
+        if self.starting.as_ref().is_some_and(Start::cancelled) {
+            return Ok(Finish::Done);
+        }
+        Ok(self
+            .chats
+            .drive_with_start(&self.chat, run, self.prompt, || {
+                if self.starting.is_some_and(|start| !start.claim()) {
+                    self.chats.stop(&self.chat)?;
+                }
+                Ok(())
+            })?)
     }
 }

@@ -1056,29 +1056,79 @@ fn clock_skills_goals_and_deferred_tools_run_in_the_chat() {
     );
 }
 
-#[test]
-fn codex_resumes_after_inline_compaction_with_the_same_tools() {
+fn compact_chat(dir: &std::path::Path, script: &Arc<Script>) -> (Chats, Finish) {
     use runtime::engine::configuration::ContextSize;
-    let dir = tempdir().unwrap();
-    fs::write(dir.path().join("AGENTS.md"), "COMPACT_RULE").unwrap();
-    let (chats, mut binding) = session(dir.path());
+    fs::write(dir.join("AGENTS.md"), "COMPACT_RULE").unwrap();
+    let (chats, mut binding) = session(dir);
     binding.config = binding
         .config
         .with_context(ContextSize::Tokens(150_000))
         .unwrap();
     chats.create("compact", &binding).unwrap();
+    let mut finish = Finish::Done;
+    for id in ["first", "second"] {
+        let run = support::run(&binding, script, &Arc::new(Seen::default()), false);
+        let text = format!("{id} {}", "x".repeat(165_000));
+        finish = chats.drive("compact", run, input(id, &text)).unwrap();
+        if finish != Finish::Done {
+            break;
+        }
+    }
+    (chats, finish)
+}
+
+#[test]
+fn a_tool_request_during_inline_compaction_gets_one_tool_free_retry() {
+    for succeeds in [true, false] {
+        let dir = tempdir().unwrap();
+        let script = Arc::new(Script::serving(MODEL));
+        script.reply("r1", "Read.", &[]);
+        let unexpected = [("unexpected", "exec", "{}")];
+        script.reply("r2", "", &unexpected);
+        if succeeds {
+            script.reply("r3", "First half summarized.", &[]);
+            script.reply("r4", "Continued.", &[]);
+        } else {
+            script.reply("r3", "", &unexpected);
+        }
+        let (chats, finish) = compact_chat(dir.path(), &script);
+        let requests = script.requests();
+        assert_eq!(requests.len(), 3 + usize::from(succeeds));
+        assert!(requests[1].1.summarizing && !requests[1].1.tools.is_empty());
+        let lean = &requests[2].1;
+        assert!(
+            lean.summarizing
+                && lean.tools.is_empty()
+                && lean.typed_tools.is_empty()
+                && lean.provider_tools.is_empty()
+        );
+        assert_eq!(
+            chats.engine().checkpoints("compact").unwrap().len(),
+            usize::from(succeeds)
+        );
+        if succeeds {
+            assert_eq!(finish, Finish::Done);
+            assert_eq!(requests[3].1.tools, requests[0].1.tools);
+            assert!(
+                texts(&requests[3].0)
+                    .iter()
+                    .any(|s| s.starts_with("second "))
+            );
+        } else {
+            assert!(matches!(finish, Finish::Blocked(_)));
+        }
+    }
+}
+
+#[test]
+fn codex_resumes_after_inline_compaction_with_the_same_tools() {
+    use runtime::contracts::model::ToolChoice;
+    let dir = tempdir().unwrap();
     let script = Arc::new(Script::serving(MODEL));
     for (id, text) in [("r1", "Read."), ("r2", "Done."), ("r3", "Continued.")] {
         script.reply(id, text, &[]);
     }
-    for id in ["first", "second"] {
-        let run = support::run(&binding, &script, &Arc::new(Seen::default()), false);
-        let text = format!("{id} {}", "x".repeat(165_000));
-        assert_eq!(
-            chats.drive("compact", run, input(id, &text)).unwrap(),
-            Finish::Done
-        );
-    }
+    assert_eq!(compact_chat(dir.path(), &script).1, Finish::Done);
     let requests = script.requests();
     assert_eq!(requests.len(), 3);
     let fixture: Vec<Value> = serde_json::from_str(include_str!(
@@ -1089,6 +1139,8 @@ fn codex_resumes_after_inline_compaction_with_the_same_tools() {
         .as_str()
         .unwrap();
     assert!(requests[1].1.summarizing);
+    assert_eq!(requests[1].1.tool_choice, ToolChoice::None);
+    assert_eq!(requests[2].1.tool_choice, ToolChoice::Auto);
     assert_eq!(requests[0].1.tools, requests[1].1.tools);
     assert_eq!(requests[0].1.tools, requests[2].1.tools);
     assert_eq!(

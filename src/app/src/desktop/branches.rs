@@ -8,13 +8,16 @@ use gpui_component::{
 };
 
 impl Chat {
-    pub(super) fn manageable(&self) -> bool {
+    pub(super) fn can_rename(&self) -> bool {
         !self.removed
             && !self.agent
             && self.workflow.is_none()
             && self.options.is_none()
-            && !self.busy
             && !self.configuring
+    }
+
+    pub(super) fn can_archive_or_delete(&self) -> bool {
+        self.can_rename() && !self.busy
     }
 }
 
@@ -85,7 +88,7 @@ impl Desktop {
 
     pub(super) fn rename_chat(&mut self, index: usize, title: &str) -> Result<()> {
         let chat = &mut self.chats[index];
-        if !chat.manageable() {
+        if !chat.can_rename() {
             return Err("Chat is unavailable".into());
         }
         let title = title.trim();
@@ -155,7 +158,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.chats[index].manageable() {
+        if !self.chats[index].can_archive_or_delete() {
             return;
         }
         let chat = &mut self.chats[index];
@@ -179,7 +182,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let chat = &self.chats[index];
-        if !chat.manageable() {
+        if !chat.can_archive_or_delete() {
             return;
         }
         let ids = match self.store.engine().tree(&chat.id) {
@@ -231,7 +234,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.chats[index].manageable() {
+        if !self.chats[index].can_archive_or_delete() {
             return;
         }
         let id = self.chats[index].id.clone();

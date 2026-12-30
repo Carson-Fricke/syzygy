@@ -156,6 +156,47 @@ struct Saved {
 }
 
 impl Desktop {
+    pub(super) fn conversation_index(&self, who: &str) -> Option<usize> {
+        self.chats.iter().position(|c| c.id == who && !c.removed)
+    }
+
+    /// A transcript or workflow entry can be visible before its conversation reaches the
+    /// sidebar. Resolve by ID at click time, retrying discovery off the UI thread.
+    pub(super) fn conversation_click(
+        who: &str,
+    ) -> impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static {
+        let who = who.to_owned();
+        move |this, event, window, cx| {
+            let beside = event.modifiers().shift;
+            if let Some(i) = this.conversation_index(&who) {
+                this.open_page(i.into(), beside, window, cx);
+                return;
+            }
+            let source = this.focused;
+            let who = who.clone();
+            let task = this.read_children(cx);
+            cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.focused != source {
+                        return;
+                    }
+                    let result = result.map(|changes| this.merge_children(changes, cx));
+                    if let Some(i) = this.conversation_index(&who) {
+                        this.open_page(i.into(), beside, window, cx);
+                    } else {
+                        this.chats[this.active].error =
+                            Some(result.err().unwrap_or_else(|| {
+                                "This conversation is no longer available.".into()
+                            }));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     fn layout_path(&self) -> PathBuf {
         self.home.directory.join("desktop-layout.json")
     }
@@ -270,6 +311,14 @@ impl Desktop {
         let index = self.tabs[&id].page.index;
         self.chats[index].prepare(&self.home);
         self.request_refresh(index, true, cx);
+        // Children can change while their parent's tab is hidden.
+        if self.chats[index].workflow.is_none() {
+            for child in self.chats[index].children.clone() {
+                if self.chats[child].agent {
+                    self.request_refresh(child, false, cx);
+                }
+            }
+        }
         if let Some(agent) = self.phase_agent(id) {
             self.request_refresh(agent, false, cx);
         }
@@ -418,6 +467,8 @@ impl Desktop {
         }
         let chat = tab.page.index;
         self.tabs.remove(&id);
+        #[cfg(windows)]
+        self.remove_embedded(id);
         if self.chats[chat].options.is_some()
             && !self.chats[chat].busy
             && !self.tabs.values().any(|t| t.page.index == chat)

@@ -43,22 +43,28 @@ impl Turn<'_> {
             return Ok(Next::Continue);
         }
         let mut invocation = Invocation::new(&start);
-        let mut reply = match self.stream(
+        let declared_tools = !options.tools.is_empty()
+            || !options.typed_tools.is_empty()
+            || !options.provider_tools.is_empty();
+        let streamed = self.stream(
             &mut invocation,
             Arc::clone(&model.provider),
             history,
             options,
-        )? {
+        )?;
+        // A terminal frame can arrive before the stream's next control poll.
+        // A committed stop must win over validation, recovery and checkpointing.
+        self.observe()?;
+        if let Some(interrupt @ (Interrupt::Stopped | Interrupt::Cancelled)) = self.seen.interrupt()
+        {
+            return self.abandon(&start.invocation, interrupt);
+        }
+        let mut reply = match streamed {
             Streamed::Completed(reply) => reply,
             Streamed::Interrupted(interrupt) => {
                 return self.abandon(&start.invocation, interrupt);
             }
             Streamed::Failed(error) => {
-                if let Some(interrupt @ (Interrupt::Stopped | Interrupt::Cancelled)) =
-                    self.seen.interrupt()
-                {
-                    return self.abandon(&start.invocation, interrupt);
-                }
                 let mut end =
                     RequestEnd::failed(&start.invocation, &error, provider_failure(&error));
                 end.detail = invocation.partial_detail();
@@ -91,6 +97,14 @@ impl Turn<'_> {
         };
         if let Some(reason) = reason {
             let rejected = rejection(reason, &reply, size, policy.summary_tokens);
+            if reason == "tool_requests" && declared_tools {
+                // Retry at the normal request boundary. No checkpoint, input
+                // consumption or tool dispatch is allowed for this reply.
+                end.outcome = RequestOutcome::Failed;
+                end.failure = Some(rejected.into());
+                self.write(&[entries::model_end(&end)], &[])?;
+                return Ok(Next::Continue);
+            }
             return self.reject(state, end, rejected, None);
         }
         let focus = if focus.is_empty() {
@@ -253,7 +267,27 @@ impl Turn<'_> {
         let model = summary.model;
         let focus = summary.requested.focus.as_str();
         let (anchor, through, _) = summary.plan.boundary;
-        let inline = if summary.context.profile.summary_options().inline {
+        let capabilities = &model
+            .options
+            .provider_model
+            .as_ref()
+            .expect("admitted model")
+            .support;
+        // If the provider ignored the tool restriction for this span, use
+        // the lean transcript. It declares no tools, so it cannot retry again.
+        let without_tools = state.audits.last().is_some_and(|run| {
+            run.start.purpose.as_deref() == Some(SUMMARY)
+                && run.start.through == through
+                && run
+                    .end
+                    .as_ref()
+                    .and_then(|(_, end)| end.failure.as_ref())
+                    .is_some_and(|f| f.detail["validation_reason"] == "tool_requests")
+        });
+        if summary.context.profile.summary_options().inline
+            && capabilities.tool_choice
+            && !without_tools
+        {
             let added = summary.context.added;
             let mut history = context::assemble_matching(
                 state,
@@ -271,15 +305,11 @@ impl Turn<'_> {
             history.push(ModelItem::user(prompt));
             let mut options = summary.options.clone();
             options.summarizing = true;
+            options.tool_choice = ToolChoice::None;
             let measured = context::measure(Some(host), &history, &options);
-            (measured.usage < limit).then_some((history, options, measured))
-        } else {
-            None
-        };
-        // Use the lean transcript if the profile's declarations and replay
-        // would overflow the context window.
-        if let Some(request) = inline {
-            return Ok(request);
+            if measured.usage < limit {
+                return Ok((history, options, measured));
+            }
         }
         let (history, options) = {
             let mut rows: Vec<_> = summary.plan.span.iter().copied().map(Unit::row).collect();
@@ -293,12 +323,6 @@ impl Turn<'_> {
                 ));
             }
             let history = vec![ModelItem::user(canonical_json(&json!({"transcript":rows})))];
-            let capabilities = &model
-                .options
-                .provider_model
-                .as_ref()
-                .expect("admitted model")
-                .support;
             let options = RequestOptions {
                 context_management: false,
                 presentation: Default::default(),

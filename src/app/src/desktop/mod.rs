@@ -18,6 +18,9 @@ mod context_usage;
 mod editor;
 mod options;
 mod panel;
+#[cfg(windows)]
+mod power;
+mod preferences;
 mod refresh;
 mod sidebar;
 mod transcript;
@@ -61,6 +64,7 @@ actions!(
     [
         SendPrompt,
         ApplySettings,
+        OpenSettings,
         NewChat,
         NewBrowser,
         AddressBar,
@@ -77,7 +81,7 @@ actions!(
     ]
 );
 
-fn shortcuts() -> [KeyBinding; 19] {
+fn shortcuts() -> [KeyBinding; 20] {
     [
         KeyBinding::new("enter", SendPrompt, Some("Composer > Input")),
         KeyBinding::new(
@@ -90,6 +94,7 @@ fn shortcuts() -> [KeyBinding; 19] {
         KeyBinding::new("secondary-shift-\\", SplitDown, Some("Syzygy")),
         KeyBinding::new("secondary-w", CloseTab, Some("Syzygy")),
         KeyBinding::new("secondary-k", QuickOpen, Some("Syzygy")),
+        KeyBinding::new("secondary-,", OpenSettings, Some("Syzygy")),
         KeyBinding::new("secondary-1", GroupOne, Some("Syzygy")),
         KeyBinding::new("secondary-2", GroupTwo, Some("Syzygy")),
         KeyBinding::new("secondary-3", GroupThree, Some("Syzygy")),
@@ -154,6 +159,7 @@ struct Chat {
     /// A settings change is being checked.
     configuring: bool,
     stopping: bool,
+    starting: Option<worker::Start>,
     /// A run can continue the chat without a new message.
     resumable: bool,
     submitted: Option<Submission>,
@@ -385,6 +391,7 @@ struct Desktop {
     /// Narrows model and tool choices.
     filter: Entity<InputState>,
     editor: Option<Editor>,
+    settings_page: preferences::Page,
     /// The agent editor is in place of the chat.
     editing: bool,
 }
@@ -543,6 +550,7 @@ impl Startup {
             lists: BTreeMap::new(),
             filter,
             editor: None,
+            settings_page: preferences::Page::new(cx),
             editing: false,
         };
         desktop.init_tabs(explicit.then_some(active), window, cx);
@@ -594,6 +602,8 @@ pub(super) fn open(
                     let desktop = cx.new(|cx| {
                         let desktop = startup_view.mount(window, cx);
                         desktop.watch(window, cx);
+                        #[cfg(windows)]
+                        power::watch(cx);
                         desktop
                     });
                     cx.new(|cx| Root::new(desktop, window, cx))

@@ -16,6 +16,12 @@ pub(crate) fn display_result(message: &runtime::engine::StoredMessage) -> String
     output.to_text()
 }
 
+/// Usage estimates are model context, including those in older saved chats.
+/// Match the structured notice so identical user or assistant text survives.
+pub(crate) fn visible_notice(notice: &Notice) -> bool {
+    !matches!(notice.kind, NoticeKind::Usage { .. })
+}
+
 /// An automatic retry a runtime notice announces.
 pub(crate) struct Retry {
     pub reason: String,

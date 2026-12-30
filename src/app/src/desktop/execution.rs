@@ -42,6 +42,7 @@ impl Desktop {
         let chat = &mut self.chats[index];
         if chat.loading()
             || chat.configuring
+            || chat.stopping
             || chat.submitted.is_some()
             || (chat.busy && chat.options.is_some())
             || chat.removed
@@ -76,7 +77,12 @@ impl Desktop {
     pub(super) fn stop(&mut self, index: usize, cx: &mut Context<Self>) {
         let chat = &mut self.chats[index];
         if chat.busy && !chat.stopping {
-            match self.store.stop(&chat.id) {
+            let result = if chat.starting.as_ref().is_some_and(worker::Start::claim) {
+                Ok(())
+            } else {
+                self.store.stop(&chat.id)
+            };
+            match result {
                 Ok(()) => {
                     chat.stopping = true;
                     for pending in chat.approvals.drain(..) {
@@ -107,7 +113,9 @@ impl Desktop {
             chat.transcript.retry = None;
         }
         let pending = prompt.as_ref().map(|p| (p.id.clone(), p.text.clone()));
+        chat.starting = prompt.as_ref().map(|_| worker::Start::default());
         let request = Request {
+            starting: chat.starting.clone(),
             chats: Arc::clone(&self.store),
             home: self.home.clone(),
             chat: chat.id.clone(),
@@ -126,6 +134,7 @@ impl Desktop {
             });
         if let Err(error) = worker {
             chat.busy = false;
+            chat.starting = None;
             chat.error = Some(error.to_string());
             cx.notify();
             return;
@@ -263,8 +272,10 @@ impl Desktop {
                 }
             }
             Update::Finished(result) => {
+                let completed = chat.busy && !chat.agent && chat.options.is_none();
                 chat.busy = false;
-                chat.stopping = false;
+                chat.starting = None;
+                let stopped = std::mem::take(&mut chat.stopping);
                 chat.approvals.clear();
                 let refreshed = if chat.options.is_none() {
                     chat.refresh(&self.store).map_err(|e| e.to_string())
@@ -277,7 +288,8 @@ impl Desktop {
                     (Ok(Finish::Done), Ok(())) => None,
                     (Ok(Finish::Blocked(reason)), Ok(())) => Some(blocked_message(&reason)),
                 };
-                let resume = chat.error.is_none() && chat.resumable;
+                let resume = !stopped && chat.error.is_none() && chat.resumable;
+                let offer_hooks = completed && !stopped && chat.error.is_none() && !resume;
                 // Refresh first. An input can commit even when the provider
                 // later fails or the worker loses the acknowledgement.
                 if let Some(sent) = chat.submitted.take() {
@@ -288,6 +300,8 @@ impl Desktop {
                 // A message sent as the run ended still needs a turn.
                 if resume {
                     self.start(index, None, window, cx);
+                } else if offer_hooks {
+                    self.offer_hooks(index, window, cx);
                 }
             }
         }

@@ -10,6 +10,8 @@ pub(super) struct MarkdownBlock {
     table: bool,
     version: u64,
     flow: Option<Flow>,
+    #[cfg(windows)]
+    html: Option<SharedString>,
     equation: Option<math::Equation>,
     pub(super) text: SharedString,
     pub(super) heading: Option<(u8, SharedString)>,
@@ -106,6 +108,19 @@ fn parse_document(text: &str) -> Option<::markdown::mdast::Root> {
     }
 }
 
+fn html_document(text: &str) -> bool {
+    let text = text.trim();
+    let starts = |prefix: &str| {
+        text.get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    };
+    (starts("<html") || starts("<!doctype html"))
+        && text
+            .as_bytes()
+            .last_chunk::<7>()
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"</html>"))
+}
+
 fn parse(text: &str, offset: usize, prior: Option<&MarkdownBlock>) -> Vec<MarkdownBlock> {
     use ::markdown::mdast::Node;
     // Some replies use apostrophes for a text fence. Normalize those markers
@@ -148,12 +163,20 @@ fn parse(text: &str, offset: usize, prior: Option<&MarkdownBlock>) -> Vec<Markdo
             table: false,
             version: version(text),
             flow: None,
+            #[cfg(windows)]
+            html: None,
             equation: None,
             text: text.to_owned().into(),
             gap: px(0.),
             heading: None,
         }]
     };
+    #[cfg(windows)]
+    if html_document(text) {
+        let mut blocks = whole();
+        blocks[0].html = Some(blocks[0].text.clone());
+        return blocks;
+    }
     let Some(root) = document(text) else {
         return whole();
     };
@@ -196,6 +219,17 @@ fn parse(text: &str, offset: usize, prior: Option<&MarkdownBlock>) -> Vec<Markdo
             table: matches!(node, Node::Table(_)),
             version: version(&text[start..pos.end.offset]),
             flow: Flow::parse(node, offset),
+            #[cfg(windows)]
+            html: match node {
+                Node::Code(code)
+                    if code.lang.as_deref().is_some_and(|lang| {
+                        lang.eq_ignore_ascii_case("html") || lang.eq_ignore_ascii_case("htm")
+                    }) =>
+                {
+                    Some(code.value.clone().into())
+                }
+                _ => None,
+            },
             equation: math::Equation::parse(node, &text[start..pos.end.offset]),
             heading,
             text: text[start..pos.end.offset].to_owned().into(),
@@ -223,6 +257,7 @@ impl Markdown {
         // Definitions can resolve links anywhere. Non-standard fences
         // need to know whether earlier lines opened a quoted block.
         let restart = if text.starts_with(&self.source)
+            && !html_document(text)
             && !text.contains("]:")
             && !text.contains("[^")
             && !text.contains("'''")
@@ -297,6 +332,25 @@ impl MarkdownCache {
             // changed block a fresh identity so open fences render immediately.
             let key = SharedString::from(format!("{id}-{n}-{}", block.version));
             let mut frame = div().w_full().min_w_0().mt(block.gap);
+            #[cfg(windows)]
+            if let Some(html) = &block.html {
+                let at = message.pane;
+                let html = html.clone();
+                let turn = message.turn;
+                frame = frame.flex().flex_col().gap_1().child(
+                    row()
+                        .debug_selector(move || format!("html-{at}-{turn}-{n}"))
+                        .child(
+                            Button::new(SharedString::from(format!("{key}-preview")))
+                                .small()
+                                .icon(IconName::Eye)
+                                .label("Preview HTML")
+                                .on_click(cx.listener(move |desktop, _, w, cx| {
+                                    desktop.preview_html(at, html.clone(), w, cx);
+                                })),
+                        ),
+                );
+            }
             let mut weight = FontWeight::NORMAL;
             if let Some((level, _)) = block.heading {
                 let size = match level {

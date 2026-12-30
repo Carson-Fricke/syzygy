@@ -1,5 +1,5 @@
 use super::*;
-use crate::support::{self, Gate, Script, Seen, Step};
+use crate::support::{self, Gate, Script, Seen, Step, delegating, delegating_session};
 use runtime::{
     contracts::{
         ToolCorrelation,
@@ -720,6 +720,12 @@ fn a_chat_that_outgrows_its_model_is_summarized_and_continues() {
     let requests = script.requests();
     assert_eq!(requests.len(), 4);
     assert!(requests[1].1.summarizing && requests[2].1.summarizing);
+    for (_, options) in &requests[1..=2] {
+        assert_eq!(
+            options.tool_choice,
+            runtime::contracts::model::ToolChoice::None
+        );
+    }
     assert_eq!(requests[1].0, requests[2].0);
     assert_eq!(requests[1].1.tools, requests[2].1.tools);
     let summary = texts(&requests[2].0);
@@ -1275,46 +1281,6 @@ fn the_agent_reads_a_tool_result_as_what_the_tool_reported() {
     )
     .unwrap();
     assert_eq!(render(&message), "Hello");
-}
-
-/// A chat whose agent hands work to `helper`, a saved agent on the same model.
-fn delegating(directory: &std::path::Path, permissions: &str) -> (Chats, Session) {
-    let (chats, binding) =
-        delegating_session(directory, permissions, "claude-scripted", "claude-scripted");
-    chats.create("chat", &binding).unwrap();
-    (chats, binding)
-}
-
-fn delegating_session(
-    directory: &std::path::Path,
-    permissions: &str,
-    model: &str,
-    helper_model: &str,
-) -> (Chats, Session) {
-    let home = support::home(directory);
-    let agents = json!({"agents": {
-        "primary": {"provider": "claude", "model": model, "permissions": "ask", "delegates": ["helper"]},
-        "helper": {
-            "provider": "claude",
-            "model": helper_model,
-            "permissions": permissions,
-            "instructions": "Report in one line.",
-        },
-    }});
-    fs::write(&home.catalog, agents.to_string()).unwrap();
-    let saved = crate::catalog::Agents::load(&home.catalog)
-        .unwrap()
-        .unwrap();
-    let chats = support::chats_with(&home);
-    let binding = Session {
-        config: saved
-            .get("primary")
-            .unwrap()
-            .definition(Some("primary"))
-            .unwrap(),
-        ..support::binding(directory)
-    };
-    (chats, binding)
 }
 
 const TASK: &str =

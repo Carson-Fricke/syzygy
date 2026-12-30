@@ -92,9 +92,11 @@ impl Desktop {
                 .child(value.to_owned())
         };
         for (offset, entry) in group.details.iter().enumerate() {
-            let n = group.start + offset;
+            let n = group.detail_start() + offset;
             details = match entry {
-                Work::Message(..) => unreachable!("updates separate activity groups"),
+                Work::Message(..) | Work::Spawn(_) => {
+                    unreachable!("inline entries separate activity groups")
+                }
                 Work::Background(summary) => details.child(
                     label(summary.clone(), MUTED)
                         .debug_selector(|| format!("background-{id}-{}-{n}", key.turn))

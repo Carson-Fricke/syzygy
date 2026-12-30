@@ -46,10 +46,14 @@ fn title_logo() -> impl IntoElement {
 }
 
 pub(super) fn glyph(path: &str, rgb: u32) -> Arc<Image> {
+    stroked_glyph(path, rgb, 1.7)
+}
+
+fn stroked_glyph(path: &str, rgb: u32, width: f32) -> Arc<Image> {
     // GPUI 0.2.2 passes in-memory SVG pixels through as RGBA to a BGRA renderer.
     let [_, r, g, b] = rgb.to_be_bytes();
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#{b:02x}{g:02x}{r:02x}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="{path}"/></svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#{b:02x}{g:02x}{r:02x}" stroke-width="{width}" stroke-linejoin="round" stroke-linecap="round"><path d="{path}"/></svg>"##
     );
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
 }
@@ -61,14 +65,17 @@ static FORK: LazyLock<Arc<Image>> = LazyLock::new(|| {
     )
 });
 
-pub(super) static BUBBLE: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
-    [0xaaaab5, ACTIVE_CHAT].map(|color| {
-        glyph(
-            "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3Z",
-            color,
-        )
-    })
-});
+fn bubble(color: u32) -> Arc<Image> {
+    stroked_glyph(
+        "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3Z",
+        color,
+        2.,
+    )
+}
+
+pub(super) static BUBBLE: LazyLock<[Arc<Image>; 2]> =
+    LazyLock::new(|| [0xaaaab5, ACTIVE_CHAT].map(bubble));
+static RUNNING_BUBBLE: LazyLock<Arc<Image>> = LazyLock::new(|| bubble(RUNNING_CHAT));
 static FLOW: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
     [0xaaaab5, ACTIVE_CHAT].map(|color| {
         glyph(
@@ -79,22 +86,28 @@ static FLOW: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
 });
 impl super::Chat {
     pub(super) fn symbol(&self, active: bool, phase: bool) -> AnyElement {
-        let tone = if active { ACTIVE_CHAT } else { MUTED };
+        let tone = if self.busy {
+            RUNNING_CHAT
+        } else if active {
+            ACTIVE_CHAT
+        } else {
+            MUTED
+        };
         let (symbol, color) = if !self.approvals.is_empty() {
             (IconName::Bell, 0xe9bc79)
-        } else if self.busy {
-            (IconName::LoaderCircle, 0x80d1ae)
         } else if phase || self.agent {
             (IconName::Bot, tone)
         } else if self.fork_at.is_some() {
             (IconName::Redo2, tone)
         } else {
-            let glyphs = if self.workflow.is_some() {
-                &FLOW
+            let image = if self.workflow.is_some() {
+                &FLOW[usize::from(active)]
+            } else if self.busy {
+                &RUNNING_BUBBLE
             } else {
-                &BUBBLE
+                &BUBBLE[usize::from(active)]
             };
-            return img(Arc::clone(&glyphs[usize::from(active)]))
+            return img(Arc::clone(image))
                 .size(px(16.))
                 .flex_none()
                 .into_any_element();
@@ -107,6 +120,7 @@ impl super::Chat {
 }
 
 pub(super) const ACTIVE_CHAT: u32 = 0xb6a8ff;
+pub(super) const RUNNING_CHAT: u32 = 0x80d1ae;
 pub(super) const SURFACE: u32 = 0x181818;
 pub(super) const TEXT: u32 = 0xf1f1f1;
 pub(super) const MUTED: u32 = 0xa5a5a5;
@@ -587,7 +601,7 @@ impl Desktop {
         let update = turn
             .latest_update
             .filter(|_| show_work && turn.reply_text(None).is_none());
-        if !work.active
+        if !work.inline()
             && let Some(caption) = work.label()
         {
             body = body.child(self.work_toggle(id, key, caption, cx));
@@ -623,9 +637,13 @@ impl Desktop {
                             body.child(hover.reveal(self.reply_actions(id, index, i, update, cx)));
                     }
                 }
+                if !group.agents.is_empty() {
+                    body = body.child(self.agent_block(id, group.agents, column, cx));
+                }
                 if !group.has_activity() {
                     continue;
                 }
+                let start = group.detail_start();
                 let activity_key = super::tabs::WorkKey {
                     group: Some(start),
                     ..key
@@ -733,6 +751,9 @@ impl Render for Desktop {
         self.apply_resize(window);
         #[cfg(windows)]
         self.sync_browsers(window, cx);
+        if self.settings_page.open {
+            return self.render_settings(window, cx).into_any_element();
+        }
         let viewport = window.viewport_size().width;
         let sidebar_width = super::sidebar::width(self.sidebar_width, viewport);
         // Give Markdown and the composer the same definite width on every drag frame.
@@ -752,6 +773,7 @@ impl Render for Desktop {
         let dialogs = Root::render_dialog_layer(window, cx);
         stack()
             .key_context("Syzygy")
+            .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::quick_open))
             .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::split_down))
@@ -801,6 +823,7 @@ impl Render for Desktop {
             .children(panel)
             .children(search)
             .children(dialogs)
+            .into_any_element()
     }
 }
 
@@ -808,6 +831,7 @@ impl Render for Desktop {
 #[path = "../../tests/unit/view.rs"]
 mod tests;
 
+mod agents;
 mod work;
 
 mod inline;

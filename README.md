@@ -69,11 +69,47 @@ The **â€¦** menu opens the folder or copies its path. Click the folder name
 or its chevron to collapse or expand its chats. Use the title bar's **Back** and **Forward** arrows to
 revisit chats, drafts, and subagents across workspaces.
 
-For a saved idle chat, use **… → Rename** beside the title to give the chat a
-persistent name. Its original prompt stays in the transcript.
+Use **… → Rename** beside a saved chat's title, even while the chat is running.
+Its original prompt stays in the transcript. A green chat icon indicates a
+running chat.
 
 Drag the sidebar's right edge to resize it. Pull it toward the left edge of
 the window to collapse it, then drag the slim grip to the right to reopen it.
+
+### Application settings
+
+Click **Settings** at the bottom of the sidebar or press **Ctrl+,**
+(**Cmd+,** on macOS). Settings fills the window. **Back** or **Esc** returns
+to the previous page and then to your tabs, with unsent text intact.
+Use **List** or **Grid** in each category. Select an item to inspect it,
+then use **Edit** for a full-page editor. Narrow windows show the list and
+details one at a time.
+
+- **User settings** sets default permissions and harness for new chats.
+  Explicit launch options and saved agent choices take precedence.
+- **Providers** starts browser sign-in, links Codex CLI or Claude Code,
+  and lists models. API keys entered here last until removed or the app
+  exits. Environment variables remain the persistent option.
+- **Agents** uses the current catalog, including an explicit `--config`.
+  Use **Access** to assign tools and skills. **Tools** and **Skills** let
+  you turn off defaults for new chats without changing saved assignments.
+  These defaults do not enforce a security policy on existing chats.
+- **Skills** edits personal Markdown files and `skills/<name>/SKILL.md`
+  bundles. **Plugins** manages local packages of Markdown skills in
+  `plugins.json`. A skill from a package is named `package/skill`.
+- **MCP servers** edits entries in `mcp.json`. An empty `allowed_tools`
+  list permits resources only. MCP still uses the Run commands grant.
+- **Hooks** defines completion commands in `hooks.json`. Each `argv` starts
+  with an absolute executable path. After a successful desktop run, review
+  the workspace and command and choose **Skip** or **Run once**.
+- **Workflows** edits saved definitions in `workflows.json`. Built-in
+  workflows are available for inspection.
+
+Settings uses `SYZYGY_HOME` (normally `~/.syzygy`). Personal defaults and
+category view choices live in `settings.json`. Saving a server, plugin or
+hook leaves it disabled until you explicitly enable it. The circular arrow
+reloads changes from disk. See the [integration design](docs/integrations.md)
+for planned extensions.
 
 ### Work in multiple panes
 
@@ -136,6 +172,26 @@ into can expose its visible contents to an agent with browser access.
 Grant access only to chats you trust. Manual browsing works with all
 three tools disabled.
 
+### Preview HTML from chat
+
+Click **Preview HTML** on an HTML code block to run it above the composer.
+**Open beside chat** moves the same page to a browser tab and keeps its state.
+Click an HTML file link to open it beside the conversation. **View source**
+shows the HTML as read-only text. **Show preview** loads the interactive page
+again. Switching views reloads the page.
+
+Workspace links can be relative paths, absolute Windows paths or local
+`file:` URLs. Other workspace files open in Explorer with the file selected.
+Web links open in a Syzygy browser tab. Ctrl-click a web link to use your
+default browser.
+
+File previews serve static assets from the HTML file's folder and its
+subfolders. Editing the page or a loaded stylesheet, script or image reloads
+the preview. Snippets run from memory without access to workspace files.
+Previews use a temporary loopback address and restrict scripts and resources
+to the preview origin. Use a local development server for applications that
+need an API, external dependencies or a build step.
+
 ### Workflows
 
 Ask the primary agent to run any registered workflow. It gets
@@ -177,7 +233,7 @@ delegate to steer it while it works. Hover over a completed turn and choose
 the fork icon below the reply to continue independently in the same workspace.
 Running delegates still report only to the original.
 
-Hover over a saved chat in the sidebar and open **…** to **Archive** or
+Hover over an idle saved chat in the sidebar and open **…** to **Archive** or
 **Delete** it. To bring a branch back, choose **Show archived** and then
 **Restore** from its menu. Confirming deletion removes the chat and all
 its linked descendants.
@@ -244,11 +300,17 @@ open chat the agent's saved settings.
 Your prompt stays visible above the answer. While Syzygy works, updates and
 questions appear inline. Fenced code blocks render as text arrives. Click the
 chevron under the prompt to see the work and any reasoning the provider shares.
-Each tool call has a one-line summary. Expand a call to inspect its arguments
-and result. When the turn ends, the work folds away and the final answer stays
-visible. Each pane keeps its own expanded details and scroll position. A direct
-answer with no intermediate work has no chevron. Hover over a turn to reveal
-the copy icon below the reply and copy it as Markdown.
+Expand a tool call to inspect its arguments and result. When the turn ends,
+the work folds away and the final answer stays visible. A direct answer with
+no intermediate work has no chevron. Hover over a turn to reveal the copy
+icon below the reply and copy it as Markdown.
+
+When a turn launches subagents, consecutive launches appear together under
+**Agents**. Their names, assignments and current statuses stay visible alongside
+the turn's updates after the answer arrives. Tool calls before and after each
+block have separate counts and expand independently. Click an agent to open
+its conversation and use **Back** to return. Shift-click to open it beside the
+parent. Each pane keeps its own expanded details and scroll position.
 
 Each tick on a pane's left edge
 represents one turn. Hover to preview its prompt and reply, then click to jump.

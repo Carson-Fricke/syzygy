@@ -7,7 +7,7 @@ use runtime::engine::{
 };
 
 use super::super::{
-    chats::{display_result, retrying},
+    chats::{display_result, retrying, visible_notice},
     settings::describe,
 };
 use std::{
@@ -104,20 +104,33 @@ pub(super) enum Work {
     Message(&'static str, String),
     Reasoning(String),
     Tool(ToolActivity),
+    Spawn(Spawn),
     Background(String),
 }
 
-/// One top-level update followed by its own contiguous run of activity.
-/// The first run may have no update, and an update can have no calls.
+pub(super) struct Spawn {
+    call: String,
+    pub child: String,
+    pub name: String,
+    pub assignment: String,
+}
+
+/// An optional update and consecutive launches, followed by the activity
+/// up to the next update or launch.
 pub(super) struct WorkGroup<'a> {
     pub start: usize,
     pub message: Option<(&'static str, &'a str)>,
+    pub agents: &'a [Work],
     pub details: &'a [Work],
     pub thinking: &'a str,
     pub current: bool,
 }
 
 impl WorkGroup<'_> {
+    pub fn detail_start(&self) -> usize {
+        self.start + self.agents.len()
+    }
+
     pub fn has_activity(&self) -> bool {
         !self.details.is_empty() || !self.thinking.is_empty()
     }
@@ -177,11 +190,15 @@ impl Turn {
 
     // Calls can run concurrently. A result belongs to its request, even
     // when another call started or returned in between.
-    fn tool(&mut self, id: &str) -> &mut ToolActivity {
+    fn call(&mut self, id: &str) -> &mut Work {
         let index = self
             .work
             .iter()
-            .rposition(|w| matches!(w, Work::Tool(t) if t.id == id))
+            .rposition(|w| match w {
+                Work::Tool(t) => t.id == id,
+                Work::Spawn(s) => s.call == id,
+                _ => false,
+            })
             .unwrap_or_else(|| {
                 self.work.push(Work::Tool(ToolActivity {
                     id: id.into(),
@@ -192,10 +209,7 @@ impl Turn {
                 }));
                 self.work.len() - 1
             });
-        let Work::Tool(tool) = &mut self.work[index] else {
-            unreachable!()
-        };
-        tool
+        &mut self.work[index]
     }
 
     fn finish(&mut self, summary: String, ending: Option<&'static str>) {
@@ -222,12 +236,16 @@ impl<'a> TurnWork<'a> {
     }
 
     pub fn visible(self, expanded: bool) -> bool {
-        self.active || expanded
+        self.inline() || expanded
+    }
+
+    pub fn inline(self) -> bool {
+        self.active || self.work.iter().any(|w| matches!(w, Work::Spawn(_)))
     }
 
     pub fn group_toggles(self) -> bool {
         // A completed turn's toggle already controls a lone activity group.
-        self.active
+        self.inline()
             || self
                 .groups()
                 .filter(WorkGroup::has_activity)
@@ -236,38 +254,51 @@ impl<'a> TurnWork<'a> {
     }
 
     pub fn groups(self) -> impl Iterator<Item = WorkGroup<'a>> {
-        let mut start: usize = 0;
         // Provisional text occupies the same slot as the next committed update.
         // Its reasoning belongs below that text, never above it or with earlier calls.
         let streaming = !self.partial.is_empty();
         let tail = streaming.then_some(WorkGroup {
             start: self.work.len() + 1,
             message: Some(("Assistant", self.partial)),
+            agents: &[],
             details: &[],
             thinking: self.thinking,
             current: true,
         });
-        self.work
-            .split(|w| matches!(w, Work::Message(..)))
-            .map(move |details| {
-                let end = start + details.len();
-                let message = match start.checked_sub(1).map(|i| &self.work[i]) {
-                    Some(Work::Message(label, text)) => Some((*label, text.as_str())),
-                    _ => None,
-                };
-                let current = self.active && end == self.work.len() && !streaming;
-                let group = WorkGroup {
-                    start,
-                    message,
-                    details,
-                    current,
-                    thinking: if current { self.thinking } else { "" },
-                };
-                start = end + 1;
-                group
+        // Both messages and launches interrupt tool disclosures. Keep offsets
+        // in the original work list for selection, forks and open tool details.
+        let mut rest = Some(self.work);
+        std::iter::from_fn(move || {
+            let mut items = rest.take()?;
+            let mut message = None;
+            if let [Work::Message(label, text), after @ ..] = items {
+                message = Some((*label, text.as_str()));
+                items = after;
+            }
+            let start = self.work.len() - items.len();
+            let count = items
+                .iter()
+                .take_while(|w| matches!(w, Work::Spawn(_)))
+                .count();
+            let (agents, items) = items.split_at(count);
+            let end = items
+                .iter()
+                .position(|w| matches!(w, Work::Message(..) | Work::Spawn(_)))
+                .unwrap_or(items.len());
+            let (details, remaining) = items.split_at(end);
+            rest = (!remaining.is_empty()).then_some(remaining);
+            let current = self.active && remaining.is_empty() && !streaming;
+            Some(WorkGroup {
+                start,
+                message,
+                agents,
+                details,
+                current,
+                thinking: if current { self.thinking } else { "" },
             })
-            .filter(|group| group.message.is_some() || group.has_activity())
-            .chain(tail)
+        })
+        .filter(|group| group.message.is_some() || !group.agents.is_empty() || group.has_activity())
+        .chain(tail)
     }
 }
 
@@ -524,10 +555,42 @@ impl Transcript {
                     }));
                 }
             }
-            Fact::CallStarted(start) => turn.tool(&start.call_id).started = true,
+            Fact::CallStarted(start) => {
+                if let Work::Tool(tool) = turn.call(&start.call_id) {
+                    tool.started = true;
+                }
+            }
+            Fact::Awaiting(pending) if pending.kind == "agent" && !pending.handle.contains('#') => {
+                // Later terms use child#term and continue the existing agent.
+                let Some(id) = pending.call_id.as_deref() else {
+                    return;
+                };
+                let detail = |key: &str| pending.detail.get(key)?.as_str();
+                let name = detail("task_name")
+                    .or_else(|| detail("role"))
+                    .unwrap_or("Agent");
+                let task = self
+                    .read
+                    .call(id)
+                    .and_then(|call| call.result.as_ref())
+                    .and_then(|result| result.message.result("task"))
+                    .and_then(serde_json::Value::as_str);
+                let assignment = detail("description")
+                    .filter(|text| *text != name)
+                    .or(task)
+                    .unwrap_or_default();
+                *turn.call(id) = Work::Spawn(Spawn {
+                    call: id.to_owned(),
+                    child: pending.handle.clone(),
+                    name: name.to_owned(),
+                    assignment: preview(assignment),
+                });
+            }
             Fact::CallResult(result) => {
                 let content = result.message.message.content();
-                turn.tool(&result.call_id).result = Some(display_result(&result.message));
+                if let Work::Tool(tool) = turn.call(&result.call_id) {
+                    tool.result = Some(display_result(&result.message));
+                }
                 if let Some(message) = content
                     .result()
                     .and_then(|r| r.get("operator_message"))
@@ -558,10 +621,7 @@ impl Transcript {
                     .unwrap_or_else(|| format!("Background task {id}"));
                 turn.work.push(Work::Background(label));
             }
-            Fact::Notice(read::Notice {
-                kind: NoticeKind::Usage { .. },
-                ..
-            }) => {}
+            Fact::Notice(notice) if !visible_notice(notice) => {}
             // The tool call already appears in the work group. Its extra
             // model context belongs in replay, not in the conversation UI.
             Fact::Notice(notice) if notice.message.source == runtime::engine::sources::TOOL => {}

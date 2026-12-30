@@ -7110,6 +7110,7 @@ dependencies = [
  "image",
  "latex-rust",
  "markdown",
+ "percent-encoding",
  "postgres",
  "raw-window-handle",
  "runtime",
@@ -7123,8 +7124,10 @@ dependencies = [
  "syzygy-plain",
  "tempfile",
  "tiktoken-rs",
+ "tiny_http",
  "unicode-properties",
  "unicode-segmentation",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
 ]

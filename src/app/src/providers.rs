@@ -110,11 +110,101 @@ fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
     ))
 }
 
-/// The API key the provider's environment variable holds.
+#[cfg(feature = "desktop")]
+static SESSION_KEYS: Mutex<std::collections::BTreeMap<String, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(feature = "desktop")]
+pub(crate) fn key_source(id: &str) -> Option<(String, bool)> {
+    let AuthKind::ApiKey { env } = definition(id).ok()?.0.auth else {
+        return None;
+    };
+    let temporary = SESSION_KEYS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&env);
+    Some((env, temporary))
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) enum Connection {
+    Connect(Option<String>),
+    Disconnect,
+}
+
+/// Use the same grants as the CLI. A key entered in Settings lives only in
+/// this process and never replaces an environment variable on disk.
+#[cfg(feature = "desktop")]
+pub(crate) fn change_connection(
+    id: &str,
+    accounts: &AccountStore,
+    action: Connection,
+    launch: impl FnOnce(&str) -> std::io::Result<()>,
+) -> crate::Result<()> {
+    if let Some((env, _)) = key_source(id) {
+        match action {
+            Connection::Connect(Some(key)) if !key.trim().is_empty() => {
+                // Check the candidate before replacing a working credential.
+                // Never hold the selection lock during a network request.
+                let key = key.trim();
+                let models = match definition(id)?.1 {
+                    WireKind::AnthropicMessages => {
+                        Claude::new(key, "models", anthropic_settings())?.models()?
+                    }
+                    WireKind::ChatCompletions(dialect) => {
+                        completion_client(key, dialect, "models")?.models()?
+                    }
+                    _ => return Err("This provider requires sign-in".into()),
+                };
+                SESSION_KEYS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(env, key.to_owned());
+                remember(account(id, accounts)?, &models);
+            }
+            Connection::Disconnect => {
+                SESSION_KEYS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&env);
+            }
+            _ => return Err("Enter an API key".into()),
+        }
+        return Ok(());
+    }
+    match (id, action) {
+        ("chatgpt", Connection::Connect(_)) => accounts
+            .sign_in(&ChatGpt::new()?, |url| launch(url.as_str()))
+            .map_err(crate::auth_error)?,
+        ("chatgpt", Connection::Disconnect) => accounts.forget()?,
+        ("codex", Connection::Connect(_)) => {
+            accounts.connect_codex(None).map_err(crate::auth_error)?;
+        }
+        ("codex", Connection::Disconnect) => accounts.disconnect_codex()?,
+        ("claude-subscription", Connection::Connect(_)) => {
+            anthropic::claude_subscription::connect()?;
+        }
+        ("claude-subscription", Connection::Disconnect) => {
+            anthropic::claude_subscription::sign_out()?
+        }
+        _ => return Err("Unknown provider".into()),
+    }
+    Ok(())
+}
+
+/// Resolve the credential without displaying it or passing it into a chat.
 fn api_key(spec: &ProviderSpec) -> Result<String, ProviderError> {
     let AuthKind::ApiKey { env } = &spec.auth else {
         return Err(ProviderError::invalid("missing API key source"));
     };
+    #[cfg(feature = "desktop")]
+    if let Some(key) = SESSION_KEYS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(env)
+    {
+        return Ok(key.clone());
+    }
     std::env::var(env)
         .ok()
         .filter(|key| !key.trim().is_empty())
@@ -137,11 +227,18 @@ fn completions(
     dialect: Dialect,
     model: &str,
 ) -> Result<ChatCompletions, ProviderError> {
+    completion_client(&api_key(spec)?, dialect, model)
+}
+fn completion_client(
+    key: &str,
+    dialect: Dialect,
+    model: &str,
+) -> Result<ChatCompletions, ProviderError> {
     let settings = match dialect {
         Dialect::DeepSeek => openrouter::Settings::deepseek(),
         Dialect::OpenRouter | Dialect::Plain => openrouter::Settings::default(),
     };
-    ChatCompletions::new(&api_key(spec)?, model, settings)
+    ChatCompletions::new(key, model, settings)
 }
 
 /// Open `provider` for the requests `chat` makes of `model`.

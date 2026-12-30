@@ -13,7 +13,7 @@ mod attachments_tests;
 #[path = "workflow_chat.rs"]
 mod workflow_chat;
 
-fn mount_desktop(
+pub(super) fn mount_desktop(
     cx: &mut gpui::TestAppContext,
     start: Startup,
 ) -> (Entity<Desktop>, &mut gpui::VisualTestContext) {
@@ -359,6 +359,79 @@ fn work_chat(dir: &tempfile::TempDir, script: &Arc<support::Script>) -> Startup 
         ..Default::default()
     };
     Startup::load(home, options, Some("chat".into()), store).unwrap()
+}
+
+#[gpui::test]
+fn agent_launch_stays_visible_and_opens_the_child_in_either_pane(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (store, binding) = support::delegating(&root, "ask");
+    let script = Arc::new(support::Script::default());
+    let task = r#"{"description":"Count files","prompt":"Count the files.","subagent_type":"helper","run_in_background":false}"#;
+    script.reply("one", "Checking.", &[("a", "Agent", task)]);
+    script.child(vec![support::Step::Complete(support::reply(
+        "child",
+        "Four.",
+        &[],
+    ))]);
+    script.reply("two", "Four files.", &[]);
+    let run = support::run(&binding, &script, &Arc::default(), false);
+    store
+        .drive("chat", run, Some(Prompt::new("in", "Count files")))
+        .unwrap();
+    let child = store.engine().agents("chat").unwrap()[0].id().to_owned();
+    let start = Startup::load(
+        support::home(&root),
+        ChatOptions {
+            workspace: root,
+            ..Default::default()
+        },
+        Some("chat".into()),
+        store,
+    )
+    .unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    let selector = "agent-1-helper-Done";
+    let wide = cx.debug_bounds(selector).unwrap();
+    assert_eq!(wide.size.height, px(36.));
+    assert!(cx.debug_bounds("work-toggle-1-0").is_none());
+    cx.update(|_, cx| {
+        let desktop = view.read(cx);
+        let work = desktop.chats[desktop.active].transcript.turn_work(0);
+        let launch = work.groups().flat_map(|g| g.agents).next().unwrap();
+        let transcript::Work::Spawn(agent) = launch else {
+            panic!()
+        };
+        assert_eq!(agent.name, "helper");
+        assert_eq!(agent.assignment, "Count files");
+    });
+    cx.simulate_click(wide.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            assert_eq!(d.chats[d.active].id, child);
+            assert_eq!(d.layout.visible().len(), 1);
+            d.navigate(false, w, cx);
+        });
+    });
+    cx.run_until_parked();
+    let row = cx.debug_bounds(selector).unwrap();
+    cx.simulate_click(
+        row.center(),
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    cx.simulate_resize(size(px(1060.), px(900.)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let d = view.read(cx);
+        assert_eq!(d.chats[d.active].id, child);
+        assert_eq!(d.layout.visible().len(), 2);
+    });
+    assert!(cx.debug_bounds(selector).unwrap().size.height >= px(48.));
 }
 
 #[gpui::test]
@@ -1234,6 +1307,60 @@ fn composer_clips_only_the_chat_title_across_split_resizes(cx: &mut gpui::TestAp
         assert_eq!(cx.debug_bounds("location-line-1").unwrap(), short);
         assert_eq!(cx.debug_bounds("location-status-1"), badge);
     }
+}
+
+#[gpui::test]
+fn running_chat_keeps_rename_available_in_the_sidebar(cx: &mut gpui::TestAppContext) {
+    use gpui_component::WindowExt;
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    store.create("chat", &support::binding(dir.path())).unwrap();
+    let start = Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    let menu = cx.debug_bounds("chat-menu-0").unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            d.chats[0].busy = true;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("chat-menu-0").unwrap(), menu);
+    cx.simulate_click(menu.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(cx.update(|w, cx| w.has_active_dialog(cx)));
+    // GPUI's test window doesn't run the next-frame focus callback.
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    cx.simulate_input("renamed");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!cx.update(|w, cx| w.has_active_dialog(cx)));
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            assert!(d.chats[0].busy);
+            assert_eq!(d.chats[0].title, "renamed");
+            assert!(!d.chats[0].can_archive_or_delete());
+            d.archive_chat(0, w, cx);
+            d.confirm_delete(0, w, cx);
+            assert!(!d.chats[0].archived && !w.has_active_dialog(cx));
+            d.receive(0, Update::Finished(Ok(Finish::Done)), w, cx);
+            assert_eq!(d.chats[0].title, "renamed");
+            assert_eq!(
+                d.store.engine().chat("chat").unwrap().attributes["title"],
+                "renamed"
+            );
+            assert!(d.chats[0].can_archive_or_delete());
+        })
+    });
 }
 
 #[gpui::test]

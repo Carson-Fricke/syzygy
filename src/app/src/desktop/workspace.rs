@@ -370,6 +370,21 @@ impl Desktop {
         let browser = t.browser.as_ref().map(|pane| self.browser_pane(pane, cx));
         #[cfg(not(windows))]
         let browser = None::<Div>;
+        #[cfg(windows)]
+        let embedded = self.embedded_browser(id).map(|pane| {
+            div()
+                .debug_selector(move || format!("inline-preview-{id}"))
+                .w_full()
+                .h(relative(0.42))
+                .max_h(px(520.))
+                .min_h_0()
+                .flex_none()
+                .border_t_1()
+                .border_color(rgb(view::LINE))
+                .child(self.browser_pane(pane, cx))
+        });
+        #[cfg(not(windows))]
+        let embedded = None::<Div>;
         let pane = if let Some(browser) = browser {
             browser
         } else if chat.workflow.is_some() {
@@ -442,6 +457,7 @@ impl Desktop {
                 |el| el.child(self.workflow_pane(id, column, window, cx)),
             )
             .child(pane)
+            .children(embedded)
             .when(!t.is_browser() && chat.workflow.is_none(), |el| {
                 el.child(self.composer(id, column, &view, cx))
             })

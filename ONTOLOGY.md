@@ -26,7 +26,7 @@ Scope: `src/app/src/chats.rs`, `src/app/src/chats/`, `src/app/src/sessions.rs`
 Owns binding saved settings to a host, opening transports, approvals, driving ready work and keeping desktop command sessions available across app restarts. Uses engine state and shared tools. The host waits for scheduled retries and starts eligible work. It must not classify provider errors, compute retry policy or implement process I/O twice.
 
 ### Catalog and accounts
-Scope: `src/app/src/catalog.rs`, `src/app/src/providers.rs`, `src/app/src/settings.rs`
+Scope: `src/app/src/catalog.rs`, `src/app/src/catalog/`, `src/app/src/providers.rs`, `src/app/src/settings.rs`
 
 Owns installation, defaults, saved overrides, model discovery caches and which credentials or provider to select. Uses adapter descriptions and harness registration. Protocol authentication and model limits belong to adapters.
 

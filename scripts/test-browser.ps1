@@ -1,4 +1,4 @@
-param([string]$Base)
+param([string]$Base, [string]$PreviewUrl)
 $ErrorActionPreference = 'Stop'
 if (!$Base) {
     $exe = & "$PSScriptRoot\browser.ps1" -Build
@@ -13,8 +13,13 @@ $parent.Width = 1000
 $parent.Height = 720
 $parent.Show()
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-$listener.Start()
-$url = "http://127.0.0.1:$($listener.LocalEndpoint.Port)/"
+if ($PreviewUrl) {
+    if ($PreviewUrl -notmatch '^http://127\.0\.0\.1:\d+/') { throw 'Expected a loopback preview' }
+    $url = $PreviewUrl
+} else {
+    $listener.Start()
+    $url = "http://127.0.0.1:$($listener.LocalEndpoint.Port)/"
+}
 $p=[System.Diagnostics.Process]::new()
 $p.StartInfo.FileName="$base\syzygy-browser.exe"
 $p.StartInfo.WorkingDirectory=$base
@@ -35,7 +40,7 @@ function Wait-BrowserEvent([string]$Name) {
         $line = $p.StandardOutput.ReadLineAsync()
         while (!$line.IsCompleted) {
             [Windows.Forms.Application]::DoEvents()
-            if ($listener.Pending()) {
+            if (!$PreviewUrl -and $listener.Pending()) {
                 $client = $listener.AcceptTcpClient()
                 $stream = $client.GetStream()
                 $reader = [IO.StreamReader]::new($stream)

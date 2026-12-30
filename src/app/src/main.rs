@@ -19,7 +19,7 @@ mod terminal;
 mod windows_startup;
 
 use catalog::{Agents, Home};
-use chats::{Chats, WORKSPACE, display_result};
+use chats::{Chats, WORKSPACE, display_result, visible_notice};
 use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser};
 use runtime::engine::configuration::{
     Account, AgentConfig, Configuration, ContextSize, Facts, Field, Speed,
@@ -479,6 +479,7 @@ fn show(chats: &Chats, chat: &str) -> Result<()> {
 /// Print one recorded event: a message, a call that started, or a stop.
 fn show_event(event: &Event) -> Result<()> {
     match &event.fact {
+        Fact::Notice(notice) if !visible_notice(notice) => {}
         Fact::CallStarted(call) => println!("Started {}", printable(&call.call_id)),
         Fact::Control(control) if control.action == ControlAction::Stop => println!("Stopped."),
         Fact::Reply(reply) => {
@@ -533,6 +534,16 @@ impl ChatOptions {
     /// account's models are looked up only when there is no catalog and no
     /// agent, catalog or model was named.
     fn agent(
+        &self,
+        home: &Home,
+        models: impl FnOnce() -> Result<Vec<ServedModel>>,
+    ) -> Result<(Option<String>, Agent)> {
+        let (name, mut agent) = self.selected_agent(home, models)?;
+        home.apply_defaults(name.as_deref(), &mut agent)?;
+        Ok((name, agent))
+    }
+
+    fn selected_agent(
         &self,
         home: &Home,
         models: impl FnOnce() -> Result<Vec<ServedModel>>,

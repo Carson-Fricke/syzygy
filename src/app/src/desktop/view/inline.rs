@@ -442,18 +442,27 @@ impl Line {
         } else {
             let (ranges, links): (Vec<_>, Vec<_>) = self.links.iter().cloned().unzip();
             let link_id = SharedString::from(format!("{}-link-{}", paint.id, self.start));
-            view = view.child(InteractiveText::new(link_id, content).on_click(
-                ranges,
-                move |i, _, cx| {
-                    let url = &links[i];
-                    if url.starts_with("https://")
-                        || url.starts_with("http://")
-                        || url.starts_with("mailto:")
-                    {
-                        cx.open_url(url);
-                    }
-                },
-            ));
+            #[cfg(windows)]
+            let click = {
+                let at = paint.message.pane;
+                cx.processor(move |desktop, i: usize, w, cx| {
+                    desktop.open_link(at, &links[i], w, cx)
+                })
+            };
+            #[cfg(not(windows))]
+            let click = move |i: usize, _: &mut Window, cx: &mut App| {
+                let url = &links[i];
+                if url.starts_with("https://")
+                    || url.starts_with("http://")
+                    || url.starts_with("mailto:")
+                {
+                    cx.open_url(url);
+                }
+            };
+            let (pane, turn, number) = (paint.message.pane, paint.message.turn, paint.number);
+            view = view
+                .debug_selector(move || format!("link-{pane}-{turn}-{number}"))
+                .child(InteractiveText::new(link_id, content).on_click(ranges, click));
         }
         paint.message.listen_text(
             paint.number,

@@ -2,7 +2,10 @@
 use super::motion::{self, Button, Hover, HoverExt};
 use super::{
     Desktop,
-    view::{ACTIVE_CHAT, HOVER, MUTED, SIDEBAR, TEXT, fading_label, icon, label, row, stack},
+    view::{
+        ACTIVE_CHAT, HOVER, MUTED, RUNNING_CHAT, SIDEBAR, TEXT, fading_label, icon, label, row,
+        stack,
+    },
     workflow,
 };
 use gpui::{prelude::*, *};
@@ -347,7 +350,8 @@ impl Desktop {
         }
         // Split the menu slot between the visible title and the space outside
         // its clip. The total width, menu anchor and status dot stay fixed.
-        let slot = if chat.manageable() { px(24.) } else { px(0.) };
+        let show_menu = chat.can_rename();
+        let slot = if show_menu { px(24.) } else { px(0.) };
         let reserved = if active { slot } else { slot * hover.amount };
         let mut content = row()
             .relative()
@@ -363,9 +367,10 @@ impl Desktop {
                 .text_color(rgb(if active { TEXT } else { 0xcacacf }))
                 .debug_selector(|| format!("chat-title-{i}")),
             );
-        if chat.manageable() {
+        if show_menu {
             let desktop = cx.weak_entity();
             let archive = if chat.archived { "Restore" } else { "Archive" };
+            let disabled = !chat.can_archive_or_delete();
             let menu = Button::new(("chat-menu", i))
                 .ghost()
                 .xsmall()
@@ -377,13 +382,19 @@ impl Desktop {
                     menu.item(PopupMenuItem::new("Rename…").on_click(move |_, w, cx| {
                         let _ = rename.update(cx, |this, cx| this.prompt_rename(i, w, cx));
                     }))
-                    .item(PopupMenuItem::new(archive).on_click(move |_, w, cx| {
-                        let _ = toggle.update(cx, |this, cx| this.archive_chat(i, w, cx));
-                    }))
+                    .item(PopupMenuItem::new(archive).disabled(disabled).on_click(
+                        move |_, w, cx| {
+                            let _ = toggle.update(cx, |this, cx| this.archive_chat(i, w, cx));
+                        },
+                    ))
                     .separator()
-                    .item(PopupMenuItem::new("Delete…").on_click(move |_, w, cx| {
-                        let _ = delete.update(cx, |this, cx| this.confirm_delete(i, w, cx));
-                    }))
+                    .item(
+                        PopupMenuItem::new("Delete…").disabled(disabled).on_click(
+                            move |_, w, cx| {
+                                let _ = delete.update(cx, |this, cx| this.confirm_delete(i, w, cx));
+                            },
+                        ),
+                    )
                 });
             content = content.child(
                 row()
@@ -411,7 +422,7 @@ impl Desktop {
                         .flex_none()
                         .size(px(6.))
                         .rounded_full()
-                        .bg(rgb(if chat.busy { 0x80d1ae } else { ACTIVE_CHAT })),
+                        .bg(rgb(if chat.busy { RUNNING_CHAT } else { ACTIVE_CHAT })),
                 )
             })
             .on_hover(hover.listener())
@@ -695,6 +706,22 @@ impl Desktop {
                     .on_click(cx.listener(|this, _, window, cx| this.add_workspace(window, cx)))
                     .child(icon(IconName::Plus, 16.))
                     .child(div().text_size(px(14.)).child("Open workspace")),
+            )
+            .child(
+                row()
+                    .id("open-settings")
+                    .debug_selector(|| "open-settings".into())
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|el| el.bg(rgb(HOVER)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings(&super::OpenSettings, window, cx)
+                    }))
+                    .child(icon(IconName::Settings2, 16.))
+                    .child(div().text_size(px(14.)).child("Settings")),
             )
     }
 

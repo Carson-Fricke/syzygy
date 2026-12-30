@@ -23,6 +23,39 @@ use syzygy_local_tools::{Approval, Approve};
 
 use crate::{Session, catalog::Home, providers};
 
+#[cfg(feature = "desktop")]
+impl Chats {
+    /// Execute only the exact completion hook reviewed by the operator.
+    pub(crate) fn run_approved_hook(
+        &self,
+        name: &str,
+        argv: &[String],
+        workspace: &std::path::Path,
+    ) -> std::result::Result<(), String> {
+        let current = self.home.hooks().map_err(|e| e.to_string())?;
+        if !current
+            .get(name)
+            .is_some_and(|h| !h.disabled && h.argv == argv)
+        {
+            return Err("The definition changed after approval.".to_string());
+        }
+        let ran = syzygy_local_tools::process::run(
+            argv,
+            workspace,
+            std::time::Duration::from_secs(60),
+            4096,
+        )
+        .map_err(|e| e.to_string())?;
+        if ran.timed_out {
+            Err("Timed out".into())
+        } else if ran.code == Some(0) {
+            Ok(())
+        } else {
+            Err(format!("Exit status {:?}\n{}", ran.code, ran.stderr))
+        }
+    }
+}
+
 /// What a chat's requests can use: its model, tools, skills and delegates.
 pub(super) fn registry(
     home: &Home,

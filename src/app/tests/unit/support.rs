@@ -148,7 +148,10 @@ impl Transport for Script {
     }
 
     fn support(&self) -> Support {
-        Support::default()
+        Support {
+            tool_choice: true,
+            ..Support::default()
+        }
     }
 
     fn send(
@@ -291,4 +294,44 @@ pub(crate) fn run(binding: &Session, script: &Arc<Script>, seen: &Arc<Seen>, all
         move |event: &Event| lock(&observe.events).push(event.clone()),
     )
     .unwrap()
+}
+
+/// A chat whose agent hands work to `helper`, a saved agent on the same model.
+pub(crate) fn delegating(directory: &Path, permissions: &str) -> (Chats, Session) {
+    let (chats, binding) =
+        delegating_session(directory, permissions, "claude-scripted", "claude-scripted");
+    chats.create("chat", &binding).unwrap();
+    (chats, binding)
+}
+
+pub(crate) fn delegating_session(
+    directory: &Path,
+    permissions: &str,
+    model: &str,
+    helper_model: &str,
+) -> (Chats, Session) {
+    let home = home(directory);
+    let agents = serde_json::json!({"agents": {
+        "primary": {"provider": "claude", "model": model, "permissions": "ask", "delegates": ["helper"]},
+        "helper": {
+            "provider": "claude",
+            "model": helper_model,
+            "permissions": permissions,
+            "instructions": "Report in one line.",
+        },
+    }});
+    std::fs::write(&home.catalog, agents.to_string()).unwrap();
+    let saved = crate::catalog::Agents::load(&home.catalog)
+        .unwrap()
+        .unwrap();
+    let chats = chats_with(&home);
+    let binding = Session {
+        config: saved
+            .get("primary")
+            .unwrap()
+            .definition(Some("primary"))
+            .unwrap(),
+        ..binding(directory)
+    };
+    (chats, binding)
 }

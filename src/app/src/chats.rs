@@ -43,7 +43,7 @@ use host::{AppHost, Open, OpenProvider, Runs, registry, tasks, unasked};
 use observed::Observed;
 #[cfg(test)]
 use text::tool_output;
-pub(crate) use text::{display_result, render, retrying};
+pub(crate) use text::{display_result, render, retrying, visible_notice};
 use text::{reason, record_message};
 
 /// The log workspace that holds the app's chats.

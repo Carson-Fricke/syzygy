@@ -15,6 +15,8 @@ use std::{
 #[derive(serde::Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Server {
+    #[serde(default)]
+    disabled: bool,
     command: Option<PathBuf>,
     url: Option<String>,
     bearer_token_env: Option<String>,
@@ -23,6 +25,31 @@ struct Server {
     args: Vec<String>,
 }
 type Servers = BTreeMap<String, Server>;
+
+/// Validate an operator edit without opening a connection. Return the same
+/// redacted destination that an approval would show.
+pub fn validate_server(value: &Value) -> Result<String, String> {
+    let server: Server = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    server.endpoint()
+}
+
+fn configured(data: &[u8]) -> Result<Servers, String> {
+    let mut servers: Servers =
+        serde_json::from_slice(data).map_err(|e| format!("invalid MCP configuration: {e}"))?;
+    servers.retain(|_, server| !server.disabled);
+    Ok(servers)
+}
+
+#[test]
+fn disabled_servers_are_excluded_from_discovery_and_direct_dispatch() {
+    let servers = configured(br#"{"on":{"url":"https://example.org/mcp"},"off":{"disabled":true,"url":"https://example.org/mcp"}}"#).unwrap();
+    assert_eq!(servers.keys().collect::<Vec<_>>(), ["on"]);
+    assert!(validate_server(&json!({"command":"relative"})).is_err());
+    assert_eq!(
+        validate_server(&json!({"url":"https://example.org/mcp?secret=hidden"})).unwrap(),
+        "https://example.org/mcp"
+    );
+}
 
 pub fn specs(configured: bool) -> &'static [Value] {
     static SPECS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(declarations);
@@ -84,8 +111,7 @@ impl Sessions {
         args: &Map<String, Value>,
     ) -> Result<ToolOutcome, ToolError> {
         let servers: Servers = match config.map(std::fs::read).transpose() {
-            Ok(Some(data)) => serde_json::from_slice(&data)
-                .map_err(|e| format!("invalid MCP configuration: {e}"))?,
+            Ok(Some(data)) => configured(&data)?,
             Ok(None) => Servers::new(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Servers::new(),
             Err(e) => return Err(e.to_string().into()),

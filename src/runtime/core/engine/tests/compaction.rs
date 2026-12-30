@@ -961,8 +961,12 @@ fn rejected(summary: Vec<Step>, reason: &str) {
         .unwrap();
     assert_eq!(
         text,
-        format!("Reply interrupted: Compaction summary rejected: {reason}.")
+        format!(
+            "Reply interrupted: {}",
+            failure["message"].as_str().unwrap()
+        )
     );
+    assert!(!text.contains("tool_requests"));
     assert_eq!(f.engine.activity("chat").unwrap(), Activity::Blocked);
     assert_eq!(f.turn("chat").requests, 0, "no retry by itself");
 
@@ -971,6 +975,36 @@ fn rejected(summary: Vec<Step>, reason: &str) {
     f.send("chat", "again", "Try again");
     assert_eq!(f.turn("chat").ended, Ended::Idle);
     assert_eq!(f.engine.checkpoints("chat").unwrap().len(), 1);
+}
+
+#[test]
+fn stop_beats_an_invalid_summary_arriving_during_the_same_poll() {
+    use syzygy_runtime_engine::{Action, Control};
+    let f = fixture();
+    f.seed("chat", 0, 6, 1_000);
+    f.send("chat", "pending", "Still pending");
+    let gate = Gate::new();
+    f.script.then(vec![
+        Step::Gate(Arc::clone(&gate)),
+        Step::Complete(reply("summary-1", "", &[("unexpected", "count", "{}")])),
+    ]);
+    let engine = f.engine.clone();
+    let running = thread::spawn(move || engine.turn("chat"));
+    gate.reached();
+    f.engine
+        .control("chat", Control::new(Action::Stop))
+        .unwrap();
+    gate.open();
+    let Turned::Ran(outcome) = running.join().unwrap().unwrap() else {
+        panic!("busy");
+    };
+    assert_eq!((outcome.ended, outcome.requests), (Ended::Stopped, 1));
+    assert!(f.engine.checkpoints("chat").unwrap().is_empty());
+    assert_eq!(f.runs.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        f.audits("chat", "summary")[0].1.as_ref().unwrap().body["outcome"],
+        "interrupted"
+    );
 }
 
 #[test]

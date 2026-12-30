@@ -117,7 +117,8 @@ pub fn skill_files<'a>(ws: &'a Workspace, dir: &Path) -> impl Iterator<Item = Sk
     })
 }
 
-/// A trusted host catalog contains flat Markdown files keyed by their stems.
+/// A trusted host catalog can contain flat Markdown files and skill folders.
+/// A flat file wins over a folder with the same name, in either read order.
 /// Preserve the content verbatim, and report unreadable files to the host.
 pub fn saved_skills(directory: &Path) -> io::Result<BTreeMap<String, String>> {
     let mut skills = BTreeMap::new();
@@ -127,7 +128,20 @@ pub fn saved_skills(directory: &Path) -> io::Result<BTreeMap<String, String>> {
         Err(e) => return Err(e),
     };
     for file in files {
-        let path = file?.path();
+        let entry = file?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            let bundle = path.join("SKILL.md");
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && bundle.is_file()
+                && !bundle.is_symlink()
+                && let std::collections::btree_map::Entry::Vacant(slot) =
+                    skills.entry(name.to_owned())
+            {
+                slot.insert(fs::read_to_string(bundle)?);
+            }
+            continue;
+        }
         let name = path.file_stem().and_then(|name| name.to_str());
         if let Some(name) = name
             && path.extension().is_some_and(|kind| kind == "md")
