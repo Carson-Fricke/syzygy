@@ -53,7 +53,7 @@ struct Watched(Arc<Cell>);
 
 impl Drop for Watched {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.0.terminate();
     }
 }
 

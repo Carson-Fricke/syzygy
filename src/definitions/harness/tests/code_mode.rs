@@ -819,12 +819,18 @@ fn a_yielded_script_runs_on_and_answers_only_its_own_conversation() {
 #[test]
 fn a_terminated_script_stops() {
     let session = Session::named("terminates");
+    // Wait for an actual tool call before stopping, even on a busy runner.
     let busy = session.exec(
-        "// @exec: {\"yield_time_ms\": 100}\ntext('start');
-         for (;;) { await tools.tick_tock(); await new Promise(done => setTimeout(done, 25)) }",
+        "await tools.tick_tock(); text('start'); await yield_control();
+         for (;;) { await new Promise(done => setTimeout(done, 25)); await tools.tick_tock() }",
     );
-    let stopped = session.wait(json!({"cell_id": cell(&busy), "terminate": true}));
-    assert!(stopped.ok);
+    let id = cell(&busy);
+    assert_eq!(
+        output(&busy, &format!("Script running with cell ID {id}")),
+        "start"
+    );
+    let stopped = session.wait(json!({"cell_id": id, "terminate": true}));
+    assert!(stopped.ok, "{stopped:?}");
     assert_eq!(output(&stopped, "Script terminated"), "");
     sleep(Duration::from_millis(50));
     let ticks = session.ticks.load(Ordering::Relaxed);

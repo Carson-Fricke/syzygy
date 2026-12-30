@@ -95,13 +95,6 @@ impl Cell {
         Some(waited.unwrap_or_else(PoisonError::into_inner).0)
     }
 
-    /// Tell the script to stop.
-    pub fn cancel(&self) {
-        let _state = self.state();
-        self.cancelled.store(true, Ordering::Release);
-        self.changed.notify_all();
-    }
-
     /// Why the script may not go on, if it may not.
     pub fn stopped(&self) -> Option<String> {
         if self.cancelled.load(Ordering::Acquire) {
@@ -209,8 +202,11 @@ impl Cell {
     /// Stop the script. Gives what it did since the last call, and how it
     /// ended if it already had.
     pub fn terminate(&self) -> (Output, Option<End>) {
-        self.cancel();
         let mut state = self.state();
+        // Keep the lock through the snapshot. Otherwise the awakened worker
+        // can publish the cancellation itself as a pre-existing script error.
+        self.cancelled.store(true, Ordering::Release);
+        self.changed.notify_all();
         (take(&mut state.output), state.end.take())
     }
 }
@@ -310,4 +306,32 @@ fn budget(items: Vec<Part>, tokens: usize) -> Vec<Part> {
         });
     }
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn termination_keeps_errors_published_before_the_stop() {
+        let cell = Cell::new();
+        cell.text("before".into());
+        cell.end(End::Failed("script error".into()));
+        let (output, end) = cell.terminate();
+        assert!(matches!(end, Some(End::Failed(message)) if message == "script error"));
+        assert_eq!(output.items[0].to_text(), "before");
+    }
+
+    #[test]
+    fn termination_excludes_the_error_it_triggers() {
+        let cell = Cell::new();
+        let (_, end) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                cell.sleep(Instant::now() + Duration::from_secs(5));
+                cell.end(End::Failed(cell.stopped().unwrap()));
+            });
+            cell.terminate()
+        });
+        assert!(end.is_none());
+    }
 }
