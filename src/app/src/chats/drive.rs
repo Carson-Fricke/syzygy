@@ -303,18 +303,7 @@ impl Chats {
             Some(Status::Blocked { failure, .. }) => failure,
             _ => None,
         };
-        let message = reason(failure.as_ref());
-        let reason = match &failure {
-            Some(failure) if failure.kind == failures::FILTERED => {
-                format!("The provider filtered the response. {message}")
-            }
-            Some(Failure {
-                status: Some(status),
-                ..
-            }) => format!("{message} (HTTP {status})"),
-            _ => message.to_owned(),
-        };
-        Ok(reason)
+        Ok(failure_reason(failure.as_ref()))
     }
 
     /// Wait while the chat waits for a scheduled continuation. Anything that

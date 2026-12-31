@@ -122,6 +122,22 @@ impl Desktop {
                 None,
             )
         };
+        let problem = agent
+            .problem
+            .clone()
+            .filter(|_| status == Some(Lifecycle::Failed))
+            .map(|problem| {
+                div()
+                    .debug_selector(|| format!("agent-problem-{pane}-{}", agent.name))
+                    .ml(px(if narrow { 22. } else { 24. }))
+                    .mr(px(23.))
+                    .when(!narrow, |el| el.pb(px(8.)))
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .text_color(rgb(color))
+                    .line_clamp(2)
+                    .child(problem)
+            });
         let line = line.child(
             label(caption, color)
                 .flex_none()
@@ -148,6 +164,7 @@ impl Desktop {
                     .text_color(motion::mix(rgb(0xbcbcbc), rgb(TEXT), t))
                     .child(line.child(arrow))
                     .children(second)
+                    .children(problem)
             })
     }
 }

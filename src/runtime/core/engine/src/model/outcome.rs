@@ -313,11 +313,11 @@ pub(crate) fn partial(
     stopped: bool,
 ) -> Result<SessionMessage, Error> {
     let fallback = if failure.is_some() {
-        "Model generation interrupted by provider failure."
+        read::UNWRITTEN_FAILED
     } else if stopped {
-        "Model turn stopped before it completed."
+        read::UNWRITTEN_STOPPED
     } else {
-        "Model turn interrupted by new operator input."
+        read::UNWRITTEN_STEERED
     };
     let mut result = Map::new();
     result.insert("invocation".into(), invocation.into());

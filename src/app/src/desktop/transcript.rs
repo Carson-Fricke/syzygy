@@ -2,14 +2,15 @@
 //! chat's log.
 
 use runtime::engine::{
+    Lifecycle,
     configuration::Resolution,
     read::{self, Cause, Event, Fact, NoticeKind, failures},
 };
 
-use super::super::{
-    chats::{display_result, retrying, visible_notice},
-    settings::describe,
-};
+mod notices;
+pub(super) use notices::{Level, Notice};
+
+use super::super::{chats::display_result, settings::describe};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -82,8 +83,12 @@ pub(super) struct Turn {
     pub latest_update: Option<SavedUpdate>,
     pub work: Vec<Work>,
     pub summary: Option<String>,
+    /// How much work the reply in `summary` followed.
+    answered: usize,
     /// Why the turn ended without a completed reply.
     pub ending: Option<&'static str>,
+    /// The failure that holds the turn, until a request takes it up again.
+    pub fault: Option<Notice>,
     pub partial: String,
     pub thinking: String,
     /// Settings that changed after the turn, before the next.
@@ -99,11 +104,12 @@ pub(super) struct SavedUpdate {
 }
 
 pub(super) enum Work {
-    Message(&'static str, String),
+    Message(String),
     Reasoning(String),
     Tool(ToolActivity),
     Spawn(Spawn),
     Background(String),
+    Notice(Notice),
 }
 
 pub(super) struct Spawn {
@@ -111,13 +117,15 @@ pub(super) struct Spawn {
     pub child: String,
     pub name: String,
     pub assignment: String,
+    /// Why its newest assignment failed.
+    pub problem: Option<String>,
 }
 
 /// An optional update and consecutive launches, followed by the activity
 /// up to the next update or launch.
 pub(super) struct WorkGroup<'a> {
     pub start: usize,
-    pub message: Option<(&'static str, &'a str)>,
+    pub message: Option<&'a str>,
     pub agents: &'a [Work],
     pub details: &'a [Work],
     pub thinking: &'a str,
@@ -147,18 +155,30 @@ pub(super) struct ToolActivity {
 }
 
 impl Turn {
-    fn save_update(&mut self, text: String, through: u64) {
-        self.work.push(Work::Message("Assistant", text));
-        self.latest_update = Some(SavedUpdate {
-            start: self.work.len(),
-            through,
-        });
+    /// Keep `text` at `at` in the work, where a fork may cut `through` it.
+    fn save_update(&mut self, at: usize, text: String, through: Option<u64>) {
+        self.work.insert(at, Work::Message(text));
+        if let Some(through) = through {
+            self.latest_update = Some(SavedUpdate {
+                start: at + 1,
+                through,
+            });
+        }
+    }
+
+    /// What a settled turn shows in place of a reply with no text.
+    pub fn without_text(&self) -> &str {
+        match (&self.fault, self.ending) {
+            (Some(fault), _) => &fault.title,
+            (None, Some(ending)) => ending,
+            (None, None) => "Completed without a text response.",
+        }
     }
 
     pub fn reply_text(&self, update: Option<SavedUpdate>) -> Option<&str> {
         match update {
             Some(update) => match self.work.get(update.start.checked_sub(1)?)? {
-                Work::Message(_, text) => Some(text),
+                Work::Message(text) => Some(text),
                 _ => None,
             },
             None => self.summary.as_deref().filter(|text| !text.is_empty()),
@@ -192,6 +212,10 @@ impl Turn {
     fn finish(&mut self, summary: String, ending: Option<&'static str>) {
         self.partial.clear();
         self.thinking.clear();
+        // Later events can settle the turn again. Its reply stays put.
+        if self.summary.is_none() {
+            self.answered = self.work.len();
+        }
         self.summary = Some(summary);
         self.ending = ending;
     }
@@ -236,7 +260,7 @@ impl<'a> TurnWork<'a> {
         let streaming = !self.partial.is_empty();
         let tail = streaming.then_some(WorkGroup {
             start: self.work.len() + 1,
-            message: Some(("Assistant", self.partial)),
+            message: Some(self.partial),
             agents: &[],
             details: &[],
             thinking: self.thinking,
@@ -248,8 +272,8 @@ impl<'a> TurnWork<'a> {
         std::iter::from_fn(move || {
             let mut items = rest.take()?;
             let mut message = None;
-            if let [Work::Message(label, text), after @ ..] = items {
-                message = Some((*label, text.as_str()));
+            if let [Work::Message(text), after @ ..] = items {
+                message = Some(text.as_str());
                 items = after;
             }
             let start = self.work.len() - items.len();
@@ -285,9 +309,21 @@ fn work_label(work: &[Work], thinking: &str, live: bool) -> Option<String> {
         .iter()
         .filter(|w| matches!(w, Work::Background(_)))
         .count();
-    if calls + tasks > 0 {
+    let notices = || {
+        work.iter().filter_map(|w| match w {
+            Work::Notice(notice) => Some(notice),
+            _ => None,
+        })
+    };
+    // A folded group must still say that something in it went wrong.
+    let issues = notices().filter(|n| n.level != Level::Activity).count();
+    if calls + tasks + issues > 0 {
         let mut parts = Vec::new();
-        for (count, name) in [(calls, "tool call"), (tasks, "background task")] {
+        for (count, name) in [
+            (calls, "tool call"),
+            (tasks, "background task"),
+            (issues, "issue"),
+        ] {
             if count != 0 {
                 let plural = if count == 1 { "" } else { "s" };
                 parts.push(format!("{count} {name}{plural}"));
@@ -297,7 +333,7 @@ fn work_label(work: &[Work], thinking: &str, live: bool) -> Option<String> {
     }
     if !thinking.is_empty() || live && work.iter().any(|w| matches!(w, Work::Reasoning(_))) {
         Some("Thinking…".into())
-    } else if !live && !work.is_empty() {
+    } else if !live && !work.is_empty() || notices().next().is_some() {
         Some("Work details".into())
     } else {
         None
@@ -315,6 +351,35 @@ impl Transcript {
                     .as_ref()
                     .is_some_and(|failure| failure.recoverable)
         })
+    }
+
+    /// Whether the last turn already shows the failure `error` reports.
+    pub(super) fn explains(&self, error: &str) -> bool {
+        self.turns
+            .last()
+            .and_then(|turn| turn.fault.as_ref())
+            .is_some_and(|fault| fault.guidance() == error)
+    }
+
+    /// Whether turn `index` waits for calls an earlier turn started. Input
+    /// sent during a call is read once the call returns.
+    pub(super) fn waits_for_calls(&self, index: usize) -> bool {
+        let Some(index) = index.checked_sub(self.inherited) else {
+            return false;
+        };
+        let requested = |turn: &read::Turn| {
+            turn.events
+                .iter()
+                .any(|event| matches!(event.fact, Fact::RequestStarted(_)))
+        };
+        self.read.turns.get(index).is_some_and(|t| !requested(t))
+            && self.read.calls.iter().rev().any(|call| {
+                call.started.is_some()
+                    && call.result.is_none()
+                    && call
+                        .turn
+                        .is_some_and(|turn| turn < index && self.read.turns[turn].open())
+            })
     }
 
     pub fn agent_term(&self) -> Option<u64> {
@@ -457,7 +522,9 @@ impl Transcript {
                 .into_owned(),
                 work: Vec::new(),
                 summary: None,
+                answered: 0,
                 ending: None,
+                fault: None,
                 partial: String::new(),
                 thinking: String::new(),
                 notes: Vec::new(),
@@ -500,13 +567,17 @@ impl Transcript {
         if let Fact::Reply(reply) = fact {
             // Keep the reasoning and calls from a single reply together under its update.
             if let Some(through) = reply.update_fork_position() {
-                turn.save_update(reply.text().to_owned(), through);
+                turn.save_update(turn.work.len(), reply.text().to_owned(), Some(through));
             }
             if !reply.reasoning.is_empty() {
                 turn.work.push(Work::Reasoning(reply.reasoning.clone()));
             }
         }
         match fact {
+            // Work goes on, so what held the turn is now part of its past.
+            Fact::RequestStarted(start) if start.own() => {
+                turn.work.extend(turn.fault.take().map(Work::Notice));
+            }
             Fact::RequestEnded(end)
                 if end.reason == Some(runtime::engine::read::Interrupt::Reconfigured) =>
             {
@@ -523,10 +594,11 @@ impl Transcript {
                     return;
                 }
                 if failure.kind == failures::TRUNCATED {
-                    turn.work.push(Work::Message(
+                    turn.work.push(Work::Notice(Notice::new(
+                        Level::Activity,
                         "Partial answer (output limit)",
-                        reply.text().to_owned(),
-                    ));
+                        reply.written(),
+                    )));
                 }
                 turn.partial.clear();
                 turn.thinking.clear();
@@ -570,24 +642,41 @@ impl Transcript {
                     child: pending.handle.clone(),
                     name: name.to_owned(),
                     assignment: preview(assignment),
+                    problem: None,
                 });
             }
             Fact::CallResult(result) => {
-                if let Work::Tool(tool) = turn.call(&result.call_id) {
-                    tool.result = Some(display_result(&result.message));
+                match turn.call(&result.call_id) {
+                    Work::Tool(tool) => tool.result = Some(display_result(&result.message)),
+                    Work::Spawn(launch) => {
+                        launch.problem = (!result.ok)
+                            .then(|| notices::problem(&result.message))
+                            .flatten();
+                    }
+                    _ => {}
                 }
                 if let Some(message) = syzygy_harness::codex::operator_message(result) {
-                    turn.work
-                        .push(Work::Message("Assistant", message.to_owned()));
+                    turn.work.push(Work::Message(message.to_owned()));
                 }
             }
             Fact::Returned(returned) => {
-                let text = returned.message.message.content().text();
-                if let Some(summary) = task_summary(text) {
-                    turn.work.push(Work::Background(preview(summary)));
+                let entry = if let Some(launch) = launched(&mut self.turns, &returned.child)
+                    && let Some(status) = returned.status
+                {
+                    // The agent's row shows how it ended.
+                    launch.problem = (status == Lifecycle::Failed)
+                        .then(|| notices::problem(&returned.message))
+                        .flatten();
+                    None
+                } else if let Some(summary) =
+                    task_summary(returned.message.message.content().text())
+                {
+                    Some(Work::Background(preview(summary)))
                 } else {
-                    turn.work.push(Work::Message("Notice", text.to_owned()));
-                }
+                    let carded = self.runs.iter().any(|(_, run)| *run == returned.child);
+                    Notice::returned(returned, carded).map(Work::Notice)
+                };
+                self.turns[index + self.inherited].work.extend(entry);
             }
             Fact::Notice(
                 notice @ read::Notice {
@@ -602,15 +691,24 @@ impl Transcript {
                     .unwrap_or_else(|| format!("Background task {id}"));
                 turn.work.push(Work::Background(label));
             }
-            Fact::Notice(notice) if !visible_notice(notice) => {}
-            // The tool call already appears in the work group. Its extra
-            // model context belongs in replay, not in the conversation UI.
-            Fact::Notice(notice) if notice.message.source == runtime::engine::sources::TOOL => {}
-            // Automatic retries are temporary status, not transcript messages.
-            Fact::Notice(notice) if retrying(notice).is_some() => {}
-            Fact::Notice(notice) => turn
-                .work
-                .push(Work::Message("Notice", notice.text().to_owned())),
+            Fact::Notice(notice) => {
+                let agent = match &notice.kind {
+                    NoticeKind::ChildRecovering { child, .. }
+                    | NoticeKind::ChildBlocked { child, .. } => {
+                        launched(&mut self.turns, child).map(|launch| launch.name.clone())
+                    }
+                    _ => None,
+                };
+                let Some(shown) = Notice::read(notice, agent.as_deref()) else {
+                    return;
+                };
+                let turn = &mut self.turns[index + self.inherited];
+                let past = match shown.level {
+                    Level::Activity | Level::Issue => Some(shown),
+                    Level::Interrupted | Level::Blocked => turn.fault.replace(shown),
+                };
+                turn.work.extend(past.map(Work::Notice));
+            }
             _ => {}
         }
     }
@@ -620,37 +718,54 @@ impl Transcript {
         let read = &self.read.turns[index];
         let turn = &mut self.turns[index + self.inherited];
         let Some(end) = read.end else {
-            // A resumed request can reopen a previously settled turn.
+            // A resumed request can reopen a previously settled turn. Its
+            // reply came before anything that has arrived since.
             if let Some(text) = turn.summary.take()
                 && turn.ending.is_none()
                 && !text.is_empty()
             {
-                if let Some(through) = turn.through {
-                    turn.save_update(text, through);
-                } else {
-                    turn.work.push(Work::Message("Assistant", text));
-                }
+                turn.save_update(turn.answered, text, turn.through);
             }
             turn.ending = None;
             turn.through = None;
             return;
         };
         turn.through = end.fork_position();
-        let answer = || read.answer().map(|reply| reply.text().to_owned());
+        let answer = || read.answer().map(|reply| reply.written().to_owned());
+        const JOINED: &str = "Answered with the next message";
         let (summary, ending) = match end.cause {
             Cause::Replied => (answer(), None),
-            Cause::Stopped | Cause::Steered => (answer(), Some("Stopped")),
+            Cause::Stopped => (answer(), Some("Stopped")),
+            // The conversation simply goes on. Only a turn with nothing to
+            // show says where its answer is.
+            Cause::Steered => {
+                let written = answer().filter(|text| !text.is_empty());
+                let ending = written.is_none().then_some(JOINED);
+                (written, ending)
+            }
             Cause::Interrupted => (answer(), Some("Interrupted")),
             Cause::Filtered => (answer(), Some("Filtered")),
             Cause::Blocked => (answer(), Some("Blocked")),
             Cause::Cancelled => (answer(), Some("Cancelled")),
             Cause::Terminal | Cause::Completed => (None, Some("Completed")),
             Cause::Failed => (None, Some("Failed")),
-            Cause::Joined => (None, Some("Answered with the next message")),
+            Cause::Joined => (None, Some(JOINED)),
             Cause::Acknowledged => (None, Some("Acknowledged")),
         };
         turn.finish(summary.unwrap_or_default(), ending);
     }
+}
+
+/// The newest row that launched `child`, which later turns can still await.
+fn launched<'a>(turns: &'a mut [Turn], child: &str) -> Option<&'a mut Spawn> {
+    turns
+        .iter_mut()
+        .rev()
+        .flat_map(|turn| turn.work.iter_mut().rev())
+        .find_map(|work| match work {
+            Work::Spawn(launch) if launch.child == child => Some(launch),
+            _ => None,
+        })
 }
 
 pub(super) fn preview(text: &str) -> String {

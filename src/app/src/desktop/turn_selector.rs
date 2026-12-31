@@ -341,11 +341,11 @@ fn preview_card(turn: &Turn, busy: bool) -> Div {
     let response = turn.summary.as_deref().unwrap_or(&turn.partial);
     let excerpt = if response.trim().is_empty() {
         StyledText::new(if turn.summary.is_some() {
-            "Completed without a text response."
+            turn.without_text().to_owned()
         } else if busy {
-            "Working…"
+            "Working…".into()
         } else {
-            "Awaiting a reply."
+            "Awaiting a reply.".into()
         })
     } else {
         reply_excerpt(response)

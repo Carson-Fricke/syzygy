@@ -163,7 +163,7 @@ impl Desktop {
         let Some(turn) = turn else {
             return container
                 .id(("sending", id))
-                .child(body.when(working, |b| b.child(work::working(id, i))));
+                .child(body.when(working, |b| b.child(work::working(id, i, "Working"))));
         };
         let reply_id = SharedString::from(format!("reply-{id}-{}-{}-{i}", chat.id, turn.id));
         let key = WorkKey {
@@ -172,8 +172,14 @@ impl Desktop {
             group: None,
         };
         let work = chat.transcript.turn_work(i);
-        let mut indicator =
-            (working && work.active && chat.submitted.is_none()).then(|| work::working(id, i));
+        let mut indicator = (working && work.active && chat.submitted.is_none()).then(|| {
+            let caption = if chat.transcript.waits_for_calls(i) {
+                "Waiting for running tools"
+            } else {
+                "Working"
+            };
+            work::working(id, i, caption)
+        });
         let hover = Hover::read(reply_id.clone(), window, cx);
         let show_work = work.visible(tab.disclosed.contains(&key));
         let update = turn
@@ -188,7 +194,7 @@ impl Desktop {
             let group_toggles = work.group_toggles();
             for group in work.groups() {
                 let start = group.start;
-                if let Some((name, text)) = group.message {
+                if let Some(text) = group.message {
                     let message = self
                         .markdown
                         .reply(
@@ -206,9 +212,6 @@ impl Desktop {
                                 format!("update-{id}-{i}-{start}")
                             }
                         });
-                    if name != "Assistant" {
-                        body = body.child(label(name, MUTED));
-                    }
                     body = body.child(message);
                     if update.is_some_and(|u| u.start == start) {
                         body =
@@ -251,23 +254,24 @@ impl Desktop {
         }
         body = body.children(indicator);
         if let Some(text) = &turn.summary {
-            if let Some(ending) = turn.ending {
-                body = body.child(label(ending, MUTED));
+            // A failure says more than the bare ending it caused.
+            if turn.fault.is_none() && (turn.ending.is_some() || text.is_empty()) {
+                body = body.child(label(turn.without_text().to_owned(), MUTED));
             }
-            if text.is_empty() {
-                if turn.ending.is_none() {
-                    body = body.child(label("Completed without a text response.", MUTED));
-                }
-            } else {
+            if !text.is_empty() {
                 body = body.child(
                     self.markdown
                         .reply(index, message(Part::Answer), &reply_id, text, window, cx)
                         .debug_selector(|| format!("reply-{id}-{i}")),
                 );
             }
-            if update.is_none() {
-                body = body.child(hover.reveal(self.reply_actions(id, index, i, None, cx)));
-            }
+        }
+        if let Some(fault) = &turn.fault {
+            let last = i + 1 == chat.transcript.turns.len();
+            body = body.child(work::fault(id, i, fault, last));
+        }
+        if turn.summary.is_some() && update.is_none() {
+            body = body.child(hover.reveal(self.reply_actions(id, index, i, None, cx)));
         }
         body = body.children(self.inline_runs(index, i, column, cx));
         if !turn.notes.is_empty() {

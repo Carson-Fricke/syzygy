@@ -1,6 +1,12 @@
 //! Model replies, request lifecycles and provider failures.
 use super::*;
 
+/// What a partial reply holds when nothing streamed before it was cut off.
+/// The model reads them as evidence. A host shows [`Reply::written`].
+pub(crate) const UNWRITTEN_FAILED: &str = "Model generation interrupted by provider failure.";
+pub(crate) const UNWRITTEN_STOPPED: &str = "Model turn stopped before it completed.";
+pub(crate) const UNWRITTEN_STEERED: &str = "Model turn interrupted by new operator input.";
+
 /// A model reply, or the partial one sealed when its request was cut off.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Reply {
@@ -60,6 +66,15 @@ impl Reply {
     /// note on why it was cut off.
     pub fn text(&self) -> &str {
         self.message.message.content().text()
+    }
+
+    /// The model's own words: [`Self::text`], or nothing when it was cut off
+    /// before it wrote any.
+    pub fn written(&self) -> &str {
+        match self.text() {
+            UNWRITTEN_FAILED | UNWRITTEN_STOPPED | UNWRITTEN_STEERED if self.interrupted => "",
+            text => text,
+        }
     }
 
     /// A saved progress update can end a fork just before its tool requests.

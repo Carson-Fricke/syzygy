@@ -88,7 +88,10 @@ impl Desktop {
         if tab.checking_input.is_some() {
             panel = panel.child(label("Running input hooks…", MUTED));
         }
-        if let Some(error) = &chat.error {
+        // The transcript ends with the failure that blocks the chat.
+        if let Some(error) = &chat.error
+            && !chat.transcript.explains(error)
+        {
             panel = panel.child(notice("chat-error", error, 0xf0aaa2));
         }
         if let Some(sent) = chat.unsent.front() {
@@ -642,6 +645,7 @@ impl Desktop {
 fn notice(id: &'static str, text: &str, color: u32) -> Stateful<Div> {
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .max_h(px(90.))
         .overflow_y_scroll()
         .text_size(px(13.))

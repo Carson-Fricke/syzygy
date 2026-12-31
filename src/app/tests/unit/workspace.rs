@@ -500,6 +500,92 @@ fn a_single_work_group_opens_in_one_click_with_or_without_an_update(cx: &mut gpu
 }
 
 #[gpui::test]
+fn a_blocked_chat_shows_its_failure_once_and_past_notices_stay_folded(
+    cx: &mut gpui::TestAppContext,
+) {
+    use runtime::contracts::model::ProviderError;
+    let dir = tempdir().unwrap();
+    let script = Arc::new(support::Script::default());
+    // The fragment that hit the output limit folds away with the work.
+    script.then(vec![
+        support::Step::Text("Fragment"),
+        support::Step::Refuse(ProviderError::truncated("Output limit")),
+    ]);
+    script.reply("first", "Done.", &[]);
+    script.then(vec![support::Step::Refuse(
+        ProviderError::rejected("unknown field").with_status(400),
+    )]);
+    let (view, cx) = mount_desktop(cx, work_chat(&dir, &script));
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.chats[0].busy = true;
+            let reason = d.chats[0].transcript.turns[1].fault.clone().unwrap().detail;
+            d.receive(0, Update::Finished(Ok(Finish::Blocked(reason))), w, cx);
+            assert!(d.chats[0].error.is_some());
+        });
+    });
+    cx.run_until_parked();
+    let fault = cx.debug_bounds("fault-1-1").unwrap();
+    assert!(fault.top() >= cx.debug_bounds("prompt-1-1").unwrap().bottom());
+    assert!(fault.size.height < px(60.), "{fault:?}");
+    assert!(cx.debug_bounds("chat-error").is_none());
+    assert!(cx.debug_bounds("fault-1-0").is_none());
+    let notice = "notice-1-0-0";
+    assert!(cx.debug_bounds(notice).is_none());
+    let toggle = cx.debug_bounds("work-toggle-1-0").unwrap();
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    let row = cx.debug_bounds(notice).unwrap();
+    assert_eq!(row.size.height, px(25.));
+    assert!(cx.debug_bounds("notice-details-1-0-0").is_none());
+    cx.simulate_click(row.center(), Modifiers::default());
+    cx.run_until_parked();
+    let details = cx.debug_bounds("notice-details-1-0-0").unwrap();
+    assert!(details.top() >= row.bottom());
+    assert!(details.bottom() <= cx.debug_bounds("reply-1-0").unwrap().top());
+    // Any other error still belongs above the composer.
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            d.chats[0].error = Some("The database is unavailable".into());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chat-error").is_some());
+}
+
+#[gpui::test]
+fn a_failed_agent_gives_its_reason_below_its_row(cx: &mut gpui::TestAppContext) {
+    use runtime::contracts::model::ProviderError;
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (store, binding) = support::delegating(&root, "ask");
+    let script = Arc::new(support::Script::default());
+    let task = r#"{"description":"Count files","prompt":"Count.","subagent_type":"helper","run_in_background":true}"#;
+    script.reply("one", "Checking.", &[("a", "Agent", task)]);
+    script.reply("two", "Started.", &[]);
+    script.reply("three", "It failed.", &[]);
+    script.child(vec![support::Step::Refuse(
+        ProviderError::rejected("no such model").with_status(404),
+    )]);
+    let run = support::run(&binding, &script, &Arc::default(), false);
+    store
+        .drive("chat", run, Some(Prompt::new("in", "Count files")))
+        .unwrap();
+    let options = ChatOptions {
+        workspace: root.clone(),
+        ..Default::default()
+    };
+    let start = Startup::load(support::home(&root), options, Some("chat".into()), store).unwrap();
+    let (_view, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    let row = cx.debug_bounds("agent-1-helper-Failed").unwrap();
+    let problem = cx.debug_bounds("agent-problem-1-helper").unwrap();
+    assert!(problem.top() >= row.top() + px(36.) && problem.bottom() <= row.bottom());
+    assert!(problem.right() <= row.right());
+}
+
+#[gpui::test]
 fn markdown_cells_wrap_prose_and_code_and_copy_across_columns(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
     let script = Arc::new(support::Script::default());

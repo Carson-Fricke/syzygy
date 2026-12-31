@@ -20,7 +20,8 @@ use syzygy_runtime_contracts::{
 };
 use syzygy_runtime_engine::{
     Action, Activity, Control, Delivery, Ended, Error, Kind, NewConversation, Operation,
-    ToolContext, ToolOutcome, ToolSet, ToolSpec, Window, ids, kinds, read::Awaiting,
+    ToolContext, ToolOutcome, ToolSet, ToolSpec, Window, ids, kinds,
+    read::{Awaiting, Fact},
 };
 use syzygy_runtime_storage::{Log, MemoryLog, Metadata, NewEntry, Write};
 
@@ -481,6 +482,57 @@ fn stop_and_steering_do_not_wait_for_another_provider_frame() {
         assert_eq!(f.script.count(), if steer { 2 } else { 1 });
         assert_eq!(f.result("chat", "reply:3")["interrupted"], true);
         assert_eq!(f.runs.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn a_reply_cut_off_before_any_text_has_no_words_of_its_own() {
+    for steer in [false, true] {
+        let f = fixture_with(memory(), |settings| {
+            settings.poll = Duration::from_millis(10);
+        });
+        f.chat("chat");
+        let gate = Gate::new();
+        f.script.then(vec![
+            Step::Gate(Arc::clone(&gate)),
+            Step::Complete(reply("r1", "Too late", &[])),
+        ]);
+        // The same words are the model's own when it finishes saying them.
+        let note = "Model turn interrupted by new operator input.";
+        f.script.reply("r2", note, &[]);
+        f.engine.send("chat", "ask", "Go", Value::Null).unwrap();
+        let engine = f.engine.clone();
+        let (sent, done) = std::sync::mpsc::channel();
+        let running = thread::spawn(move || sent.send(engine.turn("chat")).unwrap());
+        gate.reached();
+        if steer {
+            f.engine
+                .send("chat", "steer", "Instead", Value::Null)
+                .unwrap();
+        } else {
+            f.engine
+                .control("chat", Control::new(Action::Stop))
+                .unwrap();
+        }
+        // The provider stays silent until the turn has moved on without it.
+        let outcome = done.recv_timeout(Duration::from_secs(5));
+        gate.open();
+        running.join().unwrap();
+        outcome.unwrap().unwrap();
+        let replies: Vec<_> = f
+            .engine
+            .events("chat", Window::default())
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.fact {
+                Fact::Reply(reply) => Some((reply.text().to_owned(), reply.written().to_owned())),
+                _ => None,
+            })
+            .collect();
+        assert!(!replies[0].0.is_empty());
+        assert_eq!(replies[0].1, "");
+        assert_eq!(replies.len(), if steer { 2 } else { 1 });
+        assert!(replies[1..].iter().all(|(_, written)| written == note));
     }
 }
 

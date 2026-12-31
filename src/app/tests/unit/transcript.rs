@@ -116,12 +116,7 @@ fn runtime_usage_is_hidden_even_when_a_prompt_has_identical_text() {
         panic!("expected one prompt")
     };
     assert_eq!(turn.prompt, text);
-    assert!(
-        !turn
-            .work
-            .iter()
-            .any(|work| matches!(work, Work::Message(_, body) if body == text))
-    );
+    assert!(turn.work.is_empty());
 }
 
 #[test]
@@ -166,7 +161,7 @@ fn loading_a_tool_stays_in_the_original_turn_during_replay() {
         !first
             .work
             .iter()
-            .any(|work| matches!(work, Work::Message(_, text) if text=="Tool loaded."))
+            .any(|work| matches!(work, Work::Message(text) | Work::Notice(Notice { title: text, .. }) if text=="Tool loaded."))
     );
     assert_eq!(second.prompt, "Tool loaded.");
 }
@@ -228,12 +223,12 @@ fn background_tasks_stay_in_the_work_block_and_only_real_prompts_start_turns() {
     assert_eq!(first.summary.as_deref(), Some("Finished."));
     let groups = transcript.turn_work(0).groups().collect::<Vec<_>>();
     assert_eq!(groups.len(), 2);
-    assert_eq!(groups[0].message, Some(("Assistant", "Checking.")));
+    assert_eq!(groups[0].message, Some("Checking."));
     assert!(
         matches!(groups[0].details, [Work::Tool(_), Work::Background(old), Work::Background(new)]
         if old == "Tests completed" && new == "Finished tests")
     );
-    assert_eq!(groups[1].message, Some(("Assistant", "Next.")));
+    assert_eq!(groups[1].message, Some("Next."));
     assert!(matches!(groups[1].details, [Work::Tool(_)]));
 }
 
@@ -357,7 +352,7 @@ fn agent_launches_group_in_call_order_and_split_the_remaining_tool_counts() {
     let [before, launches] = groups.as_slice() else {
         panic!("expected two groups")
     };
-    assert_eq!(before.message, Some(("Assistant", "Checking.")));
+    assert_eq!(before.message, Some("Checking."));
     assert_eq!(before.label().as_deref(), Some("1 tool call"));
     assert!(matches!(before.details, [Work::Tool(t)] if t.id == "before"));
     assert_eq!(launches.start, 2);
@@ -394,7 +389,7 @@ fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
         Some("1 tool call")
     );
     assert!(turn.summary.is_none());
-    let [Work::Message("Assistant", _), Work::Tool(call)] = &turn.work[..] else {
+    let [Work::Message(_), Work::Tool(call)] = &turn.work[..] else {
         panic!("one request, start and result should render as a single call");
     };
     assert_eq!(call.id, "c1");
@@ -405,10 +400,7 @@ fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
     {
         let mut groups = transcript.turn_work(0).groups();
         let group = groups.next().unwrap();
-        assert_eq!(
-            group.message,
-            Some(("Assistant", "Reading the entry point."))
-        );
+        assert_eq!(group.message, Some("Reading the entry point."));
         assert!(matches!(group.details, [Work::Tool(_)]));
         assert_eq!(group.label().as_deref(), Some("1 tool call"));
         assert!(groups.next().is_none());
@@ -421,7 +413,7 @@ fn prompts_and_answers_stay_separate_from_work_during_streaming_and_replay() {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].label().as_deref(), Some("1 tool call"));
         assert!(groups[0].thinking.is_empty());
-        assert_eq!(groups[1].message, Some(("Assistant", "The entry")));
+        assert_eq!(groups[1].message, Some("The entry"));
         assert!(groups[1].details.is_empty());
         assert_eq!(groups[1].label().as_deref(), Some("Thinking…"));
     }
@@ -595,10 +587,7 @@ fn steering_ends_the_running_turn_and_the_reply_answers_the_new_one() {
     assert!(!prior.visible(false));
     assert!(prior.visible(true));
     assert_eq!(prior.label().as_deref(), Some("1 tool call"));
-    assert_eq!(
-        prior.groups().next().unwrap().message,
-        Some(("Assistant", "Reading."))
-    );
+    assert_eq!(prior.groups().next().unwrap().message, Some("Reading."));
     assert!(transcript.turn_work(1).visible(false));
     assert_eq!(driving.join().unwrap().unwrap(), Finish::Done);
     for event in f.chats.events("chat", transcript.position).unwrap() {
@@ -609,7 +598,7 @@ fn steering_ends_the_running_turn_and_the_reply_answers_the_new_one() {
     };
     assert_eq!(
         (first.ending, first.summary.as_deref()),
-        (Some("Stopped"), Some("Partial answer"))
+        (None, Some("Partial answer"))
     );
     assert_eq!(
         (second.ending, second.summary.as_deref()),
@@ -669,6 +658,10 @@ fn filtered_turns_are_closed_with_or_without_partial_text() {
     assert_eq!(transcript.turns.len(), 2);
     for (turn, partial) in transcript.turns.iter().zip(["A fragment", ""]) {
         assert_eq!(turn.ending, Some("Filtered"));
+        let fault = turn.fault.as_ref().unwrap();
+        assert_eq!(fault.title, "Response filtered");
+        assert!(fault.detail.contains("Generation withheld."));
+        assert!(turn.work.is_empty());
         assert_eq!(turn.summary.as_deref(), Some(partial));
     }
 }
@@ -690,7 +683,7 @@ fn a_truncated_turn_keeps_the_fragment_separate_from_the_final_answer() {
     assert!(transcript.retry().is_none());
     assert_eq!(turn.summary.as_deref(), Some("Done."));
     assert!(
-        matches!(&turn.work[0], Work::Message(label, text) if label.contains("output limit") && text == "Fragment")
+        matches!(&turn.work[0], Work::Notice(n) if n.title.contains("output limit") && n.detail == "Fragment")
     );
 }
 
@@ -710,7 +703,9 @@ fn a_turn_a_stopped_process_cut_off_ends_as_interrupted() {
     let turn = &transcript.turns[0];
     assert_eq!(turn.ending, Some("Interrupted"));
     assert_eq!(turn.summary.as_deref(), Some("Half an ans"));
-    assert!(matches!(&turn.work[..], [Work::Message("Notice", _)]));
+    let fault = turn.fault.as_ref().unwrap();
+    assert_eq!(fault.level, Level::Interrupted);
+    assert!(turn.work.is_empty());
 }
 
 #[test]
@@ -801,4 +796,378 @@ fn bulk_settlement_reopens_only_the_latest_target_when_resumed() {
     event.fact = Fact::Acknowledged(pos);
     transcript.apply(&event);
     assert_eq!(transcript.turns[3].ending, Some("Acknowledged"));
+}
+
+/// What a host appends to the chat by itself. Only an incoming message
+/// starts work again.
+fn deliver(f: &Fixture, id: &str, source: &str, data: Value) {
+    use runtime::{
+        contracts::session::{MessageContent, MessageDirection, SessionMessage},
+        engine::{Delivery, sources},
+    };
+    let direction = if source == sources::TOOL {
+        MessageDirection::Instruction
+    } else {
+        MessageDirection::Incoming
+    };
+    let content = MessageContent::new(id, source, None, None, vec![]).unwrap();
+    let message = SessionMessage::new(id, direction, Arc::new(content), 0).unwrap();
+    f.chats
+        .engine()
+        .deliver("chat", Delivery::new(message, source).data(data))
+        .unwrap();
+}
+
+fn applied(events: Vec<Event>) -> Transcript {
+    let mut transcript = Transcript::default();
+    for event in events {
+        transcript.apply(&event);
+    }
+    transcript
+}
+
+#[test]
+fn a_resumed_turn_keeps_its_answer_above_what_arrived_later() {
+    let f = fixture();
+    let read = r#"{"file_path":"main.rs"}"#;
+    f.script.reply("r1", "Checking.", &[("c1", "Read", read)]);
+    f.script.reply("r2", "First answer.", &[]);
+    assert_eq!(f.drive("first", "Read this"), Finish::Done);
+    let answered = applied(f.events()).turns[0].through;
+    assert!(answered.is_some());
+    for id in ["Tests finished", "Build finished"] {
+        let data = serde_json::json!({"job_wakeup": id, "summary": id, "tool_call_id": "c1"});
+        deliver(&f, id, runtime::engine::sources::TOOL, data);
+    }
+    deliver(
+        &f,
+        "Host report",
+        runtime::engine::sources::RUNTIME,
+        Value::Null,
+    );
+    // The reply stays the turn's answer until work resumes.
+    let waiting = applied(f.events());
+    assert_eq!(waiting.turns[0].summary.as_deref(), Some("First answer."));
+    f.script.reply("r3", "Looking.", &[("c2", "Read", read)]);
+    f.script.reply("r4", "Both passed.", &[]);
+    let seen = Arc::new(Seen::default());
+    let run = support::run(&f.binding, &f.script, &seen, false);
+    assert_eq!(f.chats.drive("chat", run, None).unwrap(), Finish::Done);
+    let transcript = applied(f.events());
+    let [turn] = &transcript.turns[..] else {
+        panic!("a background task is not a prompt")
+    };
+    assert_eq!(turn.summary.as_deref(), Some("Both passed."));
+    assert!(
+        matches!(&turn.work[..], [
+            Work::Message(first), Work::Tool(_),
+            Work::Message(answer), Work::Background(tests), Work::Background(build), Work::Notice(report),
+            Work::Message(next), Work::Tool(_),
+        ] if first == "Checking." && answer == "First answer." && tests == "Tests finished"
+            && build == "Build finished" && report.title == "Host report" && next == "Looking."),
+        "{:?}",
+        transcript
+            .turn_work(0)
+            .groups()
+            .map(|g| g.message)
+            .collect::<Vec<_>>()
+    );
+
+    // Midway, the earlier answer still offers its own fork.
+    let events = f.events();
+    let resumed = events
+        .iter()
+        .rposition(|e| matches!(&e.fact, Fact::RequestStarted(start) if start.own()))
+        .unwrap();
+    let first_resume = events[..resumed]
+        .iter()
+        .rposition(|e| matches!(&e.fact, Fact::RequestStarted(start) if start.own()))
+        .unwrap();
+    let live = applied(events[..=first_resume].to_vec());
+    let update = live.turns[0].latest_update.unwrap();
+    assert_eq!(Some(update.through), answered);
+    assert_eq!(
+        live.turns[0].reply_text(Some(update)),
+        Some("First answer.")
+    );
+}
+
+#[test]
+fn steering_before_any_text_adds_no_words_to_the_conversation() {
+    let f = fixture();
+    let gate = Gate::new();
+    f.script.then(vec![
+        Step::Gate(Arc::clone(&gate)),
+        Step::Complete(support::reply("r1", "", &[])),
+    ]);
+    f.script.reply("r2", "Answering both.", &[]);
+    thread::scope(|scope| {
+        let drive = scope.spawn(|| f.drive("first", "First question"));
+        gate.reached();
+        f.chats
+            .engine()
+            .send("chat", "second", "Actually, this", Value::Null)
+            .unwrap();
+        gate.open();
+        assert_eq!(drive.join().unwrap(), Finish::Done);
+    });
+    let events = f.events();
+    let cut = events
+        .iter()
+        .find_map(|e| match &e.fact {
+            Fact::Reply(reply) if reply.interrupted => Some(reply),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!cut.text().is_empty());
+    assert_eq!(cut.written(), "");
+    let transcript = applied(events);
+    let first = &transcript.turns[0];
+    assert!(first.summary.as_deref().unwrap_or_default().is_empty());
+    assert_eq!(first.without_text(), "Answered with the next message");
+    assert!(first.fault.is_none() && first.work.is_empty());
+}
+
+#[test]
+fn a_prompt_sent_during_a_call_waits_for_it_without_ending_the_turn() {
+    let f = fixture();
+    let read = r#"{"file_path":"main.rs"}"#;
+    f.script.reply("r1", "Reading.", &[("c1", "Read", read)]);
+    f.script.reply("r2", "Done.", &[]);
+    f.drive("first", "Read this");
+    let events = f.events();
+    let started = events
+        .iter()
+        .position(|e| matches!(e.fact, Fact::CallStarted(_)))
+        .unwrap();
+    let mut transcript = applied(events[..=started].to_vec());
+    assert!(!transcript.waits_for_calls(0));
+    let mut next = events
+        .iter()
+        .find(|e| matches!(e.fact, Fact::Input(_)))
+        .unwrap()
+        .clone();
+    next.position = transcript.position + 1;
+    if let Fact::Input(input) = &mut next.fact {
+        let content = Arc::clone(input.message.content());
+        input.message = runtime::contracts::session::SessionMessage::new(
+            "second",
+            runtime::contracts::session::MessageDirection::Incoming,
+            content,
+            next.position,
+        )
+        .unwrap();
+    }
+    transcript.apply(&next);
+    assert!(transcript.waits_for_calls(1));
+    assert!(transcript.turns[0].ending.is_none());
+    let mut result = events
+        .iter()
+        .find(|e| matches!(e.fact, Fact::CallResult(_)))
+        .unwrap()
+        .clone();
+    result.position = transcript.position + 1;
+    transcript.apply(&result);
+    assert!(!transcript.waits_for_calls(1));
+}
+
+#[test]
+fn a_rejected_request_blocks_its_turn_until_work_goes_on() {
+    use crate::chats::blocked_message;
+    let f = fixture();
+    f.script.then(vec![
+        Step::Text("Half"),
+        Step::Refuse(ProviderError::rejected("unknown field").with_status(400)),
+    ]);
+    let Finish::Blocked(reason) = f.drive("first", "Question") else {
+        panic!("a rejection blocks the chat")
+    };
+    let mut transcript = applied(f.events());
+    let fault = transcript.turns[0].fault.clone().unwrap();
+    assert_eq!(
+        (fault.title.as_str(), fault.detail.as_str(), fault.level),
+        (
+            "Request rejected",
+            "unknown field (HTTP 400)",
+            Level::Blocked
+        )
+    );
+    assert_eq!(
+        fault.guidance(),
+        "unknown field (HTTP 400). Send a new message to continue."
+    );
+    // The composer would only repeat what the transcript now ends with.
+    assert!(transcript.explains(&blocked_message(&reason)));
+    assert!(!transcript.explains("Another problem"));
+    assert_eq!(transcript.turns[0].summary.as_deref(), Some("Half"));
+    f.script.reply("r2", "Better.", &[]);
+    assert_eq!(f.drive("second", "Try again"), Finish::Done);
+    for event in f.events() {
+        transcript.apply(&event);
+    }
+    assert_eq!(transcript.turns[0].fault, Some(fault));
+    assert!(transcript.turns[1].fault.is_none());
+    assert!(!transcript.explains(&blocked_message(&reason)));
+}
+
+#[test]
+fn an_interruption_folds_into_the_work_once_the_turn_resumes() {
+    let f = fixture();
+    let read = r#"{"file_path":"main.rs"}"#;
+    f.script.reply("r1", "Reading.", &[("c1", "Read", read)]);
+    f.script.then(vec![Step::Panic]);
+    let crashed = catch_unwind(AssertUnwindSafe(|| f.drive("first", "Question")));
+    assert!(crashed.is_err());
+    let seen = Arc::new(Seen::default());
+    let run = support::run(&f.binding, &f.script, &seen, false);
+    f.chats.drive("chat", run, None).unwrap();
+    let events = f.events();
+    let mut transcript = applied(events.clone());
+    assert_eq!(
+        transcript.turns[0].fault.as_ref().unwrap().level,
+        Level::Interrupted
+    );
+    assert_eq!(
+        transcript.turn_work(0).label().as_deref(),
+        Some("1 tool call")
+    );
+    let mut again = events
+        .iter()
+        .find(|e| matches!(e.fact, Fact::RequestStarted(_)))
+        .unwrap()
+        .clone();
+    again.position = transcript.position + 1;
+    transcript.apply(&again);
+    let turn = &transcript.turns[0];
+    assert!(turn.fault.is_none() && turn.ending.is_none());
+    assert!(matches!(turn.work.last(), Some(Work::Notice(n)) if n.level == Level::Interrupted));
+    assert_eq!(
+        transcript.turn_work(0).label().as_deref(),
+        Some("1 tool call · 1 issue")
+    );
+}
+
+#[test]
+fn agents_report_how_they_ended_on_their_own_row() {
+    for fails in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (chats, binding) = support::delegating(&root, "ask");
+        let script = Arc::new(Script::default());
+        let task = r#"{"description":"Count files","prompt":"Count.","subagent_type":"helper","run_in_background":true}"#;
+        script.reply("r1", "Delegating.", &[("a", "Agent", task)]);
+        script.reply("r2", "Started.", &[]);
+        script.reply("r3", "All done.", &[]);
+        script.child(vec![if fails {
+            Step::Refuse(ProviderError::rejected("no such\n model").with_status(404))
+        } else {
+            Step::Complete(support::reply("child", "Four.", &[]))
+        }]);
+        let run = support::run(&binding, &script, &Arc::default(), false);
+        let input = Some(Prompt::new("in", "Delegate"));
+        assert_eq!(chats.drive("chat", run, input).unwrap(), Finish::Done);
+        let events = chats.events("chat", 0).unwrap();
+        assert!(events.iter().any(|e| matches!(e.fact, Fact::Returned(_))));
+        let transcript = applied(events);
+        let [turn] = &transcript.turns[..] else {
+            panic!("a returning agent is not a prompt")
+        };
+        let launch = turn
+            .work
+            .iter()
+            .find_map(|work| match work {
+                Work::Spawn(launch) => Some(launch),
+                _ => None,
+            })
+            .unwrap();
+        let expected = fails.then_some("no such model (HTTP 404)");
+        assert_eq!(launch.problem.as_deref(), expected);
+        // Nothing about the agent is worded like part of the conversation.
+        let words: Vec<_> = turn
+            .work
+            .iter()
+            .filter_map(|work| match work {
+                Work::Message(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(words, ["Delegating.", "Started."]);
+        assert_eq!(turn.summary.as_deref(), Some("All done."));
+        assert!(!turn.work.iter().any(|w| matches!(w, Work::Background(_))));
+        assert!(
+            turn.work
+                .iter()
+                .all(|w| !matches!(w, Work::Notice(n) if n.level != Level::Activity))
+        );
+    }
+}
+
+#[test]
+fn a_child_without_a_row_leaves_one_compact_entry() {
+    use runtime::{
+        contracts::session::{MessageContent, MessageDirection, SessionMessage},
+        engine::sources,
+    };
+    let f = fixture();
+    f.script.reply("r1", "Ready.", &[]);
+    f.drive("first", "Go");
+    let mut transcript = applied(f.events());
+    let Fact::Input(sample) = f
+        .events()
+        .into_iter()
+        .map(|e| e.fact)
+        .find(|fact| matches!(fact, Fact::Input(_)))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let long = "A host's own outcome. ".repeat(20);
+    let mut returned = |child: &str, status, text: &str, fields: Value| {
+        let fields = fields.as_object().cloned();
+        let content = MessageContent::new(text, sources::CHILD, None, fields, vec![]).unwrap();
+        let mut message = sample.clone();
+        message.message =
+            SessionMessage::new(child, MessageDirection::Incoming, Arc::new(content), 0).unwrap();
+        transcript.work(
+            0,
+            &Fact::Returned(read::Returned {
+                message,
+                handle: child.into(),
+                child: child.into(),
+                term: 1,
+                status,
+            }),
+        );
+        match transcript.turns[0].work.pop() {
+            Some(Work::Notice(notice)) => Some((notice.title, notice.detail, notice.level)),
+            None => None,
+            _ => panic!("expected a compact entry"),
+        }
+    };
+    let failed = serde_json::json!({"workflow": "review", "reason": "No reviewers"});
+    assert_eq!(
+        returned("run", Some(Lifecycle::Failed), "Workflow ended.", failed),
+        Some((
+            "Workflow review failed".into(),
+            "No reviewers".into(),
+            Level::Issue
+        ))
+    );
+    let done = serde_json::json!({"role": "helper", "result": "Four."});
+    assert_eq!(
+        returned(
+            "agent",
+            Some(Lifecycle::Completed),
+            "Sub-agent ended.",
+            done
+        ),
+        Some((
+            "Agent helper finished".into(),
+            "Four.".into(),
+            Level::Activity
+        ))
+    );
+    let (title, detail, level) = returned("host", None, &long, Value::Null).unwrap();
+    assert!(title.ends_with('…') && title.chars().count() < 80);
+    assert_eq!((detail, level), (long, Level::Activity));
 }

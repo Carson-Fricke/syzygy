@@ -3,7 +3,7 @@
 
 use std::time::SystemTime;
 
-use runtime::engine::read::{Failure, Notice, NoticeKind};
+use runtime::engine::read::{Failure, Notice, NoticeKind, failures};
 #[cfg(test)]
 pub(crate) use syzygy_harness::transcript::UNKNOWN_OUTCOME;
 pub(crate) use syzygy_harness::transcript::{record_message, render, tool_output};
@@ -32,11 +32,26 @@ pub(crate) struct Retry {
 }
 
 /// What a failure says went wrong.
-pub(super) fn reason(failure: Option<&Failure>) -> &str {
+fn reason(failure: Option<&Failure>) -> &str {
     failure
         .map(|failure| failure.message.as_str())
         .filter(|message| !message.is_empty())
         .unwrap_or("the model request failed")
+}
+
+/// Why a chat is blocked, as the composer and the transcript both show it.
+pub(crate) fn failure_reason(failure: Option<&Failure>) -> String {
+    let message = reason(failure);
+    match failure {
+        Some(failure) if failure.kind == failures::FILTERED => {
+            format!("The provider filtered the response. {message}")
+        }
+        Some(Failure {
+            status: Some(status),
+            ..
+        }) => format!("{message} (HTTP {status})"),
+        _ => message.to_owned(),
+    }
 }
 
 /// The retry `notice` announces, if it is one that runs without the

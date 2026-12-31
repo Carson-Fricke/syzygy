@@ -154,7 +154,7 @@ impl Desktop {
             let work = transcript.turn_work(i);
             if work.visible(tab.disclosed.contains(&key)) {
                 for group in work.groups() {
-                    if let Some((_, text)) = group.message {
+                    if let Some(text) = group.message {
                         append(Part::Update(group.start), text);
                     }
                 }

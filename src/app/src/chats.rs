@@ -20,7 +20,7 @@ use runtime::engine::configuration::{Authority, Configuration, Reprocess};
 use runtime::{
     engine::{
         Activity, Ended, Engine, Error, Settings, Turned, Window,
-        read::{Event, Fact, Failure, Status, failures},
+        read::{Event, Fact, Status},
     },
     storage::{FileStore, Log},
 };
@@ -45,10 +45,10 @@ pub(crate) use hooks::PreparedPrompt;
 pub(crate) use host::Run;
 use host::{AppHost, Open, OpenProvider, Runs, registry, tasks, unasked};
 use observed::Observed;
+use text::record_message;
 #[cfg(test)]
 use text::tool_output;
-pub(crate) use text::{display_result, render, retrying, visible_notice};
-use text::{reason, record_message};
+pub(crate) use text::{display_result, failure_reason, render, retrying, visible_notice};
 
 /// The log workspace that holds the app's chats.
 pub(crate) const WORKSPACE: &str = "syzygy";

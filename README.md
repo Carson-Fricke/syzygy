@@ -336,7 +336,12 @@ When a turn launches subagents, consecutive launches appear together under
 the turn's updates after the answer arrives. Tool calls before and after each
 block have separate counts and expand independently. Click an agent to open
 its conversation and use **Back** to return. Shift-click to open it beside the
-parent. Each pane keeps its own expanded details and scroll position.
+parent. A failed agent gives its reason below its row. Each pane keeps its
+own expanded details and scroll position.
+
+Notices about the work, such as an automatic continuation, fold into it as
+short rows that open to show the reason. A failure that needs your next
+message appears once, at the end of the turn it stopped.
 
 Each tick on a pane's left edge
 represents one turn. Hover to preview its prompt and reply, then click to jump.
@@ -353,7 +358,8 @@ choices. Press Enter again to confirm, click an option, or press Escape to
 keep editing.
 
 - **Steer** is selected first. The current reply ends at its next boundary
-  and work continues with the new message.
+  and work continues with the new message. Tools that are already running
+  finish first.
 - **Queue** holds the message until the current run finishes. Queued messages
   appear above the composer and run in order, one per turn. Click the × to
   take one back. Stopping a run or encountering an error returns pending
