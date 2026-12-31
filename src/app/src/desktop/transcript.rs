@@ -89,12 +89,23 @@ pub(super) struct Turn {
     answered: usize,
     /// Why the turn ended without a completed reply.
     pub ending: Option<&'static str>,
+    /// Newer input ended the turn and has the answer.
+    pub takeover: Option<Takeover>,
     /// The failure that holds the turn, until a request takes it up again.
     pub fault: Option<Notice>,
     pub partial: String,
     pub thinking: String,
     /// Settings that changed after the turn, before the next.
     pub notes: Vec<String>,
+}
+
+/// How far a turn had come when newer input took it over.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Takeover {
+    /// A request was already working on it.
+    Interrupted,
+    /// Nothing had started. One request answers both.
+    Together,
 }
 
 /// Keep the work group and its immutable fork position together as more
@@ -156,9 +167,6 @@ pub(super) struct ToolActivity {
     pub result: Option<String>,
 }
 
-/// How a turn ends when a request for newer input answered it too.
-const JOINED: &str = "Answered with the next message";
-
 impl Turn {
     /// Keep `text` at `at` in the work, where a fork may cut `through` it.
     fn save_update(&mut self, at: usize, text: String, through: Option<u64>) {
@@ -173,21 +181,24 @@ impl Turn {
 
     /// What a settled turn shows in place of a reply with no text.
     pub fn without_text(&self) -> &str {
-        match (&self.fault, self.ending) {
-            (Some(fault), _) => &fault.title,
-            (None, Some(ending)) => ending,
-            (None, None) => "Completed without a text response.",
+        match (&self.fault, self.ending, self.takeover) {
+            (Some(fault), ..) => &fault.title,
+            (None, Some(ending), _) => ending,
+            (None, None, Some(Takeover::Interrupted)) => "Interrupted",
+            (None, None, Some(Takeover::Together)) => "Sent with the next message",
+            (None, None, None) => "Completed without a text response.",
         }
     }
 
-    pub fn joined(&self) -> bool {
-        self.ending == Some(JOINED)
+    /// Whether newer input took the turn over before it had any reply.
+    pub fn unanswered(&self) -> bool {
+        self.takeover.is_some() && self.reply_text(None).is_none()
     }
 
     /// An agent's message that the next turn answers. Nothing follows it.
     pub fn joined_message(&self) -> bool {
         self.sender.is_some()
-            && self.joined()
+            && self.unanswered()
             && self.fault.is_none()
             && self.work.is_empty()
             && self.notes.is_empty()
@@ -422,6 +433,17 @@ impl Transcript {
         (0..0, false)
     }
 
+    /// Whether the operator's message at `index` cut off the work above it.
+    /// Agent messages that arrived in between are answered along with it.
+    pub fn interrupts(&self, index: usize) -> bool {
+        self.turns[index].operator
+            && self.turns[..index]
+                .iter()
+                .rev()
+                .find(|turn| turn.sender.is_none() || turn.takeover != Some(Takeover::Together))
+                .is_some_and(|turn| turn.takeover == Some(Takeover::Interrupted))
+    }
+
     pub fn turn_work(&self, index: usize) -> TurnWork<'_> {
         let turn = &self.turns[index];
         // An operator prompt can land before the old request has sealed.
@@ -558,6 +580,7 @@ impl Transcript {
                 summary: None,
                 answered: 0,
                 ending: None,
+                takeover: None,
                 fault: None,
                 partial: String::new(),
                 thinking: String::new(),
@@ -761,6 +784,7 @@ impl Transcript {
                 turn.save_update(turn.answered, text, turn.through);
             }
             turn.ending = None;
+            turn.takeover = None;
             turn.through = None;
             return;
         };
@@ -769,21 +793,31 @@ impl Transcript {
         let (summary, ending) = match end.cause {
             Cause::Replied => (answer(), None),
             Cause::Stopped => (answer(), Some("Stopped")),
-            // The conversation simply goes on. Only a turn with nothing to
-            // show says where its answer is.
-            Cause::Steered => {
-                let written = answer().filter(|text| !text.is_empty());
-                let ending = written.is_none().then_some(JOINED);
-                (written, ending)
-            }
+            // The message that took over says so.
+            Cause::Steered => (answer(), None),
             Cause::Interrupted => (answer(), Some("Interrupted")),
             Cause::Filtered => (answer(), Some("Filtered")),
             Cause::Blocked => (answer(), Some("Blocked")),
             Cause::Cancelled => (answer(), Some("Cancelled")),
             Cause::Terminal | Cause::Completed => (None, Some("Completed")),
             Cause::Failed => (None, Some("Failed")),
-            Cause::Joined => (None, Some(JOINED)),
+            Cause::Joined => (None, None),
             Cause::Acknowledged => (None, Some("Acknowledged")),
+        };
+        turn.takeover = match end.cause {
+            Cause::Steered => Some(Takeover::Interrupted),
+            Cause::Joined => {
+                let begun = read
+                    .events
+                    .iter()
+                    .any(|event| matches!(&event.fact, Fact::RequestStarted(start) if start.own()));
+                Some(if begun {
+                    Takeover::Interrupted
+                } else {
+                    Takeover::Together
+                })
+            }
+            _ => None,
         };
         turn.finish(summary.unwrap_or_default(), ending);
     }

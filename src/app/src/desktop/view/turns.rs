@@ -173,7 +173,13 @@ impl Desktop {
             };
             body.child(self.agent_message(note, message(Part::Update(0)), cap, window, cx))
         } else {
-            body.child(message(Part::Prompt).prompt(prompt, text, cx))
+            let interrupts = turn.is_some() && chat.transcript.interrupts(i);
+            body.child(
+                stack()
+                    .gap_1()
+                    .when(interrupts, |el| el.child(work::interrupted(id, i)))
+                    .child(message(Part::Prompt).prompt(prompt, text, cx)),
+            )
         };
         if sent.is_some_and(|(turn, _)| turn.joined_message()) {
             return container.id(("message", i)).child(body);
@@ -275,14 +281,11 @@ impl Desktop {
         }
         body = body.children(indicator);
         if let Some(text) = &turn.summary {
-            // The failure or the following agent message explains the ending.
-            let joined_agent = turn.joined()
-                && chat
-                    .transcript
-                    .turns
-                    .get(i + 1)
-                    .is_some_and(|next| next.sender.is_some());
-            if turn.fault.is_none() && !joined_agent && (turn.ending.is_some() || text.is_empty()) {
+            // The failure or the message that took over explains the ending.
+            if turn.fault.is_none()
+                && turn.takeover.is_none()
+                && (turn.ending.is_some() || text.is_empty())
+            {
                 body = body.child(label(turn.without_text().to_owned(), MUTED));
             }
             if !text.is_empty() {
@@ -297,7 +300,7 @@ impl Desktop {
             let last = i + 1 == chat.transcript.turns.len();
             body = body.child(work::fault(id, i, fault, last));
         }
-        if turn.summary.is_some() && update.is_none() {
+        if turn.summary.is_some() && update.is_none() && !turn.unanswered() {
             body = body.child(hover.reveal(self.reply_actions(id, index, i, None, cx)));
         }
         body = body.children(self.inline_runs(index, i, column, cx));

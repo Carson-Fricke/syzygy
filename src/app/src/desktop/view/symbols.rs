@@ -81,7 +81,7 @@ fn bubble(color: u32) -> Arc<Image> {
     stroked_glyph(
         "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3Z",
         color,
-        2.,
+        2.5,
         false,
     )
 }

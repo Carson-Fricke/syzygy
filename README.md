@@ -363,8 +363,8 @@ choices. Press Enter again to confirm, click an option, or press Escape to
 keep editing.
 
 - **Steer** is selected first. The current reply ends at its next boundary
-  and work continues with the new message. Tools that are already running
-  finish first.
+  and work continues with the new message, marked **Interrupted**. Tools that
+  are already running finish first.
 - **Queue** holds the message until the current run finishes. Queued messages
   appear above the composer and run in order, one per turn. Click the × to
   take one back. Stopping a run or encountering an error returns pending

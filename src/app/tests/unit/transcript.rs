@@ -600,6 +600,9 @@ fn steering_ends_the_running_turn_and_the_reply_answers_the_new_one() {
         (first.ending, first.summary.as_deref()),
         (None, Some("Partial answer"))
     );
+    assert_eq!(first.takeover, Some(Takeover::Interrupted));
+    assert_eq!(second.takeover, None);
+    assert!(transcript.interrupts(1) && !transcript.interrupts(0));
     assert_eq!(
         (second.ending, second.summary.as_deref()),
         (None, Some("Answering both."))
@@ -924,8 +927,33 @@ fn steering_before_any_text_adds_no_words_to_the_conversation() {
     let transcript = applied(events);
     let first = &transcript.turns[0];
     assert!(first.summary.as_deref().unwrap_or_default().is_empty());
-    assert_eq!(first.without_text(), "Answered with the next message");
+    assert_eq!(first.without_text(), "Interrupted");
+    assert!(first.unanswered() && transcript.interrupts(1));
     assert!(first.fault.is_none() && first.work.is_empty());
+}
+
+#[test]
+fn messages_answered_together_interrupt_nothing() {
+    let f = fixture();
+    for (id, text) in [("first", "Question"), ("second", "And another")] {
+        f.chats
+            .engine()
+            .send("chat", id, text, Value::Null)
+            .unwrap();
+    }
+    f.script.reply("r1", "Both answered.", &[]);
+    assert_eq!(f.drive("third", "One more"), Finish::Done);
+    let mut transcript = applied(f.events());
+    let taken: Vec<_> = transcript.turns.iter().map(|t| t.takeover).collect();
+    let together = Some(Takeover::Together);
+    assert_eq!(taken, [together, together, None]);
+    assert!((0..3).all(|i| !transcript.interrupts(i)));
+
+    // An agent's message in between doesn't hide what the operator cut off.
+    transcript.turns[0].takeover = Some(Takeover::Interrupted);
+    transcript.turns[1].sender = Some("agent".into());
+    transcript.turns[1].operator = false;
+    assert!(transcript.interrupts(2) && !transcript.interrupts(1));
 }
 
 #[test]

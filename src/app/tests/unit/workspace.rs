@@ -1643,6 +1643,106 @@ fn running_chat_keeps_rename_available_in_the_sidebar(cx: &mut gpui::TestAppCont
 }
 
 #[gpui::test]
+fn sidebar_titles_line_up_with_and_without_children(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    store.create("chat", &support::binding(dir.path())).unwrap();
+    let start = Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            let chat = |title: &str| Chat {
+                id: title.into(),
+                title: title.into(),
+                ..Chat::default()
+            };
+            d.chats.push(chat("Plain"));
+            d.chats.push(Chat {
+                parent: Some(0),
+                fork_at: Some(1),
+                ..chat("Fork")
+            });
+            d.chats.push(Chat {
+                parent: Some(0),
+                agent: true,
+                children: vec![4],
+                ..chat("Agent")
+            });
+            d.chats.push(Chat {
+                parent: Some(3),
+                agent: true,
+                ..chat("Nested")
+            });
+            d.chats[0].children = vec![2, 3];
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let left = |cx: &mut gpui::VisualTestContext, id| cx.debug_bounds(id).unwrap().left();
+    assert_eq!(left(cx, "chat-title-0"), left(cx, "chat-title-1"));
+    assert!(cx.debug_bounds("chat-title-2").is_none());
+    let toggle = cx.debug_bounds("chat-children-0").unwrap();
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(left(cx, "chat-title-2") > left(cx, "chat-title-0"));
+    assert_eq!(left(cx, "chat-title-2"), left(cx, "chat-title-3"));
+}
+
+#[gpui::test]
+fn a_steering_message_marks_the_reply_it_cut_off(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = support::home(&root);
+    let store = support::chats_with(&home);
+    let binding = support::binding(&root);
+    store.create("chat", &binding).unwrap();
+    let script = Arc::new(support::Script::default());
+    let gate = support::Gate::new();
+    script.then(vec![
+        support::Step::Gate(Arc::clone(&gate)),
+        support::Step::Complete(support::reply("r1", "", &[])),
+    ]);
+    script.reply("r2", "Answering both.", &[]);
+    std::thread::scope(|scope| {
+        let drive = scope.spawn(|| {
+            let run = support::run(&binding, &script, &Arc::default(), false);
+            let first = Some(Prompt::new("first", "First question"));
+            store.drive("chat", run, first).unwrap()
+        });
+        gate.reached();
+        store
+            .engine()
+            .send("chat", "second", "Actually, this", serde_json::Value::Null)
+            .unwrap();
+        gate.open();
+        drive.join().unwrap();
+    });
+    let start = Startup::load(
+        home,
+        ChatOptions {
+            workspace: root,
+            ..Default::default()
+        },
+        Some("chat".into()),
+        store,
+    )
+    .unwrap();
+    let (_, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    let first = cx.debug_bounds("prompt-1-0").unwrap();
+    let mark = cx.debug_bounds("interrupted-1-1").unwrap();
+    let second = cx.debug_bounds("prompt-1-1").unwrap();
+    assert!(cx.debug_bounds("interrupted-1-0").is_none());
+    assert!(first.bottom() < mark.top() && mark.bottom() < second.top());
+    assert!(second.top() - mark.bottom() < px(8.), "{mark:?} {second:?}");
+    // Nothing else is left between the two messages.
+    assert!(cx.debug_bounds("fork-1-0").is_none());
+    assert!(mark.top() - first.bottom() < px(40.), "{first:?} {mark:?}");
+    assert!(cx.debug_bounds("reply-1-1").unwrap().top() > second.bottom());
+}
+
+#[gpui::test]
 fn narrow_chat_wraps_and_keeps_rename_in_view(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::Builder::new()
         .prefix("workspace-with-a-long-name-")

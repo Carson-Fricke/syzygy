@@ -11,6 +11,9 @@ use gpui_component::{
 };
 
 const ROW_HEIGHT: Pixels = px(32.);
+// Titles line up whatever a row shows in these columns.
+const CHEVRON_WIDTH: Pixels = px(22.);
+const SYMBOL_WIDTH: Pixels = px(16.);
 
 fn workflow_row(key: String, depth: usize, width: Pixels, selected: bool) -> motion::HoverDiv {
     let indent = (8. + 14. * depth as f32).min(f32::from(width - px(110.)).max(0.));
@@ -212,11 +215,14 @@ impl Desktop {
                     .border_color(rgb(0x38393e)),
             )
         }
-        if has_children {
-            line = line.child(self.child_toggle(i, cx));
-        } else {
-            line = line.child(div().w(px(22.)).flex_none())
-        }
+        line = line.child(
+            row()
+                .debug_selector(|| format!("chat-children-{i}"))
+                .w(CHEVRON_WIDTH)
+                .flex_none()
+                .justify_center()
+                .when(has_children, |el| el.child(self.child_toggle(i, cx))),
+        );
         // Split the menu slot between the visible title and the space outside
         // its clip. The total width, menu anchor and status dot stay fixed.
         let show_menu = chat.can_rename();
@@ -280,7 +286,12 @@ impl Desktop {
                     ),
             );
         }
-        line.child(chat.symbol(active, false))
+        let symbol = row()
+            .w(SYMBOL_WIDTH)
+            .flex_none()
+            .justify_center()
+            .child(chat.symbol(active, false));
+        line.child(symbol)
             .child(content.ml_1())
             .when(chat.archived && width >= px(230.), |e| {
                 e.child(label("Archived", MUTED).flex_none())

@@ -56,6 +56,20 @@ pub(super) fn fault(pane: usize, turn: usize, notice: &Notice, last: bool) -> Di
         )
 }
 
+// Points from the work above into the message that cut it off.
+static TURN: LazyLock<Arc<Image>> =
+    LazyLock::new(|| glyph("M4 5h7a4 4 0 0 1 4 4v10M10 14l5 5 5-5", MUTED));
+
+pub(super) fn interrupted(pane: usize, turn: usize) -> Div {
+    row()
+        .debug_selector(|| format!("interrupted-{pane}-{turn}"))
+        .justify_end()
+        .gap(px(3.))
+        .pr(px(10.))
+        .child(label("Interrupted", MUTED))
+        .child(img(TURN.clone()).size(px(14.)).flex_none())
+}
+
 impl Desktop {
     pub(super) fn work_toggle(
         &self,
