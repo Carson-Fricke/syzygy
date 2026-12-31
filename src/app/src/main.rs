@@ -74,6 +74,8 @@ enum LoginProvider {
     Codex,
     // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
     ClaudeSubscription,
+    #[value(name = "github-copilot")]
+    GithubCopilot,
 }
 
 impl AccountOptions {
@@ -305,6 +307,16 @@ fn auth_error(error: Box<dyn Error + Send + Sync>) -> Box<dyn Error> {
     error
 }
 
+fn cli_prompt(prompt: providers::Prompt) -> io::Result<()> {
+    match prompt {
+        providers::Prompt::OpenUrl(url) => {
+            eprintln!("Open this link in your browser:\n{url}");
+        }
+        providers::Prompt::Notice(text) => eprintln!("{text}"),
+    }
+    Ok(())
+}
+
 // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
 fn sign_in_claude_code() -> Result<()> {
     if std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
@@ -370,7 +382,7 @@ fn entry(cli: Cli) -> Result<()> {
                         "codex",
                         accounts,
                         providers::Connection::Connect(None),
-                        |_| Ok(()),
+                        cli_prompt,
                     )?;
                     println!("Codex account connected. Use --provider codex.");
                 }
@@ -379,15 +391,21 @@ fn entry(cli: Cli) -> Result<()> {
                         "chatgpt",
                         accounts,
                         providers::Connection::Connect(None),
-                        |url| {
-                            eprintln!("Open this link in your browser to sign in:\n{url}");
-                            Ok(())
-                        },
+                        cli_prompt,
                     )?;
                     println!("ChatGPT account connected.");
                 }
                 // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
                 LoginProvider::ClaudeSubscription => sign_in_claude_code()?,
+                LoginProvider::GithubCopilot => {
+                    providers::change_connection(
+                        "github-copilot",
+                        accounts,
+                        providers::Connection::Connect(None),
+                        cli_prompt,
+                    )?;
+                    println!("GitHub Copilot account connected.");
+                }
             }
             Ok(())
         }
@@ -397,16 +415,22 @@ fn entry(cli: Cli) -> Result<()> {
                     "chatgpt",
                     accounts,
                     providers::Connection::Disconnect,
-                    |_| Ok(()),
+                    cli_prompt,
                 )?,
                 LoginProvider::Codex => providers::change_connection(
                     "codex",
                     accounts,
                     providers::Connection::Disconnect,
-                    |_| Ok(()),
+                    cli_prompt,
                 )?,
                 // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
                 LoginProvider::ClaudeSubscription => anthropic::claude_subscription::sign_out()?,
+                LoginProvider::GithubCopilot => providers::change_connection(
+                    "github-copilot",
+                    accounts,
+                    providers::Connection::Disconnect,
+                    cli_prompt,
+                )?,
             }
             println!("Provider disconnected locally.");
             Ok(())

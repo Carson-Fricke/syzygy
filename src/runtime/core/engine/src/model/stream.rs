@@ -91,7 +91,7 @@ impl Turn<'_> {
         }
     }
 
-    /// Make the output that waits durable, one `output` entry per batch.
+    /// Record the output that waits, one `output` entry per batch.
     fn flush(&mut self, invocation: &mut Invocation) -> Result<(), Error> {
         let mut entries = vec![];
         while let Some(batch) = invocation.buffer.next_batch() {
@@ -111,7 +111,7 @@ impl Turn<'_> {
             }
         }
         if !entries.is_empty() {
-            self.write(&entries, &[])?;
+            self.write_output(&entries)?;
         }
         invocation.buffer.finish_flush();
         invocation.flushed = Instant::now();

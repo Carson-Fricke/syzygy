@@ -14,8 +14,9 @@ pub use local_projection::{
     ReadProjectionError, create_projection, projection_parent, read_projection, replace_projection,
 };
 pub use log::{
-    Appended, CONVERSATION, Changed, Entry, Found, Hold, Holding, Log, LogError, MemoryLog,
-    Metadata, NewEntry, Plan, Query, Revision, Watch, Write, combine, plan, selects, validate,
+    Appended, CONVERSATION, Changed, Entry, Feeds, Found, Header, Hold, Holding, Log, LogError,
+    MemoryLog, Metadata, NewEntry, Plan, Query, Revision, Subscription, Watch, Write, combine,
+    plan, select, validate,
 };
 pub use notifications::{CommitVersions, ConversationKey};
 pub use timeline::{

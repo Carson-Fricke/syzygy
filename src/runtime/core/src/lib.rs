@@ -9,6 +9,10 @@ pub mod workspace;
 
 #[cfg(feature = "anthropic")]
 pub use syzygy_adapter_anthropic_messages as anthropic;
+#[cfg(feature = "copilot")]
+pub use syzygy_adapter_copilot as copilot;
+#[cfg(feature = "files")]
+pub use syzygy_adapter_files as files;
 #[cfg(feature = "responses")]
 pub use syzygy_adapter_openai_responses as responses;
 #[cfg(feature = "openrouter")]

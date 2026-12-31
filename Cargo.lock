@@ -5919,6 +5919,8 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "syzygy-adapter-anthropic-messages",
+ "syzygy-adapter-copilot",
+ "syzygy-adapter-files",
  "syzygy-adapter-openai-responses",
  "syzygy-adapter-openrouter",
  "syzygy-adapter-postgres",
@@ -7152,6 +7154,41 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "syzygy-adapter-copilot"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "syzygy-codec-chat-completions",
+ "syzygy-codec-messages",
+ "syzygy-codec-responses",
+ "syzygy-local-home",
+ "syzygy-provider-http",
+ "syzygy-provider-projection",
+ "syzygy-runtime-contracts",
+ "syzygy-runtime-storage",
+ "tempfile",
+ "tiny_http",
+]
+
+[[package]]
+name = "syzygy-adapter-files"
+version = "0.1.0"
+dependencies = [
+ "same-file",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "syzygy-local-home",
+ "syzygy-runtime-contracts",
+ "syzygy-runtime-engine",
+ "syzygy-runtime-storage",
+ "tempfile",
 ]
 
 [[package]]

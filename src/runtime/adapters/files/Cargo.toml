@@ -1,0 +1,18 @@
+[package]
+name = "syzygy-adapter-files"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+same-file = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+syzygy-local-home.workspace = true
+syzygy-runtime-storage.workspace = true
+
+[dev-dependencies]
+syzygy-runtime-contracts.workspace = true
+syzygy-runtime-engine.workspace = true
+tempfile = "3"

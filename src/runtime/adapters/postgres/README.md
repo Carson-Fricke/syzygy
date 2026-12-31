@@ -29,8 +29,8 @@ notice channel, the pool size and the timeouts. A hold's `alive` checks its
 connection, since the lock ends with it.
 
 The tests need the test database that `scripts/postgres.ps1` starts. They run
-the shared log guarantees, concurrent and competing appends, JSON text that
-JSONB cannot hold, a hold that ends with its connection, and the conversation
+the shared log guarantees between connections, with processes killed while
+they write, a hold that ends with its connection, and the conversation
 engine's lifecycle: lost acknowledgements, reopening, competing workers, and a
 process exiting mid-call, whose call is sealed as interrupted and never run
 again. Each test works in a schema of its own.

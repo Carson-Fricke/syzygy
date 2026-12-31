@@ -457,13 +457,25 @@ chat: resume it with the same key or account. The
 [adapter documentation](src/runtime/adapters/anthropic-messages/README.md)
 describes the requests and the comparison with Claude Code's.
 
+To use GitHub Copilot, run `syzygy login --provider github-copilot`, open the
+printed link and enter the device code, then choose a Copilot model. Syzygy
+keeps its own `copilot.grant` and calls each model through the endpoint its
+account list selects (Messages, Responses or Chat Completions):
+
+```text
+syzygy login --provider github-copilot
+syzygy models --provider github-copilot
+syzygy chat --provider github-copilot --model MODEL_SLUG --workspace .
+```
+
 The default data directory is `~/.syzygy`. Set `SYZYGY_HOME` to use another
 private directory. It contains the optional agent catalog, a `skills` folder,
-the ChatGPT and Claude grants, and the Codex link. The ChatGPT grant and Codex
-link have separate locks. Windows protects the grants and link with current-user
-DPAPI. Unix uses an owner-only directory. Chats live in the database. `syzygy
-logout` defaults to ChatGPT. `syzygy logout --provider claude-subscription`
-removes only Syzygy's grant and leaves Claude Code signed in.
+the ChatGPT, Claude and GitHub Copilot grants, and the Codex link. The ChatGPT
+grant and Codex link have separate locks. Windows protects the grants and link
+with current-user DPAPI. Unix uses an owner-only directory. Chats live in the
+database. `syzygy logout` defaults to ChatGPT. `syzygy logout --provider
+claude-subscription` removes only Syzygy's grant and leaves Claude Code signed
+in; `syzygy logout --provider github-copilot` removes only the Copilot grant.
 
 ## Configure agents
 
@@ -639,10 +651,13 @@ Changes to facts are separate from changes to model, harness or tool versions.
 Rendered blocks and schemas stay in the prepared request. Version fingerprints
 allow recovery to reject a changed handler declaration. The app drives its chats' turns while a terminal or window has them
 open.
-Features `responses`, `anthropic`, and `openrouter` expose their provider crates
-through `runtime::responses`, `runtime::anthropic`, and `runtime::openrouter`.
+Features `responses`, `anthropic`, `copilot`, and `openrouter` expose their provider crates
+through `runtime::responses`, `runtime::anthropic`, `runtime::copilot`, and `runtime::openrouter`.
 The `postgres` feature exposes `runtime::postgres::PostgresLog`, the log in
-PostgreSQL.
+PostgreSQL. The `files` feature exposes `runtime::files::FileLog`, the log in
+[plain local files](src/runtime/adapters/files/README.md). A host can supply its
+own `Log`. The trait's module lists what it must guarantee, and
+`runtime::storage::conformance` checks it.
 `runtime::storage::MemoryLog` keeps a log in memory for tests and short-lived
 hosts.
 

@@ -160,12 +160,27 @@ impl Turn<'_> {
         Ok(())
     }
 
+    /// As `write`, for streamed output, which the completed reply replaces.
+    pub(crate) fn write_output(&mut self, own: &[NewEntry]) -> Result<(), Error> {
+        while !self.append(own, &[], true)? {}
+        Ok(())
+    }
+
     /// One attempt: false when other entries landed first. They are
     /// observed before returning.
     pub(crate) fn try_write(
         &mut self,
         own: &[NewEntry],
         appends: &[Append],
+    ) -> Result<bool, Error> {
+        self.append(own, appends, false)
+    }
+
+    fn append(
+        &mut self,
+        own: &[NewEntry],
+        appends: &[Append],
+        relaxed: bool,
     ) -> Result<bool, Error> {
         let mut writes = vec![Write {
             conversation: &self.conversation.id,
@@ -177,10 +192,12 @@ impl Turn<'_> {
             after: None,
             entries: &append.entries,
         }));
-        let result =
-            self.engine
-                .log()
-                .append_held(self.engine.workspace(), &writes, &mut self.hold);
+        let (log, workspace) = (self.engine.log(), self.engine.workspace());
+        let result = if relaxed {
+            log.append_relaxed(workspace, &writes, &mut self.hold)
+        } else {
+            log.append_held(workspace, &writes, &mut self.hold)
+        };
         drop(writes);
         match result {
             Ok(appended) => {

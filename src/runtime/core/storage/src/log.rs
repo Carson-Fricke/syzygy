@@ -12,10 +12,39 @@
 //! so its append fails with `Stale` if anything landed since. A writer may
 //! check a position without appending to that conversation. Entries that
 //! already landed join their originals. A read-only check still has to match.
+//!
+//! # What every store guarantees
+//!
+//! A host picks the store. The runtime relies on these guarantees whichever
+//! one it picks, and `conformance` checks them.
+//!
+//! - **Appends are atomic.** Every write of an append lands or none does,
+//!   across conversations, processes and crashes. Its position checks hold at
+//!   the moment it lands. Repeating it joins the first attempt.
+//! - **An append that returned is durable.** `append_relaxed` is the one
+//!   exception, and says what it gives up.
+//! - **A hold has one holder**, among every process using the store. It ends
+//!   when dropped and soon after its holder dies. The store decides how soon.
+//! - **A lost hold cannot write.** `append_held` checks the hold as part of
+//!   the commit it guards. Only the store can do that, so holds belong to it
+//!   and are never layered on top.
+//! - **Entries read back in order**: by position within a conversation. Across
+//!   conversations the order is as close to commit order as the store's
+//!   clocks allow.
+//! - **A watch is a hint.** It reports each append made after it was created,
+//!   perhaps late, perhaps more than once. A store need not report removals
+//!   made by other processes. Reread on a timeout as well.
+//! - **Appends may have a size limit.** A store accepts at least 100 entries
+//!   in one append. It refuses more than it can land atomically and never
+//!   splits them.
 
+mod feeds;
 mod memory;
+mod select;
 
+pub use feeds::{Feeds, Subscription};
 pub use memory::MemoryLog;
+pub use select::{Header, select};
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -347,7 +376,7 @@ pub trait Holding: Send {
     }
 }
 
-/// Exclusive use of a key, released when dropped.
+/// Exclusive use of a key, released when dropped or when its process dies.
 pub struct Hold {
     guard: Box<dyn Holding>,
 }
@@ -386,6 +415,7 @@ pub struct Revision {
     pub id: String,
 }
 
+/// The module documentation lists what an implementation guarantees.
 pub trait Log: Send + Sync {
     /// Append every write as one unit. Each write's entries land in order at
     /// its conversation's next positions. Creating a conversation requires a
@@ -406,6 +436,21 @@ pub trait Log: Send + Sync {
         hold: &mut Hold,
     ) -> Result<Vec<Appended>, LogError> {
         hold.append(&self, workspace, writes)
+    }
+
+    /// As `append_held`, for progress that a later entry replaces, such as
+    /// streamed output. It survives the end of this process. A power failure
+    /// may lose it, together with everything after it in the conversation. A
+    /// later durable append to the same conversation makes it durable too.
+    /// Stores without a cheaper write keep this default, and a log that wraps
+    /// another forwards it.
+    fn append_relaxed(
+        &self,
+        workspace: &str,
+        writes: &[Write<'_>],
+        hold: &mut Hold,
+    ) -> Result<Vec<Appended>, LogError> {
+        self.append_held(workspace, writes, hold)
     }
 
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError>;
@@ -438,6 +483,15 @@ pub trait Log: Send + Sync {
 }
 
 impl<L: Log + ?Sized> Log for &L {
+    fn append_relaxed(
+        &self,
+        workspace: &str,
+        writes: &[Write<'_>],
+        hold: &mut Hold,
+    ) -> Result<Vec<Appended>, LogError> {
+        (**self).append_relaxed(workspace, writes, hold)
+    }
+
     fn append_held(
         &self,
         workspace: &str,
@@ -484,6 +538,15 @@ impl<L: Log + ?Sized> Log for &L {
 }
 
 impl<L: Log + ?Sized> Log for Arc<L> {
+    fn append_relaxed(
+        &self,
+        workspace: &str,
+        writes: &[Write<'_>],
+        hold: &mut Hold,
+    ) -> Result<Vec<Appended>, LogError> {
+        (**self).append_relaxed(workspace, writes, hold)
+    }
+
     fn append_held(
         &self,
         workspace: &str,
@@ -689,31 +752,6 @@ pub fn combine(plans: &[Plan]) -> Result<Option<Vec<Appended>>, LogError> {
         }
     }
     Ok((!append).then_some(joined))
-}
-
-/// Whether `entry` satisfies every condition of `query` other than
-/// `unanswered`, ordering and the limit, which need the rest of the log.
-pub fn selects(query: &Query<'_>, entry: &Entry) -> bool {
-    query
-        .workspace
-        .is_none_or(|workspace| entry.workspace == workspace)
-        && query
-            .conversation
-            .is_none_or(|conversation| entry.conversation == conversation)
-        && (query.kinds.is_empty() || query.kinds.contains(&entry.kind.as_str()))
-        && (query.ids.is_empty() || query.ids.contains(&entry.id.as_str()))
-        && query
-            .metadata
-            .iter()
-            .all(|(key, value)| entry.metadata.get(*key).map(String::as_str) == Some(*value))
-        && query
-            .parent
-            .is_none_or(|parent| entry.parent() == Some(parent))
-        && query
-            .answers
-            .is_none_or(|answers| entry.answers.as_deref() == Some(answers))
-        && query.after.is_none_or(|after| entry.position > after)
-        && query.before.is_none_or(|before| entry.position < before)
 }
 
 fn require(value: &str, name: &str) -> Result<(), LogError> {

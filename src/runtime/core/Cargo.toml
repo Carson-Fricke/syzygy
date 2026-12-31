@@ -8,7 +8,9 @@ rust-version.workspace = true
 workspace = ["dep:serde_yaml", "dep:serde_json"]
 evals = ["dep:syzygy-runtime-evals"]
 anthropic = ["dep:syzygy-adapter-anthropic-messages"]
+copilot = ["dep:syzygy-adapter-copilot"]
 responses = ["dep:syzygy-adapter-openai-responses"]
+files = ["dep:syzygy-adapter-files"]
 postgres = ["dep:syzygy-adapter-postgres"]
 openrouter = ["dep:syzygy-adapter-openrouter"]
 
@@ -16,6 +18,8 @@ openrouter = ["dep:syzygy-adapter-openrouter"]
 serde_json = { workspace = true, optional = true }
 serde_yaml = { version = "0.9", optional = true }
 syzygy-adapter-anthropic-messages = { workspace = true, optional = true }
+syzygy-adapter-copilot = { workspace = true, optional = true }
+syzygy-adapter-files = { workspace = true, optional = true }
 syzygy-adapter-openai-responses = { workspace = true, optional = true }
 syzygy-adapter-openrouter = { workspace = true, optional = true }
 syzygy-adapter-postgres = { workspace = true, optional = true }

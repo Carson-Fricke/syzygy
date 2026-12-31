@@ -55,6 +55,17 @@ impl Log for Observed {
         Ok(appended)
     }
 
+    fn append_relaxed(
+        &self,
+        workspace: &str,
+        writes: &[Write<'_>],
+        hold: &mut Hold,
+    ) -> Result<Vec<Appended>, LogError> {
+        let appended = self.log.append_relaxed(workspace, writes, hold)?;
+        self.publish(workspace, writes, &appended);
+        Ok(appended)
+    }
+
     fn hold_in(&self, workspace: &str, key: &str) -> Result<Option<Hold>, LogError> {
         self.log.hold_in(workspace, key)
     }

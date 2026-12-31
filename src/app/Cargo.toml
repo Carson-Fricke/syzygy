@@ -22,7 +22,7 @@ gpui-component-assets = { version = "=0.5.1", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"], optional = true }
 latex-rust = { version = "2.1.1", optional = true }
 markdown = { version = "1", optional = true }
-runtime = { workspace = true, features = ["anthropic", "responses", "postgres", "openrouter", "workspace"] }
+runtime = { workspace = true, features = ["anthropic", "responses", "postgres", "openrouter", "workspace", "copilot"] }
 serde.workspace = true
 serde_json.workspace = true
 syzygy-app-definitions.workspace = true

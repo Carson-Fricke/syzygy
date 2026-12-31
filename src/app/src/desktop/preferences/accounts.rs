@@ -80,17 +80,26 @@ impl Desktop {
         self.settings_page.error = None;
         self.settings_page.message = None;
         let accounts = self.home.accounts.clone();
-        let (urls, receiver) = async_channel::bounded::<String>(1);
+        let (prompts, receiver) = async_channel::unbounded::<providers::Prompt>();
         cx.spawn_in(w, async move |this, cx| {
-            if let Ok(url) = receiver.recv().await {
-                let _ = this.update(cx, |_, cx| cx.open_url(&url));
+            while let Ok(prompt) = receiver.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    match prompt {
+                        providers::Prompt::OpenUrl(url) => cx.open_url(&url),
+                        providers::Prompt::Notice(text) => {
+                            this.settings_page.message = Some(text);
+                        }
+                    }
+                    cx.notify();
+                });
             }
         })
         .detach();
         let task = cx.background_executor().spawn(async move {
-            providers::change_connection(id, &accounts, action, |url| {
-                urls.send_blocking(url.to_owned())
-                    .map_err(|_| std::io::Error::other("Browser unavailable"))
+            providers::change_connection(id, &accounts, action, |prompt| {
+                prompts
+                    .send_blocking(prompt)
+                    .map_err(|_| std::io::Error::other("Settings closed"))
             })
             .map_err(|e| e.to_string())
         });
@@ -139,6 +148,10 @@ impl Desktop {
             "claude-subscription" => (
                 "Link Claude Code",
                 "Use your existing Claude Code sign-in. Run claude auth login first if needed.",
+            ),
+            "github-copilot" => (
+                "Sign in with GitHub",
+                "Open the GitHub device page and enter the code shown below.",
             ),
             _ => (
                 "Use session key",
@@ -252,6 +265,7 @@ impl Desktop {
                 "chatgpt" => "Browser sign-in",
                 "codex" => "Codex CLI link",
                 "claude-subscription" => "Claude Code grant",
+                "github-copilot" => "GitHub device grant",
                 _ => "API key",
             };
             let status = if page.busy == Some(id) {

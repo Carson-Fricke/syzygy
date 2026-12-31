@@ -2,13 +2,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
-    time::Duration,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use super::{
-    Appended, Changed, Entry, Found, Hold, Holding, Log, LogError, Plan, Query, Watch, Write,
-    combine, plan, require, selects, validate,
+    Appended, Changed, Entry, Feeds, Found, Hold, Holding, Log, LogError, Plan, Query, Watch,
+    Write, combine, plan, require, select, validate,
 };
 
 #[derive(Default)]
@@ -16,7 +15,7 @@ pub struct MemoryLog {
     /// Every entry in the order it landed.
     journal: Mutex<Journal>,
     holds: Arc<Mutex<HashSet<String>>>,
-    watchers: Mutex<Vec<Weak<Feed>>>,
+    feeds: Feeds,
 }
 
 #[derive(Default)]
@@ -35,14 +34,7 @@ impl MemoryLog {
                 conversation: conversation.to_owned(),
             })
             .collect();
-        lock(&self.watchers).retain(|feed| {
-            let Some(feed) = feed.upgrade() else {
-                return false;
-            };
-            lock(&feed.changes).extend(changes.iter().cloned());
-            feed.arrived.notify_all();
-            true
-        });
+        self.feeds.announce(&changes);
     }
 }
 
@@ -134,44 +126,8 @@ impl Log for MemoryLog {
 
     fn read(&self, query: &Query<'_>) -> Result<Vec<Entry>, LogError> {
         let journal = lock(&self.journal);
-        let entries = &journal.entries;
-        // The kinds of the entries that answer each entry.
-        let mut answered: HashMap<(&str, &str, &str), Vec<&str>> = HashMap::new();
-        if query.unanswered.is_some() {
-            for entry in entries.iter() {
-                if let Some(answers) = &entry.answers {
-                    answered
-                        .entry((&entry.workspace, &entry.conversation, answers))
-                        .or_default()
-                        .push(&entry.kind);
-                }
-            }
-        }
-        let open = |entry: &Entry| {
-            query.unanswered.is_none_or(|by| {
-                answered
-                    .get(&(
-                        entry.workspace.as_str(),
-                        entry.conversation.as_str(),
-                        entry.id.as_str(),
-                    ))
-                    .is_none_or(|kinds| {
-                        !by.is_empty() && !kinds.iter().any(|kind| by.contains(kind))
-                    })
-            })
-        };
-        let ordered: Box<dyn Iterator<Item = &Entry>> = if query.newest_first {
-            Box::new(entries.iter().rev())
-        } else {
-            Box::new(entries.iter())
-        };
-        let mut seen = HashSet::new();
-        Ok(ordered
-            .filter(|entry| selects(query, entry) && open(entry))
-            .filter(|entry| {
-                !query.per_conversation || seen.insert((&entry.workspace, &entry.conversation))
-            })
-            .take(query.limit.unwrap_or(usize::MAX))
+        Ok(select(query, journal.entries.iter(), Entry::header)
+            .into_iter()
             .map(|entry| {
                 if !query.omit_bodies.contains(&entry.kind.as_str()) {
                     return entry.clone();
@@ -212,9 +168,7 @@ impl Log for MemoryLog {
     }
 
     fn watch(&self) -> Result<Box<dyn Watch>, LogError> {
-        let feed = Arc::new(Feed::default());
-        lock(&self.watchers).push(Arc::downgrade(&feed));
-        Ok(Box::new(MemoryWatch(feed)))
+        Ok(Box::new(self.feeds.subscribe()))
     }
 
     fn remove(&self, workspace: &str, conversations: &[&str]) -> Result<(), LogError> {
@@ -250,30 +204,6 @@ impl Holding for Release {}
 impl Drop for Release {
     fn drop(&mut self) {
         lock(&self.holds).remove(&self.key);
-    }
-}
-
-#[derive(Default)]
-struct Feed {
-    changes: Mutex<Vec<Changed>>,
-    arrived: Condvar,
-}
-
-struct MemoryWatch(Arc<Feed>);
-
-impl Watch for MemoryWatch {
-    fn wait(&mut self, timeout: Duration) -> Result<Vec<Changed>, LogError> {
-        let changes = lock(&self.0.changes);
-        let (mut changes, _) = self
-            .0
-            .arrived
-            .wait_timeout_while(changes, timeout, |changes| changes.is_empty())
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut seen = HashSet::new();
-        Ok(changes
-            .drain(..)
-            .filter(|changed| seen.insert(changed.clone()))
-            .collect())
     }
 }
 

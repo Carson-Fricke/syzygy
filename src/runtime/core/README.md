@@ -14,7 +14,8 @@ limits and complete on a text reply or through a checked completion; workflow
 runs are ledgers a graph driver moves through the phases and routes of
 host-registered definitions. The provider adapters use the model contracts and
 the shared provider projection code for replay and streaming.
-Enable the `postgres` feature for the PostgreSQL log, `responses` for
+Enable the `postgres` feature for the PostgreSQL log, `files` for the log in
+local files, `responses` for
 ChatGPT subscriptions, `anthropic` for the Claude API, and `openrouter` for
 OpenRouter. Hosts can select a profile independently for each agent.
 

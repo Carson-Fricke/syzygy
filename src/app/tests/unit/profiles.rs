@@ -52,6 +52,10 @@ fn login_and_logout_select_exactly_one_provider() {
             selected(&["claude-subscription"]),
             LoginProvider::ClaudeSubscription
         ));
+        assert!(matches!(
+            selected(&["github-copilot"]),
+            LoginProvider::GithubCopilot
+        ));
         assert!(
             Cli::try_parse_from(["syzygy", command, "chatgpt", "--provider", "codex"]).is_err()
         );

@@ -1,6 +1,12 @@
-//! The guarantees every log keeps, as one check an adapter's tests can run
-//! against a fresh store. It panics on the first broken guarantee, so call it
-//! from a test.
+//! The guarantees every store keeps, as checks an adapter's tests run
+//! against a fresh store. They panic on the first broken guarantee, so call
+//! them from a test. `check_log` covers one handle, `check_shared_log`
+//! several, `check_lost_hold` a hold that ends early and `check_crash` a
+//! process that is killed.
+
+mod processes;
+
+pub use processes::{check_crash, check_lost_hold, check_shared_log, write_until_killed};
 
 use std::time::Duration;
 
@@ -20,8 +26,10 @@ pub fn check_log(log: &dyn Log) {
     read_only_positions(log);
     appends_are_atomic(log);
     answers_name_earlier_entries(log);
+    bodies_round_trip(log);
     queries_select_entries(log);
     holds_are_exclusive(log);
+    holders_append(log);
     watches_report_changes(log);
     removal_deletes_conversations(log);
 }
@@ -347,6 +355,27 @@ fn answers_name_earlier_entries(log: &dyn Log) {
     );
 }
 
+fn bodies_round_trip(log: &dyn Log) {
+    let body = json!({
+        "z": "a\u{0}b\n\r\n\u{2028}\"\\ \u{1F600}",
+        "a": [1.5, -2, 18446744073709551615u64, null, true, {}],
+    });
+    let entries = [
+        created(None),
+        NewEntry::new("any json", "message", body.clone()).with("a \"key\"", "a\nvalue"),
+    ];
+    let exact = write("Bodies: A/b?*", None, &entries);
+    assert!(log.append(WORKSPACE, &[exact]).unwrap()[1].new);
+    assert!(!log.append(WORKSPACE, &[exact]).unwrap()[1].new);
+    let stored = conversation(log, WORKSPACE, "Bodies: A/b?*");
+    assert_eq!(stored[1].body, body);
+    assert!(stored[1].matches(&entries[1]));
+    assert!(
+        conversation(log, WORKSPACE, "bodies: a/b?*").is_empty(),
+        "conversations that differ only by case are separate"
+    );
+}
+
 fn queries_select_entries(log: &dyn Log) {
     let entries = [
         created(None),
@@ -506,6 +535,44 @@ fn holds_are_exclusive(log: &dyn Log) {
     }
     drop(both);
     assert!(log.hold_many_in(WORKSPACE, &keys).unwrap().is_some());
+}
+
+fn holders_append(log: &dyn Log) {
+    let mut hold = log
+        .hold_in(WORKSPACE, "conformance-writer")
+        .unwrap()
+        .unwrap();
+    let start = [created(None)];
+    assert_eq!(
+        log.append_held(WORKSPACE, &[write("held", Some(0), &start)], &mut hold)
+            .unwrap(),
+        landed(&[(1, true)])
+    );
+    let progress = [message("progress", "...")];
+    let relaxed = [write("held", Some(1), &progress)];
+    assert_eq!(
+        log.append_relaxed(WORKSPACE, &relaxed, &mut hold).unwrap(),
+        landed(&[(2, true)])
+    );
+    assert_eq!(
+        log.append_relaxed(WORKSPACE, &relaxed, &mut hold).unwrap(),
+        landed(&[(2, false)])
+    );
+    assert!(matches!(
+        log.append_relaxed(
+            WORKSPACE,
+            &[write("held", Some(1), &[message("late", "late")])],
+            &mut hold
+        ),
+        Err(LogError::Stale)
+    ));
+    log.append_held(
+        WORKSPACE,
+        &[write("held", Some(2), &[message("done", "done")])],
+        &mut hold,
+    )
+    .unwrap();
+    assert_eq!(conversation(log, WORKSPACE, "held").len(), 3);
 }
 
 fn watches_report_changes(log: &dyn Log) {

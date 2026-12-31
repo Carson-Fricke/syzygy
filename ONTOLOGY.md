@@ -81,7 +81,7 @@ Owns portable execution semantics. May use neutral contracts, storage ports and 
 ### Runtime facade
 Scope: `src/runtime/core/Cargo.toml`, `src/runtime/core/src/lib.rs`
 
-Uses: `Provider adapters?`, `PostgreSQL adapter?`, `Replay and schema projection`, `Contracts`, `Conversation engine`, `Storage and workspace`, `Execution policies`, `Evaluation?`
+Uses: `Provider adapters?`, `PostgreSQL adapter?`, `File adapter?`, `Replay and schema projection`, `Contracts`, `Conversation engine`, `Storage and workspace`, `Execution policies`, `Evaluation?`
 
 Exposes public runtime crates and feature-gated adapters. Composition only. No vendor-specific decisions or implementation.
 
@@ -122,7 +122,7 @@ Owns paging and conservative media token estimates for unmeasured inputs. Hosts 
 ### Storage and workspace
 Scope: `src/runtime/core/storage/`, `src/runtime/core/src/workspace.rs`, `src/runtime/core/src/workspace/`
 
-Storage owns transactional ports, log semantics and in-memory implementations. Workspace owns path containment, project document discovery, bounds and skill readers. Excludes SQL, prompt wording and project-specific architecture rules.
+Storage owns transactional ports, log semantics, the guarantees every store keeps with their conformance checks, and in-memory implementations. A store owns its locks, because it decides a hold and the append it guards together. Nothing layers locks above a store. Workspace owns path containment, project document discovery, bounds and skill readers. Excludes SQL, prompt wording and project-specific architecture rules.
 
 ### Evaluation
 Scope: `src/runtime/core/evals/`
@@ -132,7 +132,7 @@ Uses: `Conversation engine`, `Storage and workspace`
 Owns generic trial execution and comparison, including admission, execution, grading, partial evidence recovery and cleanup. Hosts supply cases, credentials and grading criteria.
 
 ## Provider adapters
-Scope: `src/runtime/adapters/openai-responses/`, `src/runtime/adapters/anthropic-messages/`, `src/runtime/adapters/openrouter/`
+Scope: `src/runtime/adapters/openai-responses/`, `src/runtime/adapters/anthropic-messages/`, `src/runtime/adapters/openrouter/`, `src/runtime/adapters/copilot/`
 
 Uses: `Wire codecs`, `Contracts`, `Storage and workspace`, `Replay and schema projection`, `Provider HTTP`, `Local application data`
 
@@ -177,6 +177,13 @@ Scope: `src/runtime/adapters/postgres/`
 Uses: `Storage and workspace`
 
 Owns database schema, SQL, transactional implementation, locks, file persistence and notifications behind storage ports. Excludes provider rules, conversation semantics and workflow routing.
+
+## File adapter
+Scope: `src/runtime/adapters/files/`
+
+Uses: `Storage and workspace`, `Local application data`
+
+Owns the format of conversation files, attachments and their index, with file locks, crash recovery and change detection behind storage ports. The host chooses the folders. Excludes provider rules, conversation semantics and workflow routing.
 
 ## Language bindings
 Scope: `src/bindings/`

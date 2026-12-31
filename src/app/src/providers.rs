@@ -11,17 +11,19 @@ use std::{
 use runtime::{
     anthropic::{self, Claude},
     contracts::model::{ProviderError, ServedModel, Transport},
+    copilot,
     engine::configuration::*,
     openrouter::{self, ChatCompletions},
     responses::{self, AccountStore, Backend, ChatGpt, ResponsesProvider},
 };
 
-const PROVIDERS: [(&str, &str); 6] = [
+const PROVIDERS: [(&str, &str); 7] = [
     ("chatgpt", "ChatGPT"),
     ("codex", "Codex"),
     ("claude", "Claude"),
     // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
     ("claude-subscription", "Claude Subscription"),
+    ("github-copilot", "GitHub Copilot"),
     ("deepseek", "DeepSeek"),
     ("openrouter", "OpenRouter"),
 ];
@@ -60,6 +62,11 @@ fn responses_backend(auth: &AuthKind) -> Result<Backend, ProviderError> {
 }
 
 pub(crate) fn wire_contract(id: &str) -> Result<WireContract, ProviderError> {
+    if id == "github-copilot" {
+        return Err(ProviderError::invalid(
+            "GitHub Copilot selects its wire contract per model",
+        ));
+    }
     let (spec, wire) = definition(id)?;
     match wire {
         WireKind::OpenAiResponses => Ok(responses_backend(&spec.auth)?.protocol().contract()),
@@ -70,6 +77,10 @@ pub(crate) fn wire_contract(id: &str) -> Result<WireContract, ProviderError> {
         WireKind::ChatCompletions(dialect) => Ok(openrouter::contract(dialect)),
         WireKind::Other(id) => Err(ProviderError::invalid(format!("no contract for {id}"))),
     }
+}
+
+fn copilot_store(accounts: &AccountStore) -> Result<copilot::Store, ProviderError> {
+    copilot::Store::at(accounts.directory())
 }
 
 fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
@@ -92,6 +103,11 @@ fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
             base(),
             AuthKind::SignIn("claude-subscription".into()),
             WireKind::AnthropicMessages,
+        ),
+        "github-copilot" => (
+            "https://api.githubcopilot.com".into(),
+            AuthKind::SignIn("github-copilot".into()),
+            WireKind::Other("github-copilot".into()),
         ),
         "deepseek" => (
             openrouter::Settings::deepseek().base_url,
@@ -142,13 +158,18 @@ pub(crate) enum Connection {
     Disconnect,
 }
 
+pub(crate) enum Prompt {
+    OpenUrl(String),
+    Notice(String),
+}
+
 /// Use the same grants as the CLI. A key entered in Settings lives only in
 /// this process and never replaces an environment variable on disk.
 pub(crate) fn change_connection(
     id: &str,
     accounts: &AccountStore,
     action: Connection,
-    launch: impl FnOnce(&str) -> std::io::Result<()>,
+    mut prompt: impl FnMut(Prompt) -> std::io::Result<()>,
 ) -> crate::Result<()> {
     if let Some((env, _)) = key_source(id) {
         match action {
@@ -183,7 +204,9 @@ pub(crate) fn change_connection(
     }
     match (id, action) {
         ("chatgpt", Connection::Connect(_)) => accounts
-            .sign_in(&ChatGpt::new()?, |url| launch(url.as_str()))
+            .sign_in(&ChatGpt::new()?, |url| {
+                prompt(Prompt::OpenUrl(url.as_str().to_owned()))
+            })
             .map_err(crate::auth_error)?,
         ("chatgpt", Connection::Disconnect) => accounts.forget()?,
         ("codex", Connection::Connect(_)) => {
@@ -195,6 +218,15 @@ pub(crate) fn change_connection(
         }
         ("claude-subscription", Connection::Disconnect) => {
             anthropic::claude_subscription::sign_out()?
+        }
+        ("github-copilot", Connection::Connect(_)) => {
+            copilot_store(accounts)?.sign_in(|login| {
+                prompt(Prompt::OpenUrl(login.verification_uri.clone()))?;
+                prompt(Prompt::Notice(format!("Enter code: {}", login.user_code)))
+            })?;
+        }
+        ("github-copilot", Connection::Disconnect) => {
+            copilot_store(accounts)?.sign_out()?;
         }
         _ => return Err("Unknown provider".into()),
     }
@@ -281,6 +313,11 @@ pub(crate) fn open(
     chat: &str,
     accounts: &AccountStore,
 ) -> Result<Arc<dyn Transport>, ProviderError> {
+    if provider == "github-copilot" {
+        return Ok(Arc::new(
+            copilot_store(accounts)?.transport(model, Some(chat))?,
+        ));
+    }
     let (spec, wire) = definition(provider)?;
     Ok(match wire {
         WireKind::Other(id) => return Err(ProviderError::invalid(format!("no adapter for {id}"))),
@@ -317,6 +354,12 @@ static LISTS: Mutex<Option<Lists>> = Mutex::new(None);
 
 /// Pinned alternatives must be resolvable on the same transport. Never open another account.
 pub(crate) fn available_locally(account: &Account, model: &str) -> bool {
+    if account.provider == "github-copilot" {
+        return catalog(account, Duration::MAX)
+            .and_then(|list| list.get(model))
+            .is_some()
+            || copilot::cached_model(model).is_some();
+    }
     if let Some(list) = catalog(account, Duration::MAX) {
         return list.get(model).is_some();
     }
@@ -329,6 +372,11 @@ pub(crate) fn available_locally(account: &Account, model: &str) -> bool {
 }
 /// Listed alternatives are scoped to the same account.
 pub(crate) fn agent_models(account: &Account) -> Arc<[ServedModel]> {
+    if account.provider == "github-copilot" {
+        return catalog(account, Duration::MAX)
+            .map(|list| list.rows.clone())
+            .unwrap_or_default();
+    }
     if let Some(list) = catalog(account, Duration::MAX) {
         return list.rows.clone();
     }
@@ -371,6 +419,10 @@ fn remember(account: Account, models: &[ServedModel]) {
 /// Ask the account about a model its adapter does not describe. When that
 /// fails, the model runs with the adapter's careful defaults.
 pub(crate) fn learn(provider: &str, model: &str, accounts: &AccountStore) {
+    if provider == "github-copilot" {
+        let _ = models(provider, accounts);
+        return;
+    }
     let known = match definition(provider) {
         Ok((_, WireKind::OpenAiResponses)) => responses::catalog::knows(model),
         Ok((_, WireKind::AnthropicMessages)) => anthropic::catalog::knows(model),
@@ -386,6 +438,19 @@ pub(crate) fn models(
     provider: &str,
     accounts: &AccountStore,
 ) -> Result<Vec<ServedModel>, ProviderError> {
+    if provider == "github-copilot" {
+        let account = account(provider, accounts)?;
+        if let Some(models) = listed(&account, FRESH) {
+            return Ok(models);
+        }
+        let models: Vec<ServedModel> = copilot_store(accounts)?
+            .models()?
+            .into_iter()
+            .map(|model| model.served)
+            .collect();
+        remember(account, &models);
+        return Ok(models);
+    }
     let (spec, wire) = definition(provider)?;
     let account = account(provider, accounts)?;
     if let Some(models) = listed(&account, FRESH) {
@@ -431,6 +496,21 @@ pub(crate) fn last_listed(provider: &str, accounts: &AccountStore) -> Vec<Served
 
 /// What is known of a model without asking.
 pub(crate) fn known(provider: &str, model: &str, accounts: &AccountStore) -> Option<ServedModel> {
+    if provider == "github-copilot" {
+        if let Ok(account) = account(provider, accounts)
+            && let Some(served) = catalog(&account, Duration::MAX).and_then(|list| list.get(model))
+        {
+            return Some(served);
+        }
+        if let Some(model) = copilot::cached_model(model) {
+            return Some(model.served);
+        }
+        return copilot_store(accounts)
+            .ok()?
+            .model(model)
+            .ok()
+            .map(|model| model.served);
+    }
     let listed = account(provider, accounts)
         .ok()
         .and_then(|a| catalog(&a, Duration::MAX));
@@ -488,6 +568,7 @@ fn served(account: &Account, model: &str) -> Result<ServedModel, ProviderError> 
 pub(crate) fn account(provider: &str, accounts: &AccountStore) -> Result<Account, ProviderError> {
     let (spec, wire) = definition(provider)?;
     let fingerprint = match wire {
+        WireKind::Other(_) if provider == "github-copilot" => copilot_store(accounts)?.scope()?,
         WireKind::Other(id) => return Err(ProviderError::invalid(format!("no adapter for {id}"))),
         WireKind::OpenAiResponses => accounts
             .scope_for(responses_backend(&spec.auth)?)
@@ -528,20 +609,42 @@ pub(crate) fn add(
     {
         return Ok(());
     }
-    let contract = wire_contract(&id).map_err(invalid)?;
     let (facts, mut row) = match recorded {
         Some(recorded) => (recorded.catalog.clone(), recorded.provider_model.clone()),
         None => {
-            let served = served(account, model).map_err(invalid)?;
-            let row = ProviderModel {
-                model: model.into(),
-                id: model.into(),
-                wire,
-                contract: None,
-                support: served.support.clone(),
-            };
-            (syzygy_harness::catalog::model_facts(&served), row)
+            if id == "github-copilot" {
+                let listed = copilot::cached_model(model).ok_or_else(|| {
+                    runtime::engine::Error::Invalid(format!(
+                        "GitHub Copilot model {model} is unavailable"
+                    ))
+                })?;
+                let row = ProviderModel {
+                    model: model.into(),
+                    id: model.into(),
+                    wire: listed.wire.clone(),
+                    contract: None,
+                    support: listed.served.support.clone(),
+                };
+                (syzygy_harness::catalog::model_facts(&listed.served), row)
+            } else {
+                let served = served(account, model).map_err(invalid)?;
+                let row = ProviderModel {
+                    model: model.into(),
+                    id: model.into(),
+                    wire,
+                    contract: None,
+                    support: served.support.clone(),
+                };
+                (syzygy_harness::catalog::model_facts(&served), row)
+            }
         }
+    };
+    let contract = if id == "github-copilot" {
+        copilot::contract(&row.wire).ok_or_else(|| {
+            runtime::engine::Error::Invalid(format!("unsupported GitHub Copilot wire for {model}"))
+        })?
+    } else {
+        wire_contract(&id).map_err(invalid)?
     };
     // Pre-contract snapshots used this provider's original v1 default.
     if recorded.is_some() && !WireContract::accepts(Some(&contract), row.contract.as_ref()) {
