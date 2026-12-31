@@ -44,14 +44,16 @@ pub(super) fn title_logo() -> impl IntoElement {
 }
 
 pub(in crate::desktop) fn glyph(path: &str, rgb: u32) -> Arc<Image> {
-    stroked_glyph(path, rgb, 1.7)
+    stroked_glyph(path, rgb, 1.7, false)
 }
 
-fn stroked_glyph(path: &str, rgb: u32, width: f32) -> Arc<Image> {
+fn stroked_glyph(path: &str, rgb: u32, width: f32, filled: bool) -> Arc<Image> {
     // GPUI 0.2.2 passes in-memory SVG pixels through as RGBA to a BGRA renderer.
     let [_, r, g, b] = rgb.to_be_bytes();
+    let color = format!("#{b:02x}{g:02x}{r:02x}");
+    let fill = if filled { &color } else { "none" };
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#{b:02x}{g:02x}{r:02x}" stroke-width="{width}" stroke-linejoin="round" stroke-linecap="round"><path d="{path}"/></svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="{fill}" stroke="{color}" stroke-width="{width}" stroke-linejoin="round" stroke-linecap="round"><path d="{path}"/></svg>"##
     );
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
 }
@@ -68,8 +70,21 @@ fn bubble(color: u32) -> Arc<Image> {
         "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3Z",
         color,
         2.,
+        false,
     )
 }
+
+/// An outline to add a favorite, then a filled star.
+pub(in crate::desktop) static STAR: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
+    [(0xaaaab5, false), (0xe9bc79, true)].map(|(color, filled)| {
+        stroked_glyph(
+            "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9Z",
+            color,
+            1.7,
+            filled,
+        )
+    })
+});
 
 pub(in crate::desktop) static BUBBLE: LazyLock<[Arc<Image>; 2]> =
     LazyLock::new(|| [0xaaaab5, ACTIVE_CHAT].map(bubble));

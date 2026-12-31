@@ -10,8 +10,8 @@ use runtime::engine::{
 pub(crate) struct Usage {
     pub requests: RequestUsage,
     pub(crate) window: Option<u32>,
-    pub(crate) model: String,
-    pub(crate) contract: Option<String>,
+    model: String,
+    contract: Option<String>,
     base: [usize; 2],
     messages: usize,
     calls: usize,

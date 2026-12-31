@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock};
 
 mod symbols;
 mod turns;
-pub(super) use symbols::{BUBBLE, glyph};
+pub(super) use symbols::{BUBBLE, STAR, glyph};
 use symbols::{FORK, title_logo};
 
 pub(super) const ACTIVE_CHAT: u32 = 0xb6a8ff;

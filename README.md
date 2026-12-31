@@ -114,8 +114,8 @@ details one at a time.
 - **Workflows** edits saved definitions in `workflows.json`. Built-in
   workflows are available for inspection.
 
-Settings uses `SYZYGY_HOME` (normally `~/.syzygy`). Personal defaults and
-category view choices live in `settings.json`. Saving a server, plugin or
+Settings uses `SYZYGY_HOME` (normally `~/.syzygy`). Personal defaults,
+favorite models and category view choices live in `settings.json`. Saving a server, plugin or
 hook leaves it disabled until you explicitly enable it. The circular arrow
 beside the section title reloads changes from disk. See the [integration design](docs/integrations.md)
 for planned extensions.
@@ -254,9 +254,9 @@ its linked descendants.
 See [branching and checkpoint lifetimes](docs/branching.md) and
 [paired harness evaluations](docs/evals/README.md).
 
-Hover over the ring to the right of the agent selector to see the estimated
-next request, including the current draft. A dashed ring means the model's
-context window is unknown. The meter uses the last reported input count when available
+The ring to the right of the agent selector shows how much of the context
+window the next request would fill, including the current draft. A dashed ring
+means the model's context window is unknown. The meter uses the last reported input count when available
 and estimates the breakdown locally from the system prompt, tool schemas,
 messages, calls and results. Other input accounts for any excess the provider
 reported. The window is the one chosen for the chat, or the model's own.
@@ -281,6 +281,10 @@ Click it to change the agent, model, reasoning, Fast mode or permissions.
 **More** adds the context window, harness, summaries and tools. The panel
 offers only what the model supports. A dot marks a setting that differs from
 the agent's own, and the arrow beside it returns to that.
+
+Hover over a model in the list and click its star to add it to **Favorites**
+at the top. Click the star again to remove it. The agent editor's model list
+shows the same favorites.
 
 Choose **Apply** to save the changes. On a new draft, clicking outside
 after choosing only an agent also keeps that choice. Use **Cancel** to

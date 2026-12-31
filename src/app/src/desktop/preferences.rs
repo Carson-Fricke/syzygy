@@ -48,7 +48,7 @@ pub(super) struct Page {
     selected: BTreeMap<Section, String>,
     items: Vec<Item>,
     expanded: bool,
-    prefs: Preferences,
+    pub prefs: Preferences,
     draft: Option<Draft>,
     discard: Option<Exit>,
     error: Option<String>,

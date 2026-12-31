@@ -1,3 +1,4 @@
+use super::super::view::STAR;
 use super::*;
 use syzygy_app_definitions::tools::{self, Grant};
 
@@ -356,14 +357,11 @@ impl Desktop {
         match panel.page {
             Page::Models => {
                 let q = self.query(cx);
-                let first = self.lists.iter().find_map(|(p, list)| {
-                    let Listing::Ready(models) = list else {
-                        return None;
-                    };
-                    matches(models, p, &q)
-                        .next()
-                        .map(|m| ((*p).to_owned(), m.id.clone()))
-                });
+                let first = self
+                    .models(&q, true)
+                    .chain(self.models(&q, false))
+                    .next()
+                    .map(|(provider, model)| (provider.to_owned(), model.id.clone()));
                 if let Some((provider, model)) = first {
                     self.pick_model(provider, model, w, cx)
                 }
@@ -395,6 +393,117 @@ impl Desktop {
             )
     }
 
+    /// The matching models that are favorites, or those that aren't.
+    fn models<'a>(
+        &'a self,
+        query: &'a str,
+        favorite: bool,
+    ) -> impl Iterator<Item = (&'static str, &'a ServedModel)> {
+        self.lists.iter().flat_map(move |(&provider, list)| {
+            let models = match list {
+                Listing::Ready(models) => models.as_slice(),
+                _ => &[],
+            };
+            self.matches(models, provider, query, favorite)
+                .map(move |model| (provider, model))
+        })
+    }
+
+    fn matches<'a>(
+        &'a self,
+        models: &'a [ServedModel],
+        provider: &'a str,
+        query: &'a str,
+        favorite: bool,
+    ) -> impl Iterator<Item = &'a ServedModel> {
+        let prefs = &self.settings_page.prefs;
+        matches(models, provider, query)
+            .filter(move |model| prefs.is_favorite(provider, &model.id) == favorite)
+    }
+
+    fn set_favorite(
+        &mut self,
+        provider: &str,
+        model: &str,
+        favorite: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = self
+            .home
+            .change_preferences(|prefs| prefs.set_favorite(provider, model, favorite));
+        let error = match saved {
+            Ok(prefs) => {
+                self.settings_page.prefs = prefs;
+                None
+            }
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(panel) = &mut self.panel {
+            panel.error = error;
+        } else if let Some(editor) = &mut self.editor {
+            editor.notice = error.map(|text| (text, 0xf0aaa2));
+        }
+        cx.notify();
+    }
+
+    fn model_row(
+        &self,
+        n: usize,
+        provider: &'static str,
+        model: &ServedModel,
+        favorite: bool,
+        cx: &mut Context<Self>,
+        pick: impl Fn(&mut Self, String, String, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let id = model.id.clone();
+        let selected = self
+            .panel
+            .as_ref()
+            .is_some_and(|panel| panel.provider == provider && *panel.draft.model() == id);
+        let size = options::window(Some(model), ContextSize::ModelDefault).map(options::size);
+        // Favorites sit outside their provider's group.
+        let detail = if favorite {
+            let provider = providers::label(provider);
+            Some(size.map_or_else(|| provider.into(), |size| format!("{provider} · {size}")))
+        } else {
+            size
+        };
+        let starred = id.clone();
+        let star = Button::new(("favorite", n))
+            .debug_selector(|| format!("favorite-{n}"))
+            .xsmall()
+            .ghost()
+            .glyph(move |_| {
+                img(STAR[usize::from(favorite)].clone())
+                    .size(px(16.))
+                    .into_any_element()
+            })
+            .tooltip(if favorite {
+                "Remove from favorites"
+            } else {
+                "Add to favorites"
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.set_favorite(provider, &starred, !favorite, cx);
+            }));
+        let hovered = SharedString::from(format!("model-row-{n}"));
+        item("model", n, model.name.clone(), detail, selected)
+            .group(hovered.clone())
+            .on_click(
+                cx.listener(move |this, _, w, cx| {
+                    pick(this, provider.to_owned(), id.clone(), w, cx)
+                }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .invisible()
+                    .group_hover(hovered, |el| el.visible())
+                    .child(star),
+            )
+    }
+
     fn model_rows(
         &self,
         cx: &mut Context<Self>,
@@ -404,7 +513,17 @@ impl Desktop {
         let mut list = stack().gap_1().pb_3();
         let mut n = 0;
         let mut loading = false;
-        for (provider, listing) in &self.lists {
+        let mut favorites = stack()
+            .gap_1()
+            .child(label("Favorites", MUTED).px_2().pt_2());
+        for (provider, model) in self.models(&query, true) {
+            favorites = favorites.child(self.model_row(n, provider, model, true, cx, pick.clone()));
+            n += 1;
+        }
+        if n > 0 {
+            list = list.child(favorites);
+        }
+        for (&provider, listing) in &self.lists {
             let title = providers::label(provider);
             let mut group = stack().gap_1().child(label(title, MUTED).px_2().pt_2());
             match listing {
@@ -425,26 +544,19 @@ impl Desktop {
                     )
                 }
                 Listing::Ready(models) => {
-                    let mut found = matches(models, provider, &query).peekable();
+                    let mut found = self.matches(models, provider, &query, false).peekable();
                     if found.peek().is_none() {
                         continue;
                     }
                     for model in found.by_ref().take(SHOWN) {
-                        let (p, m) = ((*provider).to_owned(), model.id.clone());
-                        let selected = self
-                            .panel
-                            .as_ref()
-                            .is_some_and(|panel| panel.provider == p && *panel.draft.model() == m);
-                        let size = options::window(Some(model), ContextSize::ModelDefault)
-                            .map(options::size);
-                        let pick = pick.clone();
-                        group = group.child(
-                            item("model", n, model.name.clone(), size, selected).on_click(
-                                cx.listener(move |this, _, w, cx| {
-                                    pick(this, p.clone(), m.clone(), w, cx)
-                                }),
-                            ),
-                        );
+                        group = group.child(self.model_row(
+                            n,
+                            provider,
+                            model,
+                            false,
+                            cx,
+                            pick.clone(),
+                        ));
                         n += 1;
                     }
                     let rest = found.count();

@@ -157,6 +157,113 @@ fn selector_search_previews_provider_and_agent_defaults(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
+fn favorite_models_move_to_the_top_and_persist(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    let options = ChatOptions {
+        workspace: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let start = Startup::load(home, options, None, store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    // Keep discovery offline while the list opens, then deliver the models.
+    let open_list = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            view.update(cx, |d, _| {
+                d.lists = providers::names().map(|p| (p, Listing::Loading)).collect();
+            })
+        });
+        click(cx, "panel-model");
+        cx.update(|_, cx| {
+            view.update(cx, |d, cx| {
+                let models = ["gpt-6", "gpt-5.4"].map(runtime::responses::catalog::model);
+                let claude = runtime::anthropic::catalog::model("claude-opus-5-6");
+                d.lists = [
+                    ("chatgpt", Listing::Ready(models.to_vec())),
+                    ("claude", Listing::Ready(vec![claude])),
+                ]
+                .into();
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    };
+    let preview = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            let d = view.read(cx);
+            d.preview(d.focused).0.model().clone()
+        })
+    };
+    let saved = |cx: &mut gpui::VisualTestContext| {
+        view.read_with(cx, |d, _| d.home.preferences().unwrap().favorite_models)
+    };
+    let hover = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+        let row = cx.debug_bounds(id).unwrap();
+        cx.simulate_mouse_move(row.center(), None, Modifiers::default());
+        cx.run_until_parked();
+    };
+
+    click(cx, "agent-selector-1");
+    open_list(cx);
+    // The last row is the Claude model. Its star appears with the pointer.
+    let before = preview(cx);
+    assert!(cx.debug_bounds("favorite-2").is_none());
+    hover(cx, "model-2");
+    assert!(cx.debug_bounds("favorite-1").is_none());
+    let provider_row = cx.debug_bounds("model-2").unwrap();
+    click(cx, "favorite-2");
+    assert_eq!(
+        serde_json::json!(saved(cx)),
+        serde_json::json!({"claude": ["claude-opus-5-6"]})
+    );
+    // Starring a model doesn't choose it.
+    assert_eq!(preview(cx), before);
+    assert!(cx.debug_bounds("model-0").unwrap().bottom() < provider_row.top());
+
+    // It is now first, for the pointer and for Enter.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(preview(cx), "claude-opus-5-6");
+
+    // Search still applies to favorites.
+    open_list(cx);
+    cx.simulate_input("gpt-5.4");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(preview(cx), "gpt-5.4");
+
+    // A favorite saved by another window shows up when the list opens again.
+    view.read_with(cx, |d, _| {
+        d.home
+            .change_preferences(|p| p.set_favorite("chatgpt", "gpt-6", true))
+            .unwrap()
+    });
+    open_list(cx);
+    hover(cx, "model-0");
+    click(cx, "favorite-0");
+    assert_eq!(
+        serde_json::json!(saved(cx)),
+        serde_json::json!({"claude": ["claude-opus-5-6"]})
+    );
+    assert_eq!(preview(cx), "gpt-5.4");
+}
+
+#[test]
+fn removing_the_last_favorite_drops_its_provider() {
+    let mut prefs = crate::catalog::preferences::Preferences::default();
+    prefs.set_favorite("claude", "a", true);
+    prefs.set_favorite("claude", "a", true);
+    prefs.set_favorite("claude", "b", true);
+    prefs.set_favorite("claude", "a", false);
+    assert!(prefs.is_favorite("claude", "b") && !prefs.is_favorite("claude", "a"));
+    prefs.set_favorite("claude", "b", false);
+    prefs.set_favorite("chatgpt", "missing", false);
+    assert!(prefs.favorite_models.is_empty());
+}
+
+#[gpui::test]
 fn factory_pick_on_a_new_chat_survives_clicking_back_into_the_composer(
     cx: &mut gpui::TestAppContext,
 ) {

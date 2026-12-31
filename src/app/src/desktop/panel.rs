@@ -283,6 +283,10 @@ impl Desktop {
     /// Read each provider's models in the background, keeping the last lists
     /// on screen meanwhile.
     pub(super) fn list_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Another window may have changed the favorites.
+        if let Ok(prefs) = self.home.preferences() {
+            self.settings_page.prefs = prefs;
+        }
         for provider in providers::names() {
             self.list_provider_models(provider, window, cx);
         }

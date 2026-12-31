@@ -17,9 +17,31 @@ pub(crate) struct Preferences {
     pub disabled_tools: BTreeSet<String>,
     pub disabled_skills: BTreeSet<String>,
     pub grids: BTreeSet<String>,
+    /// Model IDs listed first in the model selector, by provider.
+    pub favorite_models: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Preferences {
+    pub(crate) fn is_favorite(&self, provider: &str, model: &str) -> bool {
+        self.favorite_models
+            .get(provider)
+            .is_some_and(|models| models.contains(model))
+    }
+
+    pub(crate) fn set_favorite(&mut self, provider: &str, model: &str, favorite: bool) {
+        if favorite {
+            self.favorite_models
+                .entry(provider.into())
+                .or_default()
+                .insert(model.into());
+        } else if let Some(models) = self.favorite_models.get_mut(provider) {
+            models.remove(model);
+            if models.is_empty() {
+                self.favorite_models.remove(provider);
+            }
+        }
+    }
+
     pub(crate) fn apply(&self, name: Option<&str>, agent: &mut Agent) -> Result<()> {
         if agent.harness.is_none() {
             agent.harness.clone_from(&self.harness);

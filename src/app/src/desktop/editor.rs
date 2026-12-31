@@ -35,7 +35,7 @@ pub(super) struct Editor {
     name: Entity<InputState>,
     instructions: Entity<InputState>,
     budget: Entity<InputState>,
-    notice: Option<(String, u32)>,
+    pub(super) notice: Option<(String, u32)>,
 }
 
 impl Editor {

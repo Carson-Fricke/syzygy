@@ -7,10 +7,7 @@ use super::{
 pub(super) use crate::chats::context::Usage;
 use crate::settings::number;
 use gpui::{prelude::*, *};
-use gpui_component::{
-    plot::shape::{Arc, ArcData},
-    tooltip::Tooltip,
-};
+use gpui_component::plot::shape::{Arc, ArcData};
 pub(super) use runtime::engine::estimate_tokens as tokens;
 use runtime::engine::read::ReportedCount;
 
@@ -77,10 +74,7 @@ fn usage_ring(used: usize, limit: Option<usize>, color: u32) -> impl IntoElement
     .size(px(20.))
 }
 
-#[derive(Clone)]
 pub(super) struct Meter {
-    model: String,
-    contract: Option<String>,
     counts: [usize; 7],
     measured: Option<usize>,
     used: usize,
@@ -133,7 +127,6 @@ impl Meter {
             used,
             limit,
             color,
-            ..
         } = *self;
         let mut panel = stack().gap_2();
         let summary = match limit {
@@ -196,14 +189,11 @@ impl Desktop {
         let measured = usage.measured.map(|(_, n)| n);
         let used = counts.iter().sum::<usize>();
         let (config, served) = self.preview(id);
-        let (model, limit) = if chat.agent {
-            (usage.model.clone(), usage.window)
+        let limit = if chat.agent {
+            usage.window
         } else {
             let size = config.values().map(|values| values.context);
-            (
-                config.model().clone(),
-                options::window(served, size.unwrap_or_default()),
-            )
+            options::window(served, size.unwrap_or_default())
         };
         let limit = limit.map(|n| n as usize);
         let color = match limit {
@@ -212,10 +202,6 @@ impl Desktop {
             _ => 0x80c3b2,
         };
         Meter {
-            contract: (model == usage.model)
-                .then(|| usage.contract.clone())
-                .flatten(),
-            model,
             counts,
             measured,
             used,
@@ -243,33 +229,5 @@ impl Desktop {
             .rounded_md()
             .hover_fill(HOVER)
             .child(usage_ring(meter.used, meter.limit, meter.color))
-            .hoverable_tooltip(move |window, cx| {
-                let meter = meter.clone();
-                Tooltip::element(move |_, _| {
-                    stack()
-                        .w(px(302.))
-                        .gap_2()
-                        .font_family(".SystemUIFont")
-                        .child(
-                            row()
-                                .justify_between()
-                                .child(
-                                    label("Context usage", TEXT)
-                                        .text_size(px(15.))
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(
-                                    label(meter.model.clone(), MUTED).max_w(px(165.)).truncate(),
-                                ),
-                        )
-                        .when_some(meter.contract.clone(), |el, contract| {
-                            el.child(label(contract, MUTED))
-                        })
-                        .child(meter.details())
-                        .child(label("Click for provider usage", MUTED))
-                })
-                .p_3()
-                .build(window, cx)
-            })
     }
 }
