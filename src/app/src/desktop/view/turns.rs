@@ -149,15 +149,36 @@ impl Desktop {
             .line_height(relative(1.5))
             .when(assignment, |el| el.child(label("Assignment", MUTED)))
             .when(inherited, |el| el.child(label("Inherited", MUTED)));
-        let mut body = stack()
+        let body = stack()
             .w(column)
             .min_w_0()
             .font_family(".SystemUIFont")
             .text_size(px(15.))
-            .gap_3()
-            .child(message(Part::Prompt).prompt(prompt, text, cx));
-
-        let container = stack().w_full().flex_none().items_center().py_4();
+            .gap_3();
+        let container = stack().w_full().flex_none().items_center();
+        let sent = turn.and_then(|turn| Some((turn, turn.sender.as_deref()?)));
+        // Messages that share an answer read as one stack.
+        let above = i > 0 && chat.transcript.turns[i - 1].joined_message();
+        let container = if sent.is_some() && above {
+            container.pt(px(6.))
+        } else {
+            container.pt_4()
+        };
+        let mut body = if let Some((_, sender)) = sent {
+            let note = messages::Note {
+                chat: index,
+                sender,
+                text,
+                marked: tab.jumped_to == Some(i),
+            };
+            body.child(self.agent_message(note, message(Part::Update(0)), cap, window, cx))
+        } else {
+            body.child(message(Part::Prompt).prompt(prompt, text, cx))
+        };
+        if sent.is_some_and(|(turn, _)| turn.joined_message()) {
+            return container.id(("message", i)).child(body);
+        }
+        let container = container.pb_4();
         let working =
             chat.running() && !chat.stopping && chat.approvals.is_empty() && chat.retry().is_none();
         let Some(turn) = turn else {
@@ -254,8 +275,14 @@ impl Desktop {
         }
         body = body.children(indicator);
         if let Some(text) = &turn.summary {
-            // A failure says more than the bare ending it caused.
-            if turn.fault.is_none() && (turn.ending.is_some() || text.is_empty()) {
+            // The failure or the following agent message explains the ending.
+            let joined_agent = turn.joined()
+                && chat
+                    .transcript
+                    .turns
+                    .get(i + 1)
+                    .is_some_and(|next| next.sender.is_some());
+            if turn.fault.is_none() && !joined_agent && (turn.ending.is_some() || text.is_empty()) {
                 body = body.child(label(turn.without_text().to_owned(), MUTED));
             }
             if !text.is_empty() {

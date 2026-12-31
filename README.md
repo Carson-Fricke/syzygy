@@ -343,6 +343,11 @@ Notices about the work, such as an automatic continuation, fold into it as
 short rows that open to show the reason. A failure that needs your next
 message appears once, at the end of the turn it stopped.
 
+A message from another agent appears as a single line on the right, with the
+agent's name and the start of its text. Click it to read the whole message, and
+choose **Open chat** to go to the agent that sent it. In an agent's own chat,
+follow-ups from the chat it works for look the same under **Primary**.
+
 Each tick on a pane's left edge
 represents one turn. Hover to preview its prompt and reply, then click to jump.
 You can also tab to the ticks, browse with the arrow keys, and press Enter to jump.

@@ -7,6 +7,7 @@ use gpui_component::{
 };
 use std::sync::{Arc, LazyLock};
 
+mod messages;
 mod symbols;
 mod turns;
 pub(super) use symbols::{BUBBLE, STAR, glyph};

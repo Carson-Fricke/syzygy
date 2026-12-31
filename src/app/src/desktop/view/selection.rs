@@ -128,7 +128,9 @@ impl Desktop {
                 part: Part::Prompt,
                 number: 0,
             };
-            if let Some(range) = selection.range(prompt, turn.prompt.len()) {
+            if turn.sender.is_none()
+                && let Some(range) = selection.range(prompt, turn.prompt.len())
+            {
                 chunks.push(turn.prompt.get(range)?.to_owned());
             }
             if prompt == a.0.max(b.0) {
@@ -151,6 +153,9 @@ impl Desktop {
                 turn: i,
                 group: None,
             };
+            if turn.sender.is_some() && tab.messages.contains(&(chat, i)) {
+                append(Part::Update(0), &turn.prompt);
+            }
             let work = transcript.turn_work(i);
             if work.visible(tab.disclosed.contains(&key)) {
                 for group in work.groups() {
