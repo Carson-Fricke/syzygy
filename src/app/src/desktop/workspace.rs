@@ -6,7 +6,11 @@ use super::{
     view::{HOVER, LINE, MUTED, TEXT, label, row, stack},
     *,
 };
-use gpui_component::{IconName, Sizable, button::ButtonVariants};
+use gpui_component::{
+    IconName, Sizable,
+    button::ButtonVariants,
+    menu::{DropdownMenu, PopupMenuItem},
+};
 use std::{collections::BTreeSet, time::Duration};
 
 const ACCENT: u32 = 0xb6a8ff;
@@ -297,11 +301,53 @@ impl Desktop {
         }
         self.open_tab(id, window, cx)
     }
+    fn pane_presets(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+        const PRESETS: [(usize, IconName, &str); 3] = [
+            (1, IconName::Frame, "Single group"),
+            (2, IconName::PanelRight, "Two columns"),
+            (3, IconName::LayoutDashboard, "Three panes"),
+        ];
+        let visible = self.mounted.len();
+        let tools = row().gap_1().flex_none();
+        if width < px(360.) {
+            let desktop = cx.weak_entity();
+            return tools.debug_selector(|| "pane-menu".into()).child(
+                button("layouts", IconName::LayoutDashboard, "Pane layout")
+                    .dropdown_menu_with_anchor(Corner::TopRight, move |mut menu, _, _| {
+                        for (n, icon, label) in PRESETS {
+                            let desktop = desktop.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .icon(icon)
+                                    .checked(n == visible)
+                                    .on_click(move |_, w, cx| {
+                                        let _ = desktop.update(cx, |d, cx| d.preset(n, w, cx));
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            );
+        }
+        tools
+            .debug_selector(|| "pane-presets".into())
+            .children(PRESETS.into_iter().map(|(n, icon, tip)| {
+                Button::new(("preset", n))
+                    .xsmall()
+                    .ghost()
+                    .icon(icon)
+                    .when(n == visible, |b| b.bg(rgb(0x35343d)))
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |this, _, w, cx| this.preset(n, w, cx)))
+            }))
+    }
+
     fn group_view(
         &self,
         tabs: &[Id],
         id: Id,
         width: Pixels,
+        top_right: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -364,7 +410,11 @@ impl Desktop {
                         button("down", IconName::PanelBottom, "Split down").on_click(
                             cx.listener(move |this, _, w, cx| this.split(id, Axis::Down, w, cx)),
                         ),
-                    ),
+                    )
+                    .when(top_right, |el| {
+                        el.child(div().w(px(1.)).h(px(16.)).bg(rgb(LINE)).mx_1())
+                            .child(self.pane_presets(width, cx))
+                    }),
             );
         #[cfg(windows)]
         let browser = t.browser.as_ref().map(|pane| self.browser_pane(pane, cx));
@@ -506,6 +556,7 @@ impl Desktop {
         node: &Layout,
         size: Size<Pixels>,
         path: Vec<bool>,
+        top_right: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -513,7 +564,7 @@ impl Desktop {
             let Layout::Group { tabs, selected } = node else {
                 unreachable!()
             };
-            return self.group_view(tabs, *selected, size.width, window, cx);
+            return self.group_view(tabs, *selected, size.width, top_right, window, cx);
         };
         let horizontal = *axis == Axis::Across;
         let extent = if horizontal { size.width } else { size.height };
@@ -534,8 +585,11 @@ impl Desktop {
             right.height = total - first
         }
         let axis = *axis;
-        let first_view = self.render_layout(a, left, child(false), window, cx);
-        let second_view = self.render_layout(b, right, child(true), window, cx);
+        // The presets affect the entire window. Keep them on the top-right tab strip.
+        let first_view =
+            self.render_layout(a, left, child(false), top_right && !horizontal, window, cx);
+        let second_view =
+            self.render_layout(b, right, child(true), top_right && horizontal, window, cx);
         // The split already knows its exact dimensions. Percentage sizing
         // here can resolve to a zero-length grip during GPUI flex layout.
         let divider = |thickness| {
@@ -611,7 +665,7 @@ impl Desktop {
             width,
             (window.viewport_size().height - view::HEADER_HEIGHT).max(px(1.)),
         );
-        self.render_layout(&self.layout, bounds, vec![], window, cx)
+        self.render_layout(&self.layout, bounds, vec![], true, window, cx)
     }
 
     pub(super) fn begin_resize(&mut self, divider: Divider, cx: &mut Context<Self>) {

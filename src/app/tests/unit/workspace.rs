@@ -887,7 +887,7 @@ fn long_transcripts_render_the_visible_range_and_preserve_a_readers_position(
 }
 
 #[gpui::test]
-fn title_bar_two_then_three_panes_both_dividers_resize(cx: &mut gpui::TestAppContext) {
+fn tab_strip_two_then_three_panes_both_dividers_resize(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let home = support::home(&root);
@@ -921,6 +921,11 @@ fn title_bar_two_then_three_panes_both_dividers_resize(cx: &mut gpui::TestAppCon
     cx.run_until_parked();
     assert!((cx.debug_bounds("sash-[]").unwrap().center().x - end.x).abs() < px(2.));
     let presets = cx.debug_bounds("pane-presets").unwrap();
+    assert!(presets.left() > single.right());
+    assert_eq!(
+        presets.center().y,
+        cx.debug_bounds("tab-2").unwrap().center().y
+    );
     cx.simulate_click(
         point(presets.right() - px(12.), presets.center().y),
         Modifiers::default(),
@@ -964,6 +969,23 @@ fn title_bar_two_then_three_panes_both_dividers_resize(cx: &mut gpui::TestAppCon
         );
         assert_eq!(during, after);
     }
+    cx.simulate_resize(size(px(720.), px(490.)));
+    cx.run_until_parked();
+    let menu = cx.debug_bounds("pane-menu").unwrap();
+    assert!(menu.left() > cx.debug_bounds("sash-[]").unwrap().right());
+    assert!(menu.right() <= px(720.));
+    assert_eq!(
+        menu.center().y,
+        cx.debug_bounds("tab-2").unwrap().center().y
+    );
+    cx.simulate_click(menu.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| {
+        assert_eq!(d.layout.visible().len(), 1);
+        assert_eq!(d.layout.ids().len(), 3);
+    });
 }
 
 #[test]

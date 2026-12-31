@@ -129,7 +129,7 @@ impl Desktop {
         match result {
             Ok(()) => {
                 page.draft = None;
-                page.discard = false;
+                page.discard = None;
                 w.focus(&page.focus);
                 self.reload_settings(Some(key), cx);
                 self.settings_page.message = Some("Saved".into());

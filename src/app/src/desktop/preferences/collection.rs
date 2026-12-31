@@ -322,13 +322,7 @@ impl Desktop {
     ) -> Div {
         let page = &self.settings_page;
         let section = page.section;
-        let mut head = row()
-            .px_5()
-            .py_3()
-            .gap_2()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(heading(section.title()).flex_1());
+        let mut head = self.settings_heading(cx);
         if page.expanded {
             head = head.child(
                 Button::new("settings-all")

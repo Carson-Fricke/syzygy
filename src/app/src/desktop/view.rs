@@ -2,8 +2,8 @@ use super::Desktop;
 use super::motion::{self, Button, Hover, HoverExt};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Root, Sizable, TitleBar, button::ButtonVariants,
-    text::TextView,
+    ActiveTheme, Disableable, Icon, IconName, Root, Selectable, Sizable, TitleBar,
+    button::ButtonVariants, text::TextView,
 };
 use std::sync::{Arc, LazyLock};
 
@@ -141,18 +141,49 @@ impl Desktop {
 
     fn header(&self, cx: &mut Context<Self>) -> TitleBar {
         let chat = &self.chats[self.active];
+        let settings = self.settings_page.open;
         let nav = row()
+            .flex_none()
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new("open-settings")
+                    .debug_selector(|| "open-settings".into())
+                    .small()
+                    .ghost()
+                    .icon(IconName::Settings)
+                    .selected(settings)
+                    .tooltip(if settings {
+                        "Return to tabs"
+                    } else if cfg!(target_os = "macos") {
+                        "Settings · ⌘,"
+                    } else {
+                        "Settings · Ctrl+,"
+                    })
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        if this.settings_page.open {
+                            this.close_settings(w, cx)
+                        } else {
+                            this.open_settings(&super::OpenSettings, w, cx)
+                        }
+                    })),
+            )
             .child(self.sidebar_toggle(cx))
             .child(
                 Button::new("back")
+                    .debug_selector(|| "header-back".into())
                     .small()
                     .ghost()
                     .icon(IconName::ArrowLeft)
                     .tooltip("Back")
-                    .disabled(self.history.back.is_empty())
-                    .on_click(cx.listener(|this, _, window, cx| this.navigate(false, window, cx))),
+                    .disabled(!settings && self.history.back.is_empty())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.settings_page.open {
+                            this.settings_back(window, cx)
+                        } else {
+                            this.navigate(false, window, cx)
+                        }
+                    })),
             )
             .child(
                 Button::new("forward")
@@ -160,7 +191,7 @@ impl Desktop {
                     .ghost()
                     .icon(IconName::ArrowRight)
                     .tooltip("Forward")
-                    .disabled(self.history.forward.is_empty())
+                    .disabled(settings || self.history.forward.is_empty())
                     .on_click(cx.listener(|this, _, window, cx| this.navigate(true, window, cx))),
             );
         TitleBar::new()
@@ -171,6 +202,7 @@ impl Desktop {
                 row()
                     .flex_1()
                     .min_w_0()
+                    .h_full()
                     .gap_3()
                     .font_family(".SystemUIFont")
                     .child(title_logo())
@@ -186,6 +218,7 @@ impl Desktop {
                         row().flex_1().min_w_0().justify_center().child(
                             row()
                                 .id("quick-open")
+                                .debug_selector(|| "header-search".into())
                                 .h(px(28.))
                                 .w_full()
                                 .max_w(px(450.))
@@ -225,15 +258,23 @@ impl Desktop {
                                 ),
                         ),
                     )
-                    .child(self.header_tools(cx))
+                    .child(
+                        div()
+                            .debug_selector(|| "header-drag".into())
+                            .w(relative(0.12))
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
                     .when_some(chat.parent, |el, parent| {
                         el.child(
                             Button::new("go-source")
                                 .xsmall()
                                 .ghost()
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .label(if chat.agent { "Owner" } else { "Source" })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select(parent, window, cx)
+                                    this.open_header_chat(parent, false, window, cx)
                                 })),
                         )
                     }),
@@ -323,9 +364,33 @@ impl Render for Desktop {
         self.apply_resize(window);
         #[cfg(windows)]
         self.sync_browsers(window, cx);
-        if self.settings_page.open {
-            return self.render_settings(window, cx).into_any_element();
-        }
+        let settings = self.settings_page.open;
+        let root = stack()
+            .key_context("Syzygy")
+            .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::quick_open))
+            .on_action(cx.listener(Self::dismiss))
+            .relative()
+            .size_full()
+            .bg(rgb(SURFACE))
+            .text_color(rgb(TEXT))
+            .font_family(cx.theme().font_family.clone())
+            .text_size(px(14.))
+            .line_height(px(21.))
+            .child(self.header(cx));
+        let root = if settings {
+            root.debug_selector(|| "settings-window".into())
+                .child(self.render_settings(window, cx))
+        } else {
+            self.render_workspace(root, window, cx)
+        };
+        root.when(self.searching, |el| el.child(self.search_layer(cx)))
+            .children(Root::render_dialog_layer(window, cx))
+    }
+}
+
+impl Desktop {
+    fn render_workspace(&mut self, root: Div, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let viewport = window.viewport_size().width;
         let sidebar_width = super::sidebar::width(self.sidebar_width, viewport);
         // Give Markdown and the composer the same definite width on every drag frame.
@@ -341,13 +406,7 @@ impl Render for Desktop {
             .panel
             .as_ref()
             .map(|panel| self.panel_layer(panel, window.viewport_size(), cx));
-        let search = self.searching.then(|| self.search_layer(cx));
-        let dialogs = Root::render_dialog_layer(window, cx);
-        stack()
-            .key_context("Syzygy")
-            .on_action(cx.listener(Self::open_settings))
-            .on_action(cx.listener(Self::quick_open))
-            .on_action(cx.listener(Self::split_right))
+        root.on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::split_down))
             .on_action(cx.listener(Self::close_current))
             .on_action(cx.listener(Self::group_one))
@@ -369,15 +428,6 @@ impl Render for Desktop {
                     }));
                 el
             })
-            .on_action(cx.listener(Self::dismiss))
-            .relative()
-            .size_full()
-            .bg(rgb(SURFACE))
-            .text_color(rgb(TEXT))
-            .font_family(cx.theme().font_family.clone())
-            .text_size(px(14.))
-            .line_height(px(21.))
-            .child(self.header(cx))
             .child(
                 row()
                     .flex_1()
@@ -393,9 +443,6 @@ impl Render for Desktop {
                     .children(self.resize_overlay(cx)),
             )
             .children(panel)
-            .children(search)
-            .children(dialogs)
-            .into_any_element()
     }
 }
 

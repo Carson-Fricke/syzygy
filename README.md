@@ -78,9 +78,10 @@ the window to collapse it, then drag the slim grip to the right to reopen it.
 
 ### Application settings
 
-Click the **Settings** gear in the window header or press **Ctrl+,**
-(**Cmd+,** on macOS). Settings fills the window. **Back** or **Esc** returns
-to the previous page and then to your tabs, with unsent text intact.
+Click the **Settings** gear on the left of the window header or press **Ctrl+,**
+(**Cmd+,** on macOS). The header stays in place while Settings replaces the
+workspace. **Back** or **Esc** returns to the previous page. Click the gear
+again to return to your tabs with unsent text intact.
 Use **List** or **Grid** in each category. Select an item to inspect it,
 then use **Edit** for a full-page editor. Narrow windows show the list and
 details one at a time.
@@ -116,7 +117,7 @@ details one at a time.
 Settings uses `SYZYGY_HOME` (normally `~/.syzygy`). Personal defaults and
 category view choices live in `settings.json`. Saving a server, plugin or
 hook leaves it disabled until you explicitly enable it. The circular arrow
-reloads changes from disk. See the [integration design](docs/integrations.md)
+beside the section title reloads changes from disk. See the [integration design](docs/integrations.md)
 for planned extensions.
 
 ### Work in multiple panes
@@ -127,8 +128,9 @@ scroll position and expanded turns. Both views of a chat follow the same
 conversation. Sending from either view goes to that chat.
 
 Drag a tab onto another tab to reorder it, into a pane to join its group,
-or to an edge to split the pane. Drag a divider to resize. The title bar
-offers one, two and three panes. Switching layouts keeps your tabs open.
+or to an edge to split the pane. Drag a divider to resize. Choose one, two
+or three panes at the right end of the top tab row. In narrow panes, open
+**Pane layout** there. Switching layouts keeps your tabs open.
 
 | Shortcut on Windows and Linux | Action |
 | --- | --- |

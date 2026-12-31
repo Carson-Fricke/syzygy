@@ -2,10 +2,10 @@
 use super::{
     layout::Axis,
     motion::{Button, HoverExt},
-    view::{HOVER, LINE, MUTED, PANEL, TEXT, label, row, stack},
+    view::{HOVER, MUTED, PANEL, TEXT, label, row, stack},
     *,
 };
-use gpui_component::{IconName, Sizable, button::ButtonVariants, input::Input};
+use gpui_component::{Disableable, IconName, Sizable, button::ButtonVariants, input::Input};
 
 impl Desktop {
     pub(super) fn split_right(&mut self, _: &SplitRight, w: &mut Window, cx: &mut Context<Self>) {
@@ -71,66 +71,29 @@ impl Desktop {
         self.open_tab(self.focused, w, cx)
     }
     pub(super) fn sidebar_toggle(&self, cx: &mut Context<Self>) -> Div {
-        row().gap_1().child(
+        row().debug_selector(|| "toggle-sidebar".into()).child(
             Button::new("toggle-sidebar")
                 .small()
                 .ghost()
                 .icon(IconName::PanelLeft)
                 .tooltip("Toggle sidebar")
+                .disabled(self.settings_page.open && self.editing_settings())
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.sidebar_width = if this.sidebar_width == Some(px(12.)) {
-                        None
+                    if this.settings_page.open {
+                        this.settings_page.nav_hidden = !this.settings_page.nav_hidden;
                     } else {
-                        Some(px(12.))
-                    };
-                    this.save_layout();
+                        this.sidebar_width = if this.sidebar_width == Some(px(12.)) {
+                            None
+                        } else {
+                            Some(px(12.))
+                        };
+                        this.save_layout();
+                    }
                     cx.notify()
                 })),
         )
     }
 
-    pub(super) fn header_tools(&self, cx: &mut Context<Self>) -> Div {
-        let mut tools = row().debug_selector(|| "pane-presets".into()).gap_1();
-        let visible = self.layout.visible().len();
-        for (n, icon, tip) in [
-            (1, IconName::Frame, "Single group"),
-            (2, IconName::PanelRight, "Two columns"),
-            (3, IconName::LayoutDashboard, "Three panes"),
-        ] {
-            tools = tools.child(
-                Button::new(("preset", n))
-                    .small()
-                    .ghost()
-                    .icon(icon)
-                    .when(n == visible, |b| b.bg(rgb(0x35343d)))
-                    .tooltip(tip)
-                    .on_click(cx.listener(move |this, _, w, cx| this.preset(n, w, cx))),
-            );
-        }
-        row()
-            .gap_1()
-            .flex_none()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(tools)
-            .child(div().w(px(1.)).h(px(16.)).bg(rgb(LINE)).mx_1())
-            .child(
-                div().debug_selector(|| "open-settings".into()).child(
-                    Button::new("open-settings")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Settings)
-                        .tooltip(if cfg!(target_os = "macos") {
-                            "Settings · ⌘,"
-                        } else {
-                            "Settings · Ctrl+,"
-                        })
-                        .on_click(
-                            cx.listener(|this, _, w, cx| this.open_settings(&OpenSettings, w, cx)),
-                        ),
-                ),
-            )
-    }
     pub(super) fn quick_open(&mut self, _: &QuickOpen, w: &mut Window, cx: &mut Context<Self>) {
         self.panel = None;
         self.searching = true;
@@ -185,7 +148,7 @@ impl Desktop {
                     .child(label(chat.title.clone(), TEXT).flex_1().truncate())
                     .child(label(self.workspaces[chat.workspace].name(), MUTED))
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        this.open_page(i.into(), w.modifiers().shift, w, cx)
+                        this.open_header_chat(i, w.modifiers().shift, w, cx)
                     })),
             );
         }

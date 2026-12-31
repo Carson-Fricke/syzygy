@@ -516,7 +516,7 @@ impl Startup {
                 if matches!(event, InputEvent::PressEnter { .. })
                     && let Some(&index) = this.results(cx).first()
                 {
-                    this.select(index, w, cx)
+                    this.open_header_chat(index, false, w, cx)
                 }
                 cx.notify();
             },
@@ -662,8 +662,14 @@ impl Desktop {
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.searching {
             self.searching = false;
-            self.focus_input(window, cx);
+            if self.settings_page.open {
+                window.focus(&self.settings_page.focus);
+            } else {
+                self.focus_input(window, cx);
+            }
             cx.notify()
+        } else if self.settings_page.open {
+            self.settings_back(window, cx);
         } else if self.panel.is_some() {
             self.back_panel(window, cx);
         } else if self.editing {

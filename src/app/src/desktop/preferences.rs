@@ -4,10 +4,7 @@ use super::{
     motion::Button,
     panel::field,
     providers,
-    view::{
-        self, HEADER_HEIGHT, HOVER, LINE, MUTED, PANEL, SIDEBAR, SURFACE, TEXT, icon, label, row,
-        stack,
-    },
+    view::{self, HOVER, LINE, MUTED, PANEL, SIDEBAR, TEXT, icon, label, row, stack},
 };
 use crate::catalog::{
     hooks::HookEvent,
@@ -16,7 +13,7 @@ use crate::catalog::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable, IconName, Root, Selectable, Sizable, TitleBar,
+    Disableable, IconName, Selectable, Sizable,
     button::ButtonVariants,
     input::{Input, InputState},
     switch::Switch,
@@ -36,16 +33,24 @@ const SPLIT_WIDTH: f32 = 875.;
 #[path = "../../tests/unit/preferences.rs"]
 mod tests;
 
+#[derive(Clone, Copy)]
+enum Exit {
+    Back,
+    Tabs,
+    Chat { index: usize, beside: bool },
+}
+
 pub(super) struct Page {
     pub open: bool,
-    focus: FocusHandle,
+    pub nav_hidden: bool,
+    pub focus: FocusHandle,
     section: Section,
     selected: BTreeMap<Section, String>,
     items: Vec<Item>,
     expanded: bool,
     prefs: Preferences,
     draft: Option<Draft>,
-    discard: bool,
+    discard: Option<Exit>,
     error: Option<String>,
     message: Option<String>,
     provider: Option<&'static str>,
@@ -57,13 +62,14 @@ pub(super) struct Page {
 
 impl Page {
     pub(super) fn finish_agent(&mut self, w: &mut Window) {
-        self.discard = false;
+        self.discard = None;
         w.focus(&self.focus);
     }
 
     pub fn new(cx: &mut App) -> Self {
         Self {
             open: false,
+            nav_hidden: false,
             focus: cx.focus_handle(),
             section: Section::User,
             selected: BTreeMap::new(),
@@ -71,7 +77,7 @@ impl Page {
             expanded: false,
             prefs: Preferences::default(),
             draft: None,
-            discard: false,
+            discard: None,
             error: None,
             message: None,
             provider: None,
@@ -84,6 +90,14 @@ impl Page {
     fn item(&self) -> Option<&Item> {
         let key = self.selected.get(&self.section)?;
         self.items.iter().find(|item| item.key == *key)
+    }
+    fn reset_detail(&mut self) {
+        self.expanded = false;
+        self.provider = None;
+        self.details = None;
+        self.key = None;
+        self.message = None;
+        self.error = None;
     }
     fn grid(&self) -> bool {
         self.prefs.grids.contains(self.section.title())
@@ -188,54 +202,86 @@ impl Desktop {
     }
 
     fn settings_section(&mut self, section: Section, w: &mut Window, cx: &mut Context<Self>) {
-        if self.editing || self.settings_page.draft.is_some() {
+        if self.editing_settings() {
             return;
         }
         let page = &mut self.settings_page;
-        page.expanded = false;
-        page.provider = None;
-        page.details = None;
-        page.key = None;
+        page.reset_detail();
         page.section = section;
         w.focus(&page.focus);
         self.reload_settings(None, cx)
     }
 
+    pub(super) fn editing_settings(&self) -> bool {
+        self.editing || self.settings_page.draft.is_some()
+    }
+
+    pub(super) fn close_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.request_exit(Exit::Tabs, w, cx)
+    }
+
     pub(super) fn settings_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.request_exit(Exit::Back, w, cx)
+    }
+
+    pub(super) fn open_header_chat(
+        &mut self,
+        index: usize,
+        beside: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_page.open {
+            self.searching = false;
+            self.request_exit(Exit::Chat { index, beside }, w, cx)
+        } else {
+            self.open_page(index.into(), beside, w, cx)
+        }
+    }
+
+    fn request_exit(&mut self, exit: Exit, w: &mut Window, cx: &mut Context<Self>) {
         let page = &mut self.settings_page;
-        if self.editing || page.draft.is_some() {
-            let dirty = if self.editing {
-                self.editor.as_ref().is_some_and(|e| e.dirty(cx))
-            } else {
-                page.draft.as_ref().is_some_and(|d| d.dirty(cx))
-            };
-            if dirty && !page.discard {
-                page.discard = true;
-                cx.notify();
-                return;
-            }
+        let dirty = if self.editing {
+            self.editor.as_ref().is_some_and(|e| e.dirty(cx))
+        } else {
+            page.draft.as_ref().is_some_and(|d| d.dirty(cx))
+        };
+        if dirty {
+            page.discard = Some(exit);
+            w.focus(&page.focus);
+            cx.notify();
+        } else {
+            self.leave_settings(exit, w, cx)
+        }
+    }
+
+    fn leave_settings(&mut self, exit: Exit, w: &mut Window, cx: &mut Context<Self>) {
+        let editing = self.editing_settings();
+        let page = &mut self.settings_page;
+        let close =
+            !matches!(exit, Exit::Back) || (!editing && page.provider.is_none() && !page.expanded);
+        if editing {
             if self.editing {
                 self.editor = None;
                 self.editing = false;
             }
             page.draft = None;
-            page.discard = false;
+            page.discard = None;
             page.error = None;
-        } else if page.provider.is_some() {
-            page.provider = None;
-            page.details = None;
-            page.key = None;
-            page.message = None;
-            page.error = None;
-        } else if page.expanded {
-            page.expanded = false;
-        } else {
-            page.open = false;
-            self.focus_input(w, cx);
-            cx.notify();
-            return;
         }
-        w.focus(&page.focus);
+        if close || !editing {
+            page.reset_detail();
+        }
+        if close {
+            page.open = false;
+            if let Exit::Chat { index, beside } = exit {
+                self.open_page(index.into(), beside, w, cx)
+            } else {
+                self.focus_input(w, cx);
+            }
+        } else {
+            w.focus(&page.focus);
+        }
         cx.notify();
     }
 
@@ -341,7 +387,7 @@ impl Desktop {
     pub(super) fn render_settings(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let page = &self.settings_page;
         let width = w.viewport_size().width;
-        let editing = self.editing || page.draft.is_some();
+        let editing = self.editing_settings();
         let panel = if let Some(editor) = self.editor.as_ref().filter(|_| self.editing) {
             self.editor_pane(editor, view::column_width(width), cx)
                 .into_any_element()
@@ -357,13 +403,7 @@ impl Desktop {
                     };
                     stack()
                         .size_full()
-                        .child(
-                            heading(page.section.title())
-                                .px_5()
-                                .py_3()
-                                .border_b_1()
-                                .border_color(rgb(LINE)),
-                        )
+                        .child(self.settings_heading(cx))
                         .child(scroll(
                             page.provider.unwrap_or(page.section.title()),
                             details,
@@ -375,59 +415,8 @@ impl Desktop {
                     .into_any_element(),
             }
         };
-        // Only buttons should intercept title-bar presses. Leave the heading
-        // and remaining width in the native drag region on every page.
-        let control = |button: Button| {
-            row()
-                .flex_none()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(button)
-        };
-        let title = TitleBar::new().bg(rgb(SIDEBAR)).h(HEADER_HEIGHT).child(
-            row()
-                .flex_1()
-                .h_full()
-                .gap_3()
-                .child(control(
-                    Button::new("settings-back")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ArrowLeft)
-                        .tooltip("Back · Esc")
-                        .on_click(cx.listener(|this, _, w, cx| this.settings_back(w, cx))),
-                ))
-                .child(icon(IconName::Settings, 16.))
-                .child(label("Settings", TEXT).text_size(px(15.)))
-                .when(!editing, |el| {
-                    el.child(control(
-                        Button::new("settings-reload")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Redo2)
-                            .tooltip(if page.provider.is_some() {
-                                "Refresh provider"
-                            } else {
-                                "Reload from disk"
-                            })
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.reload_settings(None, cx);
-                                if let Some(id) = this.settings_page.provider {
-                                    this.load_provider(id, true, w, cx);
-                                }
-                            })),
-                    ))
-                })
-                .child(
-                    div()
-                        .debug_selector(|| "settings-drag".into())
-                        .flex_1()
-                        .h_full()
-                        .window_control_area(WindowControlArea::Drag),
-                ),
-        );
         let mut main = stack().flex_1().min_w_0().h_full().child(panel);
-        if page.discard {
+        if let Some(exit) = page.discard {
             main = main.child(
                 row()
                     .gap_2()
@@ -439,15 +428,18 @@ impl Desktop {
                             .small()
                             .label("Keep editing")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_page.discard = false;
+                                this.settings_page.discard = None;
                                 cx.notify()
                             })),
                     )
                     .child(
                         Button::new("settings-discard")
+                            .debug_selector(|| "settings-discard".into())
                             .small()
                             .label("Discard")
-                            .on_click(cx.listener(|this, _, w, cx| this.settings_back(w, cx))),
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.leave_settings(exit, w, cx)),
+                            ),
                     ),
             );
         } else if let Some(text) = page.error.as_ref().or(page.message.as_ref()) {
@@ -465,27 +457,45 @@ impl Desktop {
                 .bg(rgb(PANEL)),
             );
         }
-        stack()
-            .size_full()
-            .debug_selector(|| "settings-window".into())
-            .key_context("Syzygy")
+        row()
+            .flex_1()
+            .w_full()
+            .min_h_0()
             .track_focus(&page.focus)
-            .on_action(cx.listener(|this, _: &super::Dismiss, w, cx| this.settings_back(w, cx)))
             .on_action(cx.listener(|this, _: &super::CloseTab, w, cx| this.settings_back(w, cx)))
             .font_family(".SystemUIFont")
-            .text_size(px(14.))
-            .line_height(px(21.))
-            .bg(rgb(SURFACE))
-            .text_color(rgb(TEXT))
-            .child(title)
+            .when(!editing && !page.nav_hidden, |el| {
+                el.child(self.settings_nav(cx))
+            })
+            .child(main)
+    }
+
+    fn settings_heading(&self, cx: &mut Context<Self>) -> Div {
+        let page = &self.settings_page;
+        row()
+            .px_5()
+            .py_3()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(heading(page.section.title()).flex_1())
             .child(
-                row()
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .when(!editing, |el| el.child(self.settings_nav(cx)))
-                    .child(main),
+                Button::new("settings-reload")
+                    .debug_selector(|| "settings-reload".into())
+                    .small()
+                    .ghost()
+                    .icon(IconName::Redo2)
+                    .tooltip(if page.provider.is_some() {
+                        "Refresh provider"
+                    } else {
+                        "Reload from disk"
+                    })
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.reload_settings(None, cx);
+                        if let Some(id) = this.settings_page.provider {
+                            this.load_provider(id, true, w, cx);
+                        }
+                    })),
             )
-            .children(Root::render_dialog_layer(w, cx))
     }
 }

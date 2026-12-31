@@ -328,8 +328,14 @@ fn settings_replaces_the_workspace_and_preserves_the_draft(cx: &mut gpui::TestAp
     cx.run_until_parked();
     let open = cx.debug_bounds("open-settings").unwrap();
     let presets = cx.debug_bounds("pane-presets").unwrap();
-    assert_eq!(open.center().y, presets.center().y);
-    assert!(open.left() >= presets.right());
+    let search = cx.debug_bounds("header-search").unwrap();
+    let back = cx.debug_bounds("header-back").unwrap();
+    assert!(open.right() <= back.left() && back.right() <= search.left());
+    assert!(open.bottom() < presets.top());
+    assert_eq!(
+        presets.center().y,
+        cx.debug_bounds("tab-1").unwrap().center().y
+    );
     cx.simulate_click(open.center(), Modifiers::default());
     cx.run_until_parked();
     view.read_with(cx, |d, _| {
@@ -341,11 +347,24 @@ fn settings_replaces_the_workspace_and_preserves_the_draft(cx: &mut gpui::TestAp
         cx.debug_bounds("settings-window").unwrap().size,
         size(px(1140.), px(780.))
     );
-    let drag = cx.debug_bounds("settings-drag").unwrap();
+    let drag = cx.debug_bounds("header-drag").unwrap();
     assert!(
-        drag.size.width > px(450.) && drag.size.height > px(20.),
+        drag.size.width > px(80.) && drag.size.height > px(20.),
         "{drag:?}"
     );
+    assert!(cx.debug_bounds("settings-reload").unwrap().top() >= drag.bottom());
+    // Click the original positions to verify the same controls are live in Settings.
+    cx.simulate_click(search.center(), Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| assert!(d.searching && d.settings_page.open));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| assert!(!d.searching && d.settings_page.open));
+    cx.simulate_click(back.center(), Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| assert!(!d.settings_page.open));
+    cx.simulate_click(open.center(), Modifiers::default());
+    cx.run_until_parked();
     for section in Section::ALL {
         let pos = cx.debug_bounds(section.title()).unwrap();
         cx.simulate_click(pos.center(), Modifiers::default());
@@ -375,10 +394,12 @@ fn settings_replaces_the_workspace_and_preserves_the_draft(cx: &mut gpui::TestAp
     });
     cx.simulate_resize(size(px(640.), px(490.)));
     cx.run_until_parked();
+    cx.simulate_click(open.center(), Modifiers::default());
+    cx.run_until_parked();
     cx.update(|w, cx| {
         view.update(cx, |d, cx| {
-            d.settings_back(w, cx);
-            assert!(d.settings_page.discard);
+            assert!(d.settings_page.open);
+            assert!(matches!(d.settings_page.discard, Some(Exit::Tabs)));
             d.save_definition(w, cx);
             assert_eq!(
                 d.settings_page.item().unwrap().content,
@@ -397,6 +418,65 @@ fn settings_replaces_the_workspace_and_preserves_the_draft(cx: &mut gpui::TestAp
             d.tabs[&d.focused].input.read(cx).value().as_ref(),
             "keep me"
         );
+    });
+}
+
+#[gpui::test]
+fn shared_header_keeps_sidebar_state_and_confirms_before_leaving_an_edit(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    store
+        .create("saved-chat", &support::binding(dir.path()))
+        .unwrap();
+    let options = ChatOptions {
+        workspace: dir.path().to_owned(),
+        ..Default::default()
+    };
+    let start = Startup::load(home, options, None, store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    let gear = cx.debug_bounds("open-settings").unwrap().center();
+    let sidebar = cx.debug_bounds("toggle-sidebar").unwrap().center();
+    let search = cx.debug_bounds("header-search").unwrap().center();
+    cx.simulate_click(gear, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_click(sidebar, Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| {
+        assert!(d.settings_page.nav_hidden);
+        assert_eq!(d.sidebar_width, None);
+    });
+    cx.simulate_click(sidebar, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            assert!(!d.settings_page.nav_hidden);
+            d.settings_section(Section::Skills, w, cx);
+            d.start_definition(true, w, cx);
+            let draft = d.settings_page.draft.as_ref().unwrap();
+            draft.name.update(cx, |s, cx| s.set_value("pending", w, cx));
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_click(search, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_input("saved-chat");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| {
+        assert!(d.settings_page.open && d.settings_page.draft.is_some());
+        assert!(!d.searching);
+        assert_ne!(d.chats[d.active].id, "saved-chat");
+    });
+    let discard = cx.debug_bounds("settings-discard").unwrap();
+    cx.simulate_click(discard.center(), Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| {
+        assert!(!d.settings_page.open);
+        assert_eq!(d.chats[d.active].id, "saved-chat");
     });
 }
 
