@@ -933,6 +933,44 @@ fn steering_before_any_text_adds_no_words_to_the_conversation() {
 }
 
 #[test]
+fn steering_during_a_tool_call_interrupts_the_turn_without_a_caption() {
+    let f = fixture();
+    let command = r#"{"command":"echo hello","description":"Say hello"}"#;
+    f.script.reply("r1", "", &[("c1", "Bash", command)]);
+    f.script.reply("r2", "Answering both.", &[]);
+    // The call waits for approval while the operator sends something else.
+    let chats = Arc::clone(&f.chats);
+    let run = crate::chats::Run::new(
+        &f.binding,
+        f.script.clone(),
+        |_| {},
+        move |_, _| {
+            chats
+                .engine()
+                .send("chat", "second", "Actually, this", Value::Null)
+                .unwrap();
+            Ok(false)
+        },
+        |_| {},
+    )
+    .unwrap();
+    let input = Some(Prompt::new("first", "Say hello"));
+    assert_eq!(f.chats.drive("chat", run, input).unwrap(), Finish::Done);
+    let transcript = applied(f.events());
+    let [first, second] = &transcript.turns[..] else {
+        panic!("expected two turns")
+    };
+    assert_eq!(first.takeover, Some(Takeover::Interrupted));
+    assert!(first.ending.is_none() && first.fault.is_none());
+    assert!(first.unanswered() && transcript.interrupts(1));
+    assert_eq!(
+        transcript.turn_work(0).label().as_deref(),
+        Some("1 tool call")
+    );
+    assert_eq!(second.summary.as_deref(), Some("Answering both."));
+}
+
+#[test]
 fn messages_answered_together_interrupt_nothing() {
     let f = fixture();
     for (id, text) in [("first", "Question"), ("second", "And another")] {
