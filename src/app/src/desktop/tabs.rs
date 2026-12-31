@@ -378,6 +378,8 @@ impl Desktop {
             pane.focus_address(window, cx);
             return;
         }
+        #[cfg(windows)]
+        self.leave_page(window);
         let tab = &self.tabs[&self.focused];
         if self.destination(self.focused).is_none() {
             window.focus(&tab.selection.focus);

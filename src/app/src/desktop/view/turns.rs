@@ -32,7 +32,7 @@ impl Desktop {
         let fork = action("fork")
             .debug_selector(|| format!("fork-{id}-{i}"))
             .glyph(|t| {
-                img(Arc::clone(&FORK))
+                img(Arc::clone(&FORKS[0]))
                     .size(px(15.))
                     .opacity(0.66 + 0.34 * t)
                     .into_any_element()

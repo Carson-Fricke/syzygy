@@ -58,11 +58,23 @@ fn stroked_glyph(path: &str, rgb: u32, width: f32, filled: bool) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
 }
 
-pub(super) static FORK: LazyLock<Arc<Image>> = LazyLock::new(|| {
-    glyph(
-        "M8 5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M21 5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M14.5 19a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M5.5 7.5v1A3.5 3.5 0 0 0 9 12h6.5a3 3 0 0 0 3-3V7.5 M12 12v4.5",
-        0xffffff,
-    )
+/// The chat carries on while a new one leaves it. White for the reply
+/// action, then a chat's idle, active and running colors.
+pub(super) static FORKS: LazyLock<[Arc<Image>; 4]> = LazyLock::new(|| {
+    [
+        (0xffffff, 1.7),
+        (0xaaaab5, 2.),
+        (ACTIVE_CHAT, 2.),
+        (RUNNING_CHAT, 2.),
+    ]
+    .map(|(color, width)| {
+        stroked_glyph(
+            "M7 21V3M3.5 6.5 7 3l3.5 3.5M7 20c0-5 2.5-7 6.5-7H21M17.5 9.5 21 13l-3.5 3.5",
+            color,
+            width,
+            false,
+        )
+    })
 });
 
 fn bubble(color: u32) -> Arc<Image> {
@@ -110,10 +122,14 @@ impl Chat {
             (IconName::Bell, 0xe9bc79)
         } else if phase || self.agent {
             (IconName::Bot, tone)
-        } else if self.fork_at.is_some() {
-            (IconName::Redo2, tone)
         } else {
-            let image = if self.workflow.is_some() {
+            let image = if self.fork_at.is_some() {
+                &FORKS[if self.busy {
+                    3
+                } else {
+                    1 + usize::from(active)
+                }]
+            } else if self.workflow.is_some() {
                 &FLOW[usize::from(active)]
             } else if self.busy {
                 &RUNNING_BUBBLE

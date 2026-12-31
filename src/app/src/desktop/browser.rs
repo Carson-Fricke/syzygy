@@ -159,12 +159,7 @@ impl Pane {
             self.send(json!({"op":"focus","id":self.id}));
             return;
         }
-        if let Some(hwnd) = handle(window) {
-            // SAFETY: this is the live GPUI window, on its owner thread.
-            unsafe {
-                windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd as _);
-            }
-        }
+        take_keyboard(window);
         self.address.update(cx, |input, cx| input.focus(window, cx));
         window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
     }
@@ -185,6 +180,20 @@ impl Drop for Pane {
     }
 }
 
+/// Bring keystrokes back to the app's window. A page is a native child
+/// window. Once it has the keyboard, Windows leaves it there while the app
+/// stays active, whatever GPUI has focused.
+fn take_keyboard(window: &Window) {
+    #[cfg(all(test, feature = "desktop-tests"))]
+    tests::TAKEN.with(|taken| taken.set(taken.get() + 1));
+    if let Some(hwnd) = handle(window) {
+        // SAFETY: this is the live GPUI window, on its owner thread.
+        unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd as _);
+        }
+    }
+}
+
 #[cfg(test)]
 fn handle(_: &Window) -> Option<isize> {
     // GPUI's virtual window panics if asked for a native handle.
@@ -201,6 +210,32 @@ fn handle(window: &Window) -> Option<isize> {
 }
 
 impl Desktop {
+    /// The app's own controls are about to be focused.
+    pub(super) fn leave_page(&self, window: &Window) {
+        if self.browser.connection.is_some() {
+            take_keyboard(window);
+        }
+    }
+
+    /// Any click that reaches the app was outside a page. Listen on the
+    /// window, since most controls keep clicks from the elements below.
+    pub(super) fn reclaim_keyboard(&self) -> Option<impl IntoElement + use<>> {
+        self.browser.connection.is_some().then(|| {
+            canvas(
+                |_, _, _| (),
+                |_, _, window, _| {
+                    window.on_mouse_event(|_: &MouseDownEvent, phase, window, _| {
+                        if phase == DispatchPhase::Capture {
+                            take_keyboard(window)
+                        }
+                    })
+                },
+            )
+            .absolute()
+            .size_0()
+        })
+    }
+
     pub(super) fn embedded_browser(&self, owner: Id) -> Option<&Pane> {
         self.tabs
             .values()

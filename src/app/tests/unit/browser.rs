@@ -15,6 +15,11 @@ use std::{
 use tempfile::tempdir;
 use url::Url;
 
+thread_local! {
+    /// How often the app asked Windows for the keyboard.
+    pub(super) static TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn request(url: &str, host: Option<&str>) -> String {
     let (addr, path) = url
         .strip_prefix("http://")
@@ -156,6 +161,51 @@ fn inline_html_only_serves_the_supplied_document() {
     let preview = Preview::start(Document::Inline("<button>OK</button>".into()), tx).unwrap();
     assert!(request(&preview.entry, None).ends_with("<button>OK</button>"));
     assert!(request(&format!("{}other.html", preview.base), None).contains("404 Not Found"));
+}
+
+#[gpui::test]
+fn clicking_the_app_takes_the_keyboard_back_from_a_page(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let home = support::home(dir.path());
+    let store = support::chats_with(&home);
+    store.create("chat", &support::binding(dir.path())).unwrap();
+    let start = Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.run_until_parked();
+    let clicks = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+        let target = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        let before = TAKEN.with(|taken| taken.get());
+        cx.simulate_click(target.center(), Modifiers::default());
+        cx.run_until_parked();
+        TAKEN.with(|taken| taken.get()) - before
+    };
+    // Without a page there is nothing to take it from.
+    assert_eq!(clicks(cx, "composer-1"), 0);
+
+    let (send, commands) = mpsc::channel();
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.browser.connection = Some(Rc::new(Connection { send }));
+            let html = "<input autofocus>".into();
+            d.preview_html(1, html, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    let _ = commands;
+    assert!(cx.debug_bounds("inline-preview-1").is_some());
+    assert!(clicks(cx, "composer-1") > 0);
+    // The composer has the app's focus too, so typing lands in the draft.
+    cx.simulate_input("still typing");
+    view.read_with(cx, |d, cx| {
+        assert_eq!(d.tabs[&1].input.read(cx).value().as_ref(), "still typing");
+    });
+    // These stop clicks from reaching the elements below them.
+    assert!(clicks(cx, "header-search") > 0);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(clicks(cx, "open-settings") > 0);
 }
 
 #[gpui::test]

@@ -11,7 +11,7 @@ mod messages;
 mod symbols;
 mod turns;
 pub(super) use symbols::{BUBBLE, STAR, glyph};
-use symbols::{FORK, title_logo};
+use symbols::{FORKS, title_logo};
 
 pub(super) const ACTIVE_CHAT: u32 = 0xb6a8ff;
 pub(super) const RUNNING_CHAT: u32 = 0x80d1ae;
@@ -385,6 +385,8 @@ impl Render for Desktop {
         } else {
             self.render_workspace(root, window, cx)
         };
+        #[cfg(windows)]
+        let root = root.children(self.reclaim_keyboard());
         root.when(self.searching, |el| el.child(self.search_layer(cx)))
             .children(Root::render_dialog_layer(window, cx))
     }
