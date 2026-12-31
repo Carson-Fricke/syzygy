@@ -48,8 +48,9 @@ mod workflows;
 
 pub use admission::PhaseTarget;
 pub use agents::{
-    AgentMessage, AskTool, Binding, CompleteTool, CompletionMode, DelegateTool, Delegation,
-    InputKind, Lifecycle, MessageTool, Participant, Spawn, SpawnTool, Spawned, TreeEntry,
+    AgentMessage, AskTool, Binding, CompleteTool, CompletionMode, DelegateModel, DelegateTool,
+    Delegation, InputKind, Lifecycle, MessageTool, Participant, Spawn, SpawnTool, Spawned,
+    TreeEntry,
 };
 pub use branching::{Capabilities, Checkpoint, DurableCheckpoint, Parent};
 pub use compaction::{

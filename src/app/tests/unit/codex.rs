@@ -20,6 +20,10 @@ fn session_for_model(dir: &std::path::Path, model: &str) -> (Chats, Session) {
 }
 
 pub(super) fn call(script: &Script, id: &str, group: &str, name: &str, args: Value) {
+    script.then(vec![tool_step(id, group, name, args)]);
+}
+
+fn tool_step(id: &str, group: &str, name: &str, args: Value) -> Step {
     let mut reply = support::reply(&format!("r{id}"), "", &[(id, name, &args.to_string())]);
     reply.calls[0].namespace = (!group.is_empty()).then(|| group.to_owned());
     if name == "exec" {
@@ -27,7 +31,7 @@ pub(super) fn call(script: &Script, id: &str, group: &str, name: &str, args: Val
             input: args.as_str().unwrap().into(),
         };
     }
-    script.then(vec![Step::Complete(reply)]);
+    Step::Complete(reply)
 }
 
 #[test]
@@ -1465,7 +1469,7 @@ fn existing_chat_can_pick_up_a_new_claude_delegate_after_a_failed_model_override
     };
     drive("first");
     let failure = outputs(&parent.requests().last().unwrap().0).join(" ");
-    for hint in ["worker on chatgpt", "delegate_task", "reselect"] {
+    for hint in ["worker on chatgpt", "list_agent_models", "reselect"] {
         assert!(failure.contains(hint), "{failure}");
     }
     assert!(child.requests().is_empty());
@@ -1489,23 +1493,13 @@ fn existing_chat_can_pick_up_a_new_claude_delegate_after_a_failed_model_override
         "functions",
         "exec",
         json!(
-            "text(await tools.delegate_task({role:'claude',task_name:'review',task:'review this patch'}))"
+            "text(await tools.spawn_agent({task_name:'review',model:'claude-opus-5-6',fork_turns:'none',message:'review this patch'}))"
         ),
     );
     child.reply("report", "review complete", &[]);
     call(&parent, "wait", "collaboration", "wait_agent", json!({}));
     parent.reply("done", "Finished.", &[]);
     drive("retry");
-    let turns = parent.requests();
-    let collaboration = |index: usize| {
-        turns[index]
-            .1
-            .tools
-            .iter()
-            .find(|t| t.name == "collaboration")
-            .unwrap()
-    };
-    assert_eq!(collaboration(0), collaboration(turns.len() - 1));
     let requests = child.requests();
     assert_eq!(requests.len(), 1);
     let received = texts(&requests[0].0).join(" ");
@@ -1530,7 +1524,7 @@ fn chatgpt_can_launch_a_saved_claude_subscription_agent() {
             "functions",
             "exec",
             json!(
-                "text(await tools.delegate_task({role:'reviewer',task_name:'review',task:'review this patch'}))"
+                "text(await tools.spawn_agent({task_name:'reviewer',message:'review this patch'}))"
             ),
         );
         child.reply("report", "review complete", &[]);
@@ -1565,7 +1559,12 @@ fn chatgpt_can_launch_a_saved_claude_subscription_agent() {
         .unwrap();
         let body: Value = serde_json::from_str(&body).unwrap();
         let tools = body["tools"].as_array().unwrap();
-        assert!(body["input"].to_string().contains("tools.delegate_task"));
+        assert!(body["input"].to_string().contains("tools.spawn_agent"));
+        assert!(
+            !body["input"]
+                .to_string()
+                .contains("collaboration tools cannot be called")
+        );
         let declarations = tools
             .iter()
             .flat_map(|group| group["tools"].as_array().unwrap())
@@ -1575,11 +1574,11 @@ fn chatgpt_can_launch_a_saved_claude_subscription_agent() {
             .find(|tool| tool["name"] == "exec")
             .unwrap();
         let description = exec["description"].as_str().unwrap();
-        for method in ["delegate_task", "delegate_followup"] {
+        for method in ["spawn_agent", "send_message", "followup_task"] {
             assert!(declarations.iter().all(|tool| tool["name"] != method));
-            assert!(description.contains(method));
+            assert!(description.contains(&format!("### `{method}`")));
         }
-        assert!(description.contains("reviewer"));
+        assert!(body["input"].to_string().contains("reviewer"));
         assert_eq!(
             declarations.iter().any(|tool| tool["name"] == "wait_agent"),
             direct
@@ -1596,6 +1595,153 @@ fn chatgpt_can_launch_a_saved_claude_subscription_agent() {
                     .join(" ")
                     .contains("review complete")
         );
+    }
+}
+
+#[test]
+fn native_send_message_reaches_a_running_claude_agent_in_plaintext() {
+    let dir = tempdir().unwrap();
+    let (chats, binding, parent, child) =
+        cross_family_session(dir.path(), GPT, ("claude-subscription", CLAUDE.1));
+    let gate = Gate::new();
+    call(
+        &parent,
+        "spawn",
+        "functions",
+        "exec",
+        json!("text(await tools.spawn_agent({task_name:'reviewer',message:'review the patch'}))"),
+    );
+    child.then(vec![
+        Step::Gate(gate.clone()),
+        Step::Complete(support::reply("initial", "First pass.", &[])),
+    ]);
+    parent.then(vec![
+        Step::WaitFor(gate.clone()),
+        tool_step(
+            "steer",
+            "functions",
+            "exec",
+            json!("text(await tools.send_message({target:'/root/reviewer',message:'check the docs too'}))"),
+        ),
+    ]);
+    parent.then(vec![
+        Step::Release(gate),
+        tool_step("wait", "collaboration", "wait_agent", json!({})),
+    ]);
+    child.reply("report", "Checked both.", &[]);
+    parent.reply("done", "Finished.", &[]);
+    let run = support::run(&binding, &parent, &Arc::default(), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("start", "parent-only note"))
+            .unwrap(),
+        Finish::Done
+    );
+    let requests = child.requests();
+    let sent = texts(&requests.last().unwrap().0).join(" ");
+    assert!(sent.contains("check the docs too") && !sent.contains("parent-only note"));
+}
+
+#[test]
+fn native_spawn_routes_by_model_and_keeps_followups_with_the_selected_role() {
+    let dir = tempdir().unwrap();
+    let mut home = support::home(dir.path());
+    let parent = Arc::new(Script::serving(MODEL).on("chatgpt"));
+    let child = Arc::new(Script::serving(CLAUDE.1).on("claude-subscription"));
+    home.transports
+        .insert("claude-subscription".into(), child.clone());
+    let catalog = json!({"agents":{
+        "primary":{"provider":"chatgpt","model":MODEL,"delegates":["local","reviewer"]},
+        "local":{"provider":"chatgpt","model":MODEL},
+        "reviewer":{"provider":"claude-subscription","model":CLAUDE.1}
+    }});
+    fs::write(&home.catalog, catalog.to_string()).unwrap();
+    let chats = support::chats_with(&home);
+    let mut binding = support::binding(dir.path());
+    binding.account.provider = "chatgpt".into();
+    binding.config = crate::catalog::Agents::available(&home)
+        .unwrap()
+        .get("primary")
+        .unwrap()
+        .definition(Some("primary"))
+        .unwrap();
+    chats.create("chat", &binding).unwrap();
+    call(
+        &parent,
+        "models",
+        "functions",
+        "list_agent_models",
+        json!({}),
+    );
+    call(
+        &parent,
+        "ambiguous",
+        "functions",
+        "exec",
+        json!("text(await tools.spawn_agent({task_name:'work',message:'unspecified'}))"),
+    );
+    call(
+        &parent,
+        "history",
+        "functions",
+        "exec",
+        json!(
+            "text(await tools.spawn_agent({task_name:'reviewer',fork_turns:'all',message:'do not forward'}))"
+        ),
+    );
+    call(
+        &parent,
+        "spawn",
+        "functions",
+        "exec",
+        json!(
+            "text(await tools.spawn_agent({task_name:'audit',model:'claude-opus-5-6',message:'first task'}))"
+        ),
+    );
+    child.reply("report", "initial report", &[]);
+    call(&parent, "wait", "collaboration", "wait_agent", json!({}));
+    call(
+        &parent,
+        "again",
+        "functions",
+        "exec",
+        json!("text(await tools.followup_task({target:'/root/audit',message:'second task'}))"),
+    );
+    child.reply("updated", "second report", &[]);
+    call(
+        &parent,
+        "wait-again",
+        "collaboration",
+        "wait_agent",
+        json!({}),
+    );
+    parent.reply("done", "Finished.", &[]);
+    let run = support::run(&binding, &parent, &Arc::default(), false);
+    assert_eq!(
+        chats
+            .drive("chat", run, input("first", "private parent note"))
+            .unwrap(),
+        Finish::Done
+    );
+    let turns = parent.requests();
+    let listing: Value = serde_json::from_str(&outputs(&turns[1].0)[0]).unwrap();
+    let rows = listing.as_array().unwrap();
+    for (role, provider, model) in [
+        ("local", "chatgpt", MODEL),
+        ("reviewer", "claude-subscription", CLAUDE.1),
+    ] {
+        assert!(rows.iter().any(|row| row["role"] == role
+            && row["model"] == model
+            && row["provider"] == provider
+            && row["default"] == true));
+    }
+    assert_eq!(chats.engine().agents("chat").unwrap().len(), 1);
+    let requests = child.requests();
+    assert_eq!(requests.len(), 2);
+    let sent = texts(&requests[1].0).join(" ");
+    assert!(sent.contains("first task") && sent.contains("second task"));
+    for private in ["private parent note", "do not forward", "unspecified"] {
+        assert!(!sent.contains(private));
     }
 }
 
@@ -1632,7 +1778,8 @@ fn live_chatgpt_delegate_tools() {
 #[test]
 fn named_delegate_crosses_contracts_only_with_fresh_plaintext() {
     let dir = tempdir().unwrap();
-    let (chats, binding, parent, child) = cross_family_session(dir.path(), GPT, CLAUDE);
+    let (chats, binding, parent, child) =
+        cross_family_session(dir.path(), ("chatgpt", "gpt-5.5"), CLAUDE);
     let mut native = support::reply(
         "native",
         "",
@@ -1642,20 +1789,20 @@ fn named_delegate_crosses_contracts_only_with_fresh_plaintext() {
             r#"{"task_name":"reviewer","message":"private-fixture","fork_turns":"none"}"#,
         )],
     );
-    native.calls[0].namespace = Some("collaboration".into());
     native.calls[0].assignment = Some(runtime::contracts::model::Assignment::Encrypted);
     parent.then(vec![Step::Complete(native)]);
-    call(
-        &parent,
+    let plaintext = |id: &str, tool: &str, args: &str| {
+        let mut reply = support::reply(id, "", &[(id, tool, args)]);
+        reply.calls[0].assignment = Some(runtime::contracts::model::Assignment::Plaintext);
+        parent.then(vec![Step::Complete(reply)]);
+    };
+    plaintext(
         "fresh",
-        "functions",
-        "exec",
-        json!(
-            "text(await tools.delegate_task({role:'reviewer',task_name:'review',task:'inspect fixture'}))"
-        ),
+        "spawn_agent",
+        r#"{"task_name":"review","message":"inspect fixture"}"#,
     );
     child.reply("report", "reviewed", &[]);
-    call(&parent, "wait", "collaboration", "wait_agent", json!({}));
+    call(&parent, "wait", "", "wait_agent", json!({}));
     let mut blocked = support::reply(
         "follow-up",
         "",
@@ -1665,24 +1812,15 @@ fn named_delegate_crosses_contracts_only_with_fresh_plaintext() {
             r#"{"target":"review","message":"opaque follow-up"}"#,
         )],
     );
-    blocked.calls[0].namespace = Some("collaboration".into());
     blocked.calls[0].assignment = Some(runtime::contracts::model::Assignment::Encrypted);
     parent.then(vec![Step::Complete(blocked)]);
-    call(
-        &parent,
+    plaintext(
         "again",
-        "functions",
-        "exec",
-        json!("text(await tools.delegate_followup({target:'review',task:'check again'}))"),
+        "followup_task",
+        r#"{"target":"review","message":"check again"}"#,
     );
     child.reply("followed", "checked", &[]);
-    call(
-        &parent,
-        "wait-again",
-        "collaboration",
-        "wait_agent",
-        json!({}),
-    );
+    call(&parent, "wait-again", "", "wait_agent", json!({}));
     parent.reply("done", "Complete.", &[]);
     let run = support::run(&binding, &parent, &Arc::default(), false);
     assert_eq!(

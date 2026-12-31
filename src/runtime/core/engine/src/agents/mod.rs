@@ -46,7 +46,9 @@ pub(crate) use lifecycle::*;
 pub(crate) use messages::*;
 pub(crate) use spawn::*;
 pub(crate) use tools::*;
-pub use tools::{AskTool, CompleteTool, DelegateTool, Delegation, MessageTool, SpawnTool};
+pub use tools::{
+    AskTool, CompleteTool, DelegateModel, DelegateTool, Delegation, MessageTool, SpawnTool,
+};
 
 /// When the operator may write to an agent.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]

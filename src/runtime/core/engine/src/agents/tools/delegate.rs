@@ -7,6 +7,15 @@ use super::*;
 /// delegate's name, and `task`.
 pub struct DelegateTool;
 
+/// An admitted model option for one offered role. Account fingerprints
+/// stay inside the runtime.
+pub struct DelegateModel {
+    pub role: String,
+    pub provider: String,
+    pub is_default: bool,
+    pub facts: crate::configuration::ModelFacts,
+}
+
 /// Execution choices for a registered delegate. The definition, permissions
 /// and delegation budget still come from the recorded offer.
 #[derive(Default)]
@@ -29,7 +38,7 @@ impl DelegateTool {
         ctx: &ToolContext,
         caller: &Conversation,
         saved: &crate::configuration::Configuration,
-        role: &str,
+        roles: &[String],
     ) -> Result<crate::configuration::Resources, ToolError> {
         let resources = ctx
             .engine
@@ -37,24 +46,36 @@ impl DelegateTool {
             .resources(caller, Some(saved))
             .map_err(|e| format!("delegate resources: {e:?}"))?;
         resources.policy.check_actor(&resources.actor)?;
-        let version = saved
-            .last_request
-            .as_ref()
-            .and_then(|r| r.delegate_versions.get(role))
-            .ok_or("unauthorized delegate")?;
-        if resources
-            .registry
-            .delegates
-            .get(role)
-            .is_none_or(|d| d.version() != *version)
-        {
-            return Err("the delegate definition has changed".into());
+        for role in roles {
+            let version = saved
+                .last_request
+                .as_ref()
+                .and_then(|r| r.delegate_versions.get(role))
+                .ok_or("unauthorized delegate")?;
+            if resources
+                .registry
+                .delegates
+                .get(role)
+                .is_none_or(|d| d.version() != *version)
+            {
+                return Err("the delegate definition has changed".into());
+            }
         }
         Ok(resources)
     }
-    /// Enumerate only models that resolve for the offered delegate with
-    /// unchanged account, provider and authority.
+    /// The default role's models for hosts with a single delegate selector.
     pub fn models(ctx: &ToolContext) -> Result<Vec<crate::configuration::ModelFacts>, ToolError> {
+        Ok(Self::choices(ctx, true)?
+            .into_iter()
+            .map(|m| m.facts)
+            .collect())
+    }
+    /// Keep model discovery and launch bound to the same role, provider,
+    /// account and authority, including when two roles serve the same model.
+    pub fn model_choices(ctx: &ToolContext) -> Result<Vec<DelegateModel>, ToolError> {
+        Self::choices(ctx, false)
+    }
+    fn choices(ctx: &ToolContext, first_only: bool) -> Result<Vec<DelegateModel>, ToolError> {
         let saved = ctx.configuration().map_err(tool_error)?;
         let caller = ctx
             .engine
@@ -64,18 +85,31 @@ impl DelegateTool {
             .last_request
             .as_ref()
             .ok_or("missing delegation offer")?;
-        let role = offer.delegates.first().ok_or("missing delegate")?;
-        let resources = Self::admitted(ctx, &caller, &saved, role)?;
-        let config = &resources.registry.delegates[role];
+        let roles = &offer.delegates;
+        if roles.is_empty() {
+            return Err("missing delegate".into());
+        }
+        let roles = if first_only { &roles[..1] } else { roles };
+        let resources = Self::admitted(ctx, &caller, &saved, roles)?;
         let registry = &resources.registry;
-        Ok(registry
-            .model_ids()
-            .into_iter()
-            .filter_map(|id| {
-                let (_, resolved) = Self::select(config, &resources, id.clone()).ok()?;
-                registry.facts(&resolved).ok().cloned()
-            })
-            .collect())
+        let ids = registry.model_ids();
+        let mut choices = Vec::new();
+        for role in roles {
+            let config = &registry.delegates[role];
+            for &id in &ids {
+                if let Ok((_, resolved)) = Self::select(config, &resources, id.clone())
+                    && let Ok(facts) = registry.facts(&resolved)
+                {
+                    choices.push(DelegateModel {
+                        role: role.clone(),
+                        provider: resolved.binding.provider,
+                        is_default: id == config.model(),
+                        facts: facts.clone(),
+                    });
+                }
+            }
+        }
+        Ok(choices)
     }
     fn select(
         delegate: &crate::configuration::AgentConfig,
@@ -164,7 +198,7 @@ impl DelegateTool {
                 return Ok(rejected("the delegate definition has changed"));
             }
             let caller = engine.conversation(&ctx.conversation).map_err(tool_error)?;
-            let resources = Self::admitted(ctx, &caller, &saved, role)?;
+            let resources = Self::admitted(ctx, &caller, &saved, std::slice::from_ref(role))?;
             if previous.facts.permissions > saved.facts.permissions {
                 return Ok(rejected("the delegate's permissions exceed its parent's"));
             }
@@ -277,7 +311,7 @@ impl DelegateTool {
         let caller = engine
             .conversation(&context.conversation)
             .map_err(tool_error)?;
-        let resources = Self::admitted(context, &caller, &saved, &role)?;
+        let resources = Self::admitted(context, &caller, &saved, std::slice::from_ref(&role))?;
         let mut delegate = resources.registry.delegates[&role].clone();
         if let Some(model) = choices.model {
             delegate = match Self::select(&delegate, &resources, model) {

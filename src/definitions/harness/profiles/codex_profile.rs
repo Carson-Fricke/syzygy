@@ -1,8 +1,6 @@
 use super::*;
 
-fn named_delegates(agent: &AgentConfig) -> bool {
-    !agent.delegates().is_empty() && agent.spec().metadata.get("builtin_delegates").is_none()
-}
+use codex::collaboration::named_delegates;
 
 impl Profile for Codex {
     // The pinned model catalog disables token budget reminders by default.
@@ -96,6 +94,11 @@ impl Profile for Codex {
         let mut needs = WireNeeds::default();
         needs.presentation.assignment_tools = codex::collaboration::ASSIGNMENTS.clone();
         needs.presentation.script_execution = codex::models::code_mode(variant);
+        if !needs.presentation.script_execution {
+            for tool in &mut needs.presentation.assignment_tools {
+                tool.namespace = None;
+            }
+        }
         needs
     }
     fn prompt(&self, v: &Variant) -> Option<Block> {
@@ -138,26 +141,6 @@ impl Profile for Codex {
             }
         }
         let Some(agent) = agent else { return tools };
-        if c.contains(Capability::SubAgents) && named_delegates(agent) {
-            for (name, description, properties, required) in [
-                (
-                    "delegate_task",
-                    "Launch a saved agent by role using its own provider and model. Use this for cross-provider delegation. The agent starts fresh and receives only the task text you supply.",
-                    json!({"role":{"type":"string","enum":agent.delegates()},"task_name":{"type":"string","pattern":"^[a-z0-9_]{1,64}$"},"task":{"type":"string"}}),
-                    json!(["role", "task_name", "task"]),
-                ),
-                (
-                    "delegate_followup",
-                    "Send a plaintext follow-up to an existing named delegate, including one on another provider.",
-                    json!({"target":{"type":"string"},"task":{"type":"string"}}),
-                    json!(["target", "task"]),
-                ),
-            ] {
-                tools.push(function(Capability::SubAgents,Operation::Interact,
-                    &json!({"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}),
-                    codex::collaboration::portable));
-            }
-        }
         if agent.spec().completion.is_some() {
             tools.retain(|t| !t.declaration.name().starts_with("goals__"));
         }
@@ -177,6 +160,30 @@ impl Profile for Codex {
                 &codex::collaboration::DIRECT["send_message"],
                 codex::collaboration::invoke,
             ));
+        }
+        // Saved roles can belong to another provider. Keep the native
+        // argument names, but request ordinary message text for the handoff.
+        if named_delegates(agent) {
+            for tool in &mut tools {
+                if let Declaration::Function {
+                    name,
+                    schema,
+                    description,
+                    ..
+                } = &mut tool.declaration
+                    && codex::collaboration::assignment_tool(name)
+                {
+                    schema["properties"]["message"]
+                        .as_object_mut()
+                        .expect("native message")
+                        .remove("encrypted");
+                    if name == "spawn_agent" {
+                        *description = "Start a saved agent with a self-contained plaintext message. Use list_agent_models to see roles and models. Set task_name to the role or choose a unique model. Saved agents start fresh by default.".into();
+                        schema["properties"]["fork_turns"]["description"] =
+                            json!("Defaults to none. Only use all for a compatible history fork.");
+                    }
+                }
+            }
         }
         tools
     }
@@ -202,20 +209,24 @@ impl Profile for Codex {
     ) -> Option<Vec<RegisteredTool>> {
         (codex::models::code_mode(v) && !tools.is_empty()).then(|| {
             let own = || self.nested.iter().map(|tool| &tool.declaration);
-            // Only captured native declarations belong in the direct namespaces.
-            // Saved-role operations are Syzygy tools exposed through exec.
-            let direct = |name: &str| {
-                !codex::models::script_only(v) && codex::collaboration::DIRECT.contains_key(name)
+            // Code Mode supplies plaintext at the source. Direct Codex
+            // message calls may be opaque, even without an encryption marker.
+            let direct = |tool: &Declaration| {
+                !codex::models::script_only(v)
+                    && codex::collaboration::DIRECT.contains_key(tool.name())
+                    && !matches!(tool, Declaration::Function { name, schema, .. }
+                        if codex::collaboration::assignment_tool(name)
+                            && schema["properties"]["message"]["encrypted"] != true)
             };
             let nested = tools
                 .iter()
-                .filter(|t| !direct(t.name()))
+                .filter(|t| !direct(t))
                 .map(|t| codex::nested(t, own()))
                 .collect();
             let mut exposed = crate::code_mode::package(nested, handlers.clone());
             let mut outside = handlers
                 .registered()
-                .filter(|t| direct(t.declaration.name()))
+                .filter(|t| direct(&t.declaration))
                 .collect::<Vec<_>>();
             outside.sort_by_key(|t| match t.declaration.name() {
                 "request_user_input_async" => 0,
@@ -266,10 +277,12 @@ impl Profile for Codex {
                         "<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n</tools>".to_owned()));
                 }
                 if agent.spec().completion.is_none() && !agent.delegates().is_empty() {
-                    blocks.push(block(
-                        Role::Instruction,
-                        include_str!("../codex/vendor/role.md").to_owned(),
-                    ));
+                    if !named_delegates(agent) {
+                        blocks.push(block(
+                            Role::Instruction,
+                            include_str!("../codex/vendor/role.md").to_owned(),
+                        ));
+                    }
                     blocks.push(block(
                         Role::Instruction,
                         include_str!("../codex/vendor/mode.md").to_owned(),
@@ -283,13 +296,15 @@ impl Profile for Codex {
                 }
             }
             if !allowed.contains(Capability::Plan) && named_delegates(agent) {
-                let how = if code {
-                    "Use functions.exec to call tools.delegate_task({role, task_name, task}) and tools.delegate_followup({target, task})."
+                let how = if codex::models::script_only(codex::models::variant(agent.model())) {
+                    "Call tools.list_agent_models, tools.spawn_agent, tools.send_message, tools.followup_task and tools.wait_agent through functions.exec."
+                } else if code {
+                    "Use functions.exec for tools.spawn_agent, tools.send_message and tools.followup_task. Call list_agent_models and wait_agent directly."
                 } else {
-                    "Call delegate_task with role, task_name and task. Use delegate_followup for further instructions."
+                    "Use spawn_agent, send_message and followup_task."
                 };
                 blocks.push(block(Role::Instruction, format!(
-                    "Saved delegate roles are {}. For a saved agent or another provider, use the saved role with a self-contained plaintext task. {how} Only share context intended for that provider. Native history forks and encrypted assignments require the original provider, account, model and contract.",
+                    "Saved roles are {}. {how} Use list_agent_models for the available roles, providers and models. Set task_name to the saved role or use a unique model with a new task name. For saved agents, fork_turns defaults to none. Send only a self-contained plaintext message intended for that destination. Never fork history across providers. Use the returned path for subsequent messages. Reports return to the parent automatically.",
                     json!(agent.delegates())
                 )));
             }

@@ -153,37 +153,42 @@ fn check_slot(ctx: &ToolContext) -> Result<()> {
     Ok(())
 }
 
-/// Explicitly configured delegates also support portable, text-only requests.
-/// They share all native task naming, budget, delivery and completion paths.
-pub fn portable(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
-    let mut ctx = ctx.clone();
-    ctx.assignment = Some(runtime::contracts::model::Assignment::Plaintext);
-    let mut request = Map::from_iter([("message".into(), field(args, "task")?.into())]);
-    if ctx.tool == "delegate_task" {
-        request.insert("task_name".into(), field(args, "task_name")?.into());
-        request.insert("fork_turns".into(), "none".into());
-        dispatch(
-            &ctx,
-            "spawn_agent",
-            &request,
-            Some(field(args, "role")?.to_owned()),
-        )
-    } else {
-        request.insert("target".into(), field(args, "target")?.into());
-        dispatch(&ctx, "followup_task", &request, None)
+pub(crate) fn named_delegates(agent: &runtime::engine::configuration::AgentConfig) -> bool {
+    !agent.delegates().is_empty() && agent.spec().metadata.get("builtin_delegates").is_none()
+}
+
+pub(crate) fn assignment_tool(name: &str) -> bool {
+    ASSIGNMENTS.iter().any(|tool| tool.name == name)
+}
+
+fn saved_role(
+    ctx: &ToolContext,
+    roles: &[String],
+    task: &str,
+    model: Option<&str>,
+) -> Result<String> {
+    if let Some(role) = roles.iter().find(|role| role.as_str() == task) {
+        return Ok(role.clone());
     }
+    if let [role] = roles {
+        return Ok(role.clone());
+    }
+    if let Some(model) = model {
+        let choices = DelegateTool::model_choices(ctx)?;
+        let mut matches = choices
+            .into_iter()
+            .filter(|choice| choice.facts.model == model);
+        if let Some(choice) = matches.next()
+            && matches.next().is_none()
+        {
+            return Ok(choice.role);
+        }
+    }
+    Err("Choose a saved role as task_name or a unique model from list_agent_models.".into())
 }
 
 pub fn invoke(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome> {
-    dispatch(ctx, &ctx.tool, args, None)
-}
-
-fn dispatch(
-    ctx: &ToolContext,
-    name: &str,
-    args: &Args,
-    selected: Option<String>,
-) -> Result<ToolOutcome> {
+    let name = ctx.tool.as_str();
     match name {
         "request_user_input_async" | "send_message_to_user_async" => {
             let message = if name == "request_user_input_async" {
@@ -218,14 +223,22 @@ fn dispatch(
         }
         "sleep" | "wait_agent" => wait(ctx, args, name == "sleep"),
         "list_agent_models" => {
-            let models = DelegateTool::models(ctx)?
+            let named = named_delegates(&ctx.configuration().map_err(|e| e.to_string())?.config);
+            let models = DelegateTool::model_choices(ctx)?
                 .into_iter()
-                .map(|m| {
-                    json!({
+                .map(|choice| {
+                    let m = choice.facts;
+                    let mut row = json!({
                         "model":m.model,
                         "reasoning_efforts":m.reasoning,
                         "default_reasoning_effort":m.default_reasoning
-                    })
+                    });
+                    if named {
+                        row["role"] = choice.role.into();
+                        row["provider"] = choice.provider.into();
+                        row["default"] = choice.is_default.into();
+                    }
+                    row
                 })
                 .collect::<Vec<_>>();
             Ok(ToolOutcome::ok(json!(models).to_string()))
@@ -243,10 +256,12 @@ fn dispatch(
                 return Err("task name already exists, use followup_task".into());
             }
             check_slot(ctx)?;
+            let saved = ctx.configuration().map_err(|e| e.to_string())?;
+            let named = named_delegates(&saved.config);
             let inherit = match args
                 .get("fork_turns")
                 .and_then(Value::as_str)
-                .unwrap_or("all")
+                .unwrap_or(if named { "none" } else { "all" })
             {
                 "all" => true,
                 "none" => false,
@@ -256,13 +271,13 @@ fn dispatch(
             if inherit && (choice("model").is_some() || choice("reasoning_effort").is_some()) {
                 return Err("full-history forks inherit the model and effort".into());
             }
-            let roles = ctx
-                .configuration()
-                .map_err(|e| e.to_string())?
-                .last_request
-                .ok_or("missing offer")?
-                .delegates;
-            let role = selected.or_else(|| roles.into_iter().find(|r| r == task));
+            let roles = saved.last_request.ok_or("missing offer")?.delegates;
+            let model = choice("model");
+            let role = if named {
+                Some(saved_role(ctx, &roles, task, model.as_deref())?)
+            } else {
+                roles.into_iter().find(|r| r == task)
+            };
             let parent = path(ctx, &ctx.conversation)?;
             let child = format!("{parent}/{task}");
             let (message, data) =
@@ -274,7 +289,7 @@ fn dispatch(
                 Delegation {
                     data,
                     inherit_history: inherit,
-                    model: choice("model"),
+                    model,
                     reasoning: choice("reasoning_effort"),
                     description: Some(task.into()),
                     ..Default::default()

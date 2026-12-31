@@ -587,15 +587,19 @@ Automatic. Pinning the displayed revision requires that exact convention before
 the request can run. The harness can be selected separately. Existing chats
 without a contract record use their original provider’s v1 convention.
 
-Codex delegates can receive either plaintext or provider-encrypted assignments.
-The latter are shown by task and sender. The underlying value is reserved for
-the matching account, model and contract. To delegate across providers, add a
-saved agent to the primary agent’s delegates. The Codex harness then offers
-`delegate_task` and `delegate_followup` for plaintext handoffs. In code mode
-these run through `functions.exec` as `tools.delegate_task` and
-`tools.delegate_followup`. The native collaboration tools keep their
-original declarations. Each delegate starts a fresh conversation. Send only
-the context that belongs with the destination.
+To delegate across providers, add the saved agent to the primary agent’s
+delegates. In the Codex harness, `list_agent_models` lists each available
+role, provider, model and default. Use the role as the `task_name` in
+`spawn_agent`, or select a model unique to one role. If several roles
+match, specify the role. The returned task path works with `send_message`
+and `followup_task`.
+
+Saved roles start with a fresh conversation by default. In Code Mode,
+Codex calls `tools.spawn_agent`, `tools.send_message` and
+`tools.followup_task` through `functions.exec` so the message originates
+as plaintext. Send only the context intended for the destination. Full
+history and provider-encrypted assignments require the original provider,
+account, model and contract. Built-in workers retain their native defaults.
 
 The standalone wire crates under `src/runtime/codecs/` implement Responses,
 Messages and Chat Completions. Adapters depend on their chosen format and

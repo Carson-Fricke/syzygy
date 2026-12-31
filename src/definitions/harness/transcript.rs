@@ -96,7 +96,7 @@ pub fn tool_output(content: &MessageContent) -> String {
             Some(failures::DELEGATE_MODEL) => {
                 error.push_str(" Model overrides stay on the delegate's provider and account.");
                 if detail("tool").and_then(Value::as_str) == Some("spawn_agent") {
-                    error.push_str(" For another provider, use delegate_task with a saved role and a fresh plaintext task. If that role is missing, ask the user to reselect the updated agent in this chat.");
+                    error.push_str(" Check list_agent_models and use spawn_agent with the saved role as task_name and fork_turns set to none. If the role is missing, ask the user to reselect the updated agent in this chat.");
                 }
             }
             Some(failures::PENDING_RETURNS) => error.push_str(" End your response to wait. Request operator input after the results arrive if a human decision is still required."),

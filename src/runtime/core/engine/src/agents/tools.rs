@@ -2,7 +2,7 @@
 //! operator and message.
 
 mod delegate;
-pub use delegate::{DelegateTool, Delegation};
+pub use delegate::{DelegateModel, DelegateTool, Delegation};
 
 use std::sync::Arc;
 use syzygy_runtime_contracts::model::AgentRoute;
