@@ -591,11 +591,11 @@ Codex delegates can receive either plaintext or provider-encrypted assignments.
 The latter are shown by task and sender. The underlying value is reserved for
 the matching account, model and contract. To delegate across providers, add a
 saved agent to the primary agent’s delegates. The Codex harness then offers
-`delegate_task` and `delegate_followup` for plaintext handoffs. They appear
-alongside the other collaboration tools on models with direct collaboration
-calls. Script-only models use them through `exec`. Send only the
-context that belongs with the destination. Native tools keep their existing
-names and the new child starts with a fresh conversation.
+`delegate_task` and `delegate_followup` for plaintext handoffs. In code mode
+these run through `functions.exec` as `tools.delegate_task` and
+`tools.delegate_followup`. The native collaboration tools keep their
+original declarations. Each delegate starts a fresh conversation. Send only
+the context that belongs with the destination.
 
 The standalone wire crates under `src/runtime/codecs/` implement Responses,
 Messages and Chat Completions. Adapters depend on their chosen format and
@@ -637,6 +637,11 @@ builds the tests first, then runs Cargo offline with
 restricted to loopback. Adapter tests use captured fixtures and local mock
 servers. Live provider and web tests, the CEF integration test and long-running
 performance probes are opt-in.
+
+To check whether ChatGPT accepts the saved-delegate tool declarations, run
+`cargo test -p syzygy --bin syzygy live_chatgpt_delegate_tools -- --ignored`.
+This uses ChatGPT plan quota for a synthetic request. It sends no chat
+history and runs no tools or delegates.
 
 To check both coding harnesses with a signed-in account, set
 `SYZYGY_WEB_SEARCH=hosted` and run

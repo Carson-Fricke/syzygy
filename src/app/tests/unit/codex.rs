@@ -1486,14 +1486,26 @@ fn existing_chat_can_pick_up_a_new_claude_delegate_after_a_failed_model_override
     call(
         &parent,
         "fresh",
-        "collaboration",
-        "delegate_task",
-        json!({"task_name":"review","role":"claude","task":"review this patch"}),
+        "functions",
+        "exec",
+        json!(
+            "text(await tools.delegate_task({role:'claude',task_name:'review',task:'review this patch'}))"
+        ),
     );
     child.reply("report", "review complete", &[]);
     call(&parent, "wait", "collaboration", "wait_agent", json!({}));
     parent.reply("done", "Finished.", &[]);
     drive("retry");
+    let turns = parent.requests();
+    let collaboration = |index: usize| {
+        turns[index]
+            .1
+            .tools
+            .iter()
+            .find(|t| t.name == "collaboration")
+            .unwrap()
+    };
+    assert_eq!(collaboration(0), collaboration(turns.len() - 1));
     let requests = child.requests();
     assert_eq!(requests.len(), 1);
     let received = texts(&requests[0].0).join(" ");
@@ -1512,25 +1524,15 @@ fn chatgpt_can_launch_a_saved_claude_subscription_agent() {
             ("chatgpt", model),
             ("claude-subscription", "claude-opus-5-6"),
         );
-        if direct {
-            call(
-                &parent,
-                "fresh",
-                "collaboration",
-                "delegate_task",
-                json!({"role":"reviewer","task_name":"review","task":"review this patch"}),
-            );
-        } else {
-            call(
-                &parent,
-                "fresh",
-                "functions",
-                "exec",
-                json!(
-                    "text(await tools.delegate_task({role:'reviewer',task_name:'review',task:'review this patch'}))"
-                ),
-            );
-        }
+        call(
+            &parent,
+            "fresh",
+            "functions",
+            "exec",
+            json!(
+                "text(await tools.delegate_task({role:'reviewer',task_name:'review',task:'review this patch'}))"
+            ),
+        );
         child.reply("report", "review complete", &[]);
         if direct {
             call(&parent, "wait", "collaboration", "wait_agent", json!({}));
@@ -1563,14 +1565,23 @@ fn chatgpt_can_launch_a_saved_claude_subscription_agent() {
         .unwrap();
         let body: Value = serde_json::from_str(&body).unwrap();
         let tools = body["tools"].as_array().unwrap();
-        assert!(body["input"].to_string().contains("delegate_task"));
+        assert!(body["input"].to_string().contains("tools.delegate_task"));
+        let declarations = tools
+            .iter()
+            .flat_map(|group| group["tools"].as_array().unwrap())
+            .collect::<Vec<_>>();
+        let exec = declarations
+            .iter()
+            .find(|tool| tool["name"] == "exec")
+            .unwrap();
+        let description = exec["description"].as_str().unwrap();
+        for method in ["delegate_task", "delegate_followup"] {
+            assert!(declarations.iter().all(|tool| tool["name"] != method));
+            assert!(description.contains(method));
+        }
+        assert!(description.contains("reviewer"));
         assert_eq!(
-            tools.iter().any(|group| group["name"] == "collaboration"
-                && group["tools"].as_array().is_some_and(|items| items
-                    .iter()
-                    .any(|tool| tool["name"] == "delegate_task"
-                        && tool["parameters"]["properties"]["role"]["enum"]
-                            == json!(["reviewer"])))),
+            declarations.iter().any(|tool| tool["name"] == "wait_agent"),
             direct
         );
         let requests = child.requests();
@@ -1586,6 +1597,36 @@ fn chatgpt_can_launch_a_saved_claude_subscription_agent() {
                     .contains("review complete")
         );
     }
+}
+
+#[test]
+#[ignore = "uses ChatGPT plan quota to validate the saved-delegate tool declarations"]
+fn live_chatgpt_delegate_tools() {
+    use runtime::contracts::model::Frame;
+    // Compile the real tool set in isolation. Send only the declarations and
+    // a synthetic prompt. Never execute calls from the live response.
+    let dir = tempdir().unwrap();
+    let (chats, binding, parent, _) =
+        cross_family_session(dir.path(), GPT, ("claude-subscription", CLAUDE.1));
+    parent.reply("ready", "Ready", &[]);
+    let run = support::run(&binding, &parent, &Arc::default(), false);
+    assert_eq!(
+        chats.drive("chat", run, input("start", "Ready?")).unwrap(),
+        Finish::Done
+    );
+    let (_, compiled) = parent.requests().remove(0);
+    let options = runtime::contracts::model::RequestOptions {
+        tools: compiled.tools,
+        presentation: compiled.presentation,
+        instructions: Some("Reply briefly. Do not call tools.".into()),
+        ..Default::default()
+    };
+    let accounts = runtime::responses::AccountStore::default_location().unwrap();
+    let provider = crate::providers::open(GPT.0, MODEL, "delegate-tools-check", &accounts).unwrap();
+    let frames = provider
+        .request(&[ModelItem::user("Reply with OK.")], &options)
+        .unwrap_or_else(|e| panic!("ChatGPT {:?} {}", e.status, e.message));
+    assert!(matches!(frames.last(), Some(Ok(Frame::Completed(_)))));
 }
 
 #[test]
@@ -1607,9 +1648,11 @@ fn named_delegate_crosses_contracts_only_with_fresh_plaintext() {
     call(
         &parent,
         "fresh",
-        "collaboration",
-        "delegate_task",
-        json!({"role":"reviewer","task_name":"review","task":"inspect fixture"}),
+        "functions",
+        "exec",
+        json!(
+            "text(await tools.delegate_task({role:'reviewer',task_name:'review',task:'inspect fixture'}))"
+        ),
     );
     child.reply("report", "reviewed", &[]);
     call(&parent, "wait", "collaboration", "wait_agent", json!({}));
@@ -1628,9 +1671,9 @@ fn named_delegate_crosses_contracts_only_with_fresh_plaintext() {
     call(
         &parent,
         "again",
-        "collaboration",
-        "delegate_followup",
-        json!({"target":"review","task":"check again"}),
+        "functions",
+        "exec",
+        json!("text(await tools.delegate_followup({target:'review',task:'check again'}))"),
     );
     child.reply("followed", "checked", &[]);
     call(

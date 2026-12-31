@@ -202,10 +202,10 @@ impl Profile for Codex {
     ) -> Option<Vec<RegisteredTool>> {
         (codex::models::code_mode(v) && !tools.is_empty()).then(|| {
             let own = || self.nested.iter().map(|tool| &tool.declaration);
+            // Only captured native declarations belong in the direct namespaces.
+            // Saved-role operations are Syzygy tools exposed through exec.
             let direct = |name: &str| {
-                !codex::models::script_only(v)
-                    && (codex::collaboration::DIRECT.contains_key(name)
-                        || matches!(name, "delegate_task" | "delegate_followup"))
+                !codex::models::script_only(v) && codex::collaboration::DIRECT.contains_key(name)
             };
             let nested = tools
                 .iter()
@@ -283,8 +283,13 @@ impl Profile for Codex {
                 }
             }
             if !allowed.contains(Capability::Plan) && named_delegates(agent) {
+                let how = if code {
+                    "Use functions.exec to call tools.delegate_task({role, task_name, task}) and tools.delegate_followup({target, task})."
+                } else {
+                    "Call delegate_task with role, task_name and task. Use delegate_followup for further instructions."
+                };
                 blocks.push(block(Role::Instruction, format!(
-                    "Saved delegate roles are {}. When asked to use a saved agent or another provider, call delegate_task with its role, a task_name and a self-contained plaintext task. Use delegate_followup for further instructions. Only share context intended for that provider. Native history forks and encrypted assignments require the original provider, account, model and contract.",
+                    "Saved delegate roles are {}. For a saved agent or another provider, use the saved role with a self-contained plaintext task. {how} Only share context intended for that provider. Native history forks and encrypted assignments require the original provider, account, model and contract.",
                     json!(agent.delegates())
                 )));
             }
