@@ -21,6 +21,7 @@ pub(crate) struct Preferences {
     pub favorite_models: BTreeMap<String, BTreeSet<String>>,
 }
 
+#[cfg(feature = "desktop")]
 impl Preferences {
     pub(crate) fn is_favorite(&self, provider: &str, model: &str) -> bool {
         self.favorite_models
@@ -41,7 +42,9 @@ impl Preferences {
             }
         }
     }
+}
 
+impl Preferences {
     pub(crate) fn apply(&self, name: Option<&str>, agent: &mut Agent) -> Result<()> {
         if agent.harness.is_none() {
             agent.harness.clone_from(&self.harness);
