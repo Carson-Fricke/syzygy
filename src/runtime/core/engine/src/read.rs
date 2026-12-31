@@ -56,6 +56,7 @@ const PAGE: usize = 256;
 
 /// Failure kinds the engine records. Tools report kinds of their own.
 pub mod failures {
+    pub const DELEGATE_MODEL: &str = "delegate_model";
     pub const DESTINATION_MISMATCH: &str = "destination_mismatch";
     pub const PENDING_RETURNS: &str = "pending_returns";
     pub const COMPLETION_REQUIRED: &str = "completion_required";

@@ -94,6 +94,19 @@ impl DelegateTool {
                 .map_err(|e| e.to_string())
         };
         let initial = resolve(delegate)?;
+        let binding = &initial.binding;
+        if !resources.registry.models.contains_key(&(
+            binding.provider.clone(),
+            binding.account.clone(),
+            model.clone(),
+        )) {
+            return Err(format!(
+                "Model {model} is unavailable to delegate {} on {} in this chat.",
+                delegate.spec().name,
+                binding.provider
+            )
+            .into());
+        }
         let delegate = delegate.with_model(model).map_err(|e| e.to_string())?;
         let target = resolve(&delegate)?;
         if target.binding.provider != initial.binding.provider
@@ -267,7 +280,15 @@ impl DelegateTool {
         let resources = Self::admitted(context, &caller, &saved, &role)?;
         let mut delegate = resources.registry.delegates[&role].clone();
         if let Some(model) = choices.model {
-            delegate = Self::select(&delegate, &resources, model)?.0;
+            delegate = match Self::select(&delegate, &resources, model) {
+                Ok((selected, _)) => selected,
+                Err(error) => {
+                    return Ok(refused(
+                        crate::read::failures::DELEGATE_MODEL,
+                        error.message,
+                    ));
+                }
+            };
         }
         if let Some(effort) = choices.reasoning {
             delegate = delegate.with_reasoning(effort).map_err(|e| e.to_string())?;

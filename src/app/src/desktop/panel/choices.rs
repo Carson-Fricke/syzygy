@@ -201,7 +201,19 @@ impl Desktop {
         for (i, (name, agent, editable)) in saved.entries().enumerate() {
             let (chosen, edited) = (name.clone(), name.clone());
             let agent = agent.clone();
-            let detail = format!("{} · {}", agent.model, providers::label(&agent.provider));
+            let mut detail = format!("{} · {}", agent.model, providers::label(&agent.provider));
+            if now == Some(name) && editable {
+                let saved_roles = if agents::uses_builtins(&panel.draft) {
+                    &[][..]
+                } else {
+                    panel.draft.delegates()
+                };
+                if saved_roles != agent.delegates {
+                    detail.push_str(
+                        "\nSaved delegates changed. Select to reload all agent settings.",
+                    );
+                }
+            }
             let entry = item(
                 "agent-choice",
                 i,

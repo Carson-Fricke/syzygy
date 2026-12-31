@@ -1426,6 +1426,84 @@ fn claude_agent_can_call_a_named_codex_delegate_and_receive_the_report() {
 }
 
 #[test]
+fn existing_chat_can_pick_up_a_new_claude_delegate_after_a_failed_model_override() {
+    let dir = tempdir().unwrap();
+    let mut home = support::home(dir.path());
+    let parent = Arc::new(Script::serving(MODEL).on("chatgpt"));
+    let child = Arc::new(Script::serving(CLAUDE.1).on("claude-subscription"));
+    home.transports
+        .insert("claude-subscription".into(), child.clone());
+    let chats = support::chats_with(&home);
+    let mut binding = support::binding(dir.path());
+    binding.account.provider = "chatgpt".into();
+    binding.config = syzygy_app_definitions::agents::Agent::plain("chatgpt", MODEL)
+        .definition(Some("primary"))
+        .unwrap()
+        .with_reasoning("xhigh".into())
+        .unwrap();
+    chats.create("chat", &binding).unwrap();
+    let catalog = json!({"agents":{
+        "primary":{"provider":"chatgpt","model":MODEL,"delegates":["claude"]},
+        "claude":{"provider":"claude-subscription","model":CLAUDE.1}
+    }});
+    fs::write(&home.catalog, catalog.to_string()).unwrap();
+    call(
+        &parent,
+        "override",
+        "collaboration",
+        "spawn_agent",
+        json!({"task_name":"review","model":CLAUDE.1,"fork_turns":"none","message":"private task"}),
+    );
+    parent.reply("blocked", "Cannot delegate yet.", &[]);
+    let drive = |id: &str| {
+        let session = chats.binding("chat").unwrap();
+        let run = support::run(&session, &parent, &Arc::default(), false);
+        assert_eq!(
+            chats.drive("chat", run, input(id, "Ask Claude")).unwrap(),
+            Finish::Done
+        );
+    };
+    drive("first");
+    let failure = outputs(&parent.requests().last().unwrap().0).join(" ");
+    for hint in ["worker on chatgpt", "delegate_task", "reselect"] {
+        assert!(failure.contains(hint), "{failure}");
+    }
+    assert!(child.requests().is_empty());
+    assert!(chats.engine().agents("chat").unwrap().is_empty());
+
+    let edits = crate::Changes {
+        agent: Some("primary".into()),
+        reasoning: Some("xhigh".into()),
+        ..Default::default()
+    }
+    .edits(&home)
+    .unwrap();
+    crate::settings::plan(&chats, &home, "chat", edits)
+        .unwrap()
+        .unwrap()
+        .save(&chats, "chat")
+        .unwrap();
+    call(
+        &parent,
+        "fresh",
+        "collaboration",
+        "delegate_task",
+        json!({"task_name":"review","role":"claude","task":"review this patch"}),
+    );
+    child.reply("report", "review complete", &[]);
+    call(&parent, "wait", "collaboration", "wait_agent", json!({}));
+    parent.reply("done", "Finished.", &[]);
+    drive("retry");
+    let requests = child.requests();
+    assert_eq!(requests.len(), 1);
+    let received = texts(&requests[0].0).join(" ");
+    assert!(received.contains("review this patch") && !received.contains("private task"));
+    let saved = chats.settings("chat").unwrap();
+    assert_eq!(saved.effective.resolved.reasoning.as_deref(), Some("xhigh"));
+    assert_eq!(saved.effective.delegates, ["claude"]);
+}
+
+#[test]
 fn chatgpt_can_launch_a_saved_claude_subscription_agent() {
     for (model, direct) in [(MODEL, true), ("gpt-5.6-sol", false)] {
         let dir = tempdir().unwrap();

@@ -506,6 +506,14 @@ One agent must be named `primary`: it is the default for chats without
 delegate never has more permission than the chat that hands it a task. A new
 chat records the agent as it is then, so later edits don't change it.
 
+If you added a delegate after starting a chat, open **Chat settings → Agent**
+and select the updated agent again. This reloads all its saved settings.
+Reapply any chat-specific overrides before confirming. For example,
+`syzygy configure CHAT --agent primary --reasoning xhigh` reloads the primary
+agent and sets extra-high reasoning. A model override on `spawn_agent` stays
+with the delegate's provider and account. For a task on another provider,
+ask the chat to use the saved delegate by name.
+
 Change a saved chat with `syzygy configure`. The change goes out with the
 chat's next message, and `--reset` returns a setting to the agent's own.
 

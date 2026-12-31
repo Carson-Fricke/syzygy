@@ -51,6 +51,7 @@ fn only_runtime_notices_and_correlated_tool_failures_supply_recovery_guidance() 
     );
     assert!(render(&message(sources::RUNTIME, data, false)).contains("repair rejected arguments"));
     for (kind, hint) in [
+        (failures::DELEGATE_MODEL, "provider and account"),
         (failures::PENDING_RETURNS, "wait"),
         (failures::DESTINATION_MISMATCH, "fresh plaintext task"),
     ] {
