@@ -1375,8 +1375,8 @@ const CLAUDE: (&str, &str) = ("claude", "claude-opus-5-6");
 const GPT: (&str, &str) = ("chatgpt", MODEL);
 fn cross_family_session(
     dir: &std::path::Path,
-    from: (&str, &str),
-    to: (&str, &str),
+    from: (&'static str, &str),
+    to: (&'static str, &str),
 ) -> (Chats, Session, Arc<Script>, Arc<Script>) {
     let mut home = support::home(dir);
     let catalog = json!({"agents":{
@@ -1384,8 +1384,8 @@ fn cross_family_session(
         "reviewer":{"provider":to.0,"model":to.1,"instructions":"Report in one line."}
     }});
     fs::write(&home.catalog, catalog.to_string()).unwrap();
-    let parent = Arc::new(Script::serving(from.1));
-    let child = Arc::new(Script::serving(to.1));
+    let parent = Arc::new(Script::serving(from.1).on(from.0));
+    let child = Arc::new(Script::serving(to.1).on(to.0));
     home.transports.insert(to.0.into(), child.clone());
     let chats = support::chats_with(&home);
     let mut binding = support::binding(dir);
@@ -1426,6 +1426,91 @@ fn claude_agent_can_call_a_named_codex_delegate_and_receive_the_report() {
 }
 
 #[test]
+fn chatgpt_can_launch_a_saved_claude_subscription_agent() {
+    for (model, direct) in [(MODEL, true), ("gpt-5.6-sol", false)] {
+        let dir = tempdir().unwrap();
+        let (chats, binding, parent, child) = cross_family_session(
+            dir.path(),
+            ("chatgpt", model),
+            ("claude-subscription", "claude-opus-5-6"),
+        );
+        if direct {
+            call(
+                &parent,
+                "fresh",
+                "collaboration",
+                "delegate_task",
+                json!({"role":"reviewer","task_name":"review","task":"review this patch"}),
+            );
+        } else {
+            call(
+                &parent,
+                "fresh",
+                "functions",
+                "exec",
+                json!(
+                    "text(await tools.delegate_task({role:'reviewer',task_name:'review',task:'review this patch'}))"
+                ),
+            );
+        }
+        child.reply("report", "review complete", &[]);
+        if direct {
+            call(&parent, "wait", "collaboration", "wait_agent", json!({}));
+        } else {
+            call(
+                &parent,
+                "wait",
+                "functions",
+                "exec",
+                json!("text(await tools.wait_agent({}))"),
+            );
+        }
+        parent.reply("done", "Finished.", &[]);
+        let run = support::run(&binding, &parent, &Arc::default(), false);
+        assert_eq!(
+            chats
+                .drive("chat", run, input("start", "parent-only prompt"))
+                .unwrap(),
+            Finish::Done
+        );
+        let turns = parent.requests();
+        let (history, options) = &turns[0];
+        let body = runtime::responses::request_body(
+            model,
+            "test-connection",
+            history,
+            options,
+            &runtime::responses::Settings::codex(model),
+        )
+        .unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        assert!(body["input"].to_string().contains("delegate_task"));
+        assert_eq!(
+            tools.iter().any(|group| group["name"] == "collaboration"
+                && group["tools"].as_array().is_some_and(|items| items
+                    .iter()
+                    .any(|tool| tool["name"] == "delegate_task"
+                        && tool["parameters"]["properties"]["role"]["enum"]
+                            == json!(["reviewer"])))),
+            direct
+        );
+        let requests = child.requests();
+        assert_eq!(requests.len(), 1);
+        let sent = texts(&requests[0].0).join(" ");
+        assert!(sent.contains("review this patch") && !sent.contains("parent-only prompt"));
+        assert!(
+            texts(&turns.last().unwrap().0)
+                .join(" ")
+                .contains("review complete")
+                || outputs(&turns.last().unwrap().0)
+                    .join(" ")
+                    .contains("review complete")
+        );
+    }
+}
+
+#[test]
 fn named_delegate_crosses_contracts_only_with_fresh_plaintext() {
     let dir = tempdir().unwrap();
     let (chats, binding, parent, child) = cross_family_session(dir.path(), GPT, CLAUDE);
@@ -1444,11 +1529,9 @@ fn named_delegate_crosses_contracts_only_with_fresh_plaintext() {
     call(
         &parent,
         "fresh",
-        "functions",
-        "exec",
-        json!(
-            "text(await tools.delegate_task({role:'reviewer',task_name:'review',task:'inspect fixture'}))"
-        ),
+        "collaboration",
+        "delegate_task",
+        json!({"role":"reviewer","task_name":"review","task":"inspect fixture"}),
     );
     child.reply("report", "reviewed", &[]);
     call(&parent, "wait", "collaboration", "wait_agent", json!({}));
@@ -1467,9 +1550,9 @@ fn named_delegate_crosses_contracts_only_with_fresh_plaintext() {
     call(
         &parent,
         "again",
-        "functions",
-        "exec",
-        json!("text(await tools.delegate_followup({target:'review',task:'check again'}))"),
+        "collaboration",
+        "delegate_followup",
+        json!({"target":"review","task":"check again"}),
     );
     child.reply("followed", "checked", &[]);
     call(

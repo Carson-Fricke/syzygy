@@ -631,7 +631,10 @@ impl Desktop {
         page = page.child(field(
             "Can hand tasks to",
             if delegates.is_empty() {
-                label("Save another agent to delegate to it.", TEXT)
+                label(
+                    "Save an agent with the provider and model you want, then select it here.",
+                    TEXT,
+                )
             } else {
                 let offered = delegates.clone();
                 chips(
@@ -647,7 +650,8 @@ impl Desktop {
         ));
         page.when(any, |el| {
             let input = Input::new(&editor.budget).small().w(px(90.));
-            el.child(field("Tasks it can hand out in one chat", input))
+            el.child(label("Each agent uses its own provider and model. Cross-provider tasks start with fresh context.", MUTED))
+                .child(field("Tasks it can hand out in one chat", input))
                 .child(label("A task that can delegate further uses more.", MUTED))
         })
     }

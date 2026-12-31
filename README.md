@@ -581,7 +581,9 @@ Codex delegates can receive either plaintext or provider-encrypted assignments.
 The latter are shown by task and sender. The underlying value is reserved for
 the matching account, model and contract. To delegate across providers, add a
 saved agent to the primary agent’s delegates. The Codex harness then offers
-`delegate_task` and `delegate_followup` for plaintext handoffs. Send only the
+`delegate_task` and `delegate_followup` for plaintext handoffs. They appear
+alongside the other collaboration tools on models with direct collaboration
+calls. Script-only models use them through `exec`. Send only the
 context that belongs with the destination. Native tools keep their existing
 names and the new child starts with a fresh conversation.
 

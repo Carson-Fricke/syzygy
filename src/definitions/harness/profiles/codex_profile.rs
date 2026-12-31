@@ -1,5 +1,9 @@
 use super::*;
 
+fn named_delegates(agent: &AgentConfig) -> bool {
+    !agent.delegates().is_empty() && agent.spec().metadata.get("builtin_delegates").is_none()
+}
+
 impl Profile for Codex {
     // The pinned model catalog disables token budget reminders by default.
     fn usage_notices(&self) -> bool {
@@ -134,14 +138,11 @@ impl Profile for Codex {
             }
         }
         let Some(agent) = agent else { return tools };
-        if c.contains(Capability::SubAgents)
-            && !agent.delegates().is_empty()
-            && agent.spec().metadata.get("builtin_delegates").is_none()
-        {
+        if c.contains(Capability::SubAgents) && named_delegates(agent) {
             for (name, description, properties, required) in [
                 (
                     "delegate_task",
-                    "Start a configured delegate with a fresh context. Use for tasks across providers. Send only task text suitable for that delegate.",
+                    "Launch a saved agent by role using its own provider and model. Use this for cross-provider delegation. The agent starts fresh and receives only the task text you supply.",
                     json!({"role":{"type":"string","enum":agent.delegates()},"task_name":{"type":"string","pattern":"^[a-z0-9_]{1,64}$"},"task":{"type":"string"}}),
                     json!(["role", "task_name", "task"]),
                 ),
@@ -202,7 +203,9 @@ impl Profile for Codex {
         (codex::models::code_mode(v) && !tools.is_empty()).then(|| {
             let own = || self.nested.iter().map(|tool| &tool.declaration);
             let direct = |name: &str| {
-                !codex::models::script_only(v) && codex::collaboration::DIRECT.contains_key(name)
+                !codex::models::script_only(v)
+                    && (codex::collaboration::DIRECT.contains_key(name)
+                        || matches!(name, "delegate_task" | "delegate_followup"))
             };
             let nested = tools
                 .iter()
@@ -278,6 +281,12 @@ impl Profile for Codex {
                         "</multi_agent_role>"
                     ).to_owned()));
                 }
+            }
+            if !allowed.contains(Capability::Plan) && named_delegates(agent) {
+                blocks.push(block(Role::Instruction, format!(
+                    "Saved delegate roles are {}. When asked to use a saved agent or another provider, call delegate_task with its role, a task_name and a self-contained plaintext task. Use delegate_followup for further instructions. Only share context intended for that provider. Native history forks and encrypted assignments require the original provider, account, model and contract.",
+                    json!(agent.delegates())
+                )));
             }
             if let Some(doc) = codex::project::instructions(&self.workspace) {
                 blocks.push(block(Role::UserNote, doc))
