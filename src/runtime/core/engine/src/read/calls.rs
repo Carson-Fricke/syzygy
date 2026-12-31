@@ -39,6 +39,10 @@ pub struct CallResult {
 }
 
 impl CallResult {
+    pub fn delegated_task(&self) -> Option<&str> {
+        self.message.result("task")?.as_str()
+    }
+
     pub(super) fn read(message: StoredMessage, link: ToolCorrelation) -> Self {
         let failure = message.result("failure").and_then(Failure::read);
         let pending = message.result("pending").and_then(|pending| {
@@ -112,6 +116,10 @@ fn child_term(handle: &str) -> (&str, u64) {
 }
 
 impl Awaiting {
+    pub fn workflow(&self) -> Option<&str> {
+        (self.kind == crate::Kind::Workflow.as_str()).then_some(&self.handle)
+    }
+
     pub fn asynchronous_child(&self) -> Option<&str> {
         (matches!(self.kind.as_str(), "agent" | "workflow")
             && self.detail.get("request_message").is_none())

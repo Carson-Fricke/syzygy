@@ -26,7 +26,7 @@ Scope: `src/app/src/chats.rs`, `src/app/src/chats/`, `src/app/src/sessions.rs`
 Owns binding saved settings to a host, opening transports, approvals, driving ready work and keeping desktop command sessions available across app restarts. Uses engine state and shared tools. The host waits for scheduled retries and starts eligible work. It must not classify provider errors, compute retry policy or implement process I/O twice.
 
 ### Catalog and accounts
-Scope: `src/app/src/catalog.rs`, `src/app/src/catalog/`, `src/app/src/providers.rs`, `src/app/src/settings.rs`
+Scope: `src/app/src/catalog.rs`, `src/app/src/catalog/`, `src/app/src/providers.rs`, `src/app/src/providers/`, `src/app/src/settings.rs`
 
 Owns installation, defaults, saved overrides, model discovery caches and which credentials or provider to select. Uses adapter descriptions and harness registration. Protocol authentication and model limits belong to adapters.
 
@@ -112,7 +112,12 @@ Scope: `src/runtime/core/scheduling/`, `src/runtime/core/sessions/`, `src/runtim
 
 Uses: `Contracts`
 
-Scheduling orders work and owns local calendar and cron matching. Reading policies supply conservative media token estimates for unmeasured inputs. Sessions own retry and dispatch policy. Tools own canonical validation and authorized dispatch. Subagents own tree algorithms. Workflows own topology validation and deterministic activation replay. These components depend on neutral inputs. The engine coordinates their results and commits effects.
+Scheduling orders work and owns local calendar and cron matching. Sessions own retry and dispatch policy. Tools own canonical validation and authorized dispatch. Subagents own tree algorithms. Workflows own topology validation and deterministic activation replay. These components depend on neutral inputs. The engine coordinates their results and commits effects.
+
+#### Reading policies
+Scope: `src/runtime/core/tools/src/reading.rs`
+
+Owns paging and conservative media token estimates for unmeasured inputs. Hosts can supply text estimates for context budgeting.
 
 ### Storage and workspace
 Scope: `src/runtime/core/storage/`, `src/runtime/core/src/workspace.rs`, `src/runtime/core/src/workspace/`
@@ -136,7 +141,7 @@ Each adapter advertises the wire contracts it supports and composes its codec wi
 For example, the OpenAI adapter maps `server_is_overloaded` to a transient error. The engine and session policy schedule recovery. The application displays progress.
 
 ### Wire codecs
-Scope: `src/runtime/adapters/openai-responses/src/wire.rs`, `src/runtime/adapters/anthropic-messages/src/wire.rs`, `src/runtime/adapters/openrouter/src/wire.rs`
+Scope: `src/runtime/adapters/openai-responses/src/wire.rs`, `src/runtime/adapters/anthropic-messages/src/wire.rs`, `src/runtime/adapters/anthropic-messages/src/wire/`, `src/runtime/adapters/openrouter/src/wire.rs`
 
 Own request compilation, response decoding, schema compatibility, structured assignment classification and native replay representation for each versioned contract. Provider adapters bind these functions to the codec interface. Codecs cannot select credentials or run uploads. Replay requires the original provider, account, model and compatible contract revision.
 
@@ -162,7 +167,7 @@ Owns provider-neutral replay correlation and projection helpers. The engine may 
 ### Local application data
 Scope: `src/runtime/adapters/shared/local/`
 
-Owns discovery of the shared local home and private directory creation. The host and individual adapters own their file names, contents and lifecycle. No provider, account or agent selection.
+Owns discovery of the shared local home, private directory creation and platform protection of local bytes. The host and individual adapters own their file names, contents and lifecycle. No provider, account or agent selection.
 
 ## PostgreSQL adapter
 Scope: `src/runtime/adapters/postgres/`

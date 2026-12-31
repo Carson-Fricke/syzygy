@@ -62,9 +62,12 @@ pub(crate) fn call(
         });
     }
     if ctx.tool == "WebSearch" {
-        return syzygy_local_tools::web::Action::Search(crate::profiles::web::search_prompt)
-            .run(ctx, args, approve, ws.root())
-            .map(ToolOutcome::ok);
+        return syzygy_local_tools::web::Action::Search(
+            crate::profiles::web::search_prompt,
+            || Ok(syzygy_local_tools::web::Backend::Hosted),
+        )
+        .run(ctx, args, approve, ws.root())
+        .map(crate::profiles::web::render);
     }
     let command = format!("{} {}", ctx.tool, Value::Object(args.clone()));
     if !syzygy_local_tools::approve::command(approve, ws.root(), &command)

@@ -1,4 +1,4 @@
-use super::*;
+use super::{definition::template, *};
 use crate::{
     ChatOptions,
     desktop::{Startup, workspace_tests::mount_desktop},
@@ -6,6 +6,7 @@ use crate::{
 };
 use core::prelude::v1::test;
 use std::fs;
+use syzygy_app_definitions::agents;
 use tempfile::tempdir;
 
 #[gpui::test]

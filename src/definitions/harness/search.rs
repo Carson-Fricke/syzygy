@@ -2,7 +2,7 @@
 use runtime::workspace::Workspace;
 use syzygy_local_tools::{
     files::FileIssue,
-    search::{self, GrepOptions, Hits, Matches, Shown},
+    search::{self, GrepOptions, Hits, LineText, Matches, Shown},
 };
 
 const NO_FILES: &str = "No files found";
@@ -124,8 +124,16 @@ fn render_line(line: &Shown, path: Option<&str>, numbers: bool) -> String {
         line.push_str(&number.to_string());
         line.push(separator);
     }
-    line.push_str(text);
+    line.push_str(&line_text(text));
     line
+}
+fn line_text(text: &LineText) -> std::borrow::Cow<'_, str> {
+    match text {
+        LineText::Text(line) => line.as_str().into(),
+        LineText::LongMatch => "[Omitted long matching line]".into(),
+        LineText::LongLine(count) => format!("[Omitted long line with {count} matches]").into(),
+        LineText::LongContext => "[Omitted long context line]".into(),
+    }
 }
 fn render_content(lines: Matches, numbers: bool, info: String) -> String {
     let lines: Vec<_> = lines
@@ -154,7 +162,7 @@ fn matches_text(lines: Matches, numbers: bool, info: String) -> String {
                 body.push_str(&format!("\n\n{file}"));
                 last = Some(file);
             }
-            body.push_str(&format!("\nLine {number}: {text}"));
+            body.push_str(&format!("\nLine {number}: {}", line_text(text)));
             count += 1;
         }
     }

@@ -31,22 +31,24 @@ pub fn prompt_with_settings<'a>(
     }
 }
 
+pub fn legacy_assignment(namespace: Option<&str>, name: &str) -> bool {
+    crate::codex::collaboration::ASSIGNMENTS
+        .iter()
+        .any(|tool| tool.matches(namespace, name))
+}
+
 pub fn arguments(call: &CallRequest) -> Cow<'_, str> {
     // Unannotated direct calls from older logs have no plaintext guarantee.
     if call.assignment == Some(Assignment::Encrypted)
-        || (call.assignment.is_none()
-            && call.namespace.as_deref() == Some("collaboration")
-            && matches!(
-                call.name.as_str(),
-                "spawn_agent" | "send_message" | "followup_task"
-            ))
+        || (call.assignment.is_none() && legacy_assignment(call.namespace.as_deref(), &call.name))
     {
         let Ok(mut args) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
             return Cow::Borrowed(ENCRYPTED);
         };
-        if let Some(message) = args.get_mut("message") {
-            *message = ENCRYPTED.into();
-        }
+        let Some(message) = args.get_mut("message") else {
+            return Cow::Borrowed(ENCRYPTED);
+        };
+        *message = ENCRYPTED.into();
         return Cow::Owned(args.to_string());
     }
     Cow::Borrowed(&call.arguments)

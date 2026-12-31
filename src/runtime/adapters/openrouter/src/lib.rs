@@ -4,6 +4,7 @@ pub mod catalog;
 mod family;
 mod usage;
 mod wire;
+pub use wire::finish_outcome;
 
 use std::{collections::VecDeque, io::Read, sync::Arc, time::Duration};
 
@@ -260,7 +261,7 @@ impl Codec for Completions<'_> {
                 response,
                 catalog: Arc::new(catalog),
                 decoder: SseDecoder::default(),
-                completion: CompletionStream::default(),
+                completion: CompletionStream::new(wire::finish_outcome),
                 pending: VecDeque::new(),
                 received: 0,
                 eof: false,

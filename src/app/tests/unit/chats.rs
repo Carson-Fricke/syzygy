@@ -14,6 +14,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     thread,
+    time::Instant,
 };
 use syzygy_local_tools::Approval;
 use tempfile::tempdir;
@@ -1051,6 +1052,44 @@ fn operator_input_steers_the_running_turn() {
     let messages = chats.engine().messages("chat", Window::default()).unwrap();
     let last = messages.last().unwrap();
     assert_eq!(last.message.content().text(), "Answering both.");
+}
+
+#[test]
+fn stopping_a_long_rate_limit_wait_does_not_send_another_request() {
+    use runtime::contracts::model::ErrorKind;
+    let workspace = tempdir().unwrap();
+    let chats = Arc::new(support::chats());
+    let binding = support::binding(workspace.path());
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    let error = ProviderError::new(
+        ErrorKind::Transient {
+            retry_after: Some(Duration::from_secs(7784)),
+        },
+        "Rate limited",
+    )
+    .with_status(429);
+    script.then(vec![Step::Refuse(error)]);
+    let run = support::run(&binding, &script, &Arc::default(), false);
+    let mut watch = chats.engine().watch().unwrap();
+    let (finished, done) = mpsc::channel();
+    let driver = chats.clone();
+    thread::spawn(move || {
+        let result = driver.drive("chat", run, input("first", "Question"));
+        let _ = finished.send(result);
+    });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while chats.continues_at("chat").unwrap().is_none() {
+        assert!(Instant::now() < deadline, "retry never scheduled");
+        watch.wait(Duration::from_millis(50)).unwrap();
+    }
+    chats.stop("chat").unwrap();
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(8)).unwrap().unwrap(),
+        Finish::Done
+    );
+    assert_eq!(script.requests().len(), 1);
+    assert!(chats.continues_at("chat").unwrap().is_none());
 }
 
 #[test]

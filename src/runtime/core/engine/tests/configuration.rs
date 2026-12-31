@@ -1096,3 +1096,21 @@ fn contract_revision_is_admitted_independently_of_harness() {
     );
     assert!(config().resolve(&r, &Policy).is_ok());
 }
+
+#[test]
+fn only_the_original_revision_can_continue_a_pre_contract_configuration() {
+    let chat = Changing::new(&[], &config());
+    let now = chat.now();
+    let mut previous = now.effective.clone();
+    previous.provider_model.contract = None;
+    let mut next = previous.clone();
+    for revision in [1, 2] {
+        next.provider_model.contract = Some(WireContract::new("test", revision));
+        assert_eq!(
+            previous
+                .reprocessing(&now.config, &next, &now.config)
+                .contains(&Reprocess::Destination),
+            revision != 1
+        );
+    }
+}

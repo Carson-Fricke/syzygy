@@ -1,7 +1,7 @@
 use super::motion::Button;
 use super::{
-    Desktop, SendPrompt, options,
-    view::{LINE, MUTED, PANEL, SURFACE, TEXT, fading_label, icon, label, row, stack},
+    CycleSendMode, Desktop, SendPrompt, options,
+    view::{ACTIVE_CHAT, LINE, MUTED, PANEL, SURFACE, TEXT, fading_label, icon, label, row, stack},
     worker,
     workflow::ChatView,
 };
@@ -11,20 +11,28 @@ use gpui_component::{
     button::ButtonVariants,
     input::{Input, Paste},
 };
-use std::sync::{Arc, LazyLock};
-
-static WIFI: LazyLock<Arc<Image>> = LazyLock::new(|| {
-    Arc::new(Image::from_bytes(
-        ImageFormat::Svg,
-        include_bytes!("../../assets/wifi.svg").to_vec(),
-    ))
-});
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Destination {
     Chat(usize),
     Agent(usize, u64),
     Parent(usize, String),
+}
+
+impl Destination {
+    /// Only chat workers have a next turn. Agent input is bound to a specific term.
+    pub(super) fn chat(&self) -> Option<usize> {
+        match self {
+            Self::Chat(i) | Self::Parent(i, _) => Some(*i),
+            Self::Agent(..) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SendMode {
+    Steer,
+    Queue,
 }
 
 impl Desktop {
@@ -69,13 +77,15 @@ impl Desktop {
         let tab = &self.tabs[&id];
         let index = view.index;
         let destination = self.chat_destination(view);
+        let target_chat = destination.as_ref().and_then(Destination::chat);
+        let busy = target_chat.is_some_and(|i| self.chats[i].busy);
+        let menu = tab.send_menu.filter(|_| busy && id == self.focused);
         let read_only = destination.is_none();
         let chat = &self.chats[index];
         let has_text = !tab.input.read(cx).value().trim().is_empty();
-        let retry = chat.transcript.retry.as_ref().filter(|_| chat.busy);
         let container = stack().w_full().flex_none().items_center();
         let mut panel = stack().w(column).min_w_0().gap_2();
-        if tab.checking_input {
+        if tab.checking_input.is_some() {
             panel = panel.child(label("Running input hooks…", MUTED));
         }
         if let Some(error) = &chat.error {
@@ -139,18 +149,16 @@ impl Desktop {
                     ),
             );
         }
-        if let Some(status) = retry {
-            panel = panel.child(
-                row()
-                    .id("chat-retry")
-                    .h(px(16.))
-                    .gap_1p5()
-                    .child(img(Arc::clone(&WIFI)).size(px(14.)).flex_none())
-                    .child(label(status.clone(), MUTED).min_w_0().truncate()),
-            );
+        if let Some(retry) = chat.retry() {
+            panel = panel.child(super::retry::RetryLine::new(id, retry));
         }
         if let Some(pending) = chat.approvals.front() {
             panel = panel.child(self.approval(index, pending, cx));
+        }
+        if let Some(i) = target_chat
+            && !self.chats[i].queued.is_empty()
+        {
+            panel = panel.child(self.queued_messages(i, cx));
         }
         let action = if !read_only && chat.busy && !has_text {
             Button::new("stop")
@@ -170,14 +178,16 @@ impl Desktop {
                     "This agent is read-only"
                 } else if resume {
                     "Resume"
+                } else if busy {
+                    "Steer or queue"
                 } else {
                     "Send"
                 })
                 .disabled(
                     read_only
-                        || tab.checking_input
-                        || chat.loading()
-                        || chat.submitted.is_some()
+                        || tab.checking_input.is_some()
+                        || !chat.can_send()
+                        || target_chat.is_some_and(|i| !self.chats[i].can_send())
                         || !tab.images_ready()
                         || stale
                         || (!has_text && !resume),
@@ -188,6 +198,26 @@ impl Desktop {
         .rounded(px(14.))
         .size(px(28.))
         .p_0();
+        let action = div()
+            .debug_selector(|| format!("send-button-{id}"))
+            .relative()
+            .flex_none()
+            .size(px(28.))
+            .child(action)
+            .when_some(menu, |el, selected| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .bottom_0()
+                        // Keep the send button inside the dismissal bounds.
+                        .pb(px(34.))
+                        .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                            this.dismiss_send_menu(id, cx);
+                        }))
+                        .child(deferred(self.send_menu(id, selected, cx))),
+                )
+            });
         let bounds = tab.composer_bounds.clone();
         if !tab.images.is_empty() {
             let mut previews = row()
@@ -274,7 +304,20 @@ impl Desktop {
                 el.opacity(0.58)
                     .debug_selector(|| format!("readonly-composer-{id}"))
             })
-            .key_context("Composer")
+            .key_context(if menu.is_some() {
+                "Composer SendMenu"
+            } else {
+                "Composer"
+            })
+            .on_action(cx.listener(move |this, _: &CycleSendMode, _, cx| {
+                if let Some(selected) = &mut this.tabs.get_mut(&id).unwrap().send_menu {
+                    *selected = match selected {
+                        SendMode::Steer => SendMode::Queue,
+                        SendMode::Queue => SendMode::Steer,
+                    };
+                    cx.notify();
+                }
+            }))
             .capture_action(cx.listener(move |this, _: &Paste, window, cx| {
                 if !read_only {
                     this.paste_images(id, window, cx);
@@ -386,6 +429,113 @@ impl Desktop {
         };
         let footer = footer.w_full().font_family(".SystemUIFont");
         container.py_2().child(panel.child(box_).child(footer))
+    }
+
+    pub(super) fn dismiss_send_menu(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.tabs.get_mut(&id) else {
+            return false;
+        };
+        if tab.send_menu.take().is_none() {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    fn send_menu(&self, id: usize, selected: SendMode, cx: &mut Context<Self>) -> Div {
+        let mut menu = stack()
+            .debug_selector(|| format!("send-menu-{id}"))
+            .occlude()
+            .w(px(188.))
+            .p_1()
+            .gap_0p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(0x424245))
+            .bg(rgb(PANEL))
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            });
+        for (mode, title, hint) in [
+            (SendMode::Steer, "Steer", "Guide the current turn"),
+            (SendMode::Queue, "Queue", "Send after this turn"),
+        ] {
+            menu = menu.child(
+                row()
+                    .id(title)
+                    .debug_selector(|| format!("send-{title}-{id}"))
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .child(
+                        stack()
+                            .flex_1()
+                            .child(label(title, TEXT).text_size(px(13.)))
+                            .child(label(hint, MUTED)),
+                    )
+                    .when(selected == mode, |el| {
+                        el.bg(rgb(0x373242))
+                            .child(icon(IconName::Check, 16.).text_color(rgb(ACTIVE_CHAT)))
+                    })
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        let selection = &mut this.tabs.get_mut(&id).unwrap().send_menu;
+                        if selection.is_some() && *selection != Some(mode) {
+                            *selection = Some(mode);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.tabs.get_mut(&id).unwrap().send_menu = Some(mode);
+                        this.send(id, window, cx);
+                    })),
+            );
+        }
+        menu
+    }
+
+    fn queued_messages(&self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut list = stack()
+            .id("queued-messages")
+            .max_h(px(88.))
+            .overflow_y_scroll();
+        for (n, queued) in self.chats[index].queued.iter().enumerate() {
+            let message = queued.prompt.id.clone();
+            list = list.child(
+                row()
+                    .debug_selector(|| format!("queued-{index}-{n}"))
+                    .gap_2()
+                    .flex_none()
+                    .child(label("Queued", ACTIVE_CHAT))
+                    .child(
+                        label(super::preview(&queued.prompt.text), MUTED)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(
+                        Button::new(("remove-queued", n))
+                            .ghost()
+                            .icon(IconName::Close)
+                            .size(px(22.))
+                            .p_0()
+                            .tooltip("Take back queued message")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let queue = &mut this.chats[index].queued;
+                                if let Some(at) =
+                                    queue.iter().position(|item| item.prompt.id == message)
+                                {
+                                    let item = queue.remove(at).unwrap();
+                                    this.restore_submission(index, item.submission, window, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+        list
     }
 
     /// What the chat runs, and the way to its settings. A turn keeps the

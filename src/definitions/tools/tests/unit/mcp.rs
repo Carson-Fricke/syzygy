@@ -45,7 +45,7 @@ fn streamable_http_uses_negotiated_session_approval_and_allowlist() {
             Some(&path),
             &workspace,
             approve,
-            "call_mcp_tool",
+            Method::Call,
             json!({"server":"sample","name":name,"arguments":{"message":"one"}})
                 .as_object()
                 .unwrap(),
@@ -208,14 +208,7 @@ fn perf_probe_mcp_sessions() {
     let sessions = Sessions::default();
     for _ in 0..CALLS {
         sessions
-            .call(
-                "chat",
-                Some(&path),
-                &workspace,
-                &yes,
-                "list_mcp_tools",
-                &args,
-            )
+            .call("chat", Some(&path), &workspace, &yes, Method::Tools, &args)
             .unwrap();
     }
     drop(sessions);
@@ -289,7 +282,7 @@ fn a_restarted_server_gets_a_new_session_and_runs_each_call_once() {
             Some(&path),
             &workspace,
             &|_: Approval<'_>| Ok(true),
-            "call_mcp_tool",
+            Method::Call,
             args.as_object().unwrap(),
         )
     };

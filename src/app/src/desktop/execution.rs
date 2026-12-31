@@ -1,23 +1,28 @@
 use super::*;
 
+impl Chat {
+    pub(super) fn can_send(&self) -> bool {
+        !self.loading()
+            && !self.configuring
+            && !self.stopping
+            && self.submitted.is_none()
+            && (!self.busy || self.options.is_none())
+            && !self.removed
+    }
+}
+
 impl Desktop {
-    /// Send the composed message. While a turn runs, the message steers it:
-    /// the running request ends at its next boundary and the turn goes on
-    /// with the new message. Without a message, resume unfinished work.
+    /// Busy chats ask how to deliver the draft before running any input hooks.
     pub(super) fn send(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         let Some(destination) = self.destination(id) else {
             return;
         };
         self.focus_tab(id, cx);
+        let selection = self.tabs.get_mut(&id).unwrap().send_menu.take();
         let tab = &self.tabs[&id];
-        let active = &self.chats[self.active];
-        if active.loading() || active.configuring || active.stopping || active.submitted.is_some() {
-            return;
-        }
-        let Some(mut prompt) = tab.prompt(cx) else {
-            return;
-        };
-        if tab.checking_input
+        if !self.chats[self.active].can_send()
+            || tab.checking_input.is_some()
+            || !tab.images_ready()
             || tab
                 .draft_target
                 .as_ref()
@@ -25,15 +30,31 @@ impl Desktop {
         {
             return;
         }
-        if prompt.text.trim().is_empty() {
+        if tab.input.read(cx).value().trim().is_empty() {
             if let Destination::Chat(i) = destination
                 && self.chats[i].resumable
                 && !self.chats[i].busy
             {
-                self.send_checked(destination, None, window, cx);
+                self.start(i, None, window, cx);
             }
             return;
         }
+        if let Some(i) = destination.chat() {
+            let chat = &self.chats[i];
+            if !chat.can_send() {
+                return;
+            }
+            if chat.busy && selection.is_none() {
+                self.tabs.get_mut(&id).unwrap().send_menu = Some(SendMode::Steer);
+                self.focus_input(window, cx);
+                cx.notify();
+                return;
+            }
+        }
+        let mode = selection.unwrap_or(SendMode::Steer);
+        let Some(mut prompt) = tab.prompt(cx) else {
+            return;
+        };
         if let Destination::Parent(_, name) = &destination {
             prompt.text = format!(
                 "Regarding {name} ({}):\n{}",
@@ -51,7 +72,8 @@ impl Desktop {
         if filters.is_empty() {
             self.send_checked(
                 destination,
-                Some(filters.prepare(prompt).expect("no input hooks")),
+                filters.prepare(prompt).expect("no input hooks"),
+                mode,
                 window,
                 cx,
             );
@@ -63,7 +85,8 @@ impl Desktop {
         let index = self.active;
         let draft = tab.input.read(cx).value();
         let images = tab.images.iter().map(|slot| slot.key).collect::<Vec<_>>();
-        self.tabs.get_mut(&id).unwrap().checking_input = true;
+        let message = prompt.id.clone();
+        self.tabs.get_mut(&id).unwrap().checking_input = Some(message.clone());
         self.chats[index].error = None;
         let task = cx
             .background_executor()
@@ -74,7 +97,10 @@ impl Desktop {
                 let Some(tab) = this.tabs.get_mut(&id) else {
                     return;
                 };
-                tab.checking_input = false;
+                if tab.checking_input.as_ref() != Some(&message) {
+                    return;
+                }
+                tab.checking_input = None;
                 cx.notify();
                 if tab.input.read(cx).value() != draft
                     || tab.images.iter().map(|slot| slot.key).ne(images)
@@ -85,7 +111,7 @@ impl Desktop {
                     return;
                 }
                 match result {
-                    Ok(prompt) => this.send_checked(destination, Some(prompt), window, cx),
+                    Ok(prompt) => this.send_checked(destination, prompt, mode, window, cx),
                     Err(error) => this.chats[index].error = Some(error),
                 }
             });
@@ -97,43 +123,47 @@ impl Desktop {
     fn send_checked(
         &mut self,
         destination: Destination,
-        prompt: Option<PreparedPrompt>,
+        prompt: PreparedPrompt,
+        mode: SendMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = match destination {
+        let index = match &destination {
             Destination::Agent(i, term) => {
-                if let Some(prompt) = prompt {
-                    self.steer_agent(i, term, prompt, window, cx)
-                }
+                self.steer_agent(*i, *term, prompt, window, cx);
                 return;
             }
-            Destination::Chat(i) | Destination::Parent(i, _) => i,
+            Destination::Chat(i) | Destination::Parent(i, _) => *i,
         };
         let chat = &mut self.chats[index];
-        if chat.loading()
-            || chat.configuring
-            || chat.stopping
-            || chat.submitted.is_some()
-            || (chat.busy && chat.options.is_some())
-            || chat.removed
-        {
+        if !chat.can_send() {
             return;
         }
-        if chat.busy {
-            if let Some(prompt) = prompt {
-                match self.store.send_prompt(&chat.id, &prompt, None) {
-                    Ok(()) => {
-                        chat.error = chat.refresh(&self.store).err().map(|e| e.to_string());
-                        self.set_input(String::new(), window, cx);
-                    }
-                    Err(error) => chat.error = Some(error.to_string()),
+        if chat.busy && mode == SendMode::Steer {
+            match self.store.send_prompt(&chat.id, &prompt, None) {
+                Ok(()) => {
+                    chat.error = chat.refresh(&self.store).err().map(|e| e.to_string());
+                    self.set_input(String::new(), window, cx);
                 }
+                Err(error) => chat.error = Some(error.to_string()),
             }
             cx.notify();
             return;
         }
-        self.start(index, prompt, window, cx);
+        let submission = self.take_submission(
+            destination,
+            prompt.id.clone(),
+            prompt.text.clone(),
+            window,
+            cx,
+        );
+        let outgoing = Outgoing { prompt, submission };
+        if self.chats[index].busy {
+            self.chats[index].queued.push_back(outgoing);
+            cx.notify();
+        } else {
+            self.start(index, Some(outgoing), window, cx);
+        }
     }
 
     /// Stop the running turn. A pending approval is denied so the turn can end.
@@ -161,7 +191,7 @@ impl Desktop {
     pub(super) fn start(
         &mut self,
         index: usize,
-        prompt: Option<PreparedPrompt>,
+        outgoing: Option<Outgoing>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -172,10 +202,10 @@ impl Desktop {
         chat.stopping = false;
         // A new message runs at once; resuming may first wait for a
         // continuation the transcript already shows.
-        if prompt.is_some() {
-            chat.transcript.retry = None;
-        }
-        let pending = prompt.as_ref().map(|p| (p.id.clone(), p.text.clone()));
+        let prompt = outgoing.map(|outgoing| {
+            chat.submitted = Some(outgoing.submission);
+            outgoing.prompt
+        });
         chat.starting = prompt.as_ref().map(|_| worker::Start::default());
         let request = Request {
             starting: chat.starting.clone(),
@@ -196,14 +226,9 @@ impl Desktop {
                 let _ = updates.send_blocking(Update::Finished(result));
             });
         if let Err(error) = worker {
-            chat.busy = false;
-            chat.starting = None;
-            chat.error = Some(error.to_string());
+            self.receive(index, Update::Finished(Err(error.to_string())), window, cx);
             cx.notify();
             return;
-        }
-        if let Some((message, prompt)) = pending {
-            self.preview_submission(index, message, prompt, window, cx);
         }
         for tab in self.tabs.values_mut().filter(|t| t.page.index == index) {
             tab.jumped_to = None;
@@ -241,29 +266,26 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn preview_submission(
+    pub(super) fn take_submission(
         &mut self,
-        index: usize,
+        target: Destination,
         message: String,
         prompt: String,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Submission {
         let tab = self.focused;
         let draft = self.tabs[&tab].input.read(cx).value().to_string();
-        let Some(target) = self.destination(tab) else {
-            return;
-        };
         let images = std::mem::take(&mut self.tabs.get_mut(&tab).unwrap().images);
         self.clear_sent(tab, &draft, window, cx);
-        self.chats[index].submitted = Some(Submission {
+        Submission {
             message,
             prompt,
             tab,
             draft,
             images,
             target,
-        });
+        }
     }
 
     pub(super) fn restore_submission(
@@ -322,7 +344,6 @@ impl Desktop {
                 }
             }
             Update::Output(delta) => {
-                chat.transcript.retry = None;
                 chat.transcript
                     .append_output(delta.channel, &delta.text, false, true);
             }
@@ -345,27 +366,45 @@ impl Desktop {
                 } else {
                     Ok(())
                 };
-                chat.transcript.retry = None;
                 chat.error = match (result, refreshed) {
                     (Err(error), _) | (_, Err(error)) => Some(error),
                     (Ok(Finish::Done), Ok(())) => None,
                     (Ok(Finish::Blocked(reason)), Ok(())) => Some(blocked_message(&reason)),
                 };
-                let resume = !stopped && chat.error.is_none() && chat.resumable;
-                let offer_hooks = completed && !stopped && chat.error.is_none() && !resume;
                 // Refresh first. An input can commit even when the provider
                 // later fails or the worker loses the acknowledgement.
-                if let Some(sent) = chat.submitted.take() {
-                    self.restore_submission(index, sent, window, cx);
+                let unconfirmed = chat.submitted.take();
+                let interrupted = stopped || chat.error.is_some() || unconfirmed.is_some();
+                let resume = !interrupted && chat.resumable;
+                for tab in self.tabs.values_mut() {
+                    if tab.draft_target.as_ref().and_then(Destination::chat) == Some(index) {
+                        tab.send_menu = None;
+                        if interrupted {
+                            // A late hook result must not restart a stopped chat.
+                            tab.checking_input = None;
+                        }
+                    }
+                }
+                if interrupted {
+                    let queued = std::mem::take(&mut chat.queued);
+                    for sent in unconfirmed
+                        .into_iter()
+                        .chain(queued.into_iter().map(|item| item.submission))
+                    {
+                        self.restore_submission(index, sent, window, cx);
+                    }
                 }
                 self.discover_children(cx);
-                self.trim_transcripts();
                 // A message sent as the run ended still needs a turn.
                 if resume {
                     self.start(index, None, window, cx);
-                } else if offer_hooks {
+                } else if completed && !interrupted {
                     self.offer_hooks(index, window, cx);
+                    if let Some(outgoing) = self.chats[index].queued.pop_front() {
+                        self.start(index, Some(outgoing), window, cx);
+                    }
                 }
+                self.trim_transcripts();
             }
         }
     }

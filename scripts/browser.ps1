@@ -35,15 +35,54 @@ function Get-BrowserSdk {
     Rename-Item -LiteralPath $staging -NewName (Split-Path -Leaf $sdk)
 }
 
+# The cef crate reads headers, wrapper sources and the import library from
+# CEF_PATH. Give it only those from the verified distribution, so the build
+# neither downloads CEF nor copies the engine into the Cargo output.
+function Get-BuildSdk {
+    $view = "$sdk.build"
+    if (Test-Path -LiteralPath "$view\archive.json") { return $view }
+    $stage = "$view.$([Guid]::NewGuid()).tmp"
+    New-Item -ItemType Directory -Path "$stage\locales" | Out-Null
+    Copy-Item -Path "$sdk\include", "$sdk\libcef_dll", "$sdk\cmake" -Destination $stage -Recurse
+    Copy-Item -LiteralPath "$sdk\CMakeLists.txt", "$sdk\Release\libcef.lib" -Destination $stage
+    # The crate checks the version in the archive name. SHA-256 above verified the content.
+    Set-Content -LiteralPath "$stage\archive.json" -Value (@{ type = 'minimal'; name = $name; sha1 = '' } | ConvertTo-Json)
+    Rename-Item -LiteralPath $stage -NewName (Split-Path -Leaf $view)
+    return $view
+}
+
+# Cargo builds the host. The cef crate compiles CEF's wrapper library with
+# CMake and Ninja, which Visual Studio ships with its C++ CMake tools.
+function Build-BrowserHost([string]$Out) {
+    $saved = $env:PATH, $env:CEF_PATH
+    Push-Location -LiteralPath $root
+    try {
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        foreach ($tool in @{ cmake = 'CMake\bin\cmake.exe'; ninja = 'Ninja\ninja.exe' }.GetEnumerator()) {
+            if (Get-Command "$($tool.Key).exe" -ErrorAction SilentlyContinue) { continue }
+            $found = if (Test-Path -LiteralPath $vswhere) {
+                & $vswhere -latest -products * -find "Common7\IDE\CommonExtensions\Microsoft\CMake\$($tool.Value)" | Select-Object -First 1
+            }
+            if (!$found) { throw "Install $($tool.Key) or the Visual Studio C++ CMake tools to build the browser host." }
+            $env:PATH = "$(Split-Path -Parent $found);$env:PATH"
+        }
+        $env:CEF_PATH = Get-BuildSdk
+        cargo build --locked --release --manifest-path "$root\src\app\browser\Cargo.toml" --target-dir $Out | Out-Host
+        if ($LASTEXITCODE) { throw 'Could not build the browser host.' }
+    } finally {
+        Pop-Location
+        $env:PATH, $env:CEF_PATH = $saved
+    }
+}
+
 $dll = 'syzygy-browser.dll'
 if ($Build) {
     Get-BrowserSdk
-    $buildDir = Join-Path $Cache 'cef-build'
-    cmake -S "$root\src\app\browser" -B $buildDir -G 'Visual Studio 17 2022' -A x64 "-DCEF_ROOT=$sdk" -DUSE_SANDBOX=ON | Out-Host
-    if ($LASTEXITCODE) { throw 'Could not configure the browser host.' }
-    cmake --build $buildDir --config Release --target syzygy-browser --parallel 5 | Out-Host
-    if ($LASTEXITCODE) { throw 'Could not build the browser host.' }
-    $hostDll = Join-Path $buildDir "Release\$dll"
+    $buildDir = Join-Path $Cache 'browser-host'
+    Build-BrowserHost $buildDir
+    # CEF's bootstrap loads the library named after its executable.
+    $hostDll = Join-Path $buildDir $dll
+    Copy-Item -LiteralPath (Join-Path $buildDir 'release\syzygy_browser.dll') -Destination $hostDll -Force
     if ($Destination) {
         # Reuse the verified download for a local installation on the same volume.
         $local = Join-Path $env:LOCALAPPDATA 'Syzygy\browser'

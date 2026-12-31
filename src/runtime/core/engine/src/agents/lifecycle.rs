@@ -2,11 +2,12 @@
 //! the conversation that awaits it.
 
 use std::sync::Arc;
+use syzygy_runtime_contracts::model::AgentRoute;
 
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection,
-    session::{MessageContent, SessionMessage},
+    session::{MessageContent, SessionMessage, blank},
 };
 use syzygy_runtime_storage::{CONVERSATION, NewEntry, Query};
 
@@ -17,10 +18,10 @@ use crate::{
     read::Status,
     state::{self, Holdoff, State},
     time,
-    turn::{Ended, Turn, blank, continuation_text},
+    turn::{Ended, Turn, continuation_text},
 };
 
-const COMPLETION_REQUIRED: &str = "The turn ended without an accepted explicit completion. Use the advertised completion tool through a native tool call. Tool-call markup in answer text does not execute. Retain completed work and submit the current completion contract; do not repeat jobs or other completed mutations.";
+const COMPLETION_REQUIRED: &str = "The turn ended without an accepted explicit completion.";
 
 /// The status that opens an agent's later term, when a revisit binds it
 /// again.
@@ -243,16 +244,13 @@ pub(crate) fn return_with_delivery(
         if let (Some(call), Some(tool)) = (&start.call_id, &start.tool) {
             fields.insert("call_id".into(), call.clone().into());
             fields.insert("tool".into(), tool.clone().into());
-            for key in [
-                "description",
-                "workspace",
-                "output_file",
-                "agent_route",
-                "report_format",
-            ] {
+            for key in ["description", "workspace", "output_file", "report_format"] {
                 if let Some(value) = start.detail.get(key) {
                     fields.insert(key.into(), value.clone());
                 }
+            }
+            if let Some(route) = AgentRoute::read(&start.detail) {
+                route.copy_to(&mut fields);
             }
             if let Some(started) = start.detail.get("started_ms").and_then(Value::as_u64) {
                 fields.insert(
@@ -314,12 +312,11 @@ pub(crate) fn ending(spec: &Agent, state: &State) -> Option<Ending> {
         CompletionMode::Text => Some(Ending::Complete(content.text().to_owned())),
         CompletionMode::Explicit if executor || spec.config.spec().input == InputKind::OneShot => {
             let asked = state.statuses.last().is_some_and(|(_, status)| {
-                status
-                    .failure()
-                    .is_some_and(|failure| failure.kind == "completion_required")
-                    && status
-                        .position()
-                        .is_some_and(|position| position >= reply.position())
+                status.failure().is_some_and(|failure| {
+                    failure.kind == crate::read::failures::COMPLETION_REQUIRED
+                }) && status
+                    .position()
+                    .is_some_and(|position| position >= reply.position())
             });
             (!asked).then_some(Ending::Repair)
         }
@@ -405,7 +402,7 @@ impl Turn<'_> {
     /// continues.
     fn repair(&mut self, state: &State) -> Result<Ended, Error> {
         let failure = json!({
-            "kind": "completion_required",
+            "kind": crate::read::failures::COMPLETION_REQUIRED,
             "message": COMPLETION_REQUIRED,
             "certainty": "not_started",
             "retry_safe": true,

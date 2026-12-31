@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::{
     MessageDirection,
-    session::{MessageContent, SessionMessage},
+    session::{MessageContent, SessionMessage, blank},
 };
 use syzygy_runtime_storage::{LogError, NewEntry, Write};
 
@@ -15,7 +15,6 @@ use crate::{
     Agent, Append, Delivery, Engine, Error, Kind,
     agents::{children, lifecycle},
     entries::{self, Meta, sources},
-    turn::blank,
 };
 
 /// A steering message for a run: the operator's text, under the id the host

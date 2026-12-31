@@ -40,7 +40,9 @@ pub(super) struct Tab {
     pub input: Entity<InputState>,
     pub images: Vec<attachments::ImageSlot>,
     pub draft_tokens: usize,
-    pub checking_input: bool,
+    /// Pending prompt ID, cleared if a stop or failure invalidates the check.
+    pub checking_input: Option<String>,
+    pub send_menu: Option<SendMode>,
     pub draft_target: Option<Destination>,
     pub turns: ListState,
     pub selection: view::Selection,
@@ -77,6 +79,7 @@ impl Tab {
                         let value = input.read(cx).value();
                         let destination = this.destination(id);
                         let tab = this.tabs.get_mut(&id).unwrap();
+                        tab.send_menu = None;
                         tab.images.retain(|image| value.contains(&image.marker()));
                         let Some(dest) = destination else { return };
                         tab.draft_tokens = context_usage::tokens(&value);
@@ -87,6 +90,9 @@ impl Tab {
                             tab.draft_target.get_or_insert(dest);
                         }
                         cx.notify()
+                    }
+                    InputEvent::Blur => {
+                        this.dismiss_send_menu(id, cx);
                     }
                     _ => {}
                 }
@@ -110,7 +116,8 @@ impl Tab {
             images: Vec::new(),
             strip: ScrollHandle::new(),
             draft_tokens: 0,
-            checking_input: false,
+            checking_input: None,
+            send_menu: None,
             turns,
             selection: view::Selection::new(cx),
             composer_bounds: Default::default(),

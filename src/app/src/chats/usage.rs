@@ -18,14 +18,9 @@ impl super::Chats {
         &self,
         account: &Account,
     ) -> Result<Activity, runtime::engine::Error> {
-        use runtime::{engine::kinds::MODEL, storage::Query};
         let mut result = Activity::default();
-        let conversations = Query::workspace(self.engine.workspace())
-            .kinds(&[MODEL])
-            .omit_bodies(&[MODEL])
-            .per_conversation();
-        for chat in self.engine.log().read(&conversations)? {
-            let usage = RequestUsage::history(&self.engine, &chat.conversation)?;
+        for conversation in RequestUsage::conversations(&self.engine)? {
+            let usage = RequestUsage::history(&self.engine, &conversation)?;
             for (binding, totals) in usage.by_binding() {
                 if binding.account() == *account {
                     result.total.merge(totals);

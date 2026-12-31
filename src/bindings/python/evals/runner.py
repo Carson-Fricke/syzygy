@@ -7,7 +7,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
-from . import drive, run_trial
+from . import drive, run_trial, trial_passed
 from .bindings import Bindings, merge
 from .contracts import Case, Controls, Grade, Limits, Observation, Variant
 from .evidence import Journal, describe, digest, resource_metrics, write_json
@@ -279,7 +279,7 @@ def _evaluate(
             **resource_metrics(destination, (grade_started or ended) - started),
         },
         "findings": grade.findings,
-        "passed": status == "completed" and all(grade.checks.values()) and exercised,
+        "passed": trial_passed(status, list(grade.checks.values()), exercised),
         "variant_exercised": exercised,
         "variant_applicable": applicable,
         "counts": {

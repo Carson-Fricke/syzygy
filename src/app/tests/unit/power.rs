@@ -20,7 +20,13 @@ fn stop_before_a_draft_is_saved_keeps_the_prompt(cx: &mut gpui::TestAppContext) 
         view.update(cx, |desktop, cx| {
             let i = desktop.active;
             desktop.set_input("pending".into(), window, cx);
-            desktop.preview_submission(i, "id".into(), "pending".into(), window, cx);
+            desktop.chats[i].submitted = Some(desktop.take_submission(
+                Destination::Chat(i),
+                "id".into(),
+                "pending".into(),
+                window,
+                cx,
+            ));
             let chat = &mut desktop.chats[i];
             chat.busy = true;
             chat.starting = Some(worker::Start::default());

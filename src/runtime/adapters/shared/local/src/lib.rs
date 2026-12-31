@@ -1,4 +1,6 @@
 //! Shared local configuration for desktop, CLI and standalone account stores.
+mod protection;
+pub use protection::{protect, unprotect};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},

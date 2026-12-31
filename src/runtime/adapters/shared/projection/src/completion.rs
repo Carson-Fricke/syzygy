@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, fmt, mem};
 
 use serde_json::{Map, Value, json};
-use syzygy_runtime_contracts::{OutputChannel, OutputDelta};
+use syzygy_runtime_contracts::{OutputChannel, OutputDelta, model::ProviderOutcome};
 
 use crate::reasoning::{Reasoning, display_text};
 
@@ -37,10 +37,12 @@ impl StreamError {
         let status = detail
             .and_then(|detail| detail.get("code"))
             .and_then(integer_text);
-        Self {
-            message,
-            transient: status.is_none(),
-            status,
+        match status {
+            None => Self::interrupted(message),
+            Some(status) => Self {
+                status: Some(status),
+                ..Self::invalid(message)
+            },
         }
     }
 }
@@ -77,8 +79,8 @@ impl ToolCall {
 
 type ToolIndex = (usize, String);
 
-#[derive(Default)]
 pub struct CompletionStream {
+    classify: fn(&str) -> Option<ProviderOutcome>,
     answer: String,
     reasoning: Reasoning,
     display_reasoning: String,
@@ -89,6 +91,21 @@ pub struct CompletionStream {
 }
 
 impl CompletionStream {
+    /// The caller supplies the wire contract's terminal reasons. Limits and
+    /// filters can leave malformed tool fragments in the final delta.
+    pub fn new(classify: fn(&str) -> Option<ProviderOutcome>) -> Self {
+        Self {
+            classify,
+            answer: String::new(),
+            reasoning: Reasoning::default(),
+            display_reasoning: String::new(),
+            calls: BTreeMap::new(),
+            metadata: Map::new(),
+            finish_reason: None,
+            size: 0,
+        }
+    }
+
     /// Take the metadata reported so far when the stream failed before [DONE].
     /// Partial tool calls never leave the assembler on this path.
     pub fn take_metadata(&mut self) -> Map<String, Value> {
@@ -185,7 +202,8 @@ impl CompletionStream {
         }
         let finish = choice.get("finish_reason").filter(|value| !value.is_null());
         let error = choice.get("error").filter(|value| !value.is_null());
-        if finish.and_then(Value::as_str) == Some("error") || error.is_some() {
+        let outcome = finish.and_then(Value::as_str).and_then(self.classify);
+        if outcome == Some(ProviderOutcome::Failed) || error.is_some() {
             return Err(StreamError::upstream(
                 error,
                 "provider reported an interrupted completion",
@@ -239,8 +257,8 @@ impl CompletionStream {
         // valid shape. It is never a call for the host to execute.
         if let Some(tools) = tools
             && !matches!(
-                finish.and_then(Value::as_str),
-                Some("length" | "content_filter")
+                outcome,
+                Some(ProviderOutcome::Truncated | ProviderOutcome::Filtered)
             )
         {
             let tools = tools.as_array().ok_or(StreamError::invalid(

@@ -118,6 +118,11 @@ pub(crate) fn launch(
     Ok(outcome)
 }
 
+const OUTPUT_FILE: &str = "output_file";
+pub fn report_path(wait: &runtime::engine::read::Awaiting) -> Option<std::path::PathBuf> {
+    wait.detail.get(OUTPUT_FILE)?.as_str().map(Into::into)
+}
+
 fn receipt(outcome: &mut ToolOutcome, tasks: &std::path::Path) -> Result<(), ToolError> {
     let Some(pending) = &mut outcome.pending else {
         return Ok(());
@@ -127,7 +132,7 @@ fn receipt(outcome: &mut ToolOutcome, tasks: &std::path::Path) -> Result<(), Too
         .map_err(|e| format!("Cannot prepare agent transcript: {e}"))?
         .display()
         .to_string();
-    pending.detail["output_file"] = output.clone().into();
+    pending.detail[OUTPUT_FILE] = output.clone().into();
     outcome.text = include_str!("receipt.md")
         .replace("{agent}", id)
         .replace("{output}", &output);
@@ -316,7 +321,7 @@ pub(crate) fn report(content: &MessageContent) -> Option<String> {
             include_str!("handback.md")
         ));
     }
-    let output = get("output_file")
+    let output = get(OUTPUT_FILE)
         .map(|s| format!("\n<output-file>{}</output-file>", escape(s)))
         .unwrap_or_default();
     let label = get("description").unwrap_or(role);

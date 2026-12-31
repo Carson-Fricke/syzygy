@@ -107,7 +107,7 @@ an invocation is the position of its `model` entry, and its reply is
   keeps the provider's native `evidence` on its end entry. Partial output
   from a filtered or truncated request never dispatches tools.
 - A filtered response blocks the conversation until fresh input arrives.
-  A truncated response requests a smaller step on the next attempt.
+  Hosts can render guidance for a smaller step from the recorded truncation.
   Transient failures and truncations retry in the turn after 1, 2 and 4
   seconds, longer when the provider asks, up to 60. The turn then continues
   automatically after 30·2^(n−1) seconds, at most 300, and a client-error
@@ -354,21 +354,30 @@ its bytes and any other document as a tenth.
 ## Files
 
 - `src/entries.rs` lists every entry kind, id and body.
-- `src/read.rs` decodes entries once, for the engine's own folds and for
-  hosts; `src/read/` folds transcripts and follows conversations.
+- `src/read.rs` exposes typed events. `src/read/` decodes entries, folds
+  transcripts and follows conversations. `Engine::chat_summaries` returns
+  each chat's latest workspace and first operator text. Use
+  `RequestUsage::conversations` to find conversations with local requests
+  before loading their usage history.
 - `src/state.rs` derives pending input, outstanding calls and returns, and
   whether a conversation is runnable, waiting, scheduled or blocked.
-- `src/context.rs` projects messages for the provider with
-  `provider-projection`, from the newest checkpoint on.
+- `src/context.rs` assembles visible messages from the newest checkpoint.
+  `src/context/projection.rs` checks replay destinations and prepares plain
+  evidence for summaries, ranking and incomplete calls. Hosts that read
+  unannotated assignment calls implement `Host::legacy_assignment`.
+  `src/context/measurement.rs` computes request digests and estimates costs.
 - `src/compaction.rs` holds the context policy, usage notices, checkpoints,
   summary requests and their checks, the compact tool and the evidence
   ranker port, and FCA's pure retiring and evidence rules.
-- `src/tools.rs`, `src/model.rs` and `src/turn.rs` run calls, model requests
-  and turns; `src/turn.rs` ends each turn through the agent completion hook.
+- `src/tools.rs` registers handlers and `src/tools/execution.rs` runs calls.
+  `src/model.rs` coordinates the stream and outcome modules in `src/model/`.
+  `src/turn.rs` drives the turn through the agent completion hook.
+  `src/turn/journal.rs` handles held appends and concurrent writers.
+  `src/turn/recovery.rs` settles interrupted requests and calls.
 - `src/admission.rs` checks input and active phase membership, and captures
   the log positions to check again when delivery or work is committed.
-- `src/conversations.rs` creates, reads, controls and deletes conversations,
-  and keeps deletion records.
+- `src/conversations.rs` creates, reads and controls conversations.
+  `src/conversations/` handles delivery and deletion records.
 - `src/jobs.rs` submits, starts, ends and reads jobs.
 - `src/files.rs` stores files, stores the images and documents tools
   return, gives requests their files and forgets files nothing refers to.

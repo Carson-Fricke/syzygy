@@ -26,6 +26,19 @@ struct Rejected {
     error: String,
 }
 
+#[test]
+fn blank_replies_and_identity_validation_use_the_same_whitespace() {
+    for (text, blank) in [
+        ("", true),
+        (" \t\r\n\u{1c}\u{1d}\u{1e}\u{1f}\u{2003}", true),
+        ("\u{1c}word\u{1f}", false),
+        ("\u{200b}", false),
+    ] {
+        assert_eq!(session::blank(text), blank);
+        assert_eq!(session::nonblank(text.into(), "field").is_err(), blank);
+    }
+}
+
 fn fixture() -> Fixture {
     serde_json::from_str(include_str!("fca_session_messages.json")).unwrap()
 }

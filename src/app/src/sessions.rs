@@ -310,7 +310,11 @@ fn run(
                     NewEntry::new(key, ANSWER, serde_json::to_value(&result)?).answering(row.id),
                 )?;
             }
-            kinds::JOB_FINISHED if row.metadata.get("job") == Some(&id) => {
+            kinds::JOB_FINISHED => {
+                use runtime::engine::read::{Event, Fact};
+                if !matches!(Event::read(row).fact, Fact::JobFinished(end) if end.id == id) {
+                    continue;
+                }
                 if answered {
                     return Ok(());
                 }

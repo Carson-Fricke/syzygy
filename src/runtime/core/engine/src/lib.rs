@@ -53,8 +53,8 @@ pub use agents::{
 };
 pub use branching::{Capabilities, Checkpoint, DurableCheckpoint, Parent};
 pub use compaction::{
-    Compaction, CompactionCheckpoint, ContextPolicy, EvidenceRanker, estimate_tokens,
-    retiring_prefix, select_evidence,
+    Compaction, CompactionCheckpoint, ContextPolicy, EvidenceRanker, estimate_bytes,
+    estimate_tokens, retiring_prefix, select_evidence,
 };
 pub use configuration::Agent;
 pub use context::{canonical_json, render};

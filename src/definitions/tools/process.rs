@@ -505,7 +505,11 @@ fn text(error: impl std::fmt::Display) -> String {
 }
 
 fn permitted(command: &shell::Command) -> Result<(), String> {
-    if command.permissions == PermissionMode::ReadOnly {
+    command_access(command.permissions)
+}
+
+pub fn command_access(mode: PermissionMode) -> Result<(), String> {
+    if crate::approve::ActionKind::Command.decision(mode) == Some(false) {
         return Err("read-only".into());
     }
     Ok(())

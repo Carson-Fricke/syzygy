@@ -1,0 +1,118 @@
+//! Scale the title logo and select the chat, workflow and fork icons.
+use super::{ACTIVE_CHAT, MUTED, RUNNING_CHAT, icon};
+use crate::desktop::Chat;
+use gpui::{prelude::*, *};
+use gpui_component::IconName;
+use std::sync::{Arc, LazyLock};
+
+// GPUI samples the full texture directly. Filter once per physical size so
+// the thin arcs stay smooth, including when moving between displays.
+struct TitleLogo;
+
+impl Asset for TitleLogo {
+    type Source = u32;
+    type Output = Arc<RenderImage>;
+
+    fn load(side: u32, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        Self::render(side)
+    }
+}
+
+impl TitleLogo {
+    // The asset future must be static and Send. It cannot borrow App.
+    async fn render(side: u32) -> Arc<RenderImage> {
+        let mut pixels = image::load_from_memory(include_bytes!("../../../assets/syzygy.png"))
+            .expect("valid embedded Syzygy logo")
+            .resize_exact(side, side, image::imageops::FilterType::Lanczos3)
+            .into_rgba8();
+        // RenderImage stores BGRA.
+        for pixel in pixels.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+    }
+}
+
+pub(super) fn title_logo() -> impl IntoElement {
+    const SIDE: f32 = 23.;
+    img(|window: &mut Window, cx: &mut App| {
+        let side = (SIDE * window.scale_factor()).ceil() as u32;
+        window.use_asset::<TitleLogo>(&side, cx).map(Ok)
+    })
+    .size(px(SIDE))
+    .flex_none()
+}
+
+pub(in crate::desktop) fn glyph(path: &str, rgb: u32) -> Arc<Image> {
+    stroked_glyph(path, rgb, 1.7)
+}
+
+fn stroked_glyph(path: &str, rgb: u32, width: f32) -> Arc<Image> {
+    // GPUI 0.2.2 passes in-memory SVG pixels through as RGBA to a BGRA renderer.
+    let [_, r, g, b] = rgb.to_be_bytes();
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#{b:02x}{g:02x}{r:02x}" stroke-width="{width}" stroke-linejoin="round" stroke-linecap="round"><path d="{path}"/></svg>"##
+    );
+    Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
+}
+
+pub(super) static FORK: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    glyph(
+        "M8 5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M21 5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M14.5 19a2.5 2.5 0 1 1-5 0a2.5 2.5 0 1 1 5 0Z M5.5 7.5v1A3.5 3.5 0 0 0 9 12h6.5a3 3 0 0 0 3-3V7.5 M12 12v4.5",
+        0xffffff,
+    )
+});
+
+fn bubble(color: u32) -> Arc<Image> {
+    stroked_glyph(
+        "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3Z",
+        color,
+        2.,
+    )
+}
+
+pub(in crate::desktop) static BUBBLE: LazyLock<[Arc<Image>; 2]> =
+    LazyLock::new(|| [0xaaaab5, ACTIVE_CHAT].map(bubble));
+static RUNNING_BUBBLE: LazyLock<Arc<Image>> = LazyLock::new(|| bubble(RUNNING_CHAT));
+static FLOW: LazyLock<[Arc<Image>; 2]> = LazyLock::new(|| {
+    [0xaaaab5, ACTIVE_CHAT].map(|color| {
+        glyph(
+            "M3 3h7v6H3zM14 15h7v6h-7zM6.5 9v6q0 3 3 3H14M10 6h4q3 0 3 3v2",
+            color,
+        )
+    })
+});
+impl Chat {
+    pub(in crate::desktop) fn symbol(&self, active: bool, phase: bool) -> AnyElement {
+        let tone = if self.busy {
+            RUNNING_CHAT
+        } else if active {
+            ACTIVE_CHAT
+        } else {
+            MUTED
+        };
+        let (symbol, color) = if !self.approvals.is_empty() {
+            (IconName::Bell, 0xe9bc79)
+        } else if phase || self.agent {
+            (IconName::Bot, tone)
+        } else if self.fork_at.is_some() {
+            (IconName::Redo2, tone)
+        } else {
+            let image = if self.workflow.is_some() {
+                &FLOW[usize::from(active)]
+            } else if self.busy {
+                &RUNNING_BUBBLE
+            } else {
+                &BUBBLE[usize::from(active)]
+            };
+            return img(Arc::clone(image))
+                .size(px(16.))
+                .flex_none()
+                .into_any_element();
+        };
+        icon(symbol, 15.)
+            .text_color(rgb(color))
+            .flex_none()
+            .into_any_element()
+    }
+}

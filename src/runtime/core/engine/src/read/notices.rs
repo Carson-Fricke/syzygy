@@ -1,5 +1,51 @@
 //! Runtime notices and transport failures.
 use super::*;
+use syzygy_runtime_contracts::session::SessionMessage;
+
+const RETRY: &str = "providerRecovery";
+const CONTINUATION: &str = "continuation";
+const CHILD_RECOVERY: &str = "childRecovery";
+const CHILD_BLOCKED: &str = "childBlocked";
+
+/// The recovery facts a host can render, including older records without timing details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recovery<'a> {
+    Retry(Option<&'a str>),
+    Continuation(&'a str),
+    Interrupted,
+    ChildRecovering,
+    ChildBlocked,
+}
+
+impl<'a> Recovery<'a> {
+    pub fn read(message: &'a SessionMessage) -> Option<Self> {
+        let content = message.content();
+        if content.source() != sources::RUNTIME {
+            return None;
+        }
+        if message.message_id().starts_with(ids::INTERRUPTED) {
+            return Some(Self::Interrupted);
+        }
+        let fields = content.result()?;
+        if let Some(retry) = fields.get(RETRY) {
+            return Some(Self::Retry(
+                retry.get("failure").and_then(|f| f.get("kind")?.as_str()),
+            ));
+        }
+        if fields.contains_key(CONTINUATION) {
+            return Some(Self::Continuation(
+                fields.get("failure")?.get("kind")?.as_str()?,
+            ));
+        }
+        if fields.contains_key(CHILD_RECOVERY) {
+            return Some(Self::ChildRecovering);
+        }
+        if fields.contains_key(CHILD_BLOCKED) {
+            return Some(Self::ChildBlocked);
+        }
+        None
+    }
+}
 
 /// A notice from the engine to the conversation's model and operator, or to
 /// a supervisor about a child.
@@ -126,7 +172,7 @@ fn notice_kind(message: &StoredMessage) -> Option<NoticeKind> {
         return Some(NoticeKind::Interrupted);
     }
     let failure = |value: Option<&Value>| value.and_then(Failure::read);
-    if let Some(recovery) = message.result("providerRecovery") {
+    if let Some(recovery) = message.result(RETRY) {
         let delay = recovery.get("delaySeconds").and_then(Value::as_f64)?;
         return Some(NoticeKind::Recovery {
             invocation: string(recovery.get("invocationId"))?,
@@ -135,7 +181,7 @@ fn notice_kind(message: &StoredMessage) -> Option<NoticeKind> {
             failure: failure(recovery.get("failure")),
         });
     }
-    if let Some(continuation) = message.result("continuation") {
+    if let Some(continuation) = message.result(CONTINUATION) {
         let at = continuation.get("resume_at").and_then(Value::as_f64)?;
         let at = SystemTime::UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(at).ok()?)?;
         let failure = failure(message.result("failure"));
@@ -166,13 +212,13 @@ fn notice_kind(message: &StoredMessage) -> Option<NoticeKind> {
             reason: reason.as_str()?.to_owned(),
         });
     }
-    if let Some(report) = message.result("childRecovery") {
+    if let Some(report) = message.result(CHILD_RECOVERY) {
         return Some(NoticeKind::ChildRecovering {
             child: string(report.get("sub_agent_id"))?,
             failure: failure(report.get("failure")),
         });
     }
-    if let Some(report) = message.result("childBlocked") {
+    if let Some(report) = message.result(CHILD_BLOCKED) {
         return Some(NoticeKind::ChildBlocked {
             child: string(report.get("sub_agent_id"))?,
             role: string(report.get("role")).unwrap_or_default(),

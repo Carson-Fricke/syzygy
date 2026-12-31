@@ -19,17 +19,7 @@ const PASTE: &str = if cfg!(target_os = "macos") {
 #[gpui::test]
 fn image_paste_uses_selection_and_sends_the_actual_file_while_busy(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
-    let home = support::home(dir.path());
-    let store = support::chats_with(&home);
-    store.create("chat", &support::binding(dir.path())).unwrap();
-    let start = Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
-    let (view, cx) = mount_desktop(cx, start);
-    cx.update(|w, cx| {
-        view.update(cx, |d, cx| {
-            d.focus_input(w, cx);
-            d.chats[0].busy = true;
-        })
-    });
+    let (view, cx) = busy_chat(cx, dir.path());
     cx.write_to_clipboard(ClipboardItem::new_string("See 🌒 here!".into()));
     cx.simulate_keystrokes(PASTE);
     cx.simulate_keystrokes("left shift-left shift-left shift-left shift-left");
@@ -52,7 +42,7 @@ fn image_paste_uses_selection_and_sends_the_actual_file_while_busy(cx: &mut gpui
                 .all(|e| !matches!(e.fact, runtime::engine::read::Fact::Input(_)))
         );
     });
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes("enter enter");
     cx.run_until_parked();
     cx.update(|_, cx| {
         let d = view.read(cx);
@@ -81,6 +71,37 @@ fn image_paste_uses_selection_and_sends_the_actual_file_while_busy(cx: &mut gpui
             d.store.engine().file(&file.sha256).unwrap().unwrap(),
             image.bytes
         );
+    });
+}
+
+#[gpui::test]
+fn taking_back_a_queued_image_restores_the_attachment(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let (view, cx) = busy_chat(cx, dir.path());
+    let image = picture(42);
+    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+    cx.simulate_keystrokes(PASTE);
+    cx.run_until_parked();
+    let send = cx.debug_bounds("send-button-1").unwrap().center();
+    cx.simulate_click(send, Modifiers::default());
+    cx.simulate_keystrokes("tab");
+    cx.simulate_click(send, Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| {
+        assert_eq!(&*d.chats[0].queued[0].prompt.images[0].bytes, image.bytes);
+        assert!(d.tabs[&d.focused].images.is_empty());
+    });
+    let row = cx.debug_bounds("queued-0-0").unwrap();
+    cx.simulate_click(
+        point(row.right() - px(11.), row.center().y),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    view.read_with(cx, |d, cx| {
+        assert!(d.chats[0].queued.is_empty());
+        let tab = &d.tabs[&d.focused];
+        assert_eq!(tab.input.read(cx).value().as_ref(), "[Image 1]");
+        assert_eq!(&*tab.prompt(cx).unwrap().images[0].bytes, image.bytes);
     });
 }
 
@@ -121,7 +142,8 @@ fn image_files_survive_failed_sends_and_follow_marker_edits(cx: &mut gpui::TestA
             assert_eq!(prompt.text.trim(), "[Attached image 1]");
             assert_eq!(prompt.images.len(), 1);
             assert_eq!(&*prompt.images[0].bytes, other.bytes);
-            d.preview_submission(d.active, prompt.id, prompt.text, w, cx);
+            d.chats[d.active].submitted =
+                Some(d.take_submission(Destination::Chat(d.active), prompt.id, prompt.text, w, cx));
             assert!(d.tabs[&id].images.is_empty());
             d.receive(d.active, Update::Finished(Err("offline".into())), w, cx);
             assert_eq!(d.tabs[&id].input.read(cx).value().trim(), "[Image 2]");
@@ -146,17 +168,7 @@ fn image_files_survive_failed_sends_and_follow_marker_edits(cx: &mut gpui::TestA
 #[gpui::test]
 fn typed_markers_are_literal_and_bad_images_block_send(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
-    let home = support::home(dir.path());
-    let store = support::chats_with(&home);
-    store.create("chat", &support::binding(dir.path())).unwrap();
-    let start = Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
-    let (view, cx) = mount_desktop(cx, start);
-    cx.update(|w, cx| {
-        view.update(cx, |d, cx| {
-            d.focus_input(w, cx);
-            d.chats[0].busy = true;
-        });
-    });
+    let (view, cx) = busy_chat(cx, dir.path());
     let path = dir.path().join("private.png");
     std::fs::write(&path, picture(42).bytes).unwrap();
     let literal = format!("[Image 1] {} ", path.display());
@@ -177,6 +189,7 @@ fn typed_markers_are_literal_and_bad_images_block_send(cx: &mut gpui::TestAppCon
             assert_eq!(tab.images.len(), 1);
             assert!(matches!(tab.images[0].preview, Some(Err(_))));
             assert!(tab.prompt(cx).is_none());
+            assert!(tab.send_menu.is_none());
             assert!(d.chats[0].transcript.turns.is_empty());
             d.remove_image(id, "[Image 2]", w, cx);
             let prompt = d.tabs[&id].prompt(cx).unwrap();

@@ -978,7 +978,12 @@ fn direct_collaboration_needs_an_explicit_plaintext_marker() {
         account: "mock".into(),
         model_id: "mock".into(),
     };
-    for name in ["spawn_agent", "send_message", "followup_task"] {
+    for name in [
+        "spawn_agent",
+        "send_message",
+        "followup_task",
+        "custom_task",
+    ] {
         for (marker, expected) in [
             (None, Assignment::Encrypted),
             (Some(json!(null)), Assignment::Encrypted),
@@ -989,7 +994,16 @@ fn direct_collaboration_needs_an_explicit_plaintext_marker() {
             if let Some(value) = marker {
                 item["encrypted_function_args"] = value;
             }
-            let reply = crate::wire::reply(&binding, "r".into(), vec![item], None).unwrap();
+            let declared = syzygy_runtime_contracts::model::AssignmentTool {
+                namespace: Some("collaboration".into()),
+                name: name.into(),
+            };
+            let ordinary =
+                crate::wire::reply(&binding, "r".into(), vec![item.clone()], None, &[]).unwrap();
+            assert_eq!(ordinary.calls[0].assignment, None);
+            let reply =
+                crate::wire::reply(&binding, "r".into(), vec![item], None, &[declared]).unwrap();
+            crate::wire::native_output(&binding, &reply).unwrap();
             assert_eq!(reply.calls[0].assignment, Some(expected));
         }
     }

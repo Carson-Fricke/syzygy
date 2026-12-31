@@ -117,12 +117,40 @@ fn renamed(mut tool: NativeTool, name: &str) -> RegisteredTool {
     } = &mut tool.declaration
     {
         *n = name.to_owned();
-        if name == "read_file" {
-            *description="Read a workspace file. Use a one-based offset and line limit for text. Images and PDFs are returned whole.".into();
-            *schema = json!({"type":"object","properties":{
-                "file_path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},
-                "required":["file_path"],"additionalProperties":false});
-        }
+        let (summary, properties, required) = match name {
+            "read_file" => (
+                "Read a workspace file. Use a one-based offset and line limit for text. Images and PDFs are returned whole.",
+                json!({"file_path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}}),
+                vec!["file_path"],
+            ),
+            "write_file" => (
+                "Create or overwrite a workspace file with UTF-8 text. Missing parent directories are created.",
+                json!({"file_path":{"type":"string"},"content":{"type":"string"}}),
+                vec!["file_path", "content"],
+            ),
+            "edit_file" => (
+                "Replace exact text in a workspace file. Supply a unique match or set replace_all. An empty old_string creates a missing file or fills a blank one.",
+                json!({"file_path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean","default":false}}),
+                vec!["file_path", "old_string", "new_string"],
+            ),
+            "find_files" => (
+                "Find workspace files matching a glob pattern under the given directory. The path defaults to the workspace root.",
+                json!({"pattern":{"type":"string"},"path":{"type":"string"}}),
+                vec!["pattern"],
+            ),
+            "search_files" => (
+                "Search workspace files using a regular expression. Returns matching paths by default. Use content for lines or count for match totals.",
+                json!({"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"type":{"type":"string"},
+                "output_mode":{"type":"string","enum":["files_with_matches","content","count"]},
+                "-i":{"type":"boolean"},"-o":{"type":"boolean"},"-n":{"type":"boolean"},"multiline":{"type":"boolean"},
+                "-A":{"type":"integer","minimum":0},"-B":{"type":"integer","minimum":0},"-C":{"type":"integer","minimum":0},"context":{"type":"integer","minimum":0},
+                "offset":{"type":"integer","minimum":0},"head_limit":{"type":"integer","minimum":0}}),
+                vec!["pattern"],
+            ),
+            _ => return tool.into(),
+        };
+        *description = summary.into();
+        *schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     }
     tool.into()
 }
@@ -210,7 +238,7 @@ impl Local {
             })
             .collect();
         let configured = mcp.as_ref().is_some_and(|p| p.is_file());
-        for spec in syzygy_local_tools::mcp::specs(configured) {
+        for (method, spec) in mcp::specs(configured) {
             let config = mcp.clone();
             let sessions = sessions.clone();
             let ws = workspace.clone();
@@ -225,7 +253,7 @@ impl Local {
                         config.as_deref(),
                         &ws,
                         approval.as_ref(),
-                        &ctx.tool,
+                        *method,
                         args,
                     )
                 },
@@ -290,6 +318,13 @@ pub fn names() -> [String; 4] {
         Dsh(vec![]).id(),
         Plain::default().id(),
     ]
+}
+
+mod mcp;
+/// Function declaration shared by native and MCP tools.
+pub(crate) fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"name":name,"description":description,
+        "parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
 }
 
 mod codex_profile;

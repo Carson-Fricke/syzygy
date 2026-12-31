@@ -19,8 +19,14 @@ use std::{sync::OnceLock, time::Duration};
 use syzygy_local_tools::web::http_url;
 use transport::{Connection, Geometry, Message};
 
-use syzygy_local_tools::web::{BrowserRequest, PageAction};
-type Reply = mpsc::SyncSender<std::result::Result<String, String>>;
+use syzygy_local_tools::web::{BrowserRequest, BrowserResult, BrowserTab, PageAction};
+
+enum Response {
+    Local(BrowserResult),
+    Native(String),
+}
+
+type Reply = mpsc::SyncSender<std::result::Result<Response, String>>;
 const TIMEOUT: Duration = Duration::from_secs(25);
 static WINDOW: OnceLock<async_channel::Sender<Incoming>> = OnceLock::new();
 
@@ -35,7 +41,10 @@ enum Incoming {
     Stopped(String),
 }
 
-pub(crate) fn call(chat: &str, args: &BrowserRequest) -> std::result::Result<String, ToolError> {
+pub(crate) fn call(
+    chat: &str,
+    args: &BrowserRequest,
+) -> std::result::Result<BrowserResult, ToolError> {
     let (reply, rx) = mpsc::sync_channel(1);
     WINDOW
         .get()
@@ -49,7 +58,10 @@ pub(crate) fn call(chat: &str, args: &BrowserRequest) -> std::result::Result<Str
     let data = rx
         .recv_timeout(TIMEOUT)
         .map_err(|_| "Browser unavailable or timed out")??;
-    automation::output(args, data)
+    match data {
+        Response::Local(result) => Ok(result),
+        Response::Native(raw) => automation::output(args, raw),
+    }
 }
 
 fn address(text: &str) -> std::result::Result<String, String> {
@@ -329,7 +341,7 @@ impl Desktop {
                 match self.browser_tool(&chat, &args, reply.clone(), w, cx) {
                     Ok(None) => {}
                     Ok(Some(value)) => {
-                        let _ = reply.send(Ok(value));
+                        let _ = reply.send(Ok(Response::Local(value)));
                     }
                     Err(e) => {
                         let _ = reply.send(Err(e));
@@ -413,7 +425,7 @@ impl Desktop {
         reply: Reply,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> std::result::Result<Option<String>, String> {
+    ) -> std::result::Result<Option<BrowserResult>, String> {
         let index = self
             .chats
             .iter()
@@ -428,7 +440,7 @@ impl Desktop {
                 .find(|id| self.tabs[id].page.index == index)
                 .ok_or("Open this chat in a pane first")?;
             let id = self.open_beside_chat(at, url.to_string(), w, cx);
-            return Ok(Some(json!({"tab":id,"status":"opening"}).to_string()));
+            return Ok(Some(BrowserResult::Opening(id)));
         }
         let mut tabs = self
             .tabs
@@ -436,8 +448,16 @@ impl Desktop {
             .filter(|t| t.page.index == index)
             .filter_map(|t| t.browser.as_ref());
         let BrowserRequest::Tab { id, action } = args else {
-            let rows=tabs.map(|p|json!({"tab":p.id,"url":p.url,"title":p.title,"loading":p.loading,"error":p.error})).collect::<Vec<_>>();
-            return Ok(Some(json!(rows).to_string()));
+            let rows = tabs
+                .map(|p| BrowserTab {
+                    tab: p.id,
+                    url: p.url.clone(),
+                    title: p.title.clone(),
+                    loading: p.loading,
+                    error: p.error.clone(),
+                })
+                .collect();
+            return Ok(Some(BrowserResult::Tabs(rows)));
         };
         let id = *id;
         let pane = tabs
@@ -445,13 +465,13 @@ impl Desktop {
             .ok_or("No such browser tab in this chat")?;
         if matches!(action, PageAction::Close) {
             self.close_tab(id, w, cx);
-            return Ok(Some("Closed".into()));
+            return Ok(Some(BrowserResult::Closed));
         }
         if !pane.started {
             return Err(pane
                 .error
                 .clone()
-                .unwrap_or_else(|| "Browser is starting. Check list shortly.".into()));
+                .unwrap_or_else(|| "Browser is starting.".into()));
         }
         let command = automation::command(action, id)?;
         pane.connection

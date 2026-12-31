@@ -2,7 +2,7 @@
 use runtime::{
     contracts::session::{MessageContent, SessionMessage},
     engine::{
-        read::{Event, Fact},
+        read::{Event, Fact, Recovery, failures},
         sources,
     },
 };
@@ -11,21 +11,33 @@ use serde_json::Value;
 /// notices as their text, and a tool result as what the tool reported.
 pub fn render(message: &SessionMessage) -> String {
     let content = message.content();
-    if content.source() == sources::RUNTIME
-        && let Some(fields) = content.result()
-        && let Some(failure) = fields
-            .get("providerRecovery")
-            .map(|item| &item["failure"])
-            .or_else(|| {
-                fields.get("failure").filter(|failure| {
-                    fields.contains_key("continuation") && failure["kind"] == "provider_truncated"
-                })
-            })
-    {
-        let guidance = if failure["kind"] == "provider_truncated" {
-            "Continue with a smaller step and a shorter response."
-        } else {
-            "Continue the existing task from retained messages and tool results. Reconcile retained job IDs before resubmitting work. If the response was unusable, take a smaller actionable step."
+    if let Some(recovery) = Recovery::read(message) {
+        let guidance = match recovery {
+            Recovery::Retry(Some(failures::TRUNCATED))
+            | Recovery::Continuation(failures::TRUNCATED) => {
+                "Continue with a smaller step and a shorter response."
+            }
+            Recovery::Retry(_) => {
+                "Continue the existing task from retained messages and tool results. Reconcile retained job IDs before resubmitting work. If the response was unusable, take a smaller actionable step."
+            }
+            Recovery::Continuation(failures::COMPLETION_REQUIRED) => {
+                "Use the advertised completion tool through a native tool call. Tool-call markup in answer text does not execute. Submit the current completion contract without repeating completed work."
+            }
+            Recovery::Continuation(failures::SCHEMA_LOOP) => {
+                "Check the tool schema and repair rejected arguments from their exact violations before retrying."
+            }
+            Recovery::Continuation(_) => {
+                "Resume from retained results and pending job IDs. Reconcile uncertain mutations before any new submission. If an approach repeatedly fails, change it, use smaller executable steps, or return a scoped technical blocker to your supervisor."
+            }
+            Recovery::Interrupted => {
+                "Inspect retained job IDs and results before intentionally starting new work."
+            }
+            Recovery::ChildRecovering => {
+                "Inspect retained outcomes and redirect if useful. Do not duplicate pending submissions."
+            }
+            Recovery::ChildBlocked => {
+                "Check retained results and pending job IDs before redirecting or cancelling the child. Do not duplicate its submissions."
+            }
         };
         return format!("{} {guidance}", content.text());
     }
@@ -38,7 +50,7 @@ pub fn render(message: &SessionMessage) -> String {
             .get("report_format")
             .and_then(Value::as_str)
             .or_else(|| {
-                if fields.contains_key("agent_route") {
+                if runtime::contracts::model::AgentRoute::from_fields(fields).is_some() {
                     return Some("codex");
                 }
                 match fields.get("tool")?.as_str()? {
@@ -76,6 +88,16 @@ pub fn tool_output(content: &MessageContent) -> String {
     let detail = |key: &str| failure.and_then(|failure| failure.get(key));
     let message = detail("message").and_then(Value::as_str);
     let mut error = message.unwrap_or(content.text()).to_owned();
+    if content.source() == sources::TOOL && content.correlation().is_some() {
+        if detail("invalid_object") == Some(&Value::Bool(true)) {
+            error.push_str(". Send one raw JSON object.");
+        }
+        match detail("kind").and_then(Value::as_str) {
+            Some(failures::PENDING_RETURNS) => error.push_str(" End your response to wait. Request operator input after the results arrive if a human decision is still required."),
+            Some(failures::DESTINATION_MISMATCH) => error.push_str(" A different destination requires a fresh plaintext task."),
+            _ => {}
+        }
+    }
     if detail("certainty").is_some_and(|certainty| certainty == "unknown_outcome") {
         error.push_str(UNKNOWN_OUTCOME);
     }

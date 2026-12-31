@@ -32,7 +32,7 @@ impl Turn<'_> {
             .map(|&(start, stop)| {
                 messages[start..stop]
                     .iter()
-                    .map(|message| message.message.clone())
+                    .map(|message| context::evidence(message, engine.host()))
                     .collect()
             })
             .collect();

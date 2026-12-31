@@ -130,8 +130,12 @@ fn issue(issue: files::FileIssue) -> String {
     let message = match issue {
         FileIssue::Failure(message) => return message,
         FileIssue::Refused(message) => message,
-        issue @ (FileIssue::Missing(_) | FileIssue::SearchPath { .. } | FileIssue::Binary(_)) => {
-            crate::files::read_issue(issue)
+        issue @ (FileIssue::Missing(_)
+        | FileIssue::SearchPath { .. }
+        | FileIssue::Binary(_)
+        | FileIssue::ChangedDuringApproval(_)) => crate::files::read_issue(issue),
+        FileIssue::Stale => {
+            "Read the current version of this file before editing or overwriting it.".into()
         }
         FileIssue::Unchanged => {
             "No changes to make: old_string and new_string are exactly the same.".into()
@@ -285,7 +289,7 @@ fn write_versioned(
         setup.approve.as_ref(),
         version.previous,
     );
-    changed(setup, "Write", arguments, result, version)
+    changed(setup, "Write", arguments, result.map_err(issue), version)
 }
 
 /// Claude Code's Edit.

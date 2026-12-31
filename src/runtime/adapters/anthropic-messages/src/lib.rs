@@ -16,10 +16,10 @@
 pub mod catalog;
 // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
 pub mod claude_subscription;
-mod schema;
 mod stream;
 mod usage;
 mod wire;
+pub use wire::finish_outcome;
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -397,9 +397,8 @@ impl Codec for Messages<'_> {
         let payload = body.to_string();
         let continuation = (!request.options.provider_tools.is_empty()).then(|| Continuation {
             post: self.post.clone(),
-            body,
+            paused: wire::Paused::new(body),
             cancellation: request.options.cancellation.clone(),
-            prior: Vec::new(),
         });
         Ok(Body::new(request, payload, move |response| {
             let response = validate_stream(response)?;

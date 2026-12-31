@@ -172,9 +172,9 @@ impl<'s> Unit<'s> {
         }
     }
 
-    pub(super) fn row(self) -> Value {
+    pub(super) fn row(self, host: &dyn crate::Host) -> Value {
         match self {
-            Self::Message(message) => row(&message.message),
+            Self::Message(message) => row(&context::evidence(message, host)),
             Self::Summary(checkpoint) => synthetic(
                 &format!("checkpoint:{}", checkpoint.n),
                 "outgoing",
@@ -243,7 +243,7 @@ pub(super) fn plan<'s>(
     let links: Vec<ContextEntry> = units.iter().map(|unit| unit.links()).collect();
     let costs: Vec<usize> = units
         .iter()
-        .map(|unit| host.estimate_tokens(&unit.row().to_string()))
+        .map(|unit| host.estimate_tokens(&unit.row(host).to_string()))
         .collect();
     let policy = &compaction.policy;
     let original = |end: usize| units[..end].iter().any(|unit| unit.message().is_some());

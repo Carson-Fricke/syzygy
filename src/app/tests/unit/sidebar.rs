@@ -8,7 +8,7 @@ use tempfile::tempdir;
 
 #[test]
 fn dragging_the_sidebar_can_collapse_reopen_and_leave_room_for_the_chat() {
-    use super::{COLLAPSED, MIN_WIDTH, ResizeSidebar, width};
+    use super::resize::{COLLAPSED, MIN_WIDTH, ResizeSidebar, width};
     use gpui::px;
     let mut open = ResizeSidebar::new(px(280.), px(280.));
     let mut closed = ResizeSidebar::new(COLLAPSED, COLLAPSED);
@@ -27,7 +27,7 @@ fn dragging_the_sidebar_can_collapse_reopen_and_leave_room_for_the_chat() {
 
 #[test]
 fn drag_keeps_the_grab_offset_and_ignores_small_reversals_at_the_snap_point() {
-    use super::{COLLAPSED, MIN_WIDTH, ResizeSidebar};
+    use super::resize::{COLLAPSED, MIN_WIDTH, ResizeSidebar};
     use gpui::px;
     let viewport = px(1100.);
     let mut drag = ResizeSidebar::new(px(280.), px(283.));

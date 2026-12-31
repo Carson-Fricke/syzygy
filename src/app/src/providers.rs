@@ -123,11 +123,9 @@ fn definition(id: &str) -> Result<(ProviderSpec, WireKind), ProviderError> {
     ))
 }
 
-#[cfg(feature = "desktop")]
 static SESSION_KEYS: Mutex<std::collections::BTreeMap<String, String>> =
     Mutex::new(std::collections::BTreeMap::new());
 
-#[cfg(feature = "desktop")]
 pub(crate) fn key_source(id: &str) -> Option<(String, bool)> {
     let AuthKind::ApiKey { env } = definition(id).ok()?.0.auth else {
         return None;
@@ -139,7 +137,6 @@ pub(crate) fn key_source(id: &str) -> Option<(String, bool)> {
     Some((env, temporary))
 }
 
-#[cfg(feature = "desktop")]
 pub(crate) enum Connection {
     Connect(Option<String>),
     Disconnect,
@@ -147,7 +144,6 @@ pub(crate) enum Connection {
 
 /// Use the same grants as the CLI. A key entered in Settings lives only in
 /// this process and never replaces an environment variable on disk.
-#[cfg(feature = "desktop")]
 pub(crate) fn change_connection(
     id: &str,
     accounts: &AccountStore,
@@ -210,7 +206,6 @@ fn api_key(spec: &ProviderSpec) -> Result<String, ProviderError> {
     let AuthKind::ApiKey { env } = &spec.auth else {
         return Err(ProviderError::invalid("missing API key source"));
     };
-    #[cfg(feature = "desktop")]
     if let Some(key) = SESSION_KEYS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -571,3 +566,5 @@ pub(crate) fn add(
     }
     Ok(())
 }
+
+pub(crate) mod search;

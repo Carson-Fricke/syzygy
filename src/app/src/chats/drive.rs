@@ -258,11 +258,7 @@ impl Chats {
         let Some(parent) = child.parent else {
             return Ok(());
         };
-        let handle = if child.term > 1 {
-            format!("{agent}#{}", child.term)
-        } else {
-            agent.to_owned()
-        };
+        let handle = runtime::engine::ids::handle(agent, child.term);
         let Some(path) = self.events(&parent, 0)?.into_iter().rev().find_map(|e| {
             let Fact::Awaiting(wait) = e.fact else {
                 return None;
@@ -270,7 +266,7 @@ impl Chats {
             if wait.handle != handle {
                 return None;
             }
-            wait.detail.get("output_file")?.as_str().map(PathBuf::from)
+            syzygy_harness::claude_code::delegation::report_path(&wait)
         }) else {
             return Ok(());
         };
@@ -325,11 +321,10 @@ impl Chats {
     /// lands in the chat, such as new input or a stop, ends the wait early.
     fn wait(&self, chat: &str) -> Result<(), Error> {
         let mut watch = self.engine.watch()?;
-        while let Activity::Scheduled(at) = self.engine.activity(chat)? {
-            let left = at.duration_since(SystemTime::now()).unwrap_or_default();
-            let deadline = Instant::now() + left;
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
+        while let Some(at) = self.continues_at(chat)? {
+            // Recheck the recorded wall-clock deadline after every wake,
+            // including sleep or a clock correction during a long cooldown.
+            while let Ok(left) = at.duration_since(SystemTime::now()) {
                 if left.is_zero() {
                     break;
                 }

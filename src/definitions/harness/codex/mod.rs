@@ -8,8 +8,8 @@
 //! for the sources and Apache License 2.0 notices.
 
 pub(crate) mod collaboration;
-pub use collaboration::MAX_WORKERS;
 pub(crate) use collaboration::report;
+pub use collaboration::{MAX_WORKERS, operator_message};
 pub mod edit;
 mod exec;
 pub mod models;

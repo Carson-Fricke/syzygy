@@ -6,6 +6,8 @@ mod provider;
 pub use exchange::{
     Body, Codec, EventStream, Prepared, Response, SessionCodec, Transport, dispatch,
 };
+mod route;
+pub use route::AgentRoute;
 mod results;
 mod tools;
 mod usage;
@@ -356,10 +358,25 @@ impl Default for Support {
     }
 }
 
+/// A direct function whose arguments can contain an opaque task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssignmentTool {
+    pub namespace: Option<String>,
+    pub name: String,
+}
+
+impl AssignmentTool {
+    pub fn matches(&self, namespace: Option<&str>, name: &str) -> bool {
+        self.namespace.as_deref() == namespace && self.name == name
+    }
+}
+
 /// Presentation choices made by the harness, independent of transport capabilities.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Presentation {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub assignment_tools: Vec<AssignmentTool>,
     pub script_execution: bool,
     pub turn_notes: bool,
     pub cache_last_turn: bool,

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use syzygy_runtime_contracts::session::blank;
 use syzygy_runtime_storage::{Hold, LogError, NewEntry, Write};
 use syzygy_workflow_graph::{Outcome, Position};
 
@@ -26,7 +27,7 @@ use crate::{
     },
     read::Awaiting,
     state::Schedule,
-    turn::{Ended, TurnOutcome, blank},
+    turn::{Ended, TurnOutcome},
 };
 
 fn phase_entry(phase: &str, attempt: u64, event: &str, mut body: Map<String, Value>) -> NewEntry {

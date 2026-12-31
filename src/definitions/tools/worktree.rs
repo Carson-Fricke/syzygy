@@ -163,7 +163,7 @@ pub fn linked(
 }
 
 fn idle(ctx: &ToolContext, path: &Path) -> Result<(), String> {
-    let busy = "A task may still be running in this worktree. Wait for it or keep the worktree.";
+    let busy = "A task may still be running in this worktree.";
     let agents = ctx
         .engine
         .agents(&ctx.conversation)
@@ -262,11 +262,7 @@ pub fn remove(
     if check(root, from, branch, discard)? != (force, tip.clone()) {
         return Err("The worktree changed during approval.".into());
     }
-    ctx.record_intent(&format!(
-        "Check {branch} and {} before repeating {description}",
-        root.display()
-    ))
-    .map_err(|e| e.to_string())?;
+    ctx.record_intent(&description).map_err(|e| e.to_string())?;
     return_before_removal(ctx, root, from)?;
     let mut remove = git(from);
     remove.args(["worktree", "remove"]);

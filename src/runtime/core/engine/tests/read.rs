@@ -83,6 +83,36 @@ fn notices(transcript: &Transcript) -> Vec<NoticeKind> {
 }
 
 #[test]
+fn workspace_reads_keep_first_operator_input_and_count_conversations_once() {
+    use syzygy_runtime_engine::read::RequestUsage;
+    let f = fixture(memory());
+    f.chat("empty");
+    f.chat("active");
+    f.engine
+        .deliver("active", incoming("context", "Other text", "tool"))
+        .unwrap();
+    for (id, text) in [("p1", "Opening"), ("p2", "Follow-up")] {
+        f.script.reply(&format!("reply-{id}"), "Done.", &[]);
+        f.engine.send("active", id, text, Value::Null).unwrap();
+        f.turn("active");
+    }
+    let chats = f.engine.chat_summaries().unwrap();
+    assert_eq!(chats.len(), 2);
+    let find = |id: &str| chats.iter().find(|s| s.chat.id == id).unwrap();
+    assert_eq!(find("empty").first_operator_text, None);
+    assert_eq!(
+        find("active").first_operator_text.as_deref(),
+        Some("Opening")
+    );
+    assert_eq!(
+        RequestUsage::conversations(&f.engine)
+            .unwrap()
+            .collect::<Vec<_>>(),
+        ["active"]
+    );
+}
+
+#[test]
 fn scheduled_tool_input_starts_a_turn_but_attached_context_does_not() {
     let f = fixture(memory());
     f.chat("chat");

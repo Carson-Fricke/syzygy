@@ -409,7 +409,10 @@ impl Resolution {
         a.model == b.model
             && a.binding == b.binding
             && a.harness == b.harness
-            && self.provider_model.contract == next.provider_model.contract
+            && WireContract::accepts(
+                next.provider_model.contract.as_ref(),
+                self.provider_model.contract.as_ref(),
+            )
     }
     fn appends(&self, next: &Self, change: Increment) -> bool {
         self.continues(next) && next.provider_model.support.incremental.contains(&change)
@@ -502,7 +505,10 @@ impl Resolution {
                 Reprocess::Destination,
                 a.binding.provider != b.binding.provider
                     || a.binding.account != b.binding.account
-                    || self.provider_model.contract != next.provider_model.contract,
+                    || !WireContract::accepts(
+                        next.provider_model.contract.as_ref(),
+                        self.provider_model.contract.as_ref(),
+                    ),
             ),
             (Reprocess::Model, a.model != b.model),
             (Reprocess::Harness, a.harness != b.harness),

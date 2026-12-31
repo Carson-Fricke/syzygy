@@ -585,6 +585,44 @@ fn a_crashed_call_is_answered_as_interrupted_and_the_rest_are_skipped() {
 }
 
 #[test]
+fn a_long_rate_limit_waits_until_the_recorded_deadline_and_resumes_once() {
+    use syzygy_runtime_contracts::model::ErrorKind;
+    use syzygy_runtime_engine::read::Transcript;
+
+    let f = fixture(memory());
+    f.chat("chat");
+    let delay = Duration::from_secs(7_784);
+    let error = ProviderError::new(
+        ErrorKind::Transient {
+            retry_after: Some(delay),
+        },
+        "Rate limited",
+    )
+    .with_status(429);
+    f.script.then(vec![Step::Fail(error)]);
+    f.script.reply("resumed", "Back again.", &[]);
+    f.engine
+        .send("chat", "prompt", "Hello?", Value::Null)
+        .unwrap();
+    let at = UNIX_EPOCH + Duration::from_millis(f.clock.millis()) + delay;
+    let read = || Transcript::new(f.engine.events("chat", Window::default()).unwrap());
+    let first = f.turn("chat");
+    assert_eq!((first.requests, first.ended), (1, Ended::Scheduled(at)));
+    let retry = read().retry.unwrap();
+    assert_eq!((retry.at, retry.attempt, retry.later), (at, 1, true));
+    assert_eq!(retry.failure.unwrap().status, Some(429));
+    f.clock.advance(delay - Duration::from_millis(1));
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Scheduled(at));
+    assert_eq!(f.turn("chat").requests, 0);
+    f.clock.advance(Duration::from_millis(1));
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+    let resumed = f.turn("chat");
+    assert_eq!((resumed.requests, resumed.ended), (1, Ended::Idle));
+    assert!(read().retry.is_none());
+    assert_eq!(f.script.unplayed(), 0);
+}
+
+#[test]
 fn provider_failures_retry_in_the_turn_then_continue_later() {
     let f = fixture(memory());
     f.chat("chat");
@@ -867,10 +905,11 @@ fn a_client_error_blocks_until_new_input_and_tells_the_supervisor() {
     assert_eq!(
         told[0].1,
         "Child researcher (child) is blocked: the provider rejected its model request as a client \
-        error (provider_rejected, HTTP 400): context too long. It will not continue automatically. \
-        It resumes when it receives a new message, for example after the cause is fixed; it can also \
-        be redirected or cancelled. Its retained results and pending job IDs remain available; do not \
-        duplicate its submissions."
+        error (provider_rejected, HTTP 400): context too long. It resumes when it receives a new message."
+    );
+    assert_eq!(
+        f.result("chat", &told[0].0)["childBlocked"]["sub_agent_id"],
+        "child"
     );
     assert_eq!(
         f.engine.activity("chat").unwrap(),
@@ -979,8 +1018,7 @@ fn continuations_tell_the_supervisor_at_the_first_attempt() {
     assert_eq!(told.len(), 1);
     assert_eq!(
         told[0].1,
-        "Child child encountered a technical interruption and is automatically continuing. \
-        Inspect retained outcomes and redirect if useful; do not duplicate pending submissions."
+        "Child child encountered a technical interruption and is automatically continuing."
     );
     let notice = f.result("chat", &told[0].0);
     assert_eq!(
@@ -1742,11 +1780,8 @@ fn failed_and_skipped_calls_say_nothing_beyond_their_failure() {
 /// The notice a continuation leaves for a failure with this message.
 fn continuation_notice(message: &str) -> String {
     format!(
-        "Automatically continuing this task: {message}. \
-        Resume from retained results and pending job IDs; reconcile uncertain mutations before any new submission. \
-        Repair rejected arguments from their exact violations. If an approach repeatedly fails, change it, \
-        use smaller executable steps, or return a scoped technical blocker to your supervisor. \
-        Routine recovery requires no operator response."
+        "Automatically continuing this task: {}.",
+        message.trim_end_matches('.')
     )
 }
 

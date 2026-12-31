@@ -117,6 +117,20 @@ impl RequestUsage {
         )
     }
 
+    /// Conversations with their own model requests, including agents. Only
+    /// the conversation identifiers are needed for history lookup.
+    pub fn conversations(engine: &Engine) -> Result<impl Iterator<Item = String>, Error> {
+        let query = syzygy_runtime_storage::Query::workspace(engine.workspace())
+            .kinds(&[MODEL])
+            .omit_bodies(&[MODEL])
+            .per_conversation();
+        Ok(engine
+            .log()
+            .read(&query)?
+            .into_iter()
+            .map(|row| row.conversation))
+    }
+
     /// Completed usage for historical reporting, without configuration payloads.
     pub fn history(engine: &Engine, conversation: &str) -> Result<Self, Error> {
         let mut usage = Self::default();

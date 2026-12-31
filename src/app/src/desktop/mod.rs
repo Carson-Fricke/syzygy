@@ -9,12 +9,12 @@ mod navigation;
 mod tabs;
 mod workflow;
 mod workspace;
-use composer::Destination;
+use composer::{Destination, SendMode};
 use layout::{Id, Layout};
 use tabs::Tab;
 use workflow::Workflow;
 mod composer;
-mod context_usage;
+pub(crate) mod context_usage;
 mod editor;
 mod options;
 mod panel;
@@ -22,6 +22,7 @@ mod panel;
 mod power;
 mod preferences;
 mod refresh;
+mod retry;
 mod sidebar;
 mod transcript;
 mod turn_selector;
@@ -63,6 +64,7 @@ actions!(
     syzygy,
     [
         SendPrompt,
+        CycleSendMode,
         ApplySettings,
         OpenSettings,
         NewChat,
@@ -81,7 +83,7 @@ actions!(
     ]
 );
 
-fn shortcuts() -> [KeyBinding; 20] {
+fn shortcuts() -> [KeyBinding; 24] {
     [
         KeyBinding::new("enter", SendPrompt, Some("Composer > Input")),
         KeyBinding::new(
@@ -90,6 +92,10 @@ fn shortcuts() -> [KeyBinding; 20] {
             Some("Composer > Input"),
         ),
         KeyBinding::new("secondary-enter", SendPrompt, Some("Composer > Input")),
+        KeyBinding::new("up", CycleSendMode, Some("SendMenu > Input")),
+        KeyBinding::new("down", CycleSendMode, Some("SendMenu > Input")),
+        KeyBinding::new("tab", CycleSendMode, Some("SendMenu > Input")),
+        KeyBinding::new("shift-tab", CycleSendMode, Some("SendMenu > Input")),
         KeyBinding::new("secondary-\\", SplitRight, Some("Syzygy")),
         KeyBinding::new("secondary-shift-\\", SplitDown, Some("Syzygy")),
         KeyBinding::new("secondary-w", CloseTab, Some("Syzygy")),
@@ -123,6 +129,12 @@ struct Submission {
     draft: String,
     images: Vec<attachments::ImageSlot>,
     target: Destination,
+}
+
+/// Keep the approved message and its recoverable draft together until dispatch.
+struct Outgoing {
+    prompt: PreparedPrompt,
+    submission: Submission,
 }
 
 #[derive(Default)]
@@ -164,6 +176,7 @@ struct Chat {
     /// A run can continue the chat without a new message.
     resumable: bool,
     submitted: Option<Submission>,
+    queued: VecDeque<Outgoing>,
     /// Failed sends whose original composer was closed or already has new text.
     unsent: VecDeque<Submission>,
     /// Actions waiting for the operator, oldest first.
@@ -656,7 +669,7 @@ impl Desktop {
         } else if self.editing {
             self.editing = false;
             cx.notify();
-        } else {
+        } else if !self.dismiss_send_menu(self.focused, cx) {
             cx.propagate();
         }
     }

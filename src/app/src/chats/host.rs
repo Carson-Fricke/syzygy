@@ -97,6 +97,7 @@ fn scoped_registry(
         facts,
         syzygy_local_tools::approve::gate(facts.permissions, approve.clone()),
         browser,
+        providers::search::configured,
     );
     Local {
         tasks: tasks(),
@@ -343,6 +344,10 @@ impl Host for AppHost {
             )]
             .into(),
         })
+    }
+
+    fn legacy_assignment(&self, namespace: Option<&str>, name: &str) -> bool {
+        syzygy_harness::presentation::legacy_assignment(namespace, name)
     }
 
     fn render(&self, message: &SessionMessage, _: Option<&ToolRequest>) -> String {

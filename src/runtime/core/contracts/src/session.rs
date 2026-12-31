@@ -39,7 +39,9 @@ pub fn nonblank(value: String, field: &str) -> Result<String, MessageError> {
     Ok(value)
 }
 
-pub(crate) fn blank(text: &str) -> bool {
+/// The session definition of blank text, including Python's four ASCII
+/// information separators. Applies to field validation and empty replies.
+pub fn blank(text: &str) -> bool {
     text.chars()
         .all(|c| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
 }

@@ -32,7 +32,7 @@ use runtime::{
         sources,
     },
     postgres::PostgresLog,
-    responses::{AccountStore, ChatGpt},
+    responses::AccountStore,
 };
 use settings::Edit;
 use std::{
@@ -366,16 +366,24 @@ fn entry(cli: Cli) -> Result<()> {
         Action::Login(options) => {
             match options.selected() {
                 LoginProvider::Codex => {
-                    accounts.connect_codex(None).map_err(auth_error)?;
+                    providers::change_connection(
+                        "codex",
+                        accounts,
+                        providers::Connection::Connect(None),
+                        |_| Ok(()),
+                    )?;
                     println!("Codex account connected. Use --provider codex.");
                 }
                 LoginProvider::ChatGpt => {
-                    accounts
-                        .sign_in(&ChatGpt::new()?, |url| {
+                    providers::change_connection(
+                        "chatgpt",
+                        accounts,
+                        providers::Connection::Connect(None),
+                        |url| {
                             eprintln!("Open this link in your browser to sign in:\n{url}");
                             Ok(())
-                        })
-                        .map_err(auth_error)?;
+                        },
+                    )?;
                     println!("ChatGPT account connected.");
                 }
                 // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
@@ -385,8 +393,18 @@ fn entry(cli: Cli) -> Result<()> {
         }
         Action::Logout(options) => {
             match options.selected() {
-                LoginProvider::ChatGpt => accounts.forget()?,
-                LoginProvider::Codex => accounts.disconnect_codex()?,
+                LoginProvider::ChatGpt => providers::change_connection(
+                    "chatgpt",
+                    accounts,
+                    providers::Connection::Disconnect,
+                    |_| Ok(()),
+                )?,
+                LoginProvider::Codex => providers::change_connection(
+                    "codex",
+                    accounts,
+                    providers::Connection::Disconnect,
+                    |_| Ok(()),
+                )?,
                 // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
                 LoginProvider::ClaudeSubscription => anthropic::claude_subscription::sign_out()?,
             }
@@ -438,8 +456,9 @@ fn entry(cli: Cli) -> Result<()> {
             let chats = open_chats(&home)?;
             let edits = changes.edits(&home)?;
             if let Some(plan) = settings::plan(&chats, &home, &chat, edits)? {
+                let warning = plan.warning(chats.input_tokens(&chat)?);
                 plan.save(&chats, &chat)?;
-                if let Some(warning) = plan.warning(chats.input_tokens(&chat)?) {
+                if let Some(warning) = warning {
                     eprintln!("Syzygy: {warning}");
                 }
             }

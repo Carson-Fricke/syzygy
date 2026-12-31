@@ -72,7 +72,7 @@ pub fn drive<T: Target>(target: &mut T) -> Result<bool, T::Fault> {
 }
 
 mod trial;
-pub use trial::{TrialResult, TrialStatus, evaluate, run_trial};
+pub use trial::{TrialResult, TrialStatus, evaluate, run_trial, trial_passed};
 
 /// Per-trial committed facts only. The evidence writer advances its own cursor
 /// after publishing each event. Independent forks never contribute usage.

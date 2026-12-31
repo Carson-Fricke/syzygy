@@ -265,6 +265,14 @@ pub fn grep(ws: &Workspace, options: &GrepOptions) -> Result<Page<Hits>, FileIss
     })
 }
 
+#[derive(Debug)]
+pub enum LineText {
+    Text(String),
+    LongMatch,
+    LongLine(u64),
+    LongContext,
+}
+
 /// A line of content-mode output from one file, before its path is put in
 /// front.
 #[derive(Debug)]
@@ -273,7 +281,7 @@ pub enum Shown {
     Line {
         number: u64,
         matched: bool,
-        text: String,
+        text: LineText,
     },
     /// The break between groups of lines that are not next to each other.
     Break,
@@ -336,9 +344,9 @@ impl Sink for Found<'_> {
                 cursor = part.start();
                 for (index, line) in bytes[part].split_inclusive(|&b| b == b'\n').enumerate() {
                     let text = if line.len() > MAX_COLUMNS {
-                        "[Omitted long matching line]".to_owned()
+                        LineText::LongMatch
                     } else {
-                        text(line)
+                        LineText::Text(text(line))
                     };
                     self.lines.push(Shown::Line {
                         number: number + index as u64,
@@ -354,9 +362,9 @@ impl Sink for Found<'_> {
         } else {
             for (index, line) in found.lines().enumerate() {
                 let text = if line.len() > MAX_COLUMNS {
-                    format!("[Omitted long line with {} matches]", self.matches(line))
+                    LineText::LongLine(self.matches(line))
                 } else {
-                    text(line)
+                    LineText::Text(text(line))
                 };
                 self.lines.push(Shown::Line {
                     number: first + index as u64,
@@ -374,9 +382,9 @@ impl Sink for Found<'_> {
     fn context(&mut self, _: &Searcher, context: &SinkContext<'_>) -> Result<bool, io::Error> {
         let line = context.bytes();
         let text = if line.len() > MAX_COLUMNS {
-            "[Omitted long context line]".to_owned()
+            LineText::LongContext
         } else {
-            text(line)
+            LineText::Text(text(line))
         };
         self.lines.push(Shown::Line {
             number: context.line_number().unwrap_or(0),

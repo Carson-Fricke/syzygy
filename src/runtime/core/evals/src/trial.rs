@@ -18,6 +18,22 @@ impl TrialStatus {
         }
     }
 }
+/// One verdict for native and hosted evaluations. Inapplicable and incomplete
+/// trials cannot pass, even when all available checks succeeded.
+pub fn trial_passed(status: &str, checks: impl IntoIterator<Item = bool>, exercised: bool) -> bool {
+    status == TrialStatus::Completed.name() && exercised && checks.into_iter().all(|ok| ok)
+}
+
+#[test]
+fn verdict_requires_execution_coverage_and_every_check() {
+    assert!(trial_passed("completed", [true, true], true));
+    assert!(!trial_passed("completed", [false, true], true));
+    assert!(!trial_passed("completed", [true], false));
+    for status in ["error", "not_applicable", "incomplete"] {
+        assert!(!trial_passed(status, [], true));
+    }
+}
+
 pub struct TrialResult<E> {
     pub status: TrialStatus,
     pub faults: Vec<(&'static str, E)>,

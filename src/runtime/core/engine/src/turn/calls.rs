@@ -177,7 +177,7 @@ impl Turn<'_> {
         let names: BTreeSet<String> = signature.iter().map(|(name, _)| name.clone()).collect();
         if self.policy.observe_tool_failures(signature) {
             let failure = json!({
-                "kind": "tool_schema_loop",
+                "kind": crate::read::failures::SCHEMA_LOOP,
                 "message": SCHEMA_LOOP,
                 "certainty": "not_started",
                 "retry_safe": false,

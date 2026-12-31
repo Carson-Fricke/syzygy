@@ -10,6 +10,9 @@ mod selector;
 #[path = "attachments.rs"]
 mod attachments_tests;
 
+#[path = "composer.rs"]
+mod composer_tests;
+
 #[path = "workflow_chat.rs"]
 mod workflow_chat;
 
@@ -31,6 +34,24 @@ pub(super) fn mount_desktop(
     (view.unwrap(), cx)
 }
 
+fn busy_chat<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    dir: &std::path::Path,
+) -> (Entity<Desktop>, &'a mut gpui::VisualTestContext) {
+    let home = support::home(dir);
+    let store = support::chats_with(&home);
+    store.create("chat", &support::binding(dir)).unwrap();
+    let start = Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.chats[0].busy = true;
+            d.focus_input(w, cx);
+        });
+    });
+    (view, cx)
+}
+
 #[gpui::test]
 fn submitted_prompt_renders_before_confirmation_and_survives_a_racing_input(
     cx: &mut gpui::TestAppContext,
@@ -45,7 +66,13 @@ fn submitted_prompt_renders_before_confirmation_and_survives_a_racing_input(
         view.update(cx, |d, cx| {
             d.set_input("first".into(), w, cx);
             d.chats[0].busy = true;
-            d.preview_submission(0, "local".into(), "first".into(), w, cx);
+            d.chats[0].submitted = Some(d.take_submission(
+                Destination::Chat(0),
+                "local".into(),
+                "first".into(),
+                w,
+                cx,
+            ));
             assert!(d.tabs[&d.focused].input.read(cx).value().is_empty());
             assert!(d.chats[0].transcript.turns.is_empty());
             cx.notify();
@@ -104,7 +131,13 @@ fn failed_submission_restores_the_original_without_overwriting_follow_up_text(
             d.set_input("unsent".into(), w, cx);
             for newer in [false, true] {
                 d.chats[i].busy = true;
-                d.preview_submission(i, "local".into(), "unsent".into(), w, cx);
+                d.chats[i].submitted = Some(d.take_submission(
+                    Destination::Chat(i),
+                    "local".into(),
+                    "unsent".into(),
+                    w,
+                    cx,
+                ));
                 if newer {
                     d.set_input("next".into(), w, cx);
                 }
@@ -239,7 +272,7 @@ fn desktop_splits_share_events_but_keep_independent_drafts(cx: &mut gpui::TestAp
             d.set_input("Message for second".into(), w, cx);
         })
     });
-    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes("enter enter");
     cx.update(|w, cx| {
         view.update(cx, |d, cx| {
             assert_eq!(d.chats[1].transcript.turns[0].prompt, "Message for second");

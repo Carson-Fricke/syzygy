@@ -86,7 +86,14 @@ impl Turn<'_> {
             return self.write(own, &[]);
         };
         match self.write(own, std::slice::from_ref(&report)) {
-            Err(Error::Invalid(_)) => self.write(own, &[]),
+            Err(Error::NotFound(_))
+                if matches!(
+                    self.engine.conversation(&report.conversation),
+                    Err(Error::NotFound(_))
+                ) =>
+            {
+                self.write(own, &[])
+            }
             written => written,
         }
     }
@@ -127,7 +134,7 @@ impl Turn<'_> {
         mut own: Vec<NewEntry>,
     ) -> Result<Next, Error> {
         let n = state.statuses.len() + 1;
-        let detail = if failure["kind"] == "provider_truncated" {
+        let detail = if failure["kind"] == read::failures::TRUNCATED {
             TRUNCATED.trim_end_matches('.')
         } else {
             failure
@@ -150,12 +157,12 @@ impl Turn<'_> {
             n,
             json!({"state": "retry", "at": at, "attempt": attempt, "position": covered, "failure": failure}),
         ));
-        let reported = failure.get("kind").and_then(Value::as_str) != Some("completion_required");
+        let reported = failure.get("kind").and_then(Value::as_str)
+            != Some(crate::read::failures::COMPLETION_REQUIRED);
         let report = if matches!(attempt, 1 | 4 | 16 | 64) && reported {
             let child = &self.conversation.id;
             let text = format!(
-                "Child {child} encountered a technical interruption and is automatically continuing. \
-                Inspect retained outcomes and redirect if useful; do not duplicate pending submissions."
+                "Child {child} encountered a technical interruption and is automatically continuing."
             );
             let mut result = Map::new();
             result.insert(
@@ -184,12 +191,12 @@ impl Turn<'_> {
             .and_then(Value::as_str)
             .unwrap_or("the provider rejected the request")
             .to_owned();
-        if failure["kind"] == "reply_blocked" {
-            let text = format!("{message}. Send a new message to continue.");
+        if failure["kind"] == read::failures::REPLY_BLOCKED {
+            let text = format!("{message}. The conversation resumes when a new message arrives.");
             self.stand(state, covered, failure, own, text, &message, true)?;
             return Ok(Next::Continue);
         }
-        if failure["kind"] == "provider_filtered" {
+        if failure["kind"] == read::failures::FILTERED {
             let text = format!(
                 "The provider filtered this response. {message} The conversation will resume when a new message arrives."
             );
@@ -276,9 +283,7 @@ impl Turn<'_> {
         });
         let text = format!(
             "Child {role} ({child}) is blocked: {reported}. \
-            It will not continue automatically. It resumes when it receives a new message, for example \
-            after the cause is fixed; it can also be redirected or cancelled. Its retained results and \
-            pending job IDs remain available; do not duplicate its submissions."
+            It resumes when it receives a new message."
         );
         let mut result = Map::new();
         result.insert(
@@ -313,11 +318,8 @@ pub(crate) fn notice(
 
 pub(crate) fn continuation_text(detail: &str) -> String {
     format!(
-        "Automatically continuing this task: {detail}. \
-        Resume from retained results and pending job IDs; reconcile uncertain mutations before any new submission. \
-        Repair rejected arguments from their exact violations. If an approach repeatedly fails, change it, \
-        use smaller executable steps, or return a scoped technical blocker to your supervisor. \
-        Routine recovery requires no operator response."
+        "Automatically continuing this task: {}.",
+        detail.trim_end_matches('.')
     )
 }
 
@@ -325,7 +327,7 @@ fn rejection(failure: &Value) -> String {
     let kind = failure
         .get("kind")
         .and_then(Value::as_str)
-        .unwrap_or("provider_rejected");
+        .unwrap_or(read::failures::REJECTED);
     match failure.get("status").filter(|status| !status.is_null()) {
         Some(status) => format!("{kind}, HTTP {status}"),
         None => kind.to_owned(),

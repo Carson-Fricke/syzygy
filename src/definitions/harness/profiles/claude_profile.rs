@@ -369,6 +369,7 @@ impl Local {
         ] {
             let root = workspace.clone();
             let approval = approve.clone();
+            let search = r.tools.get(crate::profiles::web::SEARCH).cloned();
             claude.push(function(
                 Shell,
                 if matches!(name, "CronCreate" | "CronDelete") {
@@ -378,6 +379,11 @@ impl Local {
                 },
                 &extra[name],
                 move |ctx: &ToolContext, args: &Map<String, Value>| {
+                    if name == "WebSearch"
+                        && let Some(tool) = &search
+                    {
+                        return tool.handler.call(ctx, args);
+                    }
                     claude_code::deferred::call(ctx, args, &root, approval.as_ref())
                 },
             ));

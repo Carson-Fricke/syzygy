@@ -155,7 +155,7 @@ fn serve(
         if let Some(key) = event.request {
             if let Some((_, reply)) = pending.lock().unwrap().remove(&key) {
                 let _ = reply.send(if event.event == "result" {
-                    Ok(event.data)
+                    Ok(Response::Native(event.data))
                 } else {
                     Err(event.data)
                 });
@@ -278,7 +278,9 @@ mod tests {
         host.send
             .send(Message::Command(command, Some(reply)))
             .unwrap();
-        let data = answer.recv_timeout(TIMEOUT).unwrap().unwrap();
+        let Response::Native(data) = answer.recv_timeout(TIMEOUT).unwrap().unwrap() else {
+            panic!("expected native result")
+        };
         let result = automation::output(
             &BrowserRequest::Tab {
                 id: 1,
@@ -287,7 +289,10 @@ mod tests {
             data,
         )
         .unwrap();
-        assert!(result.contains("about:blank"), "{result}");
+        assert!(
+            matches!(result, BrowserResult::Page(ref page) if page["url"] == "about:blank"),
+            "{result:?}"
+        );
         host.send
             .send(Message::Command(json!({"id":1,"op":"close"}), None))
             .unwrap();

@@ -8,22 +8,34 @@ use syzygy_runtime_contracts::{OutputChannel, OutputDelta};
 
 #[test]
 fn empty_hosted_replies_keep_their_kind_for_summary_recovery() {
-    for finish in [None, Some("stop"), Some("end_turn")] {
-        assert_eq!(
-            completion_failure(finish, true).unwrap().kind,
-            ErrorKind::Empty
-        );
-        assert!(completion_failure(finish, false).is_none());
-    }
+    use syzygy_runtime_contracts::model::ProviderOutcome::*;
     assert_eq!(
-        completion_failure(Some("length"), true).unwrap().kind,
+        completion_failure(Completed, true).unwrap().kind,
+        ErrorKind::Empty
+    );
+    assert!(completion_failure(Completed, false).is_none());
+    assert_eq!(
+        completion_failure(Truncated, true).unwrap().kind,
         ErrorKind::Truncated
+    );
+    assert_eq!(
+        completion_failure(Filtered, false).unwrap().kind,
+        ErrorKind::Filtered
+    );
+    assert_eq!(
+        completion_failure(Failed, false).unwrap().kind,
+        ErrorKind::Rejected
     );
 }
 
 /// Feed every event; the completion if the stream produced one.
 fn complete(events: &[&str]) -> (Option<StreamCompletion>, Vec<OutputDelta>) {
-    let mut stream = CompletionStream::default();
+    use syzygy_runtime_contracts::model::ProviderOutcome;
+    let mut stream = CompletionStream::new(|reason| match reason {
+        "error" => Some(ProviderOutcome::Failed),
+        "test_limit" => Some(ProviderOutcome::Truncated),
+        _ => None,
+    });
     let mut deltas = Vec::new();
     for event in events {
         match stream.push(event, |delta| deltas.push(delta)) {
@@ -111,4 +123,16 @@ fn malformed_or_truncated_streams_never_complete() {
     for events in cases {
         assert!(complete(events).0.is_none(), "{events:?} completed");
     }
+}
+
+#[test]
+fn the_supplied_classifier_decides_when_a_terminal_call_is_only_a_fragment() {
+    let event = |reason| {
+        json!({"choices":[{"finish_reason":reason,"delta":{"tool_calls":42}}]}).to_string()
+    };
+    let (completion, _) = complete(&[&event("test_limit"), "[DONE]"]);
+    let body = completion.unwrap().body;
+    assert_eq!(body["choices"][0]["finish_reason"], "test_limit");
+    assert_eq!(body["choices"][0]["message"]["tool_calls"], json!([]));
+    assert!(complete(&[&event("length"), "[DONE]"]).0.is_none());
 }

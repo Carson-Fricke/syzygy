@@ -14,7 +14,13 @@ use std::{
 
 type Args = Map<String, Value>;
 mod browser;
-pub use browser::{Browser, BrowserRequest, PageAction};
+pub use browser::{Browser, BrowserRequest, BrowserResult, BrowserTab, PageAction};
+
+#[derive(Debug)]
+pub enum WebResult {
+    Text(String),
+    Browser(BrowserResult<std::path::PathBuf>),
+}
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const PAGE: usize = 16_000;
 
@@ -22,7 +28,7 @@ const PAGE: usize = 16_000;
 /// declarations and the exact instruction for a hosted search.
 #[derive(Clone, Copy)]
 pub enum Action {
-    Search(fn(&str) -> String),
+    Search(fn(&str) -> String, SelectBackend),
     Fetch,
     Browser(Option<Browser>),
 }
@@ -41,17 +47,19 @@ impl Action {
         args: &Args,
         approve: &dyn Approve,
         root: &std::path::Path,
-    ) -> Result<String, ToolError> {
+    ) -> Result<WebResult, ToolError> {
         let ask = |detail: &str| permission(approve, root, &ctx.tool, detail);
         match self {
-            Self::Search(prompt) => search(ctx, args, approve, root, prompt),
-            Self::Fetch => fetch(args, ask),
+            Self::Search(prompt, select) => {
+                search(ctx, args, approve, root, prompt, select).map(WebResult::Text)
+            }
+            Self::Fetch => fetch(args, ask).map(WebResult::Text),
             Self::Browser(browser) => {
                 let call =
                     browser.ok_or("Browser automation requires Syzygy Desktop on Windows.")?;
                 let request = BrowserRequest::parse(args)?;
-                ask(&json!(args).to_string())?;
-                call(&ctx.chat, &request)
+                ask(&Value::Object(args.clone()).to_string())?;
+                call(&ctx.chat, &request)?.persist().map(WebResult::Browser)
             }
         }
     }
@@ -86,6 +94,7 @@ fn search(
     approve: &dyn Approve,
     root: &std::path::Path,
     prompt: fn(&str) -> String,
+    select: SelectBackend,
 ) -> Result<String, ToolError> {
     let query = string(args, "query")?;
     if query.len() > 2048 {
@@ -121,7 +130,7 @@ fn search(
     if !allowed.is_empty() && !blocked.is_empty() {
         return Err("Specify either allowed_domains or blocked_domains.".into());
     }
-    let backend = Backend::configured()?;
+    let backend = select()?;
     permission(
         approve,
         root,
@@ -131,34 +140,14 @@ fn search(
     backend.search(ctx, query, allowed, blocked, prompt)
 }
 
-enum Backend {
+pub type SelectBackend = fn() -> Result<Backend, ToolError>;
+
+pub enum Backend {
     Hosted,
     Exa(String),
     Tavily(String),
 }
 impl Backend {
-    fn configured() -> Result<Self, ToolError> {
-        let key = |name: &str| std::env::var(name).ok().filter(|k| !k.trim().is_empty());
-        match std::env::var("SYZYGY_WEB_SEARCH")
-            .unwrap_or_default()
-            .as_str()
-        {
-            "hosted" => Ok(Self::Hosted),
-            "exa" => key("EXA_API_KEY")
-                .map(Self::Exa)
-                .ok_or_else(|| ToolError::new("Missing EXA_API_KEY")),
-            "tavily" => key("TAVILY_API_KEY")
-                .map(Self::Tavily)
-                .ok_or_else(|| ToolError::new("Missing TAVILY_API_KEY")),
-            "" | "auto" => Ok(key("EXA_API_KEY")
-                .map(Self::Exa)
-                .or_else(|| key("TAVILY_API_KEY").map(Self::Tavily))
-                .unwrap_or(Self::Hosted)),
-            _ => Err(ToolError::new(
-                "Expected SYZYGY_WEB_SEARCH=auto, hosted, exa or tavily.",
-            )),
-        }
-    }
     fn label(&self) -> &str {
         match self {
             Self::Hosted => "Model provider",

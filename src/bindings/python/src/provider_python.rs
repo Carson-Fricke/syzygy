@@ -13,9 +13,10 @@ use pyo3::{
 use runtime::contracts::{
     MessageDirection,
     model::{
-        Frame, FrameStream, ModelItem, ModelReply, Part, ProviderError, RequestOptions, Support,
-        TokenUsage, Tool, ToolCall, ToolInput, Transport,
+        Frame, FrameStream, ModelItem, ModelReply, Part, ProviderError, ProviderOutcome,
+        RequestOptions, Support, TokenUsage, Tool, ToolCall, ToolInput, Transport,
     },
+    session::blank,
 };
 use serde_json::{Value, json};
 
@@ -188,6 +189,25 @@ fn tool_descriptors<'py>(
     Ok((!tools.is_empty()).then_some(tools))
 }
 
+fn hosted_outcome(reason: Option<&str>) -> ProviderOutcome {
+    match reason {
+        None => ProviderOutcome::Completed,
+        Some(reason) => runtime::openrouter::finish_outcome(reason)
+            .or_else(|| runtime::responses::finish_outcome(reason))
+            .or_else(|| runtime::anthropic::finish_outcome(reason))
+            .unwrap_or_else(|| session_outcome(Some(reason))),
+    }
+}
+
+fn session_outcome(reason: Option<&str>) -> ProviderOutcome {
+    use runtime::engine::read::failures;
+    match reason {
+        Some(failures::FILTERED | "filtered") => ProviderOutcome::Filtered,
+        Some(failures::TRUNCATED | "truncated") => ProviderOutcome::Truncated,
+        _ => ProviderOutcome::Failed,
+    }
+}
+
 /// A Python provider's completion: the reply, and the reasoning it carries
 /// that did not stream.
 struct Completed {
@@ -237,14 +257,16 @@ fn completed(completion: &Bound<'_, PyAny>) -> PyResult<Result<Completed, Provid
                 || result.get("interrupted") == Some(&Value::Bool(true))
                 || reason.is_some_and(|v| v != "completed")
             {
-                return Ok(Err(
-                    runtime::projection::session_failure(reason).with_usage(usage)
-                ));
+                return Ok(Err(runtime::projection::session_failure(session_outcome(
+                    reason,
+                ))
+                .with_usage(usage)));
             }
         }
-        if let Some(error) =
-            runtime::projection::completion_failure(None, blank(content.text()) && calls.is_empty())
-        {
+        if let Some(error) = runtime::projection::completion_failure(
+            ProviderOutcome::Completed,
+            blank(content.text()) && calls.is_empty(),
+        ) {
             return Ok(Err(error.with_usage(usage)));
         }
         let reasoning = content
@@ -317,7 +339,7 @@ fn completed(completion: &Bound<'_, PyAny>) -> PyResult<Result<Completed, Provid
         .or_else(|| evidence["metadata"]["completion_tokens"].as_u64());
     let usage = counts.normalized();
     let failure = runtime::projection::completion_failure(
-        finish.as_deref(),
+        hosted_outcome(finish.as_deref()),
         blank(&text) && calls.is_empty(),
     );
     if let Some(error) = failure {
@@ -347,12 +369,6 @@ fn uuid_hex(py: Python<'_>) -> PyResult<String> {
         .call_method0("uuid4")?
         .getattr("hex")?
         .extract()
-}
-
-/// Blank as the host judges it: only whitespace and information separators.
-fn blank(text: &str) -> bool {
-    text.chars()
-        .all(|c| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
 }
 
 /// A Python provider's frames.
@@ -546,4 +562,42 @@ fn response_format<'py>(
         }
     };
     to_python(py, &format).map(Some)
+}
+
+#[test]
+fn hosted_replies_use_adapter_reasons_and_preserve_session_aliases() {
+    use ProviderOutcome::*;
+    for (outcome, reasons) in [
+        (
+            Completed,
+            &[
+                "stop",
+                "end_turn",
+                "tool_calls",
+                "tool_use",
+                "completed",
+                "stop_sequence",
+            ][..],
+        ),
+        (Filtered, &["filtered", "refusal", "content_filter"][..]),
+        (
+            Truncated,
+            &[
+                "length",
+                "max_tokens",
+                "max_output_tokens",
+                "truncated",
+                "model_context_window_exceeded",
+            ][..],
+        ),
+        (Failed, &["error", "unrecognized"][..]),
+    ] {
+        for reason in reasons {
+            assert_eq!(hosted_outcome(Some(reason)), outcome);
+        }
+    }
+    assert_eq!(hosted_outcome(None), Completed);
+    assert_eq!(session_outcome(None), Failed);
+    assert_eq!(session_outcome(Some("provider_filtered")), Filtered);
+    assert_eq!(session_outcome(Some("provider_truncated")), Truncated);
 }

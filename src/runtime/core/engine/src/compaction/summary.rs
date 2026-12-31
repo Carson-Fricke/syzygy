@@ -313,7 +313,12 @@ impl Turn<'_> {
             }
         }
         let (history, options) = {
-            let mut rows: Vec<_> = summary.plan.span.iter().copied().map(Unit::row).collect();
+            let mut rows: Vec<_> = summary
+                .plan
+                .span
+                .iter()
+                .map(|unit| unit.row(host))
+                .collect();
             if !focus.is_empty() {
                 rows.push(synthetic(
                     "compaction-focus",

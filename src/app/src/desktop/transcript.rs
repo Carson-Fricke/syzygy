@@ -59,8 +59,6 @@ pub(super) struct Transcript {
     pub usage: super::context_usage::Usage,
     /// The newest log position applied.
     pub position: u64,
-    /// What an automatic retry waits for, while one does.
-    pub retry: Option<String>,
     pub runs: Vec<(usize, String)>,
     terms: Vec<AgentTerm>,
     read: read::Transcript,
@@ -308,6 +306,17 @@ fn work_label(work: &[Work], thinking: &str, live: bool) -> Option<String> {
 
 use syzygy_harness::transcript::task_summary;
 impl Transcript {
+    /// Only automatic failures get a retry indicator. A regular yield can
+    /// also carry a scheduled status without any provider failure.
+    pub(super) fn retry(&self) -> Option<&read::Retry> {
+        self.read.retry.as_ref().filter(|r| {
+            !r.later
+                || r.failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.recoverable)
+        })
+    }
+
     pub fn agent_term(&self) -> Option<u64> {
         self.terms.last().map(|t| t.number)
     }
@@ -454,19 +463,16 @@ impl Transcript {
                 notes: Vec::new(),
             });
         }
-        if self.read.retry.is_none() {
-            self.retry = None;
-        }
         if let Some(index) = touched {
             self.work(index, &event.fact);
         }
         if let Fact::Awaiting(pending) = &event.fact
-            && pending.kind == "workflow"
+            && let Some(workflow) = pending.workflow()
         {
             let at = touched
                 .map(|t| t + self.inherited)
                 .unwrap_or_else(|| self.turns.len().saturating_sub(1));
-            self.runs.push((at, pending.handle.clone()));
+            self.runs.push((at, workflow.to_owned()));
         }
         for index in closed
             .into_iter()
@@ -557,8 +563,7 @@ impl Transcript {
                     .read
                     .call(id)
                     .and_then(|call| call.result.as_ref())
-                    .and_then(|result| result.message.result("task"))
-                    .and_then(serde_json::Value::as_str);
+                    .and_then(read::CallResult::delegated_task);
                 let assignment = syzygy_harness::presentation::spawn_summary(pending, task);
                 *turn.call(id) = Work::Spawn(Spawn {
                     call: id.to_owned(),
@@ -568,15 +573,10 @@ impl Transcript {
                 });
             }
             Fact::CallResult(result) => {
-                let content = result.message.message.content();
                 if let Work::Tool(tool) = turn.call(&result.call_id) {
                     tool.result = Some(display_result(&result.message));
                 }
-                if let Some(message) = content
-                    .result()
-                    .and_then(|r| r.get("operator_message"))
-                    .and_then(serde_json::Value::as_str)
-                {
+                if let Some(message) = syzygy_harness::codex::operator_message(result) {
                     turn.work
                         .push(Work::Message("Assistant", message.to_owned()));
                 }
@@ -607,15 +607,7 @@ impl Transcript {
             // model context belongs in replay, not in the conversation UI.
             Fact::Notice(notice) if notice.message.source == runtime::engine::sources::TOOL => {}
             // Automatic retries are temporary status, not transcript messages.
-            Fact::Notice(notice) if retrying(notice).is_some() => {
-                self.retry = self.read.retry.as_ref().map(|retry| {
-                    let action = match retry.failure.as_ref().map(|f| f.kind.as_str()) {
-                        Some(failures::UNREACHABLE) => "Reconnecting",
-                        _ => "Retrying",
-                    };
-                    format!("{action} · attempt {}", retry.attempt)
-                });
-            }
+            Fact::Notice(notice) if retrying(notice).is_some() => {}
             Fact::Notice(notice) => turn
                 .work
                 .push(Work::Message("Notice", notice.text().to_owned())),

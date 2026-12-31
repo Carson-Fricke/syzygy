@@ -1,6 +1,19 @@
 //! The chat completions wire: tool names, the exact request body, replay of
 //! settled replies, and reading a completed response.
 
+use syzygy_runtime_contracts::model::ProviderOutcome;
+
+/// Recognized terminal reasons for hosts receiving already-decoded completions.
+pub fn finish_outcome(reason: &str) -> Option<ProviderOutcome> {
+    match reason {
+        "stop" | "tool_calls" => Some(ProviderOutcome::Completed),
+        "length" => Some(ProviderOutcome::Truncated),
+        "content_filter" => Some(ProviderOutcome::Filtered),
+        "error" => Some(ProviderOutcome::Failed),
+        _ => None,
+    }
+}
+
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
@@ -368,11 +381,13 @@ impl Catalog {
     /// after that event but before [DONE].
     pub(crate) fn failure(&self, error: ProviderError, body: Value) -> ProviderError {
         let evidence = self.evidence(&body);
-        let error = match evidence["finish_reason"].as_str() {
-            Some("content_filter") => {
+        let error = match evidence["finish_reason"].as_str().and_then(finish_outcome) {
+            Some(ProviderOutcome::Filtered) => {
                 ProviderError::filtered("OpenRouter's upstream provider withheld the reply")
             }
-            Some("length") => ProviderError::truncated("OpenRouter reached the output limit"),
+            Some(ProviderOutcome::Truncated) => {
+                ProviderError::truncated("OpenRouter reached the output limit")
+            }
             _ => error,
         };
         error
@@ -386,8 +401,8 @@ impl Catalog {
         let body = completion.body;
         let choice = &body["choices"][0];
         if !matches!(
-            choice["finish_reason"].as_str(),
-            Some("stop" | "tool_calls")
+            choice["finish_reason"].as_str().and_then(finish_outcome),
+            Some(ProviderOutcome::Completed)
         ) {
             return Err(self.failure(
                 ProviderError::transient("OpenRouter ended without a complete answer or tool call"),

@@ -1,5 +1,17 @@
 //! Ordered Responses items, request encoding, and correlated tool replay.
 
+use syzygy_runtime_contracts::model::ProviderOutcome;
+
+/// Recognized terminal reasons for hosts receiving already-decoded completions.
+pub fn finish_outcome(reason: &str) -> Option<ProviderOutcome> {
+    match reason {
+        "completed" => Some(ProviderOutcome::Completed),
+        "max_output_tokens" | "length" => Some(ProviderOutcome::Truncated),
+        "content_filter" | "content_policy_violation" => Some(ProviderOutcome::Filtered),
+        _ => None,
+    }
+}
+
 use serde_json::{Map, Value, json};
 use syzygy_provider_projection::{Media, media, text_document, token_usage};
 use syzygy_runtime_contracts::model::{
@@ -195,13 +207,13 @@ pub(crate) fn native_output<'a>(
         .and_then(Value::as_array)
         .ok_or(Error::Invalid("invalid native Responses replay"))?;
     if native.get("id").and_then(Value::as_str) != Some(reply.id.as_str()) || {
-        let mut decoded = decode_calls(output)?;
-        // Early Syzygy logs did not retain the delivery annotation on normalized calls.
-        for (call, saved) in decoded.iter_mut().zip(&reply.calls) {
-            if saved.assignment.is_none() {
-                call.assignment = None;
-            }
-        }
+        // Replay uses the saved declaration, including unannotated legacy calls.
+        let decoded = decode_calls(output, |index, _, _| {
+            reply
+                .calls
+                .get(index)
+                .is_some_and(|c| c.assignment.is_some())
+        })?;
         decoded != reply.calls
     } {
         return Err(Error::Invalid(
@@ -216,8 +228,11 @@ pub(crate) fn reply(
     id: String,
     output: Vec<Value>,
     usage: Option<Value>,
+    assignments: &[syzygy_runtime_contracts::model::AssignmentTool],
 ) -> Result<ModelReply, Error> {
-    let calls = decode_calls(&output)?;
+    let calls = decode_calls(&output, |_, ns, name| {
+        assignments.iter().any(|tool| tool.matches(ns, name))
+    })?;
     let text = output_text(&output);
     let counts = usage.as_ref().and_then(token_usage);
     let native = Map::from_iter([
@@ -420,7 +435,10 @@ fn output_text(output: &[Value]) -> String {
         .collect()
 }
 
-fn decode_calls(output: &[Value]) -> Result<Vec<ToolCall>, Error> {
+fn decode_calls(
+    output: &[Value],
+    declared: impl Fn(usize, Option<&str>, &str) -> bool,
+) -> Result<Vec<ToolCall>, Error> {
     let mut calls = Vec::new();
     for item in output {
         let input = match item["type"].as_str() {
@@ -448,9 +466,7 @@ fn decode_calls(output: &[Value]) -> Result<Vec<ToolCall>, Error> {
             })
             .transpose()?
             .map(str::to_owned);
-        let assignment = if namespace.as_deref() == Some("collaboration")
-            && matches!(name, "spawn_agent" | "send_message" | "followup_task")
-        {
+        let assignment = if declared(calls.len(), namespace.as_deref(), name) {
             use syzygy_runtime_contracts::model::Assignment;
             // Only an explicitly empty list marks plaintext on a direct function call.
             Some(

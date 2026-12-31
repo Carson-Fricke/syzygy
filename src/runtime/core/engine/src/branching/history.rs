@@ -242,8 +242,8 @@ fn historical(message: &StoredMessage, index: usize) -> Result<StoredMessage, Er
         actor: message.actor.clone(),
         // Opaque assignments need their original route to stay encrypted.
         // Copy no other host metadata or authority from the source chat.
-        data: if message.encrypted_assignment().is_some() {
-            serde_json::json!({"agent_route":message.agent_route()})
+        data: if let Some(route) = message.agent_route().filter(|route| route.encrypted()) {
+            route.metadata()
         } else {
             serde_json::Value::Null
         },

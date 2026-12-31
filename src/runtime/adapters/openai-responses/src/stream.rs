@@ -35,6 +35,7 @@ pub(crate) struct ResponseStream {
     size: usize,
     eof: bool,
     require_created: bool,
+    assignments: Vec<syzygy_runtime_contracts::model::AssignmentTool>,
     binding: ProviderBinding,
     done: bool,
 }
@@ -68,11 +69,19 @@ impl ResponseStream {
             size: 0,
             eof: false,
             require_created,
+            assignments: Vec::new(),
             binding,
             done: false,
         }
     }
 
+    pub(crate) fn with_assignments(
+        mut self,
+        assignments: Vec<syzygy_runtime_contracts::model::AssignmentTool>,
+    ) -> Self {
+        self.assignments = assignments;
+        self
+    }
     pub(crate) fn websocket(exchange: crate::native::Exchange, binding: ProviderBinding) -> Self {
         let mut stream = Self::new(std::io::empty(), binding, false);
         stream.socket = Some(Box::new(exchange));
@@ -288,7 +297,13 @@ impl ResponseStream {
                 "completed Responses stream has invalid output or identity",
             ));
         }
-        let reply = crate::wire::reply(&self.binding, id.to_owned(), output, self.usage.clone())?;
+        let reply = crate::wire::reply(
+            &self.binding,
+            id.to_owned(),
+            output,
+            self.usage.clone(),
+            &self.assignments,
+        )?;
         if let Some(ws) = self.socket.take() {
             ws.complete(&self.binding, &reply)?;
         }

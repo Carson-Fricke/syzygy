@@ -21,6 +21,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked -p syzygy --no-default-features -- -D warnings
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo fmt --manifest-path src/app/browser/Cargo.toml --check
+      - name: Check the browser host without the CEF distribution
+        run: cargo clippy --locked --manifest-path src/app/browser/Cargo.toml --features cef/dox -- -D warnings
 
   test:
     runs-on: windows-latest

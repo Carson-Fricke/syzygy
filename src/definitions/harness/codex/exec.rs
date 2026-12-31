@@ -477,9 +477,9 @@ impl Exec {
             requested.min(MAX_YIELD_TIME_MS)
         };
         if !chars.is_empty()
-            && self.permissions == runtime::engine::configuration::PermissionMode::ReadOnly
+            && let Err(reason) = syzygy_local_tools::process::command_access(self.permissions)
         {
-            return Ok(failed("read-only"));
+            return Ok(failed(&reason));
         }
         if !chars.is_empty()
             && !syzygy_local_tools::approve::command(

@@ -1,35 +1,31 @@
-//! Terminal states accepted from a host that implements a completion interface.
-use syzygy_runtime_contracts::model::{ErrorKind, ProviderError};
+//! Neutral hosted completion checks after the caller decodes the terminal reason.
+use syzygy_runtime_contracts::model::{ErrorKind, ProviderError, ProviderOutcome};
 
-const UNUSABLE: &str = "provider completion was truncated or contained no answer/tool requests; continue with a smaller actionable step";
-
-pub fn completion_failure(finish: Option<&str>, empty: bool) -> Option<ProviderError> {
-    match finish {
-        Some(
-            "length"
-            | "max_tokens"
-            | "max_output_tokens"
-            | "model_context_window_exceeded"
-            | "truncated",
-        ) => Some(ProviderError::truncated(UNUSABLE)),
-        Some("content_filter" | "filtered" | "refusal") => {
+pub fn completion_failure(outcome: ProviderOutcome, empty: bool) -> Option<ProviderError> {
+    match outcome {
+        ProviderOutcome::Completed => empty.then(|| {
+            ProviderError::new(
+                ErrorKind::Empty,
+                "provider completion contained no answer or tool requests",
+            )
+        }),
+        ProviderOutcome::Truncated => Some(ProviderError::truncated(
+            "provider completion was truncated",
+        )),
+        ProviderOutcome::Filtered => {
             Some(ProviderError::filtered("the provider withheld its reply"))
         }
-        None
-        | Some("stop" | "end_turn" | "tool_calls" | "tool_use" | "completed" | "stop_sequence") => {
-            empty.then(|| ProviderError::new(ErrorKind::Empty, UNUSABLE))
-        }
-        _ => Some(ProviderError::rejected(
+        ProviderOutcome::Failed => Some(ProviderError::rejected(
             "provider ended without a complete reply",
         )),
     }
 }
-pub fn session_failure(reason: Option<&str>) -> ProviderError {
-    match reason {
-        Some("filtered" | "provider_filtered") => {
-            ProviderError::filtered("the provider withheld its reply")
+
+pub fn session_failure(outcome: ProviderOutcome) -> ProviderError {
+    match outcome {
+        ProviderOutcome::Filtered | ProviderOutcome::Truncated => {
+            completion_failure(outcome, false).expect("failed completion")
         }
-        Some("truncated" | "provider_truncated") => ProviderError::truncated(UNUSABLE),
         _ => ProviderError::rejected("provider returned an interrupted message"),
     }
 }

@@ -65,6 +65,7 @@ pub struct Encoded<T = String> {
     binding: ProviderBinding,
     cancellation: Option<Cancellation>,
     decode: Decode,
+    assignment_tools: Vec<super::AssignmentTool>,
 }
 pub struct EventStream {
     binding: ProviderBinding,
@@ -81,6 +82,7 @@ impl<T> Encoded<T> {
             binding: request.binding.clone(),
             cancellation: request.options.cancellation.clone(),
             decode: Box::new(decode),
+            assignment_tools: request.options.presentation.assignment_tools.clone(),
         }
     }
     fn checked(self, account: &Account) -> Result<Self, ProviderError> {
@@ -102,6 +104,14 @@ impl<T> Encoded<T> {
     }
 }
 impl Body {
+    /// Local decoder settings shared by framed and HTTP responses. Never sent on the wire.
+    pub fn assignment_tools(&self) -> &[super::AssignmentTool] {
+        match self {
+            Self::Json(body) => &body.assignment_tools,
+            Self::Encoded(body) => &body.assignment_tools,
+            Self::Session(session) => &session.2.presentation.assignment_tools,
+        }
+    }
     pub fn new(
         request: &Prepared<'_>,
         payload: String,
@@ -170,6 +180,7 @@ impl Body {
                 payload: json.payload.to_string(),
                 binding: json.binding,
                 cancellation: json.cancellation,
+                assignment_tools: json.assignment_tools,
                 decode: json.decode,
             },
             Self::Session(_) => return Err(ProviderError::invalid("expected encoded body")),

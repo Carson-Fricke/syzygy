@@ -127,6 +127,11 @@ pub trait Host: Send + Sync {
         crate::render(message, request)
     }
 
+    /// Identify assignment calls in older histories that predate codec annotations.
+    fn legacy_assignment(&self, _namespace: Option<&str>, _name: &str) -> bool {
+        false
+    }
+
     /// Optional local projection of the retired messages for later inspection.
     fn checkpoint_transcript(
         &self,

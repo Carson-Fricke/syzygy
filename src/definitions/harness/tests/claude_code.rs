@@ -342,7 +342,9 @@ fn directory_and_file_versions_survive_rebuilding_the_registry() {
     assert!(!run(1, "Write", write.clone()).ok);
     assert!(run(2, "Read", json!({"file_path":path})).ok);
     fs::write(&path, "changed").unwrap();
-    assert!(!run(3, "Write", write).ok);
+    let stale = run(3, "Write", write);
+    assert!(!stale.ok);
+    assert!(stale.failure.unwrap().message.contains("Read the current"));
     assert_eq!(fs::read_to_string(&path).unwrap(), "changed");
     assert!(run(4, "Bash", json!({"command":"cd nested"})).ok);
     assert!(

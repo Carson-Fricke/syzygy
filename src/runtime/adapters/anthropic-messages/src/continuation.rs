@@ -46,56 +46,15 @@ pub(super) type Post = std::sync::Arc<
 pub(super) struct Continuation {
     pub(super) post: Post,
     pub(super) cancellation: Option<Cancellation>,
-    pub(super) body: Value,
-    pub(super) prior: Vec<Value>,
+    pub(super) paused: wire::Paused,
 }
 
 impl Continuation {
     pub(super) fn next(&mut self, message: &mut Value) -> Result<Option<Response>, ProviderError> {
-        if message["stop_reason"] == "pause_turn" {
-            if self.prior.len() >= 4 {
-                return Err(ProviderError::truncated(
-                    "Claude server tool continuation limit reached",
-                ));
-            }
-            let blocks = message["content"]
-                .as_array()
-                .ok_or_else(|| ProviderError::invalid("Missing paused content"))?;
-            if blocks.is_empty() || blocks.iter().any(|block| block["type"] == "tool_use") {
-                return Err(ProviderError::invalid("Unexpected paused client tool call"));
-            }
-            let messages = self.body["messages"]
-                .as_array_mut()
-                .ok_or_else(|| ProviderError::invalid("Missing Claude messages"))?;
-            messages.push(serde_json::json!({"role":"assistant","content":blocks}));
-            if let Some(id) = message["container"]["id"].as_str() {
-                self.body["container"] = id.into();
-            }
-            self.prior.push(message.take());
-            let response = (self.post)(self.body.to_string(), self.cancellation.as_ref())?;
-            return validate_stream(response).map(Some);
-        }
-        if !self.prior.is_empty() {
-            let mut blocks = Vec::new();
-            for prior in self.prior.drain(..) {
-                blocks.extend(prior["content"].as_array().into_iter().flatten().cloned());
-                for (key, value) in prior["usage"].as_object().into_iter().flatten() {
-                    if let Some(n) = value.as_u64() {
-                        message["usage"][key] = message["usage"][key]
-                            .as_u64()
-                            .unwrap_or_default()
-                            .saturating_add(n)
-                            .into();
-                    }
-                }
-            }
-            blocks.append(
-                message["content"]
-                    .as_array_mut()
-                    .ok_or_else(|| ProviderError::invalid("Missing continuation content"))?,
-            );
-            message["content"] = blocks.into();
-        }
-        Ok(None)
+        let Some(body) = self.paused.advance(message)? else {
+            return Ok(None);
+        };
+        let response = (self.post)(body, self.cancellation.as_ref())?;
+        validate_stream(response).map(Some)
     }
 }

@@ -36,6 +36,9 @@ pub(crate) fn read_issue(error: files::FileIssue) -> String {
                 "{what} does not exist: {path}. Note: your current working directory is {root}."
             )
         }
+        files::FileIssue::ChangedDuringApproval(path) => {
+            format!("{path} changed during approval. Read it again.")
+        }
         error => error.message(),
     }
 }
@@ -98,17 +101,25 @@ impl Tool for FileTool {
             "write" | "edit" => {
                 let editing = self.name == "edit";
                 let result = if editing {
-                    files::edit(
+                    files::edit_checked(
                         ws,
                         name,
                         field("old_string"),
                         field("new_string"),
                         args.get("replace_all") == Some(&Value::Bool(true)),
                         self.approve.as_ref(),
+                        files::Previous::Unchecked,
                     )
                 } else {
-                    files::write(ws, name, field("content"), self.approve.as_ref())
-                };
+                    files::write_checked(
+                        ws,
+                        name,
+                        field("content"),
+                        self.approve.as_ref(),
+                        files::Previous::Unchecked,
+                    )
+                }
+                .map_err(read_issue);
                 let change = match result {
                     Ok(c) => c,
                     Err(e) => return Ok(failure(e)),

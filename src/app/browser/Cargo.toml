@@ -1,0 +1,32 @@
+[package]
+name = "syzygy-browser"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+publish = false
+
+# A package of its own. Building the cef crate needs the CEF distribution,
+# CMake and Ninja, which ordinary workspace builds and CI must not require.
+# scripts/browser.ps1 builds this host against the pinned distribution.
+[workspace]
+
+[lib]
+name = "syzygy_browser"
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+# Bindings for one CEF build. Change with the version in scripts/browser.ps1.
+cef = { version = "=158.1.1", default-features = false, features = ["sandbox"] }
+serde_json = "1"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

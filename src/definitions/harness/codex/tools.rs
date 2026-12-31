@@ -165,7 +165,7 @@ pub fn call(ctx: &ToolContext, args: &Args) -> Result<ToolOutcome, ToolError> {
     }
 }
 
-use syzygy_local_tools::spec;
+use crate::profiles::spec;
 
 pub fn specs() -> &'static [Value] {
     static SPECS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(|| {

@@ -152,11 +152,14 @@ chat tabs. Each browser tab has its own in-memory session. Browser pages
 are omitted from the saved layout. For local development, enter an address
 such as `localhost:3000`.
 
-The desktop installer builds a sandboxed CEF host with CMake and Visual
-Studio 2022 C++ tools. It uses the pinned, SHA-256 verified Windows x64
-Minimal package in `scripts/browser.ps1`. The app provisions the engine on
-first use, reusing the installer download when available. A source build
-runs that script with `-Build` when the first pane opens.
+The sandboxed CEF host in `src/app/browser/` is a Rust package of its own,
+outside the workspace. The desktop installer builds it with Cargo. The `cef`
+crate compiles CEF's wrapper library, which needs the Visual Studio C++ tools
+with CMake and Ninja. The build uses the pinned, SHA-256 verified Windows x64
+Minimal package in `scripts/browser.ps1`, so the crate never downloads CEF
+itself. The app provisions the engine on first use, reusing the installer
+download when available. A source build runs that script with `-Build` when
+the first pane opens.
 Run `./scripts/test-browser.ps1` for a local two-pane smoke test.
 Set `SYZYGY_CEF_SOFTWARE=1` to use CPU painting if GPU texture sharing fails.
 
@@ -332,16 +335,26 @@ parent. Each pane keeps its own expanded details and scroll position.
 Each tick on a pane's left edge
 represents one turn. Hover to preview its prompt and reply, then click to jump.
 You can also tab to the ticks, browse with the arrow keys, and press Enter to jump.
-Enter sends the message and Shift+Enter adds a line. Ctrl+Enter (Cmd+Enter
-on macOS) also sends. Workspace edits and commands show an approval preview
-in the conversation.
+In an idle chat, Enter sends the message. Ctrl+Enter (Cmd+Enter on macOS)
+works like Enter. Shift+Enter adds a line. Workspace edits and commands
+show an approval preview in the conversation.
 
-The input starts at one line and grows up to six lines. During a reply the
-send arrow becomes a stop square. Press it to end the turn and keep the text
-streamed so far. Sending a message with Enter during a turn steers it.
-The model's reply in progress ends at its
-next boundary, and the turn goes on with the new message. A temporary provider
-failure, including an OpenAI overload reported midstream, is retried
+The input starts at one line and grows up to six lines. During a reply,
+an empty composer shows a stop square. Press it to end the turn and keep
+the text streamed so far. With a draft in a busy chat, press Enter or click
+the send arrow to open the menu above it. Use Up, Down or Tab to switch
+choices. Press Enter again to confirm, click an option, or press Escape to
+keep editing.
+
+- **Steer** is selected first. The current reply ends at its next boundary
+  and work continues with the new message.
+- **Queue** holds the message until the current run finishes. Queued messages
+  appear above the composer and run in order, one per turn. Click the × to
+  take one back. Stopping a run or encountering an error returns pending
+  messages to drafts or unsent messages. The queue lasts for this desktop
+  session.
+
+A temporary provider failure, including an OpenAI overload reported midstream, is retried
 automatically in the same turn, first within seconds and then after longer
 waits, and the composer shows the wait. A curved arrow resumes interrupted
 work. In the desktop and CLI, chats, agents and workflows continue automatically
@@ -620,6 +633,14 @@ python scripts/check-architecture.py
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features
+```
+
+Check the browser host separately. The `cef` crate's `dox` feature skips its
+native build, which a type check does not need.
+
+```text
+cargo fmt --manifest-path src/app/browser/Cargo.toml --check
+cargo clippy --locked --manifest-path src/app/browser/Cargo.toml --features cef/dox -- -D warnings
 ```
 
 Initial source copied from FCA commit `36212e98`.

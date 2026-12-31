@@ -11,10 +11,9 @@
 
 use std::{
     error::Error as StdError,
-    path::PathBuf,
     sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 use runtime::engine::configuration::{Authority, Configuration, Reprocess};
@@ -31,6 +30,7 @@ use syzygy_local_tools::process::LocalShell;
 
 use crate::{Session, catalog::Home};
 
+pub(crate) mod context;
 mod drive;
 mod hooks;
 mod host;
@@ -256,22 +256,16 @@ impl Chats {
         }
     }
 
-    /// The tokens of the newest request that carried the conversation, as the
-    /// provider counted them.
+    /// Estimate what the next request will carry using the same baseline as the desktop.
     pub(crate) fn input_tokens(&self, chat: &str) -> Result<usize, Error> {
-        let mut started = None;
-        let mut tokens = 0;
-        for event in self.events(chat, 0)? {
-            match event.fact {
-                Fact::RequestStarted(start) if start.own() => started = Some(start.invocation),
-                Fact::RequestEnded(end) if started.as_ref() == Some(&end.invocation) => {
-                    let input = end.usage.and_then(|usage| usage.input_tokens);
-                    tokens = input.map_or(tokens, |input| input as usize);
-                }
-                _ => {}
-            }
+        let mut usage = context::Usage::default();
+        for message in self.engine.inherited_view(chat)?.1 {
+            usage.message(&message);
         }
-        Ok(tokens)
+        for event in self.events(chat, 0)? {
+            usage.record(&event);
+        }
+        Ok(usage.breakdown(0).iter().sum())
     }
 
     /// Whether the chat has work a run can do without new input: a turn to

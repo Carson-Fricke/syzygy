@@ -3,7 +3,52 @@ use super::{Args, ToolError, http_url};
 use reqwest::Url;
 use serde_json::Value;
 
-pub type Browser = fn(&str, &BrowserRequest) -> Result<String, ToolError>;
+pub type Browser = fn(&str, &BrowserRequest) -> Result<BrowserResult, ToolError>;
+
+/// A tab as seen by the calling chat.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BrowserTab {
+    pub tab: usize,
+    pub url: String,
+    pub title: String,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// The native host supplies facts and pixels. The tool owns local persistence.
+#[derive(Debug)]
+pub enum BrowserResult<S = Vec<u8>> {
+    Opening(usize),
+    Tabs(Vec<BrowserTab>),
+    Closed,
+    Page(Value),
+    Screenshot(S),
+}
+
+impl BrowserResult {
+    pub(super) fn persist(self) -> Result<BrowserResult<std::path::PathBuf>, ToolError> {
+        Ok(match self {
+            Self::Opening(id) => BrowserResult::Opening(id),
+            Self::Tabs(tabs) => BrowserResult::Tabs(tabs),
+            Self::Closed => BrowserResult::Closed,
+            Self::Page(value) => BrowserResult::Page(value),
+            Self::Screenshot(bytes) => BrowserResult::Screenshot(save_screenshot(&bytes)?),
+        })
+    }
+}
+
+fn save_screenshot(png: &[u8]) -> Result<std::path::PathBuf, ToolError> {
+    use std::io::Write;
+    let save = || -> std::io::Result<_> {
+        let mut file = tempfile::Builder::new()
+            .prefix("syzygy-")
+            .suffix(".png")
+            .tempfile()?;
+        file.write_all(png)?;
+        Ok(file.into_temp_path().keep()?)
+    };
+    save().map_err(|e| e.to_string().into())
+}
 
 #[derive(Clone, Debug)]
 pub enum BrowserRequest {
@@ -74,4 +119,17 @@ impl BrowserRequest {
             .ok_or("Expected tab")?;
         Ok(Self::Tab { id, action })
     }
+}
+
+#[test]
+fn screenshot_persists_the_native_bytes_after_the_tab_returns() {
+    let bytes = b"\x89PNG\r\n\x1a\n";
+    let result = BrowserResult::Screenshot(bytes.to_vec()).persist().unwrap();
+    let BrowserResult::Screenshot(path) = result else {
+        panic!("expected a saved image")
+    };
+    let saved = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(path.extension().unwrap(), "png");
+    assert_eq!(saved, bytes);
 }

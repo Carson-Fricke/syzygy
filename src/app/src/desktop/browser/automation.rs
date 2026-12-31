@@ -79,23 +79,21 @@ e.dispatchEvent(new Event('change',{bubbles:true}));"#);
 pub(super) fn output(
     request: &BrowserRequest,
     data: String,
-) -> std::result::Result<String, ToolError> {
+) -> std::result::Result<BrowserResult, ToolError> {
     use PageAction::*;
     let BrowserRequest::Tab {
         action: action @ (Snapshot | Click(_) | Fill { .. } | Scroll(_) | Screenshot),
         ..
     } = request
     else {
-        return Ok(data);
+        return Ok(BrowserResult::Page(Value::String(data)));
     };
     let result: Value = serde_json::from_str(&data).map_err(|_| "Invalid browser response")?;
     if matches!(action, Screenshot) {
         let image = STANDARD
             .decode(result["data"].as_str().ok_or("Missing screenshot")?)
             .map_err(|_| "Invalid screenshot")?;
-        let path = std::env::temp_dir().join(format!("syzygy-{}.png", Uuid::new_v4()));
-        std::fs::write(&path, image).map_err(|e| e.to_string())?;
-        return Ok(path.display().to_string());
+        return Ok(BrowserResult::Screenshot(image));
     }
     if let Some(error) = result.get("exceptionDetails") {
         let reason = error["exception"]["description"]
@@ -103,11 +101,7 @@ pub(super) fn output(
             .unwrap_or("Page action failed");
         return Err(ToolError::new(reason.chars().take(512).collect::<String>()));
     }
-    let answer = &result["result"]["value"];
-    Ok(answer
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| answer.to_string()))
+    Ok(BrowserResult::Page(result["result"]["value"].clone()))
 }
 
 #[cfg(test)]

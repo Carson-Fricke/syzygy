@@ -1,2 +1,4 @@
 /target/
+/src/app/browser/target/
 /.env
+**/.claude/memory/

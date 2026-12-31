@@ -96,6 +96,11 @@ fn run_trial<'py>(
 }
 
 #[pyfunction]
+fn trial_passed(status: &str, checks: Vec<bool>, exercised: bool) -> bool {
+    evals::trial_passed(status, checks, exercised)
+}
+
+#[pyfunction]
 fn plan(
     py: Python<'_>,
     cases: Vec<String>,
@@ -134,6 +139,7 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     modules.set_item(&name, &api)?;
     api.add_function(wrap_pyfunction!(drive, &api)?)?;
     api.add_function(wrap_pyfunction!(run_trial, &api)?)?;
+    api.add_function(wrap_pyfunction!(trial_passed, &api)?)?;
     api.add_function(wrap_pyfunction!(plan, &api)?)?;
     api.add_function(wrap_pyfunction!(compare, &api)?)?;
     native::register(&api)?;

@@ -253,7 +253,12 @@ impl Engine {
 /// FCA's token estimate: a third of the text's UTF-8 bytes, rounded up.
 /// Deliberately approximate.
 pub fn estimate_tokens(text: &str) -> usize {
-    text.len().div_ceil(3)
+    estimate_bytes(text.len())
+}
+
+/// Estimate static overhead when only the byte count was retained.
+pub fn estimate_bytes(bytes: usize) -> usize {
+    bytes.div_ceil(3)
 }
 
 /// The compact tool's handler. Its result records the request, where the

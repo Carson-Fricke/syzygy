@@ -90,6 +90,7 @@ impl Profile for Codex {
     }
     fn needs(&self, variant: &Variant) -> WireNeeds {
         let mut needs = WireNeeds::default();
+        needs.presentation.assignment_tools = codex::collaboration::ASSIGNMENTS.clone();
         needs.presentation.script_execution = codex::models::code_mode(variant);
         needs
     }

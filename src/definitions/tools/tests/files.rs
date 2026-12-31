@@ -112,17 +112,14 @@ fn windows_cross_reader_boundaries_and_an_observation_covers_the_entire_file() {
     };
     fs::write(&path, body.replace('z', "y")).unwrap();
     let never = |_: Approval<'_>| -> io::Result<bool> { panic!("stale edit reached approval") };
-    assert!(
-        files::edit_checked(&ws, "wide", "y", "q", false, &never, previous)
-            .unwrap_err()
-            .message()
-            .contains("Read the current")
-    );
-    assert!(
-        files::write_checked(&ws, "wide", "q", &never, previous)
-            .unwrap_err()
-            .contains("Read the current")
-    );
+    assert!(matches!(
+        files::edit_checked(&ws, "wide", "y", "q", false, &never, previous),
+        Err(files::FileIssue::Stale)
+    ));
+    assert!(matches!(
+        files::write_checked(&ws, "wide", "q", &never, previous),
+        Err(files::FileIssue::Stale)
+    ));
 }
 
 #[test]
@@ -408,7 +405,8 @@ fn an_approval_cannot_overwrite_a_newer_version() {
         fs::write(&name, "concurrent")?;
         Ok(true)
     };
-    let error = files::write(&ws, &name, "after", &approve).unwrap_err();
-    assert!(error.contains("changed during approval"));
+    let error = files::write_checked(&ws, &name, "after", &approve, files::Previous::Unchecked)
+        .unwrap_err();
+    assert_eq!(error, files::FileIssue::ChangedDuringApproval(name.clone()));
     assert_eq!(fs::read_to_string(name).unwrap(), "concurrent");
 }

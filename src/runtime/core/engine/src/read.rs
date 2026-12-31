@@ -14,6 +14,8 @@
 //! Every type here serializes, so a binding can hand events to another
 //! language as plain data.
 
+mod chats;
+pub use chats::ChatSummary;
 mod model;
 pub use model::*;
 mod usage;
@@ -54,6 +56,11 @@ const PAGE: usize = 256;
 
 /// Failure kinds the engine records. Tools report kinds of their own.
 pub mod failures {
+    pub const DESTINATION_MISMATCH: &str = "destination_mismatch";
+    pub const PENDING_RETURNS: &str = "pending_returns";
+    pub const COMPLETION_REQUIRED: &str = "completion_required";
+    pub const REPLY_BLOCKED: &str = "reply_blocked";
+    pub const SCHEMA_LOOP: &str = "tool_schema_loop";
     /// The provider filtered the response.
     pub const FILTERED: &str = "provider_filtered";
     /// The provider cut the response off at its output limit.

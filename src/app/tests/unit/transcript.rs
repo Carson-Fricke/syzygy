@@ -633,8 +633,8 @@ fn disconnects_show_only_the_current_reconnect_attempt() {
     let mut statuses = Vec::new();
     for event in f.events() {
         transcript.apply(&event);
-        if let Some(status) = &transcript.retry {
-            statuses.push(status.clone());
+        if let Some(status) = transcript.retry() {
+            statuses.push(super::super::retry::RetryLine::new(0, status).text(status.at));
         }
     }
     statuses.dedup();
@@ -642,7 +642,7 @@ fn disconnects_show_only_the_current_reconnect_attempt() {
         statuses,
         ["Reconnecting · attempt 1", "Reconnecting · attempt 2"]
     );
-    assert!(transcript.retry.is_none());
+    assert!(transcript.retry().is_none());
     assert!(transcript.turns[0].work.is_empty());
     assert_eq!(transcript.turns[0].summary.as_deref(), Some("Back online."));
 }
@@ -665,7 +665,7 @@ fn filtered_turns_are_closed_with_or_without_partial_text() {
     for event in f.events() {
         transcript.apply(&event);
     }
-    assert!(transcript.retry.is_none());
+    assert!(transcript.retry().is_none());
     assert_eq!(transcript.turns.len(), 2);
     for (turn, partial) in transcript.turns.iter().zip(["A fragment", ""]) {
         assert_eq!(turn.ending, Some("Filtered"));
@@ -687,7 +687,7 @@ fn a_truncated_turn_keeps_the_fragment_separate_from_the_final_answer() {
         transcript.apply(&event);
     }
     let turn = &transcript.turns[0];
-    assert!(transcript.retry.is_none());
+    assert!(transcript.retry().is_none());
     assert_eq!(turn.summary.as_deref(), Some("Done."));
     assert!(
         matches!(&turn.work[0], Work::Message(label, text) if label.contains("output limit") && text == "Fragment")

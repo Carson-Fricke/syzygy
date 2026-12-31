@@ -12,6 +12,7 @@ mod pool;
 mod stream;
 mod usage;
 mod wire;
+pub use wire::finish_outcome;
 
 use std::{error::Error as StdError, fmt, io::Read, sync::Arc, time::Duration};
 
@@ -143,8 +144,11 @@ impl Codec for Responses<'_> {
             self.0,
         )?;
         let binding = request.binding.clone();
+        let assignments = request.options.presentation.assignment_tools.clone();
         Ok(Body::json(request, payload, move |response| {
-            Ok(Box::new(ChatGpt::decode(response, binding)?))
+            Ok(Box::new(
+                ChatGpt::decode(response, binding)?.with_assignments(assignments),
+            ))
         }))
     }
 }
@@ -174,6 +178,7 @@ impl Transport for ResponsesProvider {
             return Err(ProviderError::auth("the signed-in ChatGPT account changed"));
         }
         if self.client.backend == Backend::Codex {
+            let assignments = body.assignment_tools().to_vec();
             body.deliver_json_stream(account, |payload, cancellation, binding| {
                 let access = self.authorized()?;
                 let stream = self.client.native.stream(
@@ -183,7 +188,7 @@ impl Transport for ResponsesProvider {
                     cancellation,
                     binding,
                 )?;
-                Ok(Box::new(stream))
+                Ok(Box::new(stream.with_assignments(assignments)))
             })
         } else {
             body.deliver(account, |payload, cancellation| {
@@ -327,18 +332,22 @@ impl From<Error> for ProviderError {
                     }
                     None => format!("OpenAI refused the request ({code_name})"),
                 };
-                let error =
-                    match code.as_deref() {
-                        // These fail before generation. Native transport has already
-                        // invalidated the stale cursor and selected full HTTP replay.
-                        Some(
-                            "previous_response_not_found" | "websocket_connection_limit_reached",
-                        ) if status == 400 => Self::disconnected(message).with_status(status),
-                        Some("content_filter" | "content_policy_violation") => {
-                            Self::filtered(message).with_status(status)
-                        }
-                        _ => http_failure(status, retry_after, message),
-                    };
+                let error = match code.as_deref() {
+                    // These fail before generation. Native transport has already
+                    // invalidated the stale cursor and selected full HTTP replay.
+                    Some("previous_response_not_found" | "websocket_connection_limit_reached")
+                        if status == 400 =>
+                    {
+                        Self::disconnected(message).with_status(status)
+                    }
+                    Some(reason)
+                        if finish_outcome(reason)
+                            == Some(syzygy_runtime_contracts::model::ProviderOutcome::Filtered) =>
+                    {
+                        Self::filtered(message).with_status(status)
+                    }
+                    _ => http_failure(status, retry_after, message),
+                };
                 match usage {
                     Some(usage) => http_failure_usage(error, &usage),
                     None => error,
@@ -358,8 +367,16 @@ impl From<Error> for ProviderError {
                     syzygy_runtime_contracts::model::ErrorKind::Transient { retry_after },
                     error.to_string(),
                 ),
-                Some("max_output_tokens" | "length") => Self::truncated(error.to_string()),
-                Some("content_filter" | "content_policy_violation") => {
+                Some(reason)
+                    if finish_outcome(reason)
+                        == Some(syzygy_runtime_contracts::model::ProviderOutcome::Truncated) =>
+                {
+                    Self::truncated(error.to_string())
+                }
+                Some(reason)
+                    if finish_outcome(reason)
+                        == Some(syzygy_runtime_contracts::model::ProviderOutcome::Filtered) =>
+                {
                     Self::filtered(error.to_string())
                 }
                 _ => Self::rejected(error.to_string()),

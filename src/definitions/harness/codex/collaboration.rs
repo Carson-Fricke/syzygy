@@ -1,6 +1,7 @@
 //! Codex names tasks by path. Bind those paths to the engine's durable
 //! handles rather than maintaining a second agent registry.
 use crate::delegation;
+use runtime::contracts::model::AgentRoute;
 use runtime::{
     contracts::session::MessageContent,
     engine::{
@@ -15,9 +16,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) static ASSIGNMENTS: LazyLock<Vec<runtime::contracts::model::AssignmentTool>> =
+    LazyLock::new(|| {
+        ["spawn_agent", "send_message", "followup_task"]
+            .into_iter()
+            .map(|name| runtime::contracts::model::AssignmentTool {
+                namespace: Some("collaboration".into()),
+                name: name.into(),
+            })
+            .collect()
+    });
+
 pub static DIRECT: LazyLock<BTreeMap<String, Value>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("vendor/direct.json")).expect("pinned Codex tools")
 });
+const OPERATOR_MESSAGE: &str = "operator_message";
+pub fn operator_message(result: &runtime::engine::read::CallResult) -> Option<&str> {
+    result.message.result(OPERATOR_MESSAGE)?.as_str()
+}
+
 type Args = Map<String, Value>;
 type Result<T> = std::result::Result<T, ToolError>;
 
@@ -84,10 +101,6 @@ fn path(ctx: &ToolContext, id: &str) -> Result<String> {
     Ok(path)
 }
 
-fn route(author: &str, recipient: &str) -> Value {
-    json!({"author":author,"recipient":recipient})
-}
-
 fn envelope(kind: &str, author: &str, recipient: &str, text: &str) -> String {
     format!("Message Type: {kind}\nTask name: {recipient}\nSender: {author}\nPayload:\n{text}")
 }
@@ -102,20 +115,28 @@ fn assignment(
     body: &str,
 ) -> Result<(String, Value)> {
     use runtime::contracts::model::Assignment;
-    let mut address = route(author, recipient);
-    let encoding = ctx.assignment.unwrap_or(Assignment::Encrypted);
-    address["assignment"] = json!(encoding);
-    if encoding == Assignment::Encrypted {
-        let request = ctx
-            .configuration()
-            .map_err(|e| e.to_string())?
-            .last_request
-            .ok_or("missing assignment origin")?;
-        address["binding"] = json!(request.resolved.binding);
-        address["contract"] = json!(request.provider_model.contract);
-    }
-    address["header"] = envelope(kind, author, recipient, "").into();
-    Ok((body.to_owned(), json!({"agent_route":address})))
+    let origin = if ctx.assignment.unwrap_or(Assignment::Encrypted) == Assignment::Encrypted {
+        Some(
+            ctx.configuration()
+                .map_err(|e| e.to_string())?
+                .last_request
+                .ok_or("missing assignment origin")?,
+        )
+    } else {
+        None
+    };
+    let route = AgentRoute::task(
+        author,
+        recipient,
+        envelope(kind, author, recipient, ""),
+        origin.as_ref().map(|request| {
+            (
+                &request.resolved.binding,
+                request.provider_model.contract.as_ref(),
+            )
+        }),
+    );
+    Ok((body.to_owned(), route))
 }
 
 pub use syzygy_coding_agent::builtins::MAX_WORKERS;
@@ -189,7 +210,7 @@ fn dispatch(
             }
             ctx.notify(format!("\n{message}\n"))?;
             let mut result = args.clone();
-            result.insert("operator_message".into(), message.into());
+            result.insert(OPERATOR_MESSAGE.into(), message.into());
             Ok(
                 ToolOutcome::ok("Message sent. The user can reply while work continues.")
                     .with_result(result),
@@ -263,7 +284,7 @@ fn dispatch(
                 p.detail["task_name"] = task.into();
                 p.detail["assignment"] = json!(ctx.assignment);
                 p.detail["report_format"] = "codex".into();
-                p.detail["agent_route"] = route(&child, &parent);
+                AgentRoute::report(&mut p.detail, &child, &parent);
                 outcome.text = json!({"task_name":child}).to_string();
             }
             Ok(outcome)
@@ -354,7 +375,7 @@ fn dispatch(
             if let Some(p) = &mut outcome.pending {
                 p.detail["description"] = task.clone().into();
                 p.detail["report_format"] = "codex".into();
-                p.detail["agent_route"] = route(&child, &caller);
+                AgentRoute::report(&mut p.detail, &child, &caller);
                 p.detail["task_name"] = task.clone().into();
             }
             Ok(outcome)
@@ -454,13 +475,9 @@ pub(crate) fn report(content: &MessageContent) -> Option<String> {
                 .unwrap_or_else(|| v.to_string())
         })
         .unwrap_or_else(|| content.text().to_owned());
-    let route = fields.get("agent_route");
+    let route = AgentRoute::from_fields(fields);
     let fallback = format!("/root/{name}");
-    let sender = route
-        .and_then(|r| r["author"].as_str())
-        .unwrap_or(&fallback);
-    let parent = route
-        .and_then(|r| r["recipient"].as_str())
-        .unwrap_or("/root");
+    let sender = route.and_then(AgentRoute::author).unwrap_or(&fallback);
+    let parent = route.and_then(AgentRoute::recipient).unwrap_or("/root");
     Some(envelope("FINAL_ANSWER", sender, parent, &text))
 }

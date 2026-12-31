@@ -1,5 +1,4 @@
-use super::{Usage, percent};
-use crate::settings::number;
+use super::Usage;
 use runtime::{
     contracts::model::TokenUsage,
     engine::read::{RequestEnd, RequestOutcome, RequestStart},
@@ -85,8 +84,11 @@ fn smaller_provider_counts_fit_the_measured_prefix_only() {
     assert_eq!(usage.breakdown(5).iter().sum::<usize>(), 57);
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn meter_formats_small_shares_and_zero_counts() {
+    use crate::desktop::context_usage::percent;
+    use crate::settings::number;
     assert_eq!(number(1_050_000), "1,050,000");
     assert_eq!(percent(0, 0), "—");
     assert_eq!(percent(0, 1000), "0%");
@@ -94,6 +96,7 @@ fn meter_formats_small_shares_and_zero_counts() {
     assert_eq!(percent(950, 1000), "95%");
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn group_active_accounts_across_agents_and_settings_without_charging_history_twice() {
     use crate::chats::usage::{Participant, group};
