@@ -296,7 +296,7 @@ impl Render for TurnSelector {
     }
 }
 
-fn reply_excerpt(source: &str) -> StyledText {
+pub(super) fn reply_excerpt(source: &str) -> StyledText {
     use markdown::mdast::Node;
 
     fn append(node: &Node, text: &mut String, strong: &mut Vec<std::ops::Range<usize>>) {

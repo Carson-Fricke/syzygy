@@ -52,6 +52,8 @@ pub(super) struct Tab {
     pub selector: Entity<TurnSelector>,
     pub disclosed: BTreeSet<WorkKey>,
     pub tool_details: BTreeSet<(WorkKey, usize)>,
+    /// Expanded agent messages, by chat and turn.
+    pub messages: BTreeSet<(usize, usize)>,
     pub confirm_close: bool,
     _subscription: Subscription,
 }
@@ -125,6 +127,7 @@ impl Tab {
             jumped_to: None,
             disclosed: Default::default(),
             tool_details: Default::default(),
+            messages: Default::default(),
             draft_target: None,
             confirm_close: false,
             _subscription: subscription,

@@ -78,6 +78,8 @@ pub(super) struct Turn {
     pub id: String,
     pub prompt: String,
     pub operator: bool,
+    /// The agent conversation that wrote `prompt` while this one was at work.
+    pub sender: Option<String>,
     pub through: Option<u64>,
     pub latest_update: Option<SavedUpdate>,
     pub work: Vec<Work>,
@@ -146,7 +148,19 @@ pub(super) struct ToolActivity {
     pub result: Option<String>,
 }
 
+/// How a turn ends when a request for newer input answered it too.
+const JOINED: &str = "Answered with the next message";
+
 impl Turn {
+    pub fn joined(&self) -> bool {
+        self.ending == Some(JOINED)
+    }
+
+    /// An agent's message that the next turn answers. Nothing follows it.
+    pub fn joined_message(&self) -> bool {
+        self.sender.is_some() && self.joined() && self.work.is_empty() && self.notes.is_empty()
+    }
+
     fn save_update(&mut self, text: String, through: u64) {
         self.work.push(Work::Message("Assistant", text));
         self.latest_update = Some(SavedUpdate {
@@ -444,17 +458,33 @@ impl Transcript {
             return;
         }
         for opened in &self.read.turns[self.turns.len() - self.inherited..] {
+            // The input that starts a term is its assignment.
+            let assigned = self
+                .terms
+                .last()
+                .is_some_and(|term| term.start == self.turns.len());
+            let message = syzygy_harness::presentation::agent_message(&opened.input)
+                .filter(|_| !assigned)
+                .map(|(sender, text)| (sender.to_owned(), text.into_owned()));
+            let (sender, prompt) = match message {
+                Some((sender, text)) => (Some(sender), text),
+                None => (
+                    None,
+                    syzygy_harness::presentation::prompt_with_settings(
+                        &opened.input,
+                        self.settings.as_deref(),
+                    )
+                    .into_owned(),
+                ),
+            };
             self.turns.push(Turn {
                 source: event.conversation.clone(),
                 operator: opened.input.steers(),
+                sender,
                 id: opened.input.id().to_owned(),
                 through: None,
                 latest_update: None,
-                prompt: syzygy_harness::presentation::prompt_with_settings(
-                    &opened.input,
-                    self.settings.as_deref(),
-                )
-                .into_owned(),
+                prompt,
                 work: Vec::new(),
                 summary: None,
                 ending: None,
@@ -646,7 +676,7 @@ impl Transcript {
             Cause::Cancelled => (answer(), Some("Cancelled")),
             Cause::Terminal | Cause::Completed => (None, Some("Completed")),
             Cause::Failed => (None, Some("Failed")),
-            Cause::Joined => (None, Some("Answered with the next message")),
+            Cause::Joined => (None, Some(JOINED)),
             Cause::Acknowledged => (None, Some("Acknowledged")),
         };
         turn.finish(summary.unwrap_or_default(), ending);

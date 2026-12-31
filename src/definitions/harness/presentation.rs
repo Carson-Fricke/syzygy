@@ -1,11 +1,28 @@
 //! Model-facing conventions used by transcript views and exports.
 use runtime::{
     contracts::model::Assignment,
-    engine::{StoredMessage, read::CallRequest},
+    engine::{StoredMessage, read::CallRequest, sources},
 };
 use std::borrow::Cow;
 
 pub const ENCRYPTED: &str = "Original assignment encrypted by provider";
+pub const ENCRYPTED_MESSAGE: &str = "Message encrypted by provider";
+
+/// The conversation that sent `input` and what it wrote, when the engine
+/// recorded another agent as its sender. Text that only looks like an agent's
+/// message stays operator input.
+pub fn agent_message(input: &StoredMessage) -> Option<(&str, Cow<'_, str>)> {
+    if ![sources::AGENT, sources::PARENT].contains(&input.source.as_str()) {
+        return None;
+    }
+    let sender = input.actor.as_deref()?;
+    if input.encrypted_assignment().is_some() {
+        return Some((sender, ENCRYPTED_MESSAGE.into()));
+    }
+    let text = input.message.content().text();
+    let body = crate::claude_code::delegation::message_body(sender, text);
+    Some((sender, body.map_or(Cow::Borrowed(text), Cow::Owned)))
+}
 
 pub fn prompt(input: &StoredMessage) -> Cow<'_, str> {
     prompt_with_settings(input, None)

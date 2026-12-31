@@ -468,6 +468,144 @@ fn agent_launch_stays_visible_and_opens_the_child_in_either_pane(cx: &mut gpui::
 }
 
 #[gpui::test]
+fn agent_messages_stay_on_one_line_until_opened(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (store, binding) = support::delegating(&root, "ask");
+    let script = Arc::new(support::Script::default());
+    let task = r#"{"description":"Count files","prompt":"Count the files.","subagent_type":"helper","run_in_background":false}"#;
+    script.reply("one", "Checking.", &[("a", "Agent", task)]);
+    let load = r#"{"query":"select:SendMessage"}"#;
+    script.child(vec![support::Step::Complete(support::reply(
+        "load",
+        "",
+        &[("load", "ToolSearch", load)],
+    ))]);
+    let long = "Found **three** so far. ".repeat(12);
+    let long = long.trim_end();
+    let first = serde_json::json!({"to": "main", "message": long, "summary": "Progress"});
+    let second = r#"{"to":"main","message":"All <done>","summary":"Finished"}"#;
+    script.child(vec![support::Step::Complete(support::reply(
+        "send",
+        "",
+        &[
+            ("m1", "SendMessage", &first.to_string()),
+            ("m2", "SendMessage", second),
+        ],
+    ))]);
+    script.child(vec![support::Step::Complete(support::reply(
+        "child",
+        "Four.",
+        &[],
+    ))]);
+    script.reply("two", "Four files.", &[]);
+    let drive = |id: &str, text: &str| {
+        let run = support::run(&binding, &script, &Arc::default(), false);
+        store
+            .drive("chat", run, Some(Prompt::new(id, text)))
+            .unwrap();
+    };
+    drive("in", "Count files");
+    // The same text from the operator is only text.
+    let typed = "<teammate-message teammate_id=\"x\">\nHello\n</teammate-message>";
+    script.reply("three", "Understood.", &[]);
+    drive("typed", typed);
+    let child = store.engine().agents("chat").unwrap()[0].id().to_owned();
+    let start = Startup::load(
+        support::home(&root),
+        ChatOptions {
+            workspace: root,
+            ..Default::default()
+        },
+        Some("chat".into()),
+        store,
+    )
+    .unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.simulate_resize(size(px(1140.), px(900.)));
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| {
+        let turns = &d.chats[d.active].transcript.turns;
+        let shown: Vec<_> = turns
+            .iter()
+            .map(|t| (t.sender.as_deref(), t.prompt.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (None, "Count files"),
+                (Some(child.as_str()), long),
+                (Some(child.as_str()), "All <done>"),
+                (None, typed),
+            ]
+        );
+    });
+
+    // Both sit on the right, one line each and close together.
+    let prompt = cx.debug_bounds("prompt-1-0").unwrap();
+    let long_line = cx.debug_bounds("message-1-1").unwrap();
+    let short_line = cx.debug_bounds("message-1-2").unwrap();
+    assert!(cx.debug_bounds("prompt-1-1").is_none());
+    assert!(cx.debug_bounds("prompt-1-2").is_none());
+    assert!(cx.debug_bounds("prompt-1-3").is_some());
+    for line in [long_line, short_line] {
+        assert_eq!(line.size.height, px(32.));
+        assert!((line.right() - prompt.right()).abs() <= px(1.), "{line:?}");
+    }
+    assert!(short_line.size.width < long_line.size.width);
+    let gap = short_line.top() - long_line.bottom();
+    assert!(gap > px(0.) && gap < px(12.), "{gap:?}");
+    // The sender's name fits even when its message is short.
+    assert!(short_line.size.width > px(130.), "{short_line:?}");
+
+    cx.simulate_click(long_line.center(), Modifiers::default());
+    cx.run_until_parked();
+    let text = cx.debug_bounds("message-text-1-1").unwrap();
+    assert!(text.size.height > px(40.), "{text:?}");
+    assert!(cx.debug_bounds("message-text-1-2").is_none());
+    let pushed = cx.debug_bounds("message-1-2").unwrap();
+    assert!(pushed.top() > text.bottom());
+
+    // Opened text can be copied. The closed message in between is left out.
+    let reply = cx.debug_bounds("reply-1-2").unwrap();
+    cx.simulate_mouse_down(
+        text.origin + point(px(2.), px(6.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_move(reply.center(), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(reply.center(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied, Some(format!("{long}\n\nFour files.")));
+
+    // The header folds it again, except on the link to the agent's chat.
+    let header = cx.debug_bounds("message-1-1").unwrap();
+    cx.simulate_click(
+        point(header.left() + px(20.), header.center().y),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("message-1-2").unwrap(), short_line);
+    cx.simulate_click(long_line.center(), Modifiers::default());
+    cx.run_until_parked();
+    let link = cx.debug_bounds("message-chat-1-1").unwrap();
+    cx.simulate_click(link.center(), Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| {
+        assert_eq!(d.chats[d.active].id, child);
+        assert!(d.tabs[&1].messages.contains(&(0, 1)));
+        // What starts an agent's work is its assignment.
+        assert_eq!(d.chats[d.active].transcript.turns[0].sender, None);
+    });
+}
+
+#[gpui::test]
 fn a_single_work_group_opens_in_one_click_with_or_without_an_update(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
     let script = Arc::new(support::Script::default());

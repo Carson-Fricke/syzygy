@@ -145,6 +145,24 @@ pub(super) fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn opening(sender: &str) -> String {
+    format!("<teammate-message teammate_id=\"{}\">\n", escape(sender))
+}
+const CLOSING: &str = "\n</teammate-message>";
+
+/// What `sender` wrote, without the envelope the model reads. The caller
+/// takes the sender from the delivery, never from the text.
+pub(crate) fn message_body(sender: &str, text: &str) -> Option<String> {
+    let body = text.strip_prefix(&opening(sender))?.strip_suffix(CLOSING)?;
+    Some(unescape(body))
+}
+
 use crate::delegation::{children, recipient};
 
 /// Restrict discovery to this conversation's children. A model should
@@ -233,13 +251,7 @@ pub fn send(
         return crate::delegation::parent(
             ctx,
             Value::Null,
-            |id| {
-                format!(
-                    "<teammate-message teammate_id=\"{}\">\n{}\n</teammate-message>",
-                    escape(id),
-                    escape(text)
-                )
-            },
+            |id| format!("{}{}{CLOSING}", opening(id), escape(text)),
             r#"{"success":true,"message":"Message delivered to main"}"#,
         );
     }
