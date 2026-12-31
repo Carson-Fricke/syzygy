@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+syzygy-codec-responses.workspace = true
 syzygy-local-home.workspace = true
 base64 = "0.22"
 getrandom = "0.4"

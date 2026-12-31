@@ -1,5 +1,8 @@
 //! Ordered Responses items, request encoding, and correlated tool replay.
 
+mod stream;
+pub use stream::{Decoder, Step};
+
 use syzygy_runtime_contracts::model::ProviderOutcome;
 
 /// Recognized terminal reasons for hosts receiving already-decoded completions.
@@ -19,22 +22,46 @@ use syzygy_runtime_contracts::model::{
     RequestOptions, Tool, ToolCall, ToolInput, ToolOutput, settled_calls, valid_tool_name,
 };
 
-use crate::{Error, PROVIDER};
+use syzygy_runtime_contracts::model::{ProviderError, WireContract};
 
-/// Settings of the ChatGPT Responses wire that stay the same for every
-/// request a provider sends.
-#[derive(Clone, Debug, Default)]
-pub struct Settings {
-    pub parallel_tool_calls: bool,
-    /// Encode declarations in an App Server additional_tools input item.
+/// The service tier used by the Responses API for fast requests.
+pub const FAST: &str = "priority";
+
+#[derive(Debug)]
+pub enum Error {
+    Invalid(&'static str),
+    Media(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(text) => f.write_str(text),
+            Self::Media(text) => f.write_str(text),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+impl From<Error> for ProviderError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Invalid(text) => Self::invalid(text),
+            Error::Media(text) => Self::disconnected(text),
+        }
+    }
+}
+
+/// Request settings supplied by the caller, with no account credentials.
+#[derive(Clone, Copy, Debug)]
+pub struct Format<'a> {
+    pub replay_provider: &'a str,
     pub protocol: Protocol,
-    pub reasoning_summary: Option<String>,
-    pub prompt_cache_key: Option<String>,
-    /// Return reasoning in the encrypted form a later request can replay,
-    /// since nothing is stored with the provider.
+    pub parallel_tool_calls: bool,
+    pub reasoning_summary: Option<&'a str>,
+    pub prompt_cache_key: Option<&'a str>,
     pub encrypted_reasoning: bool,
-    /// How much the model writes: `low`, `medium` or `high`.
-    pub verbosity: Option<String>,
+    pub verbosity: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,21 +71,15 @@ pub enum Protocol {
     AppServer,
 }
 
-impl Settings {
-    pub fn app_server(model: &str) -> Self {
-        Self {
-            protocol: Protocol::AppServer,
-            ..Self::codex(model)
-        }
-    }
-    /// Codex generation defaults using standard Responses tool declarations.
-    pub fn codex(model: &str) -> Self {
-        Self {
-            parallel_tool_calls: true,
-            encrypted_reasoning: true,
-            verbosity: crate::catalog::verbosity(model),
-            ..Self::default()
-        }
+impl Protocol {
+    pub const fn contract(self) -> WireContract {
+        WireContract::new(
+            match self {
+                Self::AppServer => "Codex App Server",
+                Self::Standard => "OpenAI Responses",
+            },
+            1,
+        )
     }
 }
 
@@ -66,7 +87,7 @@ use syzygy_runtime_contracts::model::ProviderBinding;
 
 fn scope(binding: &ProviderBinding) -> ReplayScope<'_> {
     ReplayScope {
-        provider: PROVIDER,
+        provider: &binding.provider,
         model: &binding.model_id,
         connection: &binding.account,
     }
@@ -93,31 +114,32 @@ fn declaration(tool: &Tool) -> Value {
 }
 
 /// Build the exact wire body from settled history without credentials or requests.
-pub(crate) fn prepare(
+pub fn prepare<'a>(
     model: &str,
     connection: &str,
     history: &[ModelItem],
     options: &RequestOptions,
-    settings: &Settings,
+    settings: impl Into<Format<'a>>,
 ) -> Result<(ProviderBinding, String), Error> {
     let (binding, body) = render(model, connection, history, options, settings)?;
     Ok((binding, body.to_string()))
 }
 
-pub(crate) fn render(
+pub fn render<'a>(
     model: &str,
     connection: &str,
     history: &[ModelItem],
     options: &RequestOptions,
-    settings: &Settings,
+    settings: impl Into<Format<'a>>,
 ) -> Result<(ProviderBinding, Value), Error> {
     if model.trim().is_empty() || history.is_empty() {
         return Err(Error::Invalid(
             "a model and conversation input are required",
         ));
     }
+    let settings = settings.into();
     let binding = ProviderBinding {
-        provider: PROVIDER.into(),
+        provider: settings.replay_provider.into(),
         account: connection.into(),
         model_id: model.into(),
     };
@@ -192,7 +214,7 @@ pub(crate) fn render(
 }
 
 /// The retained output items of a reply produced for this model and account.
-pub(crate) fn native_output<'a>(
+pub fn native_output<'a>(
     binding: &ProviderBinding,
     reply: &'a ModelReply,
 ) -> Result<&'a Vec<Value>, Error> {
@@ -223,7 +245,7 @@ pub(crate) fn native_output<'a>(
     Ok(output)
 }
 
-pub(crate) fn reply(
+pub fn reply(
     binding: &ProviderBinding,
     id: String,
     output: Vec<Value>,
@@ -273,7 +295,7 @@ fn tool_output(output: &ToolOutput, files: Option<&Files>) -> Result<Value, Erro
 fn content(parts: &[Part], files: Option<&Files>) -> Result<Vec<Value>, Error> {
     let mut content = Vec::new();
     for part in parts {
-        let media = media(part, files).map_err(|error| Error::Transport(error.to_string()))?;
+        let media = media(part, files).map_err(|error| Error::Media(error.to_string()))?;
         content.push(match (part, media) {
             (Part::TaskPayload { .. }, _) => {
                 return Err(Error::Invalid("opaque assignment outside an agent message"));
@@ -310,7 +332,7 @@ fn encode(
     model: &str,
     input: Vec<Value>,
     options: &RequestOptions,
-    settings: &Settings,
+    settings: Format<'_>,
     effort: Option<&str>,
 ) -> Result<Value, Error> {
     // Top-level tools go by their own names; others in their namespace.
@@ -381,7 +403,7 @@ fn encode(
         request["reasoning"]["summary"] = json!(summary);
     }
     if options.fast {
-        request["service_tier"] = json!(crate::catalog::FAST);
+        request["service_tier"] = json!(FAST);
     }
     if settings.encrypted_reasoning {
         request["include"] = json!(["reasoning.encrypted_content"]);

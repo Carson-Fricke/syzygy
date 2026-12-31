@@ -111,12 +111,10 @@ fn catalog(connection: &str) -> Catalog {
     };
     wire::prepare(
         MODEL,
-        connection,
-        &settings,
+        settings.format(MODEL, false),
         &history,
         &options(),
         &sources,
-        false,
     )
     .unwrap()
     .0
@@ -131,6 +129,11 @@ fn read(
     let mut assembler = Assembler::default();
     for event in events {
         match assembler.push(event) {
+            Ok(Step::Failed) => {
+                return Err(
+                    catalog.failure(stream::stream_error(&event["error"]), assembler.partial())
+                );
+            }
             Ok(Step::Nothing) => {}
             Ok(Step::Delta(delta)) => output(delta),
             Ok(Step::Message(message)) => return catalog.reply(message),
@@ -192,12 +195,10 @@ fn profile_replays_raw_mcp_names_and_moves_the_cache_boundary_for_a_summary() {
     };
     let (catalog, body) = wire::prepare(
         MODEL,
-        "fixture",
-        &Settings::default(),
+        Settings::default().format(MODEL, false),
         &[opening()],
         &options,
         &sources,
-        false,
     )
     .unwrap();
     assert_eq!(body["tools"][0]["name"], "mcp__research__read_trial");
@@ -1263,12 +1264,10 @@ fn user_parts_go_as_text_image_and_document_blocks() {
     };
     let (_, body) = wire::prepare(
         MODEL,
-        "fixture",
-        &Settings::default(),
+        Settings::default().format(MODEL, false),
         &[ModelItem::User(parts)],
         &options,
         &sources,
-        false,
     )
     .unwrap();
     assert_eq!(
@@ -1448,12 +1447,10 @@ fn top_level_tools_keep_their_own_names() {
     };
     let catalog = wire::prepare(
         MODEL,
-        "fixture",
-        &Settings::default(),
+        Settings::default().format(MODEL, false),
         &history,
         &native,
         &sources,
-        false,
     )
     .unwrap()
     .0;

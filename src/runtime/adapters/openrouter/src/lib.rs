@@ -1,9 +1,8 @@
 //! Shared Chat Completions transport and codec for API-key providers.
 
 pub mod catalog;
-mod family;
 mod usage;
-mod wire;
+use syzygy_codec_chat_completions as wire;
 pub use wire::finish_outcome;
 
 use std::{collections::VecDeque, io::Read, sync::Arc, time::Duration};
@@ -77,6 +76,19 @@ impl Default for Settings {
 }
 
 impl Settings {
+    fn format(&self) -> wire::Format<'_> {
+        wire::Format {
+            dialect: self.dialect,
+            tool_names: self.tool_names,
+            upstream: self.upstream.as_deref(),
+            replay_provider: match self.dialect {
+                Dialect::OpenRouter => "openrouter",
+                Dialect::DeepSeek => "deepseek",
+                Dialect::Plain => "chat-completions",
+            },
+        }
+    }
+
     /// DeepSeek's own API.
     pub fn deepseek() -> Self {
         Self {
@@ -116,7 +128,7 @@ pub fn request_body(
     options: &RequestOptions,
 ) -> Result<String, ProviderError> {
     SUPPORT.check(options)?;
-    wire::prepare(model, connection, settings, history, options).map(|(_, body)| body)
+    wire::prepare(model, connection, settings.format(), history, options).map(|(_, body)| body)
 }
 
 impl ChatCompletions {
@@ -228,7 +240,7 @@ impl Codec for Completions<'_> {
         let (catalog, body) = wire::prepare(
             &model.id,
             &request.binding.account,
-            self.0,
+            self.0.format(),
             request.history,
             request.options,
         )?;
@@ -273,16 +285,7 @@ impl Codec for Completions<'_> {
 }
 
 use syzygy_runtime_contracts::model::WireContract;
-pub const fn contract(dialect: Dialect) -> WireContract {
-    WireContract::new(
-        match dialect {
-            Dialect::OpenRouter => "OpenRouter Chat Completions",
-            Dialect::DeepSeek => "DeepSeek Chat Completions",
-            Dialect::Plain => "Chat Completions",
-        },
-        1,
-    )
-}
+pub use wire::contract;
 
 impl Transport for ChatCompletions {
     fn account_usage(

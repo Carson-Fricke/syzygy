@@ -12,8 +12,7 @@ use syzygy_runtime_contracts::model::{Increment, MediaKind, Placement, ServedMod
 
 use crate::SUPPORT;
 
-/// Codex's id for the faster service tier.
-pub(crate) const FAST: &str = "priority";
+use crate::wire::FAST;
 /// Levels that also change how the client works: `ultra` delegates tasks and
 /// `persistent` keeps a task running. Neither is a plain effort.
 const BEYOND_EFFORT: [&str; 2] = ["ultra", "persistent"];

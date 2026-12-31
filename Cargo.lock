@@ -7143,6 +7143,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "syzygy-codec-messages",
  "syzygy-local-home",
  "syzygy-provider-http",
  "syzygy-provider-projection",
@@ -7164,6 +7165,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "syzygy-codec-responses",
  "syzygy-local-home",
  "syzygy-provider-http",
  "syzygy-provider-projection",
@@ -7185,6 +7187,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "socket2",
+ "syzygy-codec-chat-completions",
  "syzygy-provider-http",
  "syzygy-provider-projection",
  "syzygy-runtime-contracts",
@@ -7216,6 +7219,33 @@ dependencies = [
  "syzygy-harness",
  "syzygy-local-tools",
  "tempfile",
+]
+
+[[package]]
+name = "syzygy-codec-chat-completions"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "syzygy-provider-projection",
+ "syzygy-runtime-contracts",
+]
+
+[[package]]
+name = "syzygy-codec-messages"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "syzygy-provider-projection",
+ "syzygy-runtime-contracts",
+]
+
+[[package]]
+name = "syzygy-codec-responses"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "syzygy-provider-projection",
+ "syzygy-runtime-contracts",
 ]
 
 [[package]]

@@ -109,7 +109,7 @@ fn same_call(stored: &ToolCall, native: &ToolCall) -> bool {
 impl Catalog {
     fn scope(&self) -> ReplayScope<'_> {
         ReplayScope {
-            provider: PROVIDER,
+            provider: &self.replay_provider,
             model: &self.model,
             connection: &self.connection,
         }
@@ -151,7 +151,7 @@ impl Catalog {
 
     /// Read a finished message. A call to a tool this request did not offer
     /// keeps the model's name and no namespace.
-    pub(crate) fn reply(&self, message: Value) -> Result<ModelReply, ProviderError> {
+    pub fn reply(&self, message: Value) -> Result<ModelReply, ProviderError> {
         let usage = token_usage(&message["usage"]);
         let read =
             judge(&message).and_then(|()| decode(&message, |wire| self.names.get(wire).cloned()));
@@ -170,7 +170,7 @@ impl Catalog {
 
     /// Keep what arrived before a stream failed: the message so far, its
     /// usage, and a limit or refusal that stopped it first.
-    pub(crate) fn failure(&self, error: ProviderError, partial: Value) -> ProviderError {
+    pub fn failure(&self, error: ProviderError, partial: Value) -> ProviderError {
         if partial.is_null() {
             return error;
         }

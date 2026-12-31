@@ -11,7 +11,7 @@ mod native;
 mod pool;
 mod stream;
 mod usage;
-mod wire;
+use syzygy_codec_responses as wire;
 pub use wire::finish_outcome;
 
 use std::{error::Error as StdError, fmt, io::Read, sync::Arc, time::Duration};
@@ -26,12 +26,70 @@ pub use auth::{HostId, Session};
 pub use syzygy_runtime_contracts::model::{
     FunctionTool, OutputFormat, RequestOptions, Tool, ToolChoice, ToolNamespace,
 };
-pub use wire::{Protocol, Settings};
+pub use wire::Protocol;
 
 use stream::ResponseStream;
 use syzygy_runtime_contracts::model::ProviderBinding;
 
 const PROVIDER: &str = "openai-responses";
+
+/// Settings of the ChatGPT Responses wire that stay the same for every
+/// request a provider sends.
+#[derive(Clone, Debug, Default)]
+pub struct Settings {
+    pub parallel_tool_calls: bool,
+    /// Encode declarations in an App Server additional_tools input item.
+    pub protocol: Protocol,
+    pub reasoning_summary: Option<String>,
+    pub prompt_cache_key: Option<String>,
+    /// Return reasoning in the encrypted form a later request can replay,
+    /// since nothing is stored with the provider.
+    pub encrypted_reasoning: bool,
+    /// How much the model writes: `low`, `medium` or `high`.
+    pub verbosity: Option<String>,
+}
+
+impl Settings {
+    pub fn app_server(model: &str) -> Self {
+        Self {
+            protocol: Protocol::AppServer,
+            ..Self::codex(model)
+        }
+    }
+    /// Codex generation defaults using standard Responses tool declarations.
+    pub fn codex(model: &str) -> Self {
+        Self {
+            parallel_tool_calls: true,
+            encrypted_reasoning: true,
+            verbosity: crate::catalog::verbosity(model),
+            ..Self::default()
+        }
+    }
+}
+
+impl<'a> From<&'a Settings> for wire::Format<'a> {
+    fn from(settings: &'a Settings) -> Self {
+        Self {
+            replay_provider: PROVIDER,
+            parallel_tool_calls: settings.parallel_tool_calls,
+            protocol: settings.protocol,
+            reasoning_summary: settings.reasoning_summary.as_deref(),
+            prompt_cache_key: settings.prompt_cache_key.as_deref(),
+            encrypted_reasoning: settings.encrypted_reasoning,
+            verbosity: settings.verbosity.as_deref(),
+        }
+    }
+}
+
+impl From<wire::Error> for Error {
+    fn from(error: wire::Error) -> Self {
+        match error {
+            wire::Error::Invalid(message) => Self::Invalid(message),
+            wire::Error::Media(message) => Self::Transport(message),
+        }
+    }
+}
+
 /// Options the Responses adapter can honor before a session is opened.
 pub const SUPPORT: Support = {
     let mut support = Support::basic();
@@ -118,32 +176,20 @@ impl Backend {
         }
     }
 }
-impl Protocol {
-    pub const fn contract(self) -> WireContract {
-        WireContract::new(
-            match self {
-                Self::AppServer => "Codex App Server",
-                Self::Standard => "OpenAI Responses",
-            },
-            1,
-        )
-    }
-}
-
 pub struct Responses<'a>(pub &'a Settings);
 impl Codec for Responses<'_> {
     fn contract(&self) -> Option<WireContract> {
         Some(self.0.protocol.contract())
     }
     fn render(&self, request: &Prepared<'_>, model: &ProviderModel) -> Result<Body, ProviderError> {
-        let (_, payload) = wire::render(
+        let (binding, payload) = wire::render(
             &model.id,
             &request.binding.account,
             request.history,
             request.options,
             self.0,
         )?;
-        let binding = request.binding.clone();
+
         let assignments = request.options.presentation.assignment_tools.clone();
         Ok(Body::json(request, payload, move |response| {
             Ok(Box::new(
@@ -186,7 +232,10 @@ impl Transport for ResponsesProvider {
                     &access,
                     payload,
                     cancellation,
-                    binding,
+                    &ProviderBinding {
+                        provider: PROVIDER.into(),
+                        ..binding.clone()
+                    },
                 )?;
                 Ok(Box::new(stream.with_assignments(assignments)))
             })

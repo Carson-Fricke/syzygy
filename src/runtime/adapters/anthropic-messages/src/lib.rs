@@ -18,7 +18,7 @@ pub mod catalog;
 pub mod claude_subscription;
 mod stream;
 mod usage;
-mod wire;
+use syzygy_codec_messages as wire;
 pub use wire::finish_outcome;
 
 use std::{
@@ -45,8 +45,8 @@ pub use claude_subscription::{
     connect as claude_subscription_connect, sign_in as claude_subscription_sign_in,
     sign_out as claude_subscription_sign_out, subscription_scope,
 };
-use stream::{Assembler, Step};
 pub use syzygy_provider_projection::ToolNames;
+use wire::{Assembler, Step};
 use wire::{Catalog, Sources};
 
 const PROVIDER: &str = "anthropic-messages";
@@ -60,8 +60,7 @@ const VERSION: &str = "2026-10-21";
 const BETAS: &str = "context-management-2025-06-27,thinking-display-updates-2026-08-18,thinking-binding-controls-2026-08-01,mid-conversation-output-config-2026-07-01";
 const CLIENT_NAME: &str = concat!("Syzygy/", env!("CARGO_PKG_VERSION"));
 const STREAM_LIMIT: usize = 64 * 1024 * 1024;
-/// The longest reply a request allows when it sets no limit.
-pub const DEFAULT_MAX_TOKENS: u32 = 64_000;
+pub use wire::DEFAULT_MAX_TOKENS;
 /// Options the adapter can honor before a client is opened. Replies can be
 /// held to a JSON schema but not to any JSON object.
 pub const SUPPORT: Support = {
@@ -93,6 +92,19 @@ pub struct Settings {
     /// How long a file uploaded to the Files API lasts there, between an
     /// hour and 90 days. `None` uploads nothing and sends every file inline.
     pub file_lifetime: Option<Duration>,
+}
+
+impl Settings {
+    fn format(&self, model: &str, billing: bool) -> wire::Format<'static> {
+        let defaults = catalog::model(model);
+        wire::Format {
+            replay_provider: PROVIDER,
+            tool_names: self.tool_names,
+            output_limit: defaults.output_limit,
+            default_reasoning: defaults.default_reasoning,
+            billing_header: billing.then_some(claude_subscription::BILLING_HEADER),
+        }
+    }
 }
 
 impl Default for Settings {
@@ -176,7 +188,11 @@ fn body_with_billing(
         audit: true,
     };
     wire::prepare(
-        model, connection, settings, history, options, &sources, billing,
+        model,
+        settings.format(model, billing),
+        history,
+        options,
+        &sources,
     )
     .map(|(_, body)| body)
 }
@@ -387,12 +403,10 @@ impl Codec for Messages<'_> {
         };
         let (catalog, body) = wire::prepare(
             &model.id,
-            &request.binding.account,
-            self.settings,
+            self.settings.format(&model.id, self.billing),
             request.history,
             request.options,
             &sources,
-            self.billing,
         )?;
         let payload = body.to_string();
         let continuation = (!request.options.provider_tools.is_empty()).then(|| Continuation {
@@ -419,16 +433,7 @@ impl Codec for Messages<'_> {
 }
 
 use syzygy_runtime_contracts::model::WireContract;
-pub const fn contract(subscription: bool) -> WireContract {
-    WireContract::new(
-        if subscription {
-            "Claude Code Messages"
-        } else {
-            "Anthropic Messages"
-        },
-        1,
-    )
-}
+pub use wire::contract;
 impl Transport for Claude {
     fn account_usage(
         &self,
@@ -566,6 +571,7 @@ impl Frames {
         let event: Value = serde_json::from_str(&data)
             .map_err(|_| ProviderError::invalid("Anthropic sent an unreadable stream event"))?;
         match self.assembler.push(&event)? {
+            Step::Failed => return Err(stream::stream_error(&event["error"])),
             Step::Nothing => {}
             Step::Delta(delta) => self.pending.push_back(Frame::Delta(delta)),
             Step::Message(mut message) => {

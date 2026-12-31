@@ -1,13 +1,16 @@
 //! The Messages wire: tool names, the exact request body, replay of settled
 //! replies, and reading a finished message.
 
+mod stream;
+pub use stream::{Assembler, Step};
+
 mod continuation;
 mod reply;
 mod schema;
 mod sources;
 mod transcript;
 
-pub(crate) use sources::Sources;
+pub use sources::Sources;
 use syzygy_runtime_contracts::model::ProviderOutcome;
 
 /// Recognized terminal reasons for hosts receiving already-decoded completions.
@@ -20,7 +23,7 @@ pub fn finish_outcome(reason: &str) -> Option<ProviderOutcome> {
     }
 }
 
-pub(crate) use continuation::Paused;
+pub use continuation::Paused;
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
@@ -31,7 +34,30 @@ use syzygy_runtime_contracts::model::{
     settled_calls,
 };
 
-use crate::{DEFAULT_MAX_TOKENS, PROVIDER, Settings};
+use syzygy_runtime_contracts::model::WireContract;
+
+/// The longest reply a request allows when it sets no limit.
+pub const DEFAULT_MAX_TOKENS: u32 = 64_000;
+
+pub const fn contract(subscription: bool) -> WireContract {
+    WireContract::new(
+        if subscription {
+            "Claude Code Messages"
+        } else {
+            "Anthropic Messages"
+        },
+        1,
+    )
+}
+
+/// Resolved defaults and representation supplied by the provider.
+pub struct Format<'a> {
+    pub replay_provider: &'a str,
+    pub tool_names: ToolNames,
+    pub output_limit: u32,
+    pub default_reasoning: Option<String>,
+    pub billing_header: Option<&'a str>,
+}
 
 fn invalid(message: &str) -> ProviderError {
     ProviderError::invalid(message)
@@ -39,7 +65,8 @@ fn invalid(message: &str) -> ProviderError {
 
 /// What reading a message needs: the model and connection that scope its
 /// replay evidence, and the request's tools by wire name.
-pub(crate) struct Catalog {
+pub struct Catalog {
+    replay_provider: String,
     model: String,
     connection: String,
     naming: ToolNames,
@@ -56,21 +83,20 @@ pub(crate) struct Catalog {
 /// the conversation, where Claude's own harness puts its reminders, so the
 /// system prompt and every earlier message stay as they were sent: what keeps
 /// the prompt cache and the replayed thinking valid.
-pub(crate) fn prepare(
+pub fn prepare(
     model: &str,
-    connection: &str,
-    settings: &Settings,
+    settings: Format<'_>,
     history: &[ModelItem],
     options: &RequestOptions,
     sources: &Sources<'_>,
-    billing: bool,
 ) -> Result<(Catalog, Value), ProviderError> {
     if model.trim().is_empty() {
         return Err(invalid("Claude needs a model"));
     }
     let mut catalog = Catalog {
         model: model.into(),
-        connection: connection.into(),
+        connection: sources.connection.into(),
+        replay_provider: settings.replay_provider.into(),
         naming: settings.tool_names,
         names: HashMap::new(),
         presentation: options.presentation.clone(),
@@ -138,11 +164,9 @@ pub(crate) fn prepare(
         .map(|text| json!({"type":"text","text":text}))
         .collect();
     // IMPORTANT PRODUCTION CODE - do not modify without explicitly asking the user
-    if billing {
-        system.insert(
-            0,
-            json!({"type":"text","text": crate::claude_subscription::BILLING_HEADER}),
-        );
+    let billing = settings.billing_header.is_some();
+    if let Some(header) = settings.billing_header {
+        system.insert(0, json!({"type":"text","text": header}));
     }
     let cache = !(billing && system.len() == 1);
     if let Some(last) = system.last_mut()
@@ -156,7 +180,7 @@ pub(crate) fn prepare(
         "stream": true,
     });
     if catalog.presentation.use_model_defaults && options.max_output_tokens.is_none() {
-        body["max_tokens"] = json!(crate::catalog::model(model).output_limit);
+        body["max_tokens"] = json!(settings.output_limit);
     }
     if options.context_management {
         body["context_management"] =
@@ -196,7 +220,7 @@ pub(crate) fn prepare(
     if let Some(effort) = &options.reasoning_effort {
         output.insert("effort".into(), effort.as_str().into());
     } else if catalog.presentation.use_model_defaults
-        && let Some(effort) = crate::catalog::model(model).default_reasoning
+        && let Some(effort) = settings.default_reasoning
     {
         output.insert("effort".into(), effort.into());
     }

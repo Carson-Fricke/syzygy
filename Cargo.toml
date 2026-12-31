@@ -14,6 +14,9 @@ members = [
     "src/runtime/adapters/shared/http",
     "src/runtime/adapters/shared/local",
     "src/runtime/adapters/shared/projection",
+    "src/runtime/codecs/chat-completions",
+    "src/runtime/codecs/messages",
+    "src/runtime/codecs/responses",
     "src/runtime/core",
     "src/runtime/core/contracts",
     "src/runtime/core/engine",
@@ -42,6 +45,9 @@ syzygy-adapter-openai-responses = { path = "src/runtime/adapters/openai-response
 syzygy-adapter-openrouter = { path = "src/runtime/adapters/openrouter" }
 syzygy-adapter-postgres = { path = "src/runtime/adapters/postgres" }
 syzygy-app-definitions = { path = "src/app/definitions" }
+syzygy-codec-chat-completions = { path = "src/runtime/codecs/chat-completions" }
+syzygy-codec-messages = { path = "src/runtime/codecs/messages" }
+syzygy-codec-responses = { path = "src/runtime/codecs/responses" }
 syzygy-coding-agent = { path = "src/definitions/agents/coding" }
 syzygy-harness = { path = "src/definitions/harness" }
 syzygy-local-home = { path = "src/runtime/adapters/shared/local" }

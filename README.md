@@ -585,6 +585,11 @@ saved agent to the primary agent’s delegates. The Codex harness then offers
 context that belongs with the destination. Native tools keep their existing
 names and the new child starts with a fresh conversation.
 
+The standalone wire crates under `src/runtime/codecs/` implement Responses,
+Messages and Chat Completions. Adapters depend on their chosen format and
+supply model defaults, account scope and delivery. Another provider can reuse
+a format without importing an existing provider or its credentials.
+
 The wire codec renders a `Prepared` request and reads the response as checked
 frames. The transport owns authentication and delivery. Failures carry a
 kind that says whether to retry, sign in again, or give up. Dropping a stream

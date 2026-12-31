@@ -1,42 +1,25 @@
 //! Decode completed Responses items separately from visible output deltas.
 
-use std::{collections::BTreeMap, io::Read};
+use crate::wire::{Decoder, Step};
+use std::io::Read;
 
 use serde_json::{Map, Value};
 use syzygy_provider_projection::{SseDecoder, token_usage};
-use syzygy_runtime_contracts::{
-    OutputChannel, OutputDelta,
-    model::{Frame, ModelReply, ProviderError},
-};
+use syzygy_runtime_contracts::model::{Frame, ProviderError};
 
 use crate::{Error, error_code};
 use syzygy_runtime_contracts::model::ProviderBinding;
 
 pub(crate) const STREAM_LIMIT: usize = 32 * 1024 * 1024;
-/// Streamed item fields that the terminal output must repeat unchanged.
-const ITEM_FIELDS: [&str; 7] = [
-    "type",
-    "id",
-    "call_id",
-    "name",
-    "namespace",
-    "arguments",
-    "input",
-];
-
 /// Frames read lazily from one HTTP response. Dropping it closes the response.
 pub(crate) struct ResponseStream {
     source: Box<dyn Read + Send>,
     socket: Option<Box<crate::native::Exchange>>,
     decoder: SseDecoder,
-    items: BTreeMap<u64, Value>,
-    response_id: Option<String>,
-    usage: Option<Value>,
+    events: Decoder,
     size: usize,
     eof: bool,
-    require_created: bool,
     assignments: Vec<syzygy_runtime_contracts::model::AssignmentTool>,
-    binding: ProviderBinding,
     done: bool,
 }
 
@@ -63,14 +46,10 @@ impl ResponseStream {
             source: Box::new(source),
             socket: None,
             decoder: SseDecoder::default(),
-            items: BTreeMap::new(),
-            response_id: None,
-            usage: None,
+            events: Decoder::new(binding, require_created),
             size: 0,
             eof: false,
-            require_created,
             assignments: Vec::new(),
-            binding,
             done: false,
         }
     }
@@ -109,7 +88,7 @@ impl ResponseStream {
 
     fn failure(&mut self, error: Error) -> ProviderError {
         let mut fields = Map::new();
-        if let Some(id) = self.response_id.take() {
+        if let Some(id) = self.events.response_id() {
             fields.insert("id".into(), id.into());
         }
         if let Error::Provider { event, code, .. } = &error {
@@ -119,7 +98,7 @@ impl ResponseStream {
             }
         }
         let mut error = ProviderError::from(error);
-        if let Some(usage) = self.usage.take() {
+        if let Some(usage) = self.events.usage().cloned() {
             error = error.with_usage(token_usage(&usage));
             fields.insert("usage".into(), usage);
         }
@@ -165,40 +144,19 @@ impl ResponseStream {
         }
     }
 
-    /// Output deltas and the completed reply become frames. Other events only
-    /// update the stream's state.
     fn interpret(&mut self, event: &Value) -> Result<Option<Frame>, Error> {
-        let kind = event["type"]
-            .as_str()
-            .ok_or(Error::Invalid("Responses event is missing its type"))?;
-        self.track_identity(kind, event)?;
-        let response = &event["response"];
-        if let Some(usage) = response["usage"]
-            .as_object()
-            .or_else(|| event["usage"].as_object())
-        {
-            self.usage = Some(Value::Object(usage.clone()));
-        }
-        // Some streams include an incomplete status in the terminal response
-        // itself. Check it before decoding any returned calls.
-        let kind = match (kind, response["status"].as_str()) {
-            ("response.completed", Some("incomplete")) => "response.incomplete",
-            ("response.completed", Some("failed" | "cancelled")) => "response.failed",
-            _ => kind,
-        };
-        Ok(match kind {
-            "response.output_text.delta" | "response.refusal.delta" => {
-                Some(output_delta(event, OutputChannel::Text)?)
+        match self.events.push(event, &self.assignments)? {
+            Step::Pending => Ok(None),
+            Step::Frame(frame) => {
+                if let Frame::Completed(reply) = &frame
+                    && let Some(ws) = self.socket.take()
+                {
+                    ws.complete(self.events.binding(), reply)?;
+                }
+                Ok(Some(frame))
             }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                Some(output_delta(event, OutputChannel::Reasoning)?)
-            }
-            "response.output_item.done" => {
-                self.item_done(event)?;
-                None
-            }
-            "response.completed" => Some(Frame::Completed(self.completed(response)?)),
-            "response.failed" | "response.incomplete" | "error" => {
+            Step::Failed(kind) => {
+                let response = &event["response"];
                 let code = error_code(&response["incomplete_details"]["reason"])
                     .or_else(|| error_code(&response["error"]["code"]))
                     .or_else(|| error_code(&event["error"]["code"]))
@@ -212,102 +170,16 @@ impl ResponseStream {
                         code,
                         param: crate::error_param(&event["error"]["param"]),
                         retry_after,
-                        usage: self.usage.clone().map(Box::new),
+                        usage: self.events.usage().cloned().map(Box::new),
                     });
                 }
-                return Err(Error::Provider {
+                Err(Error::Provider {
                     event: kind.to_owned(),
                     code,
                     retry_after,
-                });
+                })
             }
-            _ => None,
-        })
-    }
-
-    /// Every event belongs to one response. Without a Content-Type header, the
-    /// stream must identify itself before any output can escape the adapter.
-    fn track_identity(&mut self, kind: &str, event: &Value) -> Result<(), Error> {
-        let id = event["response"]["id"]
-            .as_str()
-            .or_else(|| event["response_id"].as_str());
-        if self.require_created {
-            if kind != "response.created" || id.is_none_or(str::is_empty) {
-                return Err(Error::Invalid(
-                    "Responses stream without a content type must start with response.created and a response ID",
-                ));
-            }
-            self.require_created = false;
         }
-        if let Some(id) = id {
-            if self.response_id.as_deref().is_some_and(|known| known != id) {
-                return Err(Error::Invalid("Responses stream mixed response IDs"));
-            }
-            self.response_id.get_or_insert_with(|| id.to_owned());
-        }
-        Ok(())
-    }
-
-    fn item_done(&mut self, event: &Value) -> Result<(), Error> {
-        let index = event["output_index"].as_u64().ok_or(Error::Invalid(
-            "completed Responses item is missing its index",
-        ))?;
-        if !event["item"].is_object() || self.items.insert(index, event["item"].clone()).is_some() {
-            return Err(Error::Invalid(
-                "invalid or duplicate completed Responses item",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Codex can send all items via output_item.done and finish with output: [].
-    /// When the terminal event repeats output, it must agree with the stream.
-    fn completed(&mut self, response: &Value) -> Result<ModelReply, Error> {
-        let id = string(&response["id"])?;
-        let output = match response.get("output") {
-            Some(Value::Array(output)) if !output.is_empty() => {
-                let agrees = |(index, item): (&u64, &Value)| {
-                    let terminal = usize::try_from(*index)
-                        .ok()
-                        .and_then(|index| output.get(index));
-                    terminal.is_some_and(|terminal| {
-                        ITEM_FIELDS.iter().all(|field| {
-                            item.get(field)
-                                .is_none_or(|value| terminal.get(field) == Some(value))
-                        })
-                    })
-                };
-                if !self.items.iter().all(agrees) {
-                    return Err(Error::Invalid(
-                        "terminal Responses output differed from the streamed item",
-                    ));
-                }
-                output.clone()
-            }
-            Some(Value::Array(_)) | None => {
-                if self.items.keys().copied().ne(0..self.items.len() as u64) {
-                    return Err(Error::Invalid("Responses stream skipped a completed item"));
-                }
-                std::mem::take(&mut self.items).into_values().collect()
-            }
-            Some(_) => return Err(Error::Invalid("invalid terminal Responses output")),
-        };
-        if id.is_empty() || output.iter().any(|item| !item["type"].is_string()) {
-            return Err(Error::Invalid(
-                "completed Responses stream has invalid output or identity",
-            ));
-        }
-        let reply = crate::wire::reply(
-            &self.binding,
-            id.to_owned(),
-            output,
-            self.usage.clone(),
-            &self.assignments,
-        )?;
-        if let Some(ws) = self.socket.take() {
-            ws.complete(&self.binding, &reply)?;
-        }
-        Ok(reply)
     }
 }
 
@@ -318,17 +190,4 @@ pub(crate) fn decode(source: &[u8], binding: &ProviderBinding) -> ResponseStream
         binding.clone(),
         false,
     )
-}
-
-fn string(value: &Value) -> Result<&str, Error> {
-    value
-        .as_str()
-        .ok_or(Error::Invalid("Responses event is missing a string field"))
-}
-
-fn output_delta(event: &Value, channel: OutputChannel) -> Result<Frame, Error> {
-    Ok(Frame::Delta(OutputDelta {
-        channel,
-        text: string(&event["delta"])?.to_owned(),
-    }))
 }

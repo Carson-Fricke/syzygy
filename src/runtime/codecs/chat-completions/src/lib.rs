@@ -26,11 +26,34 @@ use syzygy_runtime_contracts::model::{
     Tool, ToolCall, ToolChoice, ToolInput, ToolResult, settled_calls,
 };
 
-use crate::{Dialect, Settings, ToolNames, family::Family};
+mod family;
+use family::Family;
+use syzygy_provider_projection::ToolNames;
+use syzygy_runtime_contracts::model::{Dialect, WireContract};
+
+pub const fn contract(dialect: Dialect) -> WireContract {
+    WireContract::new(
+        match dialect {
+            Dialect::OpenRouter => "OpenRouter Chat Completions",
+            Dialect::DeepSeek => "DeepSeek Chat Completions",
+            Dialect::Plain => "Chat Completions",
+        },
+        1,
+    )
+}
+
+/// Only the request format and replay identity travel into the codec.
+pub struct Format<'a> {
+    pub dialect: Dialect,
+    pub tool_names: ToolNames,
+    pub upstream: Option<&'a str>,
+    pub replay_provider: &'a str,
+}
 
 /// What reading a completion needs: the model and connection that scope its
 /// replay evidence, and the request's tools by wire name.
-pub(crate) struct Catalog {
+pub struct Catalog {
+    replay_provider: String,
     dialect: Dialect,
     model: String,
     connection: String,
@@ -42,10 +65,10 @@ pub(crate) struct Catalog {
 /// The exact request body for a response to `history`, and the catalogue that
 /// reads the response. Options were checked against the provider's
 /// capabilities, so every tool is a function tool.
-pub(crate) fn prepare(
+pub fn prepare(
     model: &str,
     connection: &str,
-    settings: &Settings,
+    settings: Format<'_>,
     history: &[ModelItem],
     options: &RequestOptions,
 ) -> Result<(Catalog, String), ProviderError> {
@@ -56,6 +79,7 @@ pub(crate) fn prepare(
         return Err(ProviderError::invalid("empty conversation"));
     }
     let mut catalog = Catalog {
+        replay_provider: settings.replay_provider.into(),
         model: model.into(),
         connection: connection.into(),
         naming: settings.tool_names,
@@ -124,7 +148,7 @@ pub(crate) fn prepare(
     }
     body.as_object_mut().unwrap().extend(routing_parameters(
         options.reasoning_effort.as_deref(),
-        settings.upstream.as_deref(),
+        settings.upstream,
     ));
     Ok((catalog, body.to_string()))
 }
@@ -199,11 +223,7 @@ fn response_format(format: &OutputFormat) -> Value {
 impl Catalog {
     fn scope(&self) -> ReplayScope<'_> {
         ReplayScope {
-            provider: match self.dialect {
-                Dialect::OpenRouter => "openrouter",
-                Dialect::DeepSeek => "deepseek",
-                Dialect::Plain => "chat-completions",
-            },
+            provider: &self.replay_provider,
             model: &self.model,
             connection: &self.connection,
         }
@@ -379,7 +399,7 @@ impl Catalog {
 
     /// Preserve the provider's final reason even if the transport failed
     /// after that event but before [DONE].
-    pub(crate) fn failure(&self, error: ProviderError, body: Value) -> ProviderError {
+    pub fn failure(&self, error: ProviderError, body: Value) -> ProviderError {
         let evidence = self.evidence(&body);
         let error = match evidence["finish_reason"].as_str().and_then(finish_outcome) {
             Some(ProviderOutcome::Filtered) => {
@@ -397,7 +417,7 @@ impl Catalog {
 
     /// Only a normally finished answer can offer calls. A length limit or
     /// filter may leave text and calls that look complete.
-    pub(crate) fn reply(&self, completion: StreamCompletion) -> Result<ModelReply, ProviderError> {
+    pub fn reply(&self, completion: StreamCompletion) -> Result<ModelReply, ProviderError> {
         let body = completion.body;
         let choice = &body["choices"][0];
         if !matches!(

@@ -6,7 +6,7 @@ use super::*;
 /// by the id its upload to the Files API gave it while that upload lasts
 /// past `until`, and otherwise inline. An audit names a stored file not
 /// uploaded yet by its SHA-256 instead of reading it.
-pub(crate) struct Sources<'a> {
+pub struct Sources<'a> {
     pub files: Option<&'a Files>,
     pub connection: &'a str,
     /// Milliseconds since the Unix epoch.

@@ -134,16 +134,18 @@ Owns generic trial execution and comparison, including admission, execution, gra
 ## Provider adapters
 Scope: `src/runtime/adapters/openai-responses/`, `src/runtime/adapters/anthropic-messages/`, `src/runtime/adapters/openrouter/`
 
-Uses: `Contracts`, `Storage and workspace`, `Replay and schema projection`, `Provider HTTP`, `Local application data`
+Uses: `Wire codecs`, `Contracts`, `Storage and workspace`, `Replay and schema projection`, `Provider HTTP`, `Local application data`
 
 Each adapter advertises the wire contracts it supports and composes its codec with authentication, transport, streaming, limits, model discovery and conversion of vendor errors into canonical failures. The provider performs uploads and sends continuation requests. The codec owns their wire representation. May use contracts and shared provider utilities. Excludes harness design, operator account selection and conversation retry scheduling.
 
 For example, the OpenAI adapter maps `server_is_overloaded` to a transient error. The engine and session policy schedule recovery. The application displays progress.
 
-### Wire codecs
-Scope: `src/runtime/adapters/openai-responses/src/wire.rs`, `src/runtime/adapters/anthropic-messages/src/wire.rs`, `src/runtime/adapters/anthropic-messages/src/wire/`, `src/runtime/adapters/openrouter/src/wire.rs`
+## Wire codecs
+Scope: `src/runtime/codecs/`
 
-Own request compilation, response decoding, schema compatibility, structured assignment classification and native replay representation for each versioned contract. Provider adapters bind these functions to the codec interface. Codecs cannot select credentials or run uploads. Replay requires the original provider, account, model and compatible contract revision.
+Uses: `Contracts`, `Replay and schema projection`
+
+Own versioned protocol formats, request compilation, response decoding, schema compatibility, structured assignment classification and native replay representation. Each format is reusable across providers. Adapters supply the selected contract, replay scope, model defaults and prepared media, bind the codec interface and drive the stream. Codecs cannot depend on provider adapters, select accounts, discover models, perform uploads or send requests. Replay requires the original provider, account, model and compatible contract revision.
 
 ## Shared provider utilities
 Scope: `src/runtime/adapters/shared/`
@@ -181,7 +183,7 @@ Scope: `src/bindings/`
 
 Uses: `Runtime facade`, `Model conventions`, `Replay and schema projection`
 
-Owns language-specific value conversion, exposed API and callbacks. Composes public runtime and adapter interfaces. Reuse core validation and adapter codecs. No independent execution or retry policy.
+Owns language-specific value conversion, exposed API and callbacks. Composes public runtime and adapter interfaces. Reuse core validation and the codecs exposed by the runtime facade's adapters. No independent execution or retry policy.
 
 ## Repository maintenance
 Scope: `scripts/`, `.github/`, `docs/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `README.md`, `AGENTS.md`, `ONTOLOGY.md`, `.gitignore`, `.gitattributes`
