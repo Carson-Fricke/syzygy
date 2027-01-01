@@ -107,6 +107,25 @@ fn a_command_runs_to_completion_with_its_streams_apart() {
     assert!(!ran.timed_out && !ran.truncated);
 }
 
+/// A script that counts its own `lines` lines of text, then says `end`.
+fn long(lines: usize) -> String {
+    let text = "0123456789\n".repeat(lines);
+    format!("wc -c <<'E'\n{text}E\necho end")
+}
+
+#[test]
+fn a_terminal_session_runs_a_long_script() {
+    let engine = engine();
+    let dir = tempdir().unwrap();
+    let line = command(&long(1_000), dir.path(), Duration::from_secs(30));
+    let (session, polled) = LocalShell::default()
+        .open_pty(&line, &owner(&engine))
+        .unwrap();
+    assert_eq!((session, polled.code), (None, Some(0)));
+    let shown = &polled.output;
+    assert!(shown.contains("11000") && shown.contains("end"), "{shown}");
+}
+
 #[test]
 fn bash_gets_the_exact_line_however_long() {
     let dir = tempdir().unwrap();
@@ -116,13 +135,13 @@ fn bash_gets_the_exact_line_however_long() {
         assert_eq!(ran.argv, argv, "the record shows the command as written");
         (ran.stdout, ran.code)
     };
-    let long = format!("wc -c <<'E'\n{}E\necho end", "0123456789\n".repeat(10_000));
-    let (out, code) = run(&long);
-    assert_eq!(
-        out.split_whitespace().collect::<Vec<_>>(),
-        ["110000", "end"]
-    );
-    assert_eq!(code, Some(0));
+    // Git Bash cut the first without an error. Windows refuses the second.
+    for lines in [1_000, 10_000] {
+        let (out, code) = run(&long(lines));
+        let out: Vec<_> = out.split_whitespace().collect();
+        assert_eq!(out, [(lines * 11).to_string().as_str(), "end"]);
+        assert_eq!(code, Some(0));
+    }
     let (out, _) = run(r"printf '%s|' 'a\b' 'a\\b' C:\\x 'é'");
     assert_eq!(out, r"a\b|a\\b|C:\x|é|");
     // Without a space, Windows arguments are not quoted.
