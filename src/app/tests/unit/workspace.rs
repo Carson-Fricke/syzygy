@@ -2045,6 +2045,39 @@ fn background_reads_ignore_stale_titles_and_reload_evicted_tabs(cx: &mut gpui::T
         assert_eq!(chat.transcript.turns[0].prompt, "prompt-0");
         assert!(!chat.loading());
     });
+    // A long chat shows before the check that folds its whole log again.
+    let index = cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            let evicted = |chat: &Chat| chat.transcript.position == 0;
+            let index = d.chats.iter().position(evicted).unwrap();
+            d.select(index, w, cx);
+            d.set_input("typed early".into(), w, cx);
+            index
+        })
+    });
+    while cx.update(|_, cx| view.read(cx).chats[index].loading()) {
+        assert!(cx.executor().tick());
+    }
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            let chat = &d.chats[index];
+            assert_eq!(chat.transcript.turns.len(), 1);
+            assert!(chat.checking && !chat.can_send() && !chat.can_edit_settings());
+            d.send(d.focused, w, cx);
+            let input = d.tabs[&d.focused].input.read(cx).value();
+            assert_eq!(input.as_ref(), "typed early");
+            assert!(!d.chats[index].busy);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            let chat = &d.chats[index];
+            assert!(!chat.checking && chat.can_send() && chat.can_edit_settings());
+            assert_eq!(chat.transcript.turns.len(), 1);
+            d.set_input(String::new(), w, cx);
+        })
+    });
     // A tab can be removed before its first background load returns.
     let removed = cx.update(|w, cx| {
         view.update(cx, |d, cx| {

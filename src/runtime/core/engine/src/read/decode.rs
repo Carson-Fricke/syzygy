@@ -48,17 +48,18 @@ fn lenient(entry: &Entry) -> Option<Fact> {
         ACKNOWLEDGED => Fact::Acknowledged(body.get("through")?.as_u64()?),
         PHASE => Fact::Phase(PhaseEvent::read(body)?),
         FINISHED => Fact::Finished(Finished::read(body)?),
-        JOB => Fact::JobSubmitted(serde_json::from_value(body.clone()).ok()?),
-        JOB_STARTED => Fact::JobStarted(serde_json::from_value(body.clone()).ok()?),
-        JOB_FINISHED => Fact::JobFinished(serde_json::from_value(body.clone()).ok()?),
-        DELETED => Fact::Deleted(serde_json::from_value(body.clone()).ok()?),
+        JOB => Fact::JobSubmitted(Job::deserialize(body).ok()?),
+        JOB_STARTED => Fact::JobStarted(JobStart::deserialize(body).ok()?),
+        JOB_FINISHED => Fact::JobFinished(JobEnd::deserialize(body).ok()?),
+        DELETED => Fact::Deleted(Deleted::deserialize(body).ok()?),
         _ => return None,
     })
 }
 
-/// An entry's body as the type the engine wrote it from.
+/// An entry's body as the type the engine wrote it from. Opening a long chat
+/// reads thousands, so none is copied first.
 fn body_of<T: DeserializeOwned>(entry: &Entry) -> Result<T, Error> {
-    serde_json::from_value(entry.body.clone())
+    T::deserialize(&entry.body)
         .map_err(|error| Error::Invalid(format!("unreadable entry {:?}: {error}", entry.id)))
 }
 

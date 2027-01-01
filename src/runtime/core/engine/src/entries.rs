@@ -47,7 +47,7 @@
 //! for the evidence selection of summary `<invocation>`, filed as
 //! `model:<invocation>:evidence`. Neither consumes input.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use syzygy_runtime_contracts::model::AgentRoute;
 use syzygy_runtime_contracts::{
@@ -295,10 +295,10 @@ impl StoredMessage {
     /// The message a `message` entry holds, such as one read with
     /// `Engine::entries` or seen as it landed.
     pub fn read(entry: &Entry) -> Result<Self, Error> {
-        let message = entry.body.get("message").cloned().ok_or_else(|| {
+        let message = entry.body.get("message").ok_or_else(|| {
             Error::Invalid(format!("message entry {:?} has no message", entry.id))
         })?;
-        let message: SessionMessage = serde_json::from_value(message).map_err(|error| {
+        let message = SessionMessage::deserialize(message).map_err(|error| {
             Error::Invalid(format!("unreadable message {:?}: {error}", entry.id))
         })?;
         let metadata = |key: &str| entry.metadata.get(key).cloned();
@@ -357,7 +357,7 @@ impl StoredMessage {
     /// images. Parts that do not read as parts are left out.
     pub fn parts(&self) -> Vec<Part> {
         self.result(PARTS)
-            .and_then(|parts| serde_json::from_value(parts.clone()).ok())
+            .and_then(|parts| Vec::deserialize(parts).ok())
             .unwrap_or_default()
     }
 
@@ -518,7 +518,7 @@ impl StoredEffect {
                 entry.id
             )));
         }
-        let effect = serde_json::from_value(entry.body.clone()).map_err(|error| {
+        let effect = ToolEffect::deserialize(&entry.body).map_err(|error| {
             Error::Invalid(format!("unreadable effect {:?}: {error}", entry.id))
         })?;
         let metadata = |key: &str| entry.metadata.get(key).cloned().unwrap_or_default();

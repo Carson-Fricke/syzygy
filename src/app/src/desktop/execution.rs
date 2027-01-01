@@ -3,6 +3,7 @@ use super::*;
 impl Chat {
     pub(super) fn can_send(&self) -> bool {
         !self.loading()
+            && (self.busy || !self.checking)
             && !self.configuring
             && !self.stopping
             && self.submitted.is_none()
@@ -407,7 +408,7 @@ impl Desktop {
                 if completed && !stopped && !self.chats[index].busy {
                     self.settled(index, window, cx);
                 }
-                self.trim_transcripts();
+                self.trim_transcripts(cx);
             }
         }
     }

@@ -145,6 +145,8 @@ struct Chat {
     agent: bool,
     accepts_input: bool,
     can_configure: bool,
+    /// The transcript shows, and what the chat accepts is still being read.
+    checking: bool,
     fork_at: Option<u64>,
     archived: bool,
     /// Work ended unseen, or the operator marked the chat to come back to.

@@ -1,6 +1,7 @@
 //! Coalesced reads for tabs, agent activity and notifications. Only a
 //! contiguous suffix is applied to an existing transcript. Build the initial
-//! transcript (including inherited turns and token counts) on a worker.
+//! transcript (including inherited turns and token counts) on a worker, and
+//! free transcripts there too. Either can take longer than a frame.
 use super::*;
 use runtime::engine::{
     Capabilities, Lifecycle,
@@ -20,6 +21,9 @@ struct Read {
     initial: bool,
     inherit: bool,
     busy: bool,
+    /// Leave what the chat accepts for the next read. Finding out folds the
+    /// whole log again, and the transcript can show meanwhile.
+    show_first: bool,
     usage: context_usage::Usage,
 }
 
@@ -53,6 +57,7 @@ impl Read {
             initial: chat.transcript.position == 0 && chat.transcript.inherited == 0,
             inherit: chat.fork_at.is_some(),
             busy: chat.busy,
+            show_first: false,
             usage: chat.transcript.usage.clone(),
         }
     }
@@ -85,7 +90,9 @@ impl Read {
             return Ok(Changes::Status(status, requests));
         }
         let events = store.events(id, self.cursor)?;
-        let capabilities = (!self.busy || self.agent)
+        // With nothing to show, this reports why.
+        let check = !self.show_first || events.is_empty();
+        let capabilities = (check && (!self.busy || self.agent))
             .then(|| store.engine().capabilities(id, 0))
             .transpose()?;
         let load = !self.agent
@@ -186,12 +193,20 @@ impl Chat {
             self.accepts_input = c.can_message;
             self.can_configure = c.can_configure;
             self.resumable = c.can_resume;
+            self.checking = false;
         }
         self.agent_status = feed.status;
         if let Some(settings) = feed.settings {
             self.show_settings(settings);
         }
     }
+}
+
+/// A long transcript takes longer than a frame to free.
+fn free(value: impl Send + 'static, cx: &App) {
+    cx.background_executor()
+        .spawn(async move { drop(value) })
+        .detach();
 }
 
 impl Desktop {
@@ -206,7 +221,7 @@ impl Desktop {
 
     /// A hidden tab keeps its draft and view state. Only recently displayed
     /// transcripts remain resident. Never evict visible panes or live workers.
-    pub(super) fn trim_transcripts(&mut self) {
+    pub(super) fn trim_transcripts(&mut self, cx: &App) {
         const INACTIVE: usize = 8;
         let visible = self.visible_chats();
         self.recent.retain(|i| !visible.contains(i));
@@ -219,10 +234,11 @@ impl Desktop {
             if budget > 0 && !chat.removed {
                 budget -= 1;
             } else {
-                chat.transcript = Transcript::default();
+                free(std::mem::take(&mut chat.transcript), cx);
                 // Reopening the tab will request a fresh full load.
                 chat.refresh.discard();
                 chat.can_configure = false;
+                chat.checking = false;
                 self.markdown.evict(i);
             }
         }
@@ -308,8 +324,11 @@ impl Desktop {
         let Some(generation) = chat.refresh.start() else {
             return;
         };
-        let read = Read::new(chat);
-        let cursor = read.cursor;
+        let mut read = Read::new(chat);
+        // What an agent accepts decides who a message goes to, so it never
+        // shows without that.
+        read.show_first = read.initial && !read.agent && !read.workflow;
+        let (cursor, show_first) = (read.cursor, read.show_first);
         let store = self.store.clone();
         let task = cx.background_executor().spawn(async move {
             read.fetch(&store, status_only, settings, inspect)
@@ -322,9 +341,11 @@ impl Desktop {
                 let chat = &mut this.chats[index];
                 let (current, again) = chat.refresh.finish(generation);
                 if chat.removed || chat.busy || chat.options.is_some() {
+                    free(result, cx);
                     return;
                 }
                 if current && cursor == chat.cursor() {
+                    chat.checking = show_first && result.is_ok();
                     match result {
                         Ok(changes) => chat.install(changes),
                         Err(e) => chat.error = Some(e),
@@ -334,9 +355,11 @@ impl Desktop {
                     }
                     this.follow(&follow);
                     cx.notify();
+                } else {
+                    free(result, cx);
                 }
-                if again {
-                    this.request_refresh(index, true, cx);
+                if again || this.chats[index].checking {
+                    this.request_refresh(index, again, cx);
                 }
             });
         })
@@ -353,7 +376,7 @@ impl Desktop {
         for i in agents {
             self.request_refresh(i, false, cx);
         }
-        self.trim_transcripts();
+        self.trim_transcripts(cx);
     }
 
     pub(super) fn read_children(
@@ -379,7 +402,7 @@ impl Desktop {
                 self.request_refresh(i, false, cx);
             }
         }
-        self.trim_transcripts();
+        self.trim_transcripts(cx);
         cx.notify();
     }
 

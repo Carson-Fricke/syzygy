@@ -422,7 +422,7 @@ impl Desktop {
         if old.contains(&id) {
             self.reveal_tab(id)
         }
-        self.trim_transcripts();
+        self.trim_transcripts(cx);
         self.focus_input(window, cx);
         self.save_layout();
     }
