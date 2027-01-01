@@ -31,7 +31,7 @@ use runtime::{
         read::{ControlAction, Event, Fact},
         sources,
     },
-    postgres::PostgresLog,
+    files::{FileLog, LocalFiles},
     responses::AccountStore,
 };
 use settings::Edit;
@@ -646,25 +646,19 @@ impl Session {
     }
 }
 
-/// The chats in the PostgreSQL database `SYZYGY_DATABASE_URL` names.
+/// The chats kept in `home`, one plain file each, and their attachments.
 fn open_chats(home: &Home) -> Result<Chats> {
-    let url = std::env::var("SYZYGY_DATABASE_URL").map_err(|_| {
-        "set SYZYGY_DATABASE_URL to Syzygy's PostgreSQL database; ./scripts/postgres.ps1 starts one"
-    })?;
-    connect_chats(&url, home)
-}
-
-fn connect_chats(url: &str, home: &Home) -> Result<Chats> {
-    let log = PostgresLog::connect(url)?;
-    let files = Arc::new(log.files());
+    let folder = home.directory.join("chats");
+    let log = FileLog::open(&folder, WORKSPACE)?;
+    let files = LocalFiles::open(home.directory.join("attachments"), WORKSPACE)?;
     let mut home = home.clone();
     if home.interactive {
         home.session_host = Some(Arc::new(sessions::Sessions::new(
-            url,
+            folder,
             std::env::current_exe()?,
         )));
     }
-    Ok(Chats::new(Arc::new(log), files, home)?)
+    Ok(Chats::new(Arc::new(log), Arc::new(files), home)?)
 }
 
 fn printable(input: &str) -> String {

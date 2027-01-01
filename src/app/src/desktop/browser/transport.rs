@@ -88,7 +88,7 @@ fn serve(
 ) -> crate::Result<()> {
     let path = executable()?;
     let mut command = Command::new(&path);
-    // The web renderer has no use for provider credentials or the chat database.
+    // The web renderer has no use for provider credentials or the chats.
     command.env_clear();
     for key in [
         "SystemRoot",

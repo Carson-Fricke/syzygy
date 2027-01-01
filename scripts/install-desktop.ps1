@@ -12,9 +12,6 @@ $programs = [Environment]::GetFolderPath('Programs')
 if (Get-Process -Name Syzygy -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }) {
     throw 'Close the installed Syzygy window before updating it.'
 }
-if (-not (Test-Path -LiteralPath (Join-Path $Workspace '.env')) -and -not $env:SYZYGY_DATABASE_URL) {
-    throw 'Run scripts/postgres.ps1 to set up the local database first.'
-}
 
 $previousFxc = $env:GPUI_FXC_PATH
 Push-Location -LiteralPath $root

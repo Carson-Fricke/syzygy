@@ -1,16 +1,15 @@
 //! The CLI lists, shows and refuses saved chats without credentials. Each test
-//! keeps its chats in a schema of its own in the test database, written by
-//! the conversation engine as the app writes them.
+//! keeps its chats in a home folder of its own, written by the conversation
+//! engine as the app writes them.
 
 use std::{
-    env, fs,
+    env,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
+    path::PathBuf,
     process::{Command, Output},
     sync::Arc,
 };
 
-use postgres::{Client, NoTls};
 use runtime::{
     contracts::model::{
         Frame, ModelReply, ProviderError, ServedModel, Support, ToolCall, ToolInput, Transport,
@@ -19,11 +18,10 @@ use runtime::{
         Conversation, Engine, Host, HostError, Operation, Settings, ToolContext, ToolError,
         ToolOutcome, ToolSet, ToolSpec, Window, configuration::*,
     },
-    postgres::PostgresLog,
+    files::FileLog,
 };
 use serde_json::{Map, Value, json};
-use tempfile::tempdir;
-use uuid::Uuid;
+use tempfile::{TempDir, tempdir};
 
 /// The log workspace the app keeps its chats in.
 const WORKSPACE: &str = "syzygy";
@@ -40,18 +38,18 @@ fn desktop_shell_keeps_stdin_and_exit_output_across_hosts() {
     };
     use std::time::{Duration, Instant};
     use syzygy_local_tools::shell::{self, InteractiveSessions, Owner};
-    let schema = Schema::new();
+    let store = Store::new();
     let tmp = tempdir().unwrap();
     let client = || {
         sessions::Sessions::new(
-            &schema.url,
+            store.chats(),
             env::var_os("SYZYGY_TEST_SESSION_APP")
                 .unwrap_or_else(|| env!("CARGO_BIN_EXE_syzygy").into())
                 .into(),
         )
     };
     let owner = || Owner {
-        engine: schema.engine(reply("", Value::Null, "unused", "{}"), stopping("unused")),
+        engine: store.engine(reply("", Value::Null, "unused", "{}"), stopping("unused")),
         conversation: "chat".into(),
     };
     owner()
@@ -155,48 +153,26 @@ fn desktop_shell_keeps_stdin_and_exit_output_across_hosts() {
     );
 }
 
-/// The test database from `SYZYGY_TEST_DATABASE_URL`, or from the `.env` file
-/// that `scripts/postgres.ps1` writes at the repository root.
-fn database_url() -> String {
-    if let Ok(url) = env::var("SYZYGY_TEST_DATABASE_URL") {
-        return url;
-    }
-    let settings = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.env");
-    fs::read_to_string(settings)
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                line.trim()
-                    .strip_prefix("SYZYGY_TEST_DATABASE_URL=")
-                    .map(str::to_owned)
-            })
-        })
-        .expect("start the test database with ./scripts/postgres.ps1")
-}
+/// The app's home folder for one test.
+struct Store(TempDir);
 
-/// A schema that exists for one test, and the URL that points the CLI at it.
-struct Schema {
-    name: String,
-    url: String,
-    admin: Client,
-}
-
-impl Schema {
+impl Store {
     fn new() -> Self {
-        let server = database_url();
-        let mut admin = Client::connect(&server, NoTls).unwrap();
-        let name = format!("test_{}", Uuid::new_v4().simple());
-        admin
-            .batch_execute(&format!("CREATE SCHEMA {name}"))
-            .unwrap();
-        let url = format!("{server}?options=-c%20search_path%3D{name}");
-        Self { name, url, admin }
+        Self(tempdir().unwrap())
+    }
+
+    fn home(&self) -> PathBuf {
+        self.0.path().join("home")
+    }
+
+    fn chats(&self) -> PathBuf {
+        self.home().join("chats")
     }
 
     /// The app's chats, with a model that answers `reply` and the host's
     /// `tools`.
     fn engine(&self, reply: ModelReply, tools: ToolSet) -> Engine {
-        let log = Arc::new(PostgresLog::connect(&self.url).unwrap());
+        let log = Arc::new(FileLog::open(self.chats(), WORKSPACE).unwrap());
         let host = Seeder {
             reply,
             tools: Arc::new(tools),
@@ -204,20 +180,10 @@ impl Schema {
         Engine::new(log, WORKSPACE, Arc::new(host), Settings::default()).unwrap()
     }
 
-    fn command(&self, home: &Path) -> Command {
+    fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_syzygy"));
+        command.env("SYZYGY_HOME", self.home());
         command
-            .env("SYZYGY_HOME", home)
-            .env("SYZYGY_DATABASE_URL", &self.url);
-        command
-    }
-}
-
-impl Drop for Schema {
-    fn drop(&mut self) {
-        let _ = self
-            .admin
-            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.name));
     }
 }
 
@@ -490,9 +456,9 @@ fn cli_show_hides_runtime_estimates_but_keeps_prompts_and_other_notices() {
         contracts::session::{MessageContent, MessageDirection, SessionMessage},
         engine::{Delivery, sources},
     };
-    let schema = Schema::new();
+    let store = Store::new();
     let tmp = tempdir().unwrap();
-    let engine = schema.engine(reply("", Value::Null, "read", "{}"), stopping("read"));
+    let engine = store.engine(reply("", Value::Null, "read", "{}"), stopping("read"));
     let binding = json!({"provider": "chatgpt", "workspace": tmp.path(),
         "connection": "test-connection", "model": "test-model"});
     create(&engine, "local", binding, "read");
@@ -520,13 +486,7 @@ fn cli_show_hides_runtime_estimates_but_keeps_prompts_and_other_notices() {
             .deliver("local", Delivery::new(message, sources::RUNTIME))
             .unwrap();
     }
-    let displayed = text(
-        schema
-            .command(tmp.path())
-            .args(["show", "local"])
-            .output()
-            .unwrap(),
-    );
+    let displayed = text(store.command().args(["show", "local"]).output().unwrap());
     assert!(
         displayed.contains(&format!("You: {estimate}")),
         "{displayed}"
@@ -540,14 +500,13 @@ fn cli_show_hides_runtime_estimates_but_keeps_prompts_and_other_notices() {
 
 #[test]
 fn cli_lists_and_shows_a_cut_off_turn_without_credentials() {
-    let schema = Schema::new();
+    let store = Store::new();
     let tmp = tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let run = |args: &[&str]| schema.command(&home).args(args).output().unwrap();
+    let run = |args: &[&str]| store.command().args(args).output().unwrap();
     assert!(text(run(&["list"])).is_empty());
     let replay = json!({"raw": "private-replay-only"});
     let reading = reply("Reading", replay, "read", "{}");
-    let engine = schema.engine(reading, stopping("read"));
+    let engine = store.engine(reading, stopping("read"));
     let binding = json!({"provider": "chatgpt", "workspace": tmp.path(),
         "connection": "test-connection", "model": "test-model"});
     create(&engine, "local", binding, "read");
@@ -556,6 +515,9 @@ fn cli_lists_and_shows_a_cut_off_turn_without_credentials() {
         .unwrap();
     assert!(catch_unwind(AssertUnwindSafe(|| engine.turn("local"))).is_err());
     let recorded = entries(&engine, "local");
+    let file = std::fs::read_to_string(store.chats().join("local.jsonl")).unwrap();
+    assert_eq!(file.lines().count(), recorded);
+    assert!(file.contains("Please read main.rs"));
 
     let listed = text(run(&["list"]));
     assert!(listed.contains("local") && listed.contains("test-model"));
@@ -577,12 +539,11 @@ fn cli_lists_and_shows_a_cut_off_turn_without_credentials() {
 
 #[test]
 fn claude_profile_needs_an_api_key_before_starting_or_resuming_work() {
-    let schema = Schema::new();
+    let store = Store::new();
     let tmp = tempdir().unwrap();
-    let home = tmp.path().join("home");
     let keyless = |args: &[&str]| {
-        schema
-            .command(&home)
+        store
+            .command()
             .env_remove("ANTHROPIC_API_KEY")
             .current_dir(tmp.path())
             .args(args)
@@ -604,7 +565,7 @@ fn claude_profile_needs_an_api_key_before_starting_or_resuming_work() {
     assert!(needs_key(&start));
 
     let listing = reply("", Value::Null, "list", r#"{"path":"."}"#);
-    let engine = schema.engine(listing, stopping("list"));
+    let engine = store.engine(listing, stopping("list"));
     assert!(engine.chats().unwrap().is_empty());
     let binding = json!({"provider": "claude", "model": "claude-sonnet-5-5",
         "workspace": tmp.path(), "connection": "other"});

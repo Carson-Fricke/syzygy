@@ -7114,7 +7114,6 @@ dependencies = [
  "latex-rust",
  "markdown",
  "percent-encoding",
- "postgres",
  "raw-window-handle",
  "runtime",
  "serde",

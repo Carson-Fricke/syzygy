@@ -1,13 +1,9 @@
 //! Direct launches of the Windows app installed by scripts/install-desktop.ps1.
-use super::{ChatOptions, Chats, Home, Result, connect_chats, desktop};
+use super::{ChatOptions, Home, Result, desktop, open_chats};
 use std::{
     fs,
     io::ErrorKind,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
-    thread,
-    time::Duration,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
 
@@ -30,7 +26,7 @@ pub(super) fn launch() {
 }
 
 // A release may be built in a temporary worktree. The installer records the
-// checkout that owns the settings beside the executable. Never use Explorer's cwd.
+// checkout to open beside the executable. Never use Explorer's cwd.
 fn workspace(exe: &Path) -> Result<PathBuf> {
     let config = exe.with_extension("workspace");
     let root = match fs::read_to_string(&config) {
@@ -60,77 +56,12 @@ fn workspace(exe: &Path) -> Result<PathBuf> {
 fn open() -> Result<()> {
     let root = workspace(&std::env::current_exe()?)?;
     let home = desktop::interactive(Home::open(None)?);
-    let store = match std::env::var("SYZYGY_DATABASE_URL") {
-        Ok(url) => connect_chats(&url, &home)?,
-        Err(_) => {
-            let settings = fs::read_to_string(root.join(".env"))
-                .map_err(|_| "Cannot read the local database settings. Run scripts/postgres.ps1 in the Syzygy checkout.")?;
-            let url = database_url(&settings)
-                .ok_or("Missing SYZYGY_DATABASE_URL in the Syzygy .env file.")?;
-            local_chats(url, &home)?
-        }
-    };
+    let store = open_chats(&home)?;
     let options = ChatOptions {
         workspace: root,
         ..Default::default()
     };
     desktop::open(home, options, None, store)
-}
-
-fn database_url(settings: &str) -> Option<&str> {
-    settings
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("SYZYGY_DATABASE_URL="))
-        .map(str::trim)
-        .find(|url| !url.is_empty())
-}
-
-fn docker(args: &[&str]) -> Result<bool> {
-    // CREATE_NO_WINDOW keeps the Docker CLI from opening terminal windows.
-    Ok(Command::new("docker.exe")
-        .args(args)
-        .creation_flags(0x08000000)
-        .output()
-        .map_err(|_| "Cannot run Docker. Check that Docker Desktop is installed.")?
-        .status
-        .success())
-}
-
-fn local_chats(url: &str, home: &Home) -> Result<Chats> {
-    match connect_chats(url, home) {
-        Ok(store) => return Ok(store),
-        Err(error) if !url.ends_with("@127.0.0.1:5434/syzygy") => return Err(error),
-        Err(_) => {}
-    }
-    if !docker(&["info", "--format", "{{.ServerVersion}}"])?
-        && !docker(&["desktop", "start", "--timeout", "90"])?
-    {
-        return Err("Docker Desktop could not start. Open Docker Desktop and try again.".into());
-    }
-    if !docker(&["start", "syzygy-postgres"])? {
-        return Err(
-            "Cannot start syzygy-postgres. Check Docker Desktop or run scripts/postgres.ps1."
-                .into(),
-        );
-    }
-    for _ in 0..60 {
-        if docker(&[
-            "exec",
-            "syzygy-postgres",
-            "pg_isready",
-            "-q",
-            "-h",
-            "127.0.0.1",
-            "-U",
-            "syzygy",
-            "-d",
-            "syzygy",
-        ])? {
-            return connect_chats(url, home);
-        }
-        thread::sleep(Duration::from_millis(500));
-    }
-    Err("The local PostgreSQL database did not become ready.".into())
 }
 
 #[cfg(test)]
@@ -150,15 +81,5 @@ mod tests {
         assert!(workspace(&exe).is_err());
         fs::write(&config, ".").unwrap();
         assert!(workspace(&exe).is_err());
-    }
-
-    #[test]
-    fn reads_only_the_app_database_from_local_settings() {
-        let text = "SYZYGY_TEST_DATABASE_URL=test\r\n SYZYGY_DATABASE_URL=postgres://localhost/app?x=y \r\n";
-        assert_eq!(database_url(text), Some("postgres://localhost/app?x=y"));
-        assert_eq!(
-            database_url("SYZYGY_TEST_DATABASE_URL=test\nSYZYGY_DATABASE_URL= "),
-            None
-        );
     }
 }

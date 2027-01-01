@@ -3,6 +3,7 @@
 //! log, so a replacement desktop needs neither a PID nor a listening port.
 use std::{
     io::{BufRead, Write as _},
+    path::PathBuf,
     process::{Command, Stdio},
     sync::{Arc, mpsc},
     thread,
@@ -11,7 +12,7 @@ use std::{
 
 use runtime::{
     engine::{Engine, Host, Tracked, kinds},
-    postgres::PostgresLog,
+    files::FileLog,
     storage::{Entry, NewEntry, Query, Watch, Write},
 };
 use syzygy_local_tools::{
@@ -26,11 +27,15 @@ type Answer = Result<Polled, String>;
 const POLL: &str = "shell.poll";
 const ANSWER: &str = "shell.answer";
 
-pub(crate) struct Sessions(String, std::path::PathBuf);
+pub(crate) struct Sessions {
+    /// The folder of the conversation log, which each command's process opens.
+    chats: PathBuf,
+    executable: PathBuf,
+}
 
 impl Sessions {
-    pub fn new(url: &str, executable: std::path::PathBuf) -> Self {
-        Self(url.into(), executable)
+    pub fn new(chats: PathBuf, executable: PathBuf) -> Self {
+        Self { chats, executable }
     }
 
     fn launch(&self, command: &shell::Command, owner: &Owner, tty: bool) -> SessionResult<Opened> {
@@ -40,7 +45,7 @@ impl Sessions {
             .revision(owner.engine.workspace(), &owner.conversation)?
             .ok_or("Missing shell owner")?
             .position;
-        let mut child = Command::new(&self.1);
+        let mut child = Command::new(&self.executable);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -56,8 +61,9 @@ impl Sessions {
         thread::spawn(move || {
             let _ = child.wait();
         });
-        // Database credentials never appear in process arguments or the log.
-        serde_json::to_writer(input, &(&self.0, &owner.conversation, command, tty, cursor))?;
+        // Other programs can read process arguments, so the command isn't one.
+        let request = (&self.chats, &owner.conversation, command, tty, cursor);
+        serde_json::to_writer(input, &request)?;
         let mut line = String::new();
         std::io::BufReader::new(out).read_line(&mut line)?;
         Ok(serde_json::from_str(&line)?)
@@ -96,8 +102,8 @@ fn query(owner: &Owner) -> Query<'_> {
     Query::conversation(owner.engine.workspace(), &owner.conversation)
 }
 
-// PostgreSQL notifies all listeners. Activity in other chats shouldn't cause
-// a session to re-read its inbox or open another connection to check a hold.
+// A watch reports every chat. Activity in other chats shouldn't cause a
+// session to re-read its inbox or check a hold.
 fn wait_for_change(owner: &Owner, watch: &mut dyn Watch, until: Instant) -> SessionResult<()> {
     loop {
         let left = until.saturating_duration_since(Instant::now());
@@ -186,10 +192,10 @@ struct ShellHost;
 impl Host for ShellHost {}
 
 pub(crate) fn serve() -> SessionResult<()> {
-    let (url, conversation, command, tty, cursor): (String, String, shell::Command, bool, u64) =
+    let (chats, conversation, command, tty, cursor): (PathBuf, String, shell::Command, bool, u64) =
         serde_json::from_reader(std::io::stdin().lock())?;
     let engine = Engine::new(
-        Arc::new(PostgresLog::connect(&url)?),
+        Arc::new(FileLog::open(chats, crate::WORKSPACE)?),
         crate::WORKSPACE,
         Arc::new(ShellHost),
         Default::default(),

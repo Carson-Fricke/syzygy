@@ -1,25 +1,9 @@
 ﻿# Syzygy
 
 Syzygy is a Rust coding harness and an embeddable agent runtime. The terminal
-app keeps chats in PostgreSQL and supports ChatGPT and Claude Code
+app keeps chats in plain local files and supports ChatGPT and Claude Code
 subscriptions as well as Anthropic, DeepSeek and OpenRouter API keys. FCA embeds
 the same runtime and supplies its application persistence.
-
-## Start the database
-
-Syzygy keeps chats in its own PostgreSQL database. With Docker running, start
-the container from PowerShell:
-
-```text
-./scripts/postgres.ps1
-```
-
-It runs PostgreSQL 17 on loopback port 5434 and keeps its data in a named
-volume. The first run generates a password and saves the connection URLs in the
-git-ignored `.env` file. Each run sets `SYZYGY_DATABASE_URL` for the app and
-`SYZYGY_TEST_DATABASE_URL` for the tests in the current session. The app reads
-`SYZYGY_DATABASE_URL`; connections do not use TLS, so point it only at a
-loopback or otherwise trusted server.
 
 ## Open the desktop app
 
@@ -31,18 +15,16 @@ you open appears first.
 cargo run --locked -p syzygy --features desktop -- ui --workspace .
 ```
 
-On Windows, run `./scripts/install-desktop.ps1` after database setup to
-install an optimized build in your user Programs folder. The installer looks
-for the Windows SDK shader compiler (`fxc.exe`) automatically. You can set
+On Windows, run `./scripts/install-desktop.ps1` to install an optimized build in
+your user Programs folder. The installer looks for the Windows SDK shader
+compiler (`fxc.exe`) automatically. You can set
 `GPUI_FXC_PATH` to its full path. You can pin the Start menu entry
 to the taskbar. The installed app opens this checkout without a terminal.
 When building in a temporary worktree, pass `-Workspace C:\path\to\syzygy`
 to the installer to choose the permanent checkout. The installer records
 that path in `Syzygy.workspace` beside the executable.
-It uses `SYZYGY_DATABASE_URL` if set, otherwise it reads the checkout's
-`.env` and starts Docker Desktop and the existing local PostgreSQL container
-if needed. Close the installed app and rerun the installer to update it
-after a code change or moving the checkout.
+Close the installed app and rerun the installer to update it after a code change
+or moving the checkout.
 
 For a first chat without an agent catalog, sign in with `syzygy login`.
 Both `ui` and `chat` then use the first model listed by `syzygy models`.
@@ -472,10 +454,18 @@ The default data directory is `~/.syzygy`. Set `SYZYGY_HOME` to use another
 private directory. It contains the optional agent catalog, a `skills` folder,
 the ChatGPT, Claude and GitHub Copilot grants, and the Codex link. The ChatGPT
 grant and Codex link have separate locks. Windows protects the grants and link
-with current-user DPAPI. Unix uses an owner-only directory. Chats live in the
-database. `syzygy logout` defaults to ChatGPT. `syzygy logout --provider
-claude-subscription` removes only Syzygy's grant and leaves Claude Code signed
-in; `syzygy logout --provider github-copilot` removes only the Copilot grant.
+with current-user DPAPI. Unix uses an owner-only directory. `syzygy logout`
+defaults to ChatGPT. `syzygy logout --provider claude-subscription` removes only
+Syzygy's grant and leaves Claude Code signed in; `syzygy logout --provider
+github-copilot` removes only the Copilot grant.
+
+Chats live there too. `chats/` has one readable JSON Lines file per
+conversation, including each sub-agent's, and `attachments/` has the files they
+refer to and a copy of each request sent to a model. The text is not encrypted.
+To back up, copy both folders. The desktop app and terminals can use them at the
+same time. Keep the directory on a local disk, and close Syzygy before editing a
+chat's file. The [storage format](src/runtime/adapters/files/README.md) covers
+recovery and limits.
 
 ## Configure agents
 
@@ -661,9 +651,18 @@ own `Log`. The trait's module lists what it must guarantee, and
 `runtime::storage::MemoryLog` keeps a log in memory for tests and short-lived
 hosts.
 
-Run the workspace checks from this repository root, after starting the database.
-The tests use `SYZYGY_TEST_DATABASE_URL`, or read it from `.env`, and each one
-works in a schema of its own.
+Run the workspace checks from this repository root. The PostgreSQL adapter,
+which other hosts use, needs a test database. With Docker running, start one
+from PowerShell:
+
+```text
+./scripts/postgres.ps1
+```
+
+It runs PostgreSQL 17 on loopback port 5434 and saves its URL as
+`SYZYGY_TEST_DATABASE_URL` in the git-ignored `.env` file, where the tests find
+it. Each test works in a schema of its own. The container never starts by
+itself. Stop it with `docker stop syzygy-postgres`.
 
 Windows CI runs these checks against a disposable PostgreSQL cluster. It
 builds the tests first, then runs Cargo offline with

@@ -172,7 +172,7 @@ Use one catalog reader and writer across desktop and terminal. The following lay
 | `skills/` | Existing flat Markdown and proposed personal `<name>/SKILL.md` bundles. Project skill files stay in their current locations. |
 | `agents.json` or the selected agent catalog | Agent selections keyed by stable contribution IDs, tool approval overrides, skill invocation modes and explicit app action grants. Changes to the catalog affect new chats unless applied to an open chat. |
 | Private credential store | OAuth grants and secrets keyed by connection and account. Use OS protection where available. Preserve environment references. No secret copying on import. |
-| PostgreSQL conversation log | Chat-specific selections, approved call identity, safe text result, presentation reference and action receipts. Keep executable app code, private result metadata and credentials out of transcript history. |
+| Conversation log | Chat-specific selections, approved call identity, safe text result, presentation reference and action receipts. Keep executable app code, private result metadata and credentials out of transcript history. |
 
 For a standalone server named `tracker`, editing its URL changes only its definition in `mcp.json` and invalidates the reviewed binding. Disabling inline views changes the display preference in `integrations.json`. Giving `primary` permission to create issues changes its agent record. Selecting **Allow once** answers only the pending request. A new server with the same name cannot inherit an old approval.
 
