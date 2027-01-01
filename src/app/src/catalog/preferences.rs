@@ -19,6 +19,8 @@ pub(crate) struct Preferences {
     pub grids: BTreeSet<String>,
     /// Model IDs listed first in the model selector, by provider.
     pub favorite_models: BTreeMap<String, BTreeSet<String>>,
+    /// Play the system notification sound when a desktop chat finishes.
+    pub completion_sound: bool,
 }
 
 #[cfg(feature = "desktop")]

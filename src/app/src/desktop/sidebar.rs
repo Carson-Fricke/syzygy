@@ -85,6 +85,14 @@ impl Desktop {
         .detach();
     }
 
+    /// The operator dropped one chat on another in the same workspace.
+    fn place_chat(&mut self, moved: usize, target: usize, cx: &mut Context<Self>) {
+        if tree::place(&mut self.chats, moved, target) {
+            self.save_layout();
+            cx.notify();
+        }
+    }
+
     /// Everything `build_rows` reads. Comparing it each frame means nothing
     /// that changes a chat has to remember the sidebar.
     fn sidebar_inputs(&self) -> u64 {
@@ -97,7 +105,7 @@ impl Desktop {
         }
         for chat in &self.chats {
             (chat.workspace, chat.parent, &chat.children).hash(&mut hash);
-            (chat.removed, chat.archived, chat.expanded).hash(&mut hash);
+            (chat.removed, chat.archived, chat.expanded, chat.rank).hash(&mut hash);
             if chat.expanded
                 && let Some(workflow) = &chat.workflow
             {

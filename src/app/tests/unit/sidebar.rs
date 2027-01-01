@@ -77,6 +77,51 @@ fn chats_group_by_full_path_and_keep_independent_drafts() {
 }
 
 #[test]
+fn a_dragged_chat_takes_the_place_it_is_dropped_on_and_new_chats_arrive_on_top() {
+    use super::{super::Chat, tree::place};
+    let home = tempdir().unwrap();
+    let (here, there) = (home.path().join("here"), home.path().join("there"));
+    std::fs::create_dir_all(&here).unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    let store = support::chats();
+    for id in ["one", "two", "three", "four"] {
+        store.create(id, &support::binding(&here)).unwrap();
+    }
+    store
+        .create("elsewhere", &support::binding(&there))
+        .unwrap();
+    let (groups, mut chats, _) = load(&store, &here).unwrap();
+    let listed = |chats: &[Chat]| -> Vec<String> {
+        let rows = visible(chats, 0, &groups[0]);
+        rows.into_iter().map(|(i, _)| chats[i].id.clone()).collect()
+    };
+    assert_eq!(listed(&chats), ["four", "three", "two", "one"]);
+
+    // Upwards the chat lands above its target, downwards below it.
+    assert!(place(&mut chats, 0, 2));
+    assert_eq!(listed(&chats), ["four", "one", "three", "two"]);
+    assert!(place(&mut chats, 3, 2));
+    assert_eq!(listed(&chats), ["one", "three", "four", "two"]);
+
+    chats.push(Chat {
+        id: "five".into(),
+        ..Chat::default()
+    });
+    assert_eq!(listed(&chats), ["five", "one", "three", "four", "two"]);
+    chats.push(Chat {
+        id: "fork".into(),
+        parent: Some(0),
+        ..Chat::default()
+    });
+    // A chat stays in its workspace, and a fork under its source.
+    for (moved, target) in [(1, 1), (4, 0), (0, 4), (6, 0), (0, 6)] {
+        assert!(!place(&mut chats, moved, target), "{moved} onto {target}");
+    }
+    assert_eq!(listed(&chats), ["five", "one", "three", "four", "two"]);
+    assert_eq!(visible(&chats, 1, &groups[1]), [(4, 0)]);
+}
+
+#[test]
 fn agents_start_collapsed_and_show_their_assignment_on_selection() {
     let home = tempdir().unwrap();
     let store = support::chats();

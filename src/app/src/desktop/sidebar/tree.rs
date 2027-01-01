@@ -204,6 +204,16 @@ pub(super) fn visible(chats: &[Chat], group: usize, workspace: &Workspace) -> Ve
         .collect()
 }
 
+/// Sorts a workspace's chats from top to bottom.
+pub(super) type Place = (Option<usize>, std::cmp::Reverse<usize>);
+
+/// A workspace lists the chats nobody has placed first, newest on top, then
+/// the placed ones in the operator's order.
+pub(super) fn placement(chats: &[Chat], index: usize) -> Place {
+    (chats[index].rank, std::cmp::Reverse(index))
+}
+
+/// Each workspace's chats, top to bottom.
 pub(super) fn group_roots(chats: &[Chat], groups: &mut [Vec<(usize, usize)>]) {
     for (i, c) in chats.iter().enumerate() {
         if c.parent.is_none()
@@ -212,6 +222,33 @@ pub(super) fn group_roots(chats: &[Chat], groups: &mut [Vec<(usize, usize)>]) {
             group.push((i, 0));
         }
     }
+    for group in groups {
+        group.sort_by_key(|&(i, _)| placement(chats, i));
+    }
+}
+
+/// The moved chat takes the target's place and the chats between them close
+/// the gap. Placing one chat fixes the order of its whole workspace, so that
+/// only chats created afterwards arrive on top.
+pub(super) fn place(chats: &mut [Chat], moved: usize, target: usize) -> bool {
+    let (a, b) = (&chats[moved], &chats[target]);
+    if moved == target || a.parent.is_some() || b.parent.is_some() || a.workspace != b.workspace {
+        return false;
+    }
+    let mut groups = vec![vec![]; chats[moved].workspace + 1];
+    group_roots(chats, &mut groups);
+    let mut order: Vec<_> = groups.pop().unwrap().into_iter().map(|(i, _)| i).collect();
+    order.retain(|&i| !chats[i].removed);
+    let position = |chat| order.iter().position(|&i| i == chat);
+    let (Some(from), Some(to)) = (position(moved), position(target)) else {
+        return false;
+    };
+    order.remove(from);
+    order.insert(to, moved);
+    for (rank, i) in order.into_iter().enumerate() {
+        chats[i].rank = Some(rank);
+    }
+    true
 }
 
 pub(super) fn rows_for(
@@ -224,8 +261,10 @@ pub(super) fn rows_for(
         return Vec::new();
     }
     let mut rows = vec![];
+    // The last pending row is shown next.
     let mut pending: Vec<_> = roots
         .into_iter()
+        .rev()
         .map(|(i, d)| SidebarRow::Chat(i, d))
         .collect();
     while let Some(row) = pending.pop() {

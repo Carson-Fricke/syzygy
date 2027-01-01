@@ -15,6 +15,7 @@ use symbols::{FORKS, title_logo};
 
 pub(super) const ACTIVE_CHAT: u32 = 0xb6a8ff;
 pub(super) const RUNNING_CHAT: u32 = 0x80d1ae;
+pub(super) const UNREAD_CHAT: u32 = 0x5b9dff;
 pub(super) const SURFACE: u32 = 0x181818;
 pub(super) const TEXT: u32 = 0xf1f1f1;
 pub(super) const MUTED: u32 = 0xa5a5a5;
@@ -138,6 +139,14 @@ impl Desktop {
             offset_in_item: px(0.),
         });
         cx.notify();
+    }
+
+    pub(super) fn jump_to_end(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.jumped_to = None;
+            tab.scroll_to_bottom();
+            cx.notify();
+        }
     }
 
     fn header(&self, cx: &mut Context<Self>) -> TitleBar {
@@ -363,6 +372,7 @@ impl Desktop {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_resize(window);
+        self.notice_reading(window);
         #[cfg(windows)]
         self.sync_browsers(window, cx);
         let settings = self.settings_page.open;

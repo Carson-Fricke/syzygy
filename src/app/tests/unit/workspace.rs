@@ -10,6 +10,9 @@ mod selector;
 #[path = "attachments.rs"]
 mod attachments_tests;
 
+#[path = "attention.rs"]
+mod attention_tests;
+
 #[path = "composer.rs"]
 mod composer_tests;
 
@@ -1640,6 +1643,65 @@ fn running_chat_keeps_rename_available_in_the_sidebar(cx: &mut gpui::TestAppCont
             assert!(d.chats[0].can_archive_or_delete());
         })
     });
+}
+
+#[gpui::test]
+fn dragging_a_chat_in_the_sidebar_reorders_it_for_later_sessions(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let start = || {
+        let home = support::home(&root);
+        let store = support::chats_with(&home);
+        for id in ["a", "b", "c"] {
+            store.create(id, &support::binding(&root)).unwrap();
+        }
+        let options = ChatOptions {
+            workspace: root.clone(),
+            ..Default::default()
+        };
+        Startup::load(home, options, Some("c".into()), store).unwrap()
+    };
+    let tops = |cx: &mut gpui::VisualTestContext| {
+        ["chat-title-0", "chat-title-1", "chat-title-2"]
+            .map(|title| cx.debug_bounds(title).unwrap().top())
+    };
+    let (view, cx) = mount_desktop(cx, start());
+    cx.run_until_parked();
+    let [a, b, c] = tops(cx);
+    assert!(c < b && b < a);
+
+    // The oldest chat goes to the top. A click without movement still opens it.
+    let origin = cx.debug_bounds("chat-title-0").unwrap().center();
+    let target = cx.debug_bounds("chat-title-2").unwrap().center();
+    cx.simulate_mouse_down(origin, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(
+        origin - point(px(0.), px(10.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let [a, b, c] = tops(cx);
+    assert!(a < c && c < b, "{a:?} {b:?} {c:?}");
+    view.read_with(cx, |d, _| assert_eq!(d.active, 2));
+    let moved = cx.debug_bounds("chat-title-0").unwrap().center();
+    cx.simulate_click(moved, Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |d, _| assert_eq!(d.active, 0));
+    let layout = std::fs::read(root.join("desktop-layout.json")).unwrap();
+    let layout: Value = serde_json::from_slice(&layout).unwrap();
+    assert_eq!(layout["order"], serde_json::json!(["a", "c", "b"]));
+
+    let start = start();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let desktop = cx.new(|cx| start.mount(window, cx));
+        Root::new(desktop, window, cx)
+    });
+    cx.simulate_resize(size(px(1480.), px(940.)));
+    cx.run_until_parked();
+    let [a, b, c] = tops(cx);
+    assert!(a < c && c < b, "{a:?} {b:?} {c:?}");
 }
 
 #[gpui::test]

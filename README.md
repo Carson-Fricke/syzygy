@@ -55,6 +55,17 @@ Use **… → Rename** beside a saved chat's title, even while the chat is runni
 Its original prompt stays in the transcript. A green chat icon indicates a
 running chat.
 
+A blue dot marks a chat whose run ended while you were away from the end of
+its transcript or from the Syzygy window. Opening the chat at its end, or
+scrolling there, clears the dot. **… → Mark as unread** sets it by hand and
+**Mark as read** clears it. A chat you mark while reading it stays marked
+until you leave and come back. While a transcript is scrolled up, the arrow
+to the left of the composer returns to its end.
+
+Drag a chat onto another chat of the same workspace to move it there. It
+lands above a chat higher up and below one further down. New chats still
+arrive on top. Forks stay under their source.
+
 Drag the sidebar's right edge to resize it. Pull it toward the left edge of
 the window to collapse it, then drag the slim grip to the right to reopen it.
 
@@ -69,7 +80,10 @@ then use **Edit** for a full-page editor. Narrow windows show the list and
 details one at a time.
 
 - **User settings** sets default permissions and harness for new chats.
-  Explicit launch options and saved agent choices take precedence.
+  Explicit launch options and saved agent choices take precedence. On
+  Windows, **Play a sound when a chat finishes** plays the system
+  notification sound whenever a run ends without being stopped. It is off
+  by default.
 - **Providers** opens account usage, local activity and available models
   together. The provider supplies account limits or balances when available.
   Syzygy groups recorded requests across workspaces by account and model.
@@ -124,8 +138,9 @@ or three panes at the right end of the top tab row. In narrow panes, open
 | Ctrl+W | Close a view without stopping its work |
 
 Closing a tab with an unsent draft asks for a second close to discard it.
-On restart, Syzygy restores the layout and tabs for saved chats from
-`desktop-layout.json` in the accounts directory. Unsent text stays in memory.
+On restart, Syzygy restores the layout, tabs, unread marks and sidebar order
+for saved chats from `desktop-layout.json` in the accounts directory. Unsent
+text stays in memory.
 
 ### Browser and web tools
 

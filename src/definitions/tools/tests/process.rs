@@ -108,6 +108,73 @@ fn a_command_runs_to_completion_with_its_streams_apart() {
 }
 
 #[test]
+fn bash_gets_the_exact_line_however_long() {
+    let dir = tempdir().unwrap();
+    let run = |line: &str| {
+        let argv = bash(line);
+        let ran = process::run(&argv, dir.path(), Duration::from_secs(30), 1024).unwrap();
+        assert_eq!(ran.argv, argv, "the record shows the command as written");
+        (ran.stdout, ran.code)
+    };
+    let long = format!("wc -c <<'E'\n{}E\necho end", "0123456789\n".repeat(10_000));
+    let (out, code) = run(&long);
+    assert_eq!(
+        out.split_whitespace().collect::<Vec<_>>(),
+        ["110000", "end"]
+    );
+    assert_eq!(code, Some(0));
+    let (out, _) = run(r"printf '%s|' 'a\b' 'a\\b' C:\\x 'é'");
+    assert_eq!(out, r"a\b|a\\b|C:\x|é|");
+    // Without a space, Windows arguments are not quoted.
+    assert_eq!(run("true\nfalse").1, Some(1));
+    let (out, code) = run("echo \"$#|${__line-unset}|$?\"; exit 3");
+    assert_eq!((out.as_str(), code), ("0|unset|0\n", Some(3)));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_script_file_is_gone_when_its_command_ends() {
+    let engine = engine();
+    let dir = tempdir().unwrap();
+    let shell = LocalShell::default();
+    let own = "tr '\\0' '\\n' </proc/$$/cmdline | tail -1";
+    let gone = |printed: &str| {
+        let path = Path::new(printed.trim());
+        assert!(
+            path.extension().is_some_and(|kind| kind == "sh"),
+            "{printed}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while path.exists() {
+            assert!(Instant::now() < deadline, "{printed} was left behind");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let ran = process::run(&bash(own), dir.path(), Duration::from_secs(30), 1024).unwrap();
+    gone(&ran.stdout);
+
+    let output = dir.path().join("script.output");
+    let (sender, ended) = mpsc::channel();
+    let task = Background {
+        socket: None,
+        on_line: None,
+        job: "script".into(),
+        output: output.clone(),
+        ended: told(sender),
+    };
+    let line = command(own, dir.path(), Duration::from_secs(30));
+    shell.background(&line, owner(&engine), task).unwrap();
+    ended.recv_timeout(Duration::from_secs(30)).unwrap();
+    gone(&fs::read_to_string(&output).unwrap());
+
+    let line = command(&format!("{own}; sleep 1"), dir.path(), Duration::ZERO);
+    let (session, _) = shell.open(&line, &owner(&engine)).unwrap();
+    let wait = Duration::from_secs(30);
+    let read = shell.poll(&owner(&engine), &session.unwrap(), "", wait);
+    gone(&read.unwrap().output);
+}
+
+#[test]
 fn a_command_that_runs_too_long_is_stopped() {
     let dir = tempdir().unwrap();
     let started = Instant::now();

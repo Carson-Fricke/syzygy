@@ -65,6 +65,19 @@ impl Desktop {
             .label("Show in file manager")
             .on_click(cx.listener(|this, _, _, cx| cx.reveal_path(&this.home.directory)));
         let defaults = "Saved agent settings and explicit launch options take precedence. Existing conversations keep their settings.";
+        // Only Windows has a sound to play so far.
+        let sound = cfg!(windows).then(|| {
+            row().debug_selector(|| "completion-sound".into()).child(
+                Switch::new("completion-sound")
+                    .checked(prefs.completion_sound)
+                    .label("Play a sound when a chat finishes")
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.update_preferences(|p| p.completion_sound = on, cx)
+                    })),
+            )
+        });
+        let unread = "A blue dot in the sidebar marks a chat that finished while you were away from the end of its transcript.";
         stack()
             .gap_5()
             .p_6()
@@ -72,6 +85,10 @@ impl Desktop {
             .child(note(defaults))
             .child(field("Permissions", modes))
             .child(field("Harness", profiles))
+            .child(rule())
+            .child(heading("Finished chats"))
+            .child(note(unread))
+            .children(sound)
             .child(rule())
             .child(heading("Application files"))
             .child(field(

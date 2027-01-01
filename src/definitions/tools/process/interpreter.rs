@@ -1,4 +1,47 @@
 use super::*;
+use tempfile::TempPath;
+
+/// Has bash run the file named by its argument, as if the file's text had
+/// been the argument: `$0`, `$#`, line numbers and standard input are the same.
+const RUN_FILE: &str = r#"IFS= read -rd "" __line <"$1"; eval "shift; unset -v __line; $__line""#;
+
+/// The arguments that start `argv`, with a file to keep until its process has
+/// ended. Records and approvals show `argv` itself.
+///
+/// Git Bash damages a line it gets from Windows as an argument. It drops what
+/// follows about 8,000 characters, and every later line of one without spaces.
+/// It also halves backslashes. None of this is an error, so a cut command can
+/// even succeed. From a file it reads the line as it is.
+pub(super) fn startable(argv: &[String]) -> io::Result<(Vec<String>, Option<TempPath>)> {
+    let [program, flag, line] = argv else {
+        return Ok((argv.to_vec(), None));
+    };
+    if !cfg!(windows) || !matches!(flag.as_str(), "-c" | "-lc") || !git_bash(Path::new(program)) {
+        return Ok((argv.to_vec(), None));
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix("syzygy-")
+        .suffix(".sh")
+        .tempfile()?;
+    file.write_all(line.as_bytes())?;
+    let file = file.into_temp_path();
+    let path = file.to_string_lossy().replace('\\', "/");
+    let argv = [program, flag, RUN_FILE, "/usr/bin/bash", &path];
+    Ok((argv.map(str::to_owned).to_vec(), Some(file)))
+}
+
+/// Whether this is a bash built for Windows. WSL's reads other paths and
+/// lives with Windows itself, which a bare name finds first.
+fn git_bash(program: &Path) -> bool {
+    program.is_absolute()
+        && program
+            .file_stem()
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("bash"))
+        && !std::env::var_os("SystemRoot").is_some_and(|windows| {
+            let lower = |path: &Path| path.to_string_lossy().to_lowercase().replace('/', "\\");
+            lower(program).starts_with(&lower(Path::new(&windows)))
+        })
+}
 
 /// The program that reads a command line, and how it is invoked.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -49,7 +49,8 @@ impl shell::BackgroundJobs for LocalShell {
         } else {
             Stdio::from(file.try_clone().map_err(text)?)
         };
-        let mut child = command(&shell.argv, &shell.cwd)
+        let (argv, script) = interpreter::startable(&shell.argv).map_err(text)?;
+        let mut child = command(&argv, &shell.cwd)
             .and_then(|mut command| {
                 command
                     .stdin(Stdio::null())
@@ -88,6 +89,7 @@ impl shell::BackgroundJobs for LocalShell {
                 let _ = child.wait();
                 break over;
             };
+            drop(script);
             if let Some(reader) = reader {
                 let drain = Instant::now() + DRAIN;
                 while !reader.is_finished() && Instant::now() < drain {

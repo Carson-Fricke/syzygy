@@ -1,5 +1,6 @@
 //! GPUI host for the same conversations and provider bindings as the CLI.
 mod attachments;
+mod attention;
 mod branches;
 #[cfg(windows)]
 pub(crate) mod browser;
@@ -146,6 +147,10 @@ struct Chat {
     can_configure: bool,
     fork_at: Option<u64>,
     archived: bool,
+    /// Work ended unseen, or the operator marked the chat to come back to.
+    unread: bool,
+    /// Where the operator dragged the chat among its workspace's chats.
+    rank: Option<usize>,
     removed: bool,
     children: Vec<usize>,
     expanded: bool,
@@ -385,6 +390,8 @@ struct Desktop {
     store: Arc<Chats>,
     workspaces: Vec<Workspace>,
     chats: Vec<Chat>,
+    /// Chats whose transcript ended on screen when the operator last looked.
+    reading: std::collections::BTreeSet<usize>,
     /// Saved chats this version cannot read.
     unreadable: usize,
     active: usize,
@@ -559,6 +566,7 @@ impl Startup {
             store,
             workspaces,
             chats,
+            reading: Default::default(),
             unreadable,
             active,
             panel: None,

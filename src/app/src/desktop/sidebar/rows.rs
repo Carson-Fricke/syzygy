@@ -1,8 +1,9 @@
 //! Build controls and interactions for the visible workspace, chat and workflow rows.
 use super::super::{
     motion::Hover,
-    view::{ACTIVE_CHAT, RUNNING_CHAT, fading_label},
+    view::{ACTIVE_CHAT, RUNNING_CHAT, UNREAD_CHAT, fading_label},
     workflow,
+    workspace::Dragged,
 };
 use super::*;
 use gpui_component::{
@@ -28,6 +29,14 @@ fn workflow_row(key: String, depth: usize, width: Pixels, selected: bool) -> mot
         .transition(move |el, t| el.bg(chat_background(selected, t)))
         .gap_1()
         .pr_2()
+}
+
+/// A chat on its way to another place in its workspace.
+struct Moving {
+    chat: usize,
+    workspace: usize,
+    place: tree::Place,
+    title: String,
 }
 
 fn chevron(open: bool) -> IconName {
@@ -201,6 +210,38 @@ impl Desktop {
                 this.open_page(i.into(), w.modifiers().shift, w, cx)
             }))
             .bg(background);
+        if chat.parent.is_none() {
+            let workspace = chat.workspace;
+            let place = tree::placement(&self.chats, i);
+            let moving = Moving {
+                chat: i,
+                workspace,
+                place,
+                title: chat.title.clone(),
+            };
+            line = line
+                .on_drag(moving, |moving, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.new(|_| Dragged(moving.title.clone()))
+                })
+                .can_drop(move |dragged, _, _| {
+                    dragged
+                        .downcast_ref::<Moving>()
+                        .is_some_and(|moving| moving.chat != i && moving.workspace == workspace)
+                })
+                // Mark the edge where the chat will land.
+                .drag_over::<Moving>(move |style, moving, _, _| {
+                    let style = style.border_color(rgb(ACTIVE_CHAT));
+                    if moving.place < place {
+                        style.border_b_2()
+                    } else {
+                        style.border_t_2()
+                    }
+                })
+                .on_drop(cx.listener(move |this, moving: &Moving, _, cx| {
+                    this.place_chat(moving.chat, i, cx)
+                }));
+        }
         for _ in 0..depth
             .min(5)
             .min((f32::from(width - px(112.)) / 20.) as usize)
@@ -245,6 +286,12 @@ impl Desktop {
         if show_menu {
             let desktop = cx.weak_entity();
             let archive = if chat.archived { "Restore" } else { "Archive" };
+            let unread = chat.unread;
+            let mark = if unread {
+                "Mark as read"
+            } else {
+                "Mark as unread"
+            };
             let disabled = !chat.can_archive_or_delete();
             let menu = Button::new(("chat-menu", i))
                 .ghost()
@@ -254,8 +301,15 @@ impl Desktop {
                 .dropdown_menu_with_anchor(Corner::TopRight, move |menu, _, _| {
                     let (rename, toggle, delete) =
                         (desktop.clone(), desktop.clone(), desktop.clone());
+                    let read = desktop.clone();
                     menu.item(PopupMenuItem::new("Rename…").on_click(move |_, w, cx| {
                         let _ = rename.update(cx, |this, cx| this.prompt_rename(i, w, cx));
+                    }))
+                    .item(PopupMenuItem::new(mark).on_click(move |_, _, cx| {
+                        let _ = read.update(cx, |this, cx| {
+                            this.set_unread(i, !unread);
+                            cx.notify()
+                        });
                     }))
                     .item(PopupMenuItem::new(archive).disabled(disabled).on_click(
                         move |_, w, cx| {
@@ -291,18 +345,29 @@ impl Desktop {
             .flex_none()
             .justify_center()
             .child(chat.symbol(active, false));
+        // The icon already turns green for a running chat.
+        let tone = if chat.unread {
+            Some(UNREAD_CHAT)
+        } else if chat.busy {
+            Some(RUNNING_CHAT)
+        } else {
+            self.showing(i).then_some(ACTIVE_CHAT)
+        };
         line.child(symbol)
             .child(content.ml_1())
             .when(chat.archived && width >= px(230.), |e| {
                 e.child(label("Archived", MUTED).flex_none())
             })
-            .when(chat.busy || self.showing(i), |e| {
+            .when_some(tone, |e, tone| {
                 e.child(
                     div()
+                        .when(chat.unread, |dot| {
+                            dot.debug_selector(|| format!("chat-unread-{i}"))
+                        })
                         .flex_none()
                         .size(px(6.))
                         .rounded_full()
-                        .bg(rgb(if chat.busy { RUNNING_CHAT } else { ACTIVE_CHAT })),
+                        .bg(rgb(tone)),
                 )
             })
             .on_hover(hover.listener())

@@ -249,7 +249,8 @@ pub(crate) fn run_until(
         return Err(io::Error::other("Command cancelled"));
     }
     let started = Instant::now();
-    let mut child = command(argv, cwd)?
+    let (started_as, _script) = interpreter::startable(argv)?;
+    let mut child = command(&started_as, cwd)?
         .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

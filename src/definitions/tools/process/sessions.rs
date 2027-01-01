@@ -79,7 +79,14 @@ impl Default for Sessions {
 
 impl LocalShell {
     /// Wait in the background for a session to end, then record how.
-    fn watch(&self, owner: Owner, id: String, live: Arc<Live>, mut hold: Hold) {
+    fn watch(
+        &self,
+        owner: Owner,
+        id: String,
+        live: Arc<Live>,
+        mut hold: Hold,
+        script: Option<tempfile::TempPath>,
+    ) {
         let (sessions, recording) = (Arc::clone(&self.sessions), Arc::clone(&self.launching));
         thread::spawn(move || {
             loop {
@@ -100,6 +107,7 @@ impl LocalShell {
                     }
                 }
             }
+            drop(script);
             // Shutdown waits for the record, which the last reader of a
             // session's own process may precede.
             let _recording = Running::new(&recording);
@@ -155,8 +163,9 @@ impl LocalShell {
         let (unread, stdout, stderr) = (kept(), kept(), kept());
         let mut readers = Vec::new();
 
+        let (argv, script) = interpreter::startable(&shell.argv).map_err(text)?;
         let (child, stdin) = if tty {
-            let (exe, args) = shell.argv.split_first().ok_or("empty command")?;
+            let (exe, args) = argv.split_first().ok_or("empty command")?;
             let pair = portable_pty::native_pty_system()
                 .openpty(portable_pty::PtySize {
                     rows: 30,
@@ -189,7 +198,7 @@ impl LocalShell {
                 writer,
             )
         } else {
-            let mut child = command(&shell.argv, &shell.cwd)
+            let mut child = command(&argv, &shell.cwd)
                 .and_then(|mut command| {
                     command
                         .stdin(Stdio::piped())
@@ -259,7 +268,7 @@ impl LocalShell {
             start_job(owner, job, pid).map(|()| hold)
         });
         match held {
-            Ok(hold) => self.watch(owner.clone(), id.clone(), Arc::clone(&live), hold),
+            Ok(hold) => self.watch(owner.clone(), id.clone(), Arc::clone(&live), hold, script),
             Err(error) => {
                 lock(&self.sessions.active).remove(&id);
                 let mut child = lock(&live.child);

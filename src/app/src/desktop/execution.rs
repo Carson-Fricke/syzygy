@@ -404,6 +404,9 @@ impl Desktop {
                         self.start(index, Some(outgoing), window, cx);
                     }
                 }
+                if completed && !stopped && !self.chats[index].busy {
+                    self.settled(index, window, cx);
+                }
                 self.trim_transcripts();
             }
         }

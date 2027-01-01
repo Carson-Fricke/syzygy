@@ -165,6 +165,11 @@ struct Saved {
     focused: Id,
     pages: BTreeMap<Id, (String, Option<PhaseView>)>,
     width: Option<f32>,
+    #[serde(default)]
+    unread: BTreeSet<String>,
+    /// Chats the operator has placed in the sidebar, top to bottom.
+    #[serde(default)]
+    order: Vec<String>,
 }
 
 impl Desktop {
@@ -224,6 +229,13 @@ impl Desktop {
                     .then(|| (id, (chat.id.clone(), t.page.phase.clone())))
             })
             .collect();
+        let unread = self.chats.iter().filter(|c| c.unread && !c.removed);
+        let saved = self
+            .chats
+            .iter()
+            .filter(|c| !c.removed && c.options.is_none());
+        let mut placed: Vec<_> = saved.filter_map(|c| Some((c.rank?, &c.id))).collect();
+        placed.sort();
         let data = Saved {
             version: 1,
             workspace: self.store.engine().workspace().into(),
@@ -231,6 +243,8 @@ impl Desktop {
             focused: self.focused,
             pages,
             width: self.sidebar_width.map(f32::from),
+            unread: unread.map(|chat| chat.id.clone()).collect(),
+            order: placed.into_iter().map(|(_, id)| id.clone()).collect(),
         };
         let path = self.layout_path();
         let save = || -> std::io::Result<()> {
@@ -255,6 +269,10 @@ impl Desktop {
             && saved.version == 1
             && saved.workspace == self.store.engine().workspace()
         {
+            for chat in &mut self.chats {
+                chat.unread = saved.unread.contains(&chat.id);
+                chat.rank = saved.order.iter().position(|id| *id == chat.id);
+            }
             let pages: BTreeMap<_, _> = saved
                 .pages
                 .into_iter()

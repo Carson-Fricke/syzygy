@@ -54,12 +54,14 @@ pub(super) struct Resize {
     pending: Option<Point<Pixels>>,
 }
 
-#[derive(Clone)]
 struct Drag {
     id: Id,
     title: String,
 }
-impl Render for Drag {
+
+/// What follows the pointer while a tab or a sidebar chat is dragged.
+pub(super) struct Dragged(pub String);
+impl Render for Dragged {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .px_3()
@@ -67,7 +69,7 @@ impl Render for Drag {
             .rounded_md()
             .bg(rgb(0x373342))
             .text_color(rgb(TEXT))
-            .child(self.title.clone())
+            .child(self.0.clone())
     }
 }
 
@@ -244,7 +246,7 @@ impl Desktop {
                 },
                 |drag, _, _, cx| {
                     cx.stop_propagation();
-                    cx.new(|_| drag.clone())
+                    cx.new(|_| Dragged(drag.title.clone()))
                 },
             )
             .drag_over::<Drag>(|el, _, _, _| el.border_l_2().border_color(rgb(ACCENT)))
@@ -510,7 +512,7 @@ impl Desktop {
             .child(pane)
             .children(embedded)
             .when(!t.is_browser() && chat.workflow.is_none(), |el| {
-                el.child(self.composer(id, column, &view, cx))
+                el.child(self.composer(id, column, &view, window, cx))
             })
             .when(cx.has_active_drag(), |el| {
                 el.when_some(self.drop_target.filter(|(i, _)| *i == id), |el, (_, p)| {
