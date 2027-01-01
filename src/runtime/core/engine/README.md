@@ -310,7 +310,11 @@ real outcome arrives later, and its newest end stands. `Engine::job` and
 end), and the typed reads show each step as `job_submitted`, `job_started` or
 `job_finished`. The engine knows nothing of what a job does, and ending a job
 delivers nothing: a conversation that waits for it awaits its id as a return,
-which the host answers.
+which the host answers. `Engine::finish_job_with` adds a tool's notice in the
+same append, which wakes a conversation that awaits nothing, as when a command
+it left running ends. Such news never lifts a retry's wait or a block.
+`Engine::woken` tells a host that a conversation has input nobody typed and
+could run now, so the host starts one that is idle.
 
 ## Deleting conversations
 

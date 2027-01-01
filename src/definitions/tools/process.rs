@@ -8,6 +8,9 @@
 //! the process runs, and records how the process ended. A started job whose
 //! hold anyone else can take has lost its runner, as when the host stopped
 //! or crashed, so [`LocalShell::sweep`] records it as failed.
+//!
+//! The end of such a process wakes its conversation, unless it was stopped
+//! on purpose or its session's reader already has it.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -30,9 +33,11 @@ use serde_json::json;
 
 use crate::shell::{self, Background};
 
+mod notice;
 mod sessions;
 mod socket;
 
+pub use notice::{Notice, report};
 use sessions::{Live, Sessions};
 pub use sessions::{Polled, SESSION, job_id as session_job_id};
 
@@ -319,7 +324,16 @@ pub struct Ended {
     pub code: Option<i32>,
     /// It ran past its limit and was stopped.
     pub timed_out: bool,
+    /// Someone asked for it to stop, or the host is closing.
+    pub stopped: bool,
     pub elapsed: Duration,
+}
+
+/// Why a background process is over.
+enum Exit {
+    Ended(Option<i32>),
+    TimedOut,
+    Stopped,
 }
 
 /// The processes this host runs past their calls: background shells and
@@ -337,6 +351,13 @@ pub struct LocalShell {
 /// Held through the entire foreground run or until a command has registered
 /// its long-lived handle. Shutdown can race with either kind of command.
 struct Running<'a>(&'a Mutex<usize>);
+
+impl<'a> Running<'a> {
+    fn new(count: &'a Mutex<usize>) -> Self {
+        *lock(count) += 1;
+        Self(count)
+    }
+}
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
@@ -412,16 +433,21 @@ fn start_job(owner: &Owner, job: Job, pid: Option<u32>) -> Result<(), Error> {
     Ok(())
 }
 
-fn finish_job(owner: &Owner, id: &str, code: Option<i32>, elapsed: Duration) {
-    let detail = json!({"exit_code": code, "seconds": elapsed.as_secs_f64()});
-    let end = match code {
+/// Record how a job ended and, given a notice, tell its conversation.
+fn finish_job(owner: &Owner, ended: &Ended, notice: Option<Notice>) {
+    let id = &ended.id;
+    let detail = json!({"exit_code": ended.code, "seconds": ended.elapsed.as_secs_f64()});
+    let end = match ended.code {
         Some(0) => JobEnd::succeeded(id, detail),
         Some(code) => JobEnd::failed(id, format!("exited with code {code}")).with_detail(detail),
         None => JobEnd::failed(id, "stopped before it exited").with_detail(detail),
     };
     // A job the log cannot record now is found running without a runner
     // later, and the sweep records it then.
-    let _ = owner.engine.finish_job(end);
+    let _ = match notice.and_then(|notice| notice.end(ended).ok()) {
+        Some(notice) => owner.engine.finish_job_with(end, &notice),
+        None => owner.engine.finish_job(end),
+    };
 }
 
 impl LocalShell {
@@ -439,12 +465,11 @@ impl LocalShell {
         }
     }
     fn begin(&self) -> Result<Running<'_>, String> {
-        let mut count = lock(&self.launching);
+        let running = Running::new(&self.launching);
         if self.stopped() {
             return Err("Command cancelled".into());
         }
-        *count += 1;
-        Ok(Running(&self.launching))
+        Ok(running)
     }
     fn stopped(&self) -> bool {
         self.closing.load(std::sync::atomic::Ordering::Acquire)
@@ -522,7 +547,7 @@ impl LocalShell {
         task: Background,
         mut held: Hold,
         started: Instant,
-        work: impl FnOnce(mpsc::Receiver<()>) -> (Option<i32>, bool) + Send + 'static,
+        work: impl FnOnce(mpsc::Receiver<()>) -> Exit + Send + 'static,
     ) {
         let stops = self.stops.clone();
         let key = job_key(&owner, &task.job);
@@ -535,19 +560,23 @@ impl LocalShell {
             jobs.insert(key.clone(), send);
         }
         thread::spawn(move || {
-            let (code, timed_out) = work(cancel);
-            lock(&stops).remove(&key);
-            let elapsed = started.elapsed();
-            if held.alive() {
-                finish_job(&owner, &task.job, code, elapsed);
-            }
-            drop(held);
-            (task.ended)(Ended {
+            let exit = work(cancel);
+            let ended = Ended {
                 id: task.job,
-                code,
-                timed_out,
-                elapsed,
-            });
+                code: match exit {
+                    Exit::Ended(code) => code,
+                    Exit::TimedOut | Exit::Stopped => None,
+                },
+                timed_out: matches!(exit, Exit::TimedOut),
+                stopped: matches!(exit, Exit::Stopped),
+                elapsed: started.elapsed(),
+            };
+            let notice = (task.ended)(&ended);
+            if held.alive() {
+                finish_job(&owner, &ended, Some(notice));
+            }
+            // Shutdown waits for the record, so a closing app keeps it.
+            lock(&stops).remove(&key);
         });
     }
 }

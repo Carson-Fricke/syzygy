@@ -12,7 +12,8 @@ pub struct Delivery {
     /// input steers a running model request.
     pub source: String,
     pub actor: Option<String>,
-    /// Whether it makes the conversation runnable.
+    /// Whether it makes the conversation runnable. Of the instructions only a
+    /// tool's report that a background task ended can.
     pub wake: bool,
     /// Phase scope supplied by the producer of this input.
     pub phase: Option<PhaseTarget>,
@@ -319,7 +320,10 @@ pub(super) fn delivery_entry(
         Meta {
             source: &delivery.source,
             actor: delivery.actor.as_deref(),
-            wake: delivery.wake && message.direction() == MessageDirection::Incoming,
+            wake: delivery.wake
+                && (message.direction() == MessageDirection::Incoming
+                    || entries::job_wakeup(&delivery.source, message.direction(), &delivery.data)
+                        .is_some()),
             answers,
         },
     )

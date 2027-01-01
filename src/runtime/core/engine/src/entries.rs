@@ -334,14 +334,18 @@ impl StoredMessage {
         self.message.direction() == MessageDirection::Outgoing
     }
 
-    /// Only a tool delivery can wake a chat for a finished job. Text in an
-    /// operator's message is never evidence of a task notification.
+    /// The background task whose end this message reports.
     pub(crate) fn job_wakeup(&self) -> Option<&str> {
-        if self.source != sources::TOOL || self.message.direction() != MessageDirection::Instruction
-        {
-            return None;
-        }
-        self.data.get("job_wakeup")?.as_str()
+        job_wakeup(&self.source, self.message.direction(), &self.data)
+    }
+
+    /// The background task this message has news of: its end, or an event a
+    /// monitor saw.
+    pub(crate) fn task_news(&self) -> Option<&str> {
+        self.job_wakeup().or_else(|| {
+            let event = self.data.get("monitor_event")?.as_str()?;
+            (self.source == sources::TOOL).then_some(event)
+        })
     }
 
     /// A field of the content's structured result.
@@ -367,6 +371,20 @@ impl StoredMessage {
     pub fn interrupted(&self) -> bool {
         self.result("interrupted").and_then(Value::as_bool) == Some(true)
     }
+}
+
+/// The task whose end a tool's instruction reports. It wakes the conversation
+/// though it is no input: the profile tells the model of the job's end. Only
+/// a tool's delivery counts, never text in an operator's message.
+pub(crate) fn job_wakeup<'a>(
+    source: &str,
+    direction: MessageDirection,
+    data: &'a Value,
+) -> Option<&'a str> {
+    if source != sources::TOOL || direction != MessageDirection::Instruction {
+        return None;
+    }
+    data.get("job_wakeup")?.as_str()
 }
 
 /// How a message entry is filed.

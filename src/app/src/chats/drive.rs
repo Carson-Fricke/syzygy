@@ -73,6 +73,7 @@ impl Chats {
         let _driver = self
             .claim_driver(chat)?
             .ok_or_else(|| Error::Conflict("this chat is running in another process".into()))?;
+        self.driven().entry(chat.to_owned()).or_default();
         // A resumed conversation keeps its recorded environment except for
         // the date. Only journal a delta when the local day actually changes.
         let today = syzygy_local_tools::environment::today();

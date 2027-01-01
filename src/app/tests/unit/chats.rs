@@ -1217,6 +1217,99 @@ fn a_filtered_answer_waits_for_fresh_input() {
 }
 
 #[test]
+fn a_background_command_that_outlives_the_turn_starts_the_chat_again() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let chats = support::chats();
+    let binding = support::binding(&root);
+    chats.create("chat", &binding).unwrap();
+    chats.create("other", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    let command = json!({
+        "command": "until [ -e go ]; do sleep 0.05; done; echo done",
+        "run_in_background": true, "description": "Wait for go",
+    });
+    script.reply("r1", "", &[("c1", "Bash", &command.to_string())]);
+    script.reply("r2", "I'll tell you when it ends.", &[]);
+    script.reply("r3", "It ended.", &[]);
+    let drive = |input| {
+        let run = support::run(&binding, &script, &Arc::default(), true);
+        assert_eq!(chats.drive("chat", run, input).unwrap(), Finish::Done);
+    };
+    drive(input("first", "Run it"));
+    assert_eq!(script.requests().len(), 2);
+    assert!(!chats.wake("chat").unwrap());
+
+    std::fs::write(root.join("go"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !chats.resumable("chat").unwrap() {
+        assert!(Instant::now() < deadline, "the end never woke the chat");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Another process that runs the chat answers the news itself.
+    let elsewhere = chats.claim_driver("chat").unwrap().unwrap();
+    assert!(!chats.wake("chat").unwrap());
+    drop(elsewhere);
+    assert!(chats.wake("chat").unwrap());
+    assert!(!chats.wake("chat").unwrap(), "each arrival starts it once");
+
+    drive(None);
+    let requests = script.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(matches!(requests[2].0.last(), Some(ModelItem::User(_))));
+    let news = texts(&requests[2].0);
+    let news = news.last().unwrap();
+    assert!(
+        news.contains("<task-notification>") && news.contains("succeeded"),
+        "{news}"
+    );
+    assert!(!chats.resumable("chat").unwrap() && !chats.wake("chat").unwrap());
+    assert!(chats.drove("chat") && !chats.drove("other"));
+}
+
+#[test]
+fn a_monitor_event_starts_the_idle_chat_with_a_user_turn() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let chats = support::chats();
+    let binding = support::binding(&root);
+    chats.create("chat", &binding).unwrap();
+    let script = Arc::new(Script::default());
+    let command = json!({
+        "command": "until [ -e go ]; do sleep 0.05; done; echo build is ready; sleep 2",
+        "description": "Build", "timeout_ms": 60000,
+    });
+    script.reply("r1", "", &[("c1", "Monitor", &command.to_string())]);
+    script.reply("r2", "Watching.", &[]);
+    script.reply("r3", "The build is ready.", &[]);
+    script.reply("r4", "The monitor ended.", &[]);
+    let drive = |input| {
+        let run = support::run(&binding, &script, &Arc::default(), true);
+        assert_eq!(chats.drive("chat", run, input).unwrap(), Finish::Done);
+    };
+    drive(input("first", "Watch the build"));
+    assert_eq!(script.requests().len(), 2);
+    std::fs::write(root.join("go"), "").unwrap();
+    for (n, news) in [(3, "build is ready"), (4, "succeeded")] {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !chats.wake("chat").unwrap() {
+            assert!(Instant::now() < deadline, "no {news}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drive(None);
+        let requests = script.requests();
+        assert_eq!(requests.len(), n);
+        let asked = &requests[n - 1].0;
+        assert!(
+            matches!(asked.last(), Some(ModelItem::User(_))),
+            "{asked:?}"
+        );
+        assert!(texts(asked).last().unwrap().contains(news), "{asked:?}");
+    }
+    assert!(!chats.resumable("chat").unwrap());
+}
+
+#[test]
 fn ready_work_continues_across_multiple_slices_without_operator_or_model_notices() {
     let workspace = tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();

@@ -3,10 +3,11 @@
 use std::{
     io::{self, IsTerminal, Write},
     sync::{
-        Arc,
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError},
     },
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use runtime::{
@@ -137,14 +138,61 @@ pub(super) fn chat_loop(
         }
         eprint!("You> ");
         io::stderr().flush()?;
-        let mut text = String::new();
-        if io::stdin().read_line(&mut text)? == 0 || text.trim() == "/quit" {
-            return Ok(());
-        }
-        if !text.trim().is_empty() {
-            prompt = Some(text.trim_end().to_owned());
+        match next(chats, chat)? {
+            Next::Line(text) if text.trim() == "/quit" => return Ok(()),
+            Next::Line(text) if text.trim().is_empty() => {}
+            Next::Line(text) => prompt = Some(text.trim_end().to_owned()),
+            Next::Woken => eprintln!("\nSyzygy: continuing with news of a background task"),
+            Next::Closed => return Ok(()),
         }
     }
+}
+
+/// What ends the wait at the prompt.
+enum Next {
+    Line(String),
+    /// The chat got input nobody typed, such as the end of a background task.
+    Woken,
+    Closed,
+}
+
+fn next(chats: &Chats, chat: &str) -> Result<Next> {
+    // Watch first, so nothing that lands during the first check is missed.
+    let mut watch = chats.watch()?;
+    let mut changed = true;
+    loop {
+        if changed && chats.wake(chat)? {
+            return Ok(Next::Woken);
+        }
+        match lines().recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => return Ok(Next::Line(line)),
+            Err(RecvTimeoutError::Disconnected) => return Ok(Next::Closed),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        changed = watch
+            .wait(Duration::ZERO)?
+            .iter()
+            .any(|changed| changed.conversation == chat);
+    }
+}
+
+/// The lines the operator types. One thread reads them, so a prompt can end
+/// without one and an approval then gets the next.
+fn lines() -> MutexGuard<'static, Receiver<String>> {
+    static LINES: LazyLock<Mutex<Receiver<String>>> = LazyLock::new(|| {
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                let mut line = String::new();
+                match io::stdin().read_line(&mut line) {
+                    Ok(1..) if send.send(line).is_ok() => {}
+                    _ => return,
+                }
+            }
+        });
+        Mutex::new(lines)
+    });
+    LINES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn approve(action: Approval<'_>) -> io::Result<bool> {
@@ -154,8 +202,7 @@ fn approve(action: Approval<'_>) -> io::Result<bool> {
     let preview = approval_preview(action);
     eprint!("{}\nAllow this action? [y/N] ", printable(&preview));
     io::stderr().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    let answer = lines().recv().unwrap_or_default();
     Ok(matches!(
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"

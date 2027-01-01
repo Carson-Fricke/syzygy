@@ -167,7 +167,7 @@ impl Desktop {
                     }
                 }
                 if this
-                    .update(cx, |this, cx| {
+                    .update_in(cx, |this, window, cx| {
                         let unknown = changed.as_ref().is_none_or(|set| {
                             set.iter()
                                 .any(|key| !this.chats.iter().any(|c| c.id == *key))
@@ -176,6 +176,7 @@ impl Desktop {
                             this.discover_children(cx);
                         }
                         this.refresh_changed(changed.as_ref(), cx);
+                        this.wake_changed(changed.as_ref(), window, cx);
                     })
                     .is_err()
                 {

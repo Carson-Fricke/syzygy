@@ -84,6 +84,7 @@ fn background(context: &ToolContext, tools: &Setup, text: &str, captured: &str) 
             assert_eq!(notice.data["job_wakeup"], id);
             assert_eq!(notice.data["tool_call_id"], context.call_id);
             assert_eq!(notice.data["summary"], "completed · Wait");
+            assert!(notice.wake, "the end wakes a chat that went idle");
             break notice.message.content().text().to_owned();
         }
         assert!(Instant::now() < deadline, "no notice arrived");

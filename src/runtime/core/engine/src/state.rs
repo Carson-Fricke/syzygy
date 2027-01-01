@@ -1,10 +1,10 @@
 //! A conversation's state, read back from its entries.
 //!
 //! - Consumed input: the `through` of the newest model request.
-//! - Pending input: incoming messages that wake the conversation, positioned
-//!   after the consumed input and after the newest stop. Results of a batch
-//!   that is over (stopped, recovered, or ended by a terminal result) wake
-//!   nothing.
+//! - Pending input: incoming messages and ends of background tasks that wake
+//!   the conversation, positioned after the consumed input and after the
+//!   newest stop. Results of a batch that is over (stopped, recovered, or
+//!   ended by a terminal result) wake nothing.
 //! - Unstarted calls: requests in the newest outgoing reply with neither a
 //!   claim nor a result. They run at once, unless a `retry` status written
 //!   after the reply holds them off.
@@ -12,7 +12,9 @@
 //! - A model request is due after a failed one, or when input is pending.
 //! - The newest status can hold that work off: `retry` until its time,
 //!   `blocked` until new input, `needs_input` until the operator replies.
-//!   Input past the input position the status covers lifts it.
+//!   Input past the input position the status covers lifts it. News
+//!   of a background task does not: a busy monitor must not cut a retry's
+//!   wait short.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -362,8 +364,7 @@ impl State {
         let over = self.barrier().max(self.recovered());
         let first = self.messages.partition_point(|m| m.position() <= after);
         self.messages[first..].iter().filter(move |message| {
-            message.incoming()
-                && message.wake
+            message.wake
                 && message.message.content().correlation().is_none_or(|link| {
                     let id = &link.request_message_id;
                     !self.terminal.contains(id)
@@ -380,8 +381,9 @@ impl State {
     }
 
     pub fn woken_after(&self, position: u64, operator: bool) -> bool {
-        self.waking_after(position)
-            .any(|message| !operator || message.source == sources::OPERATOR)
+        self.waking_after(position).any(|message| {
+            message.task_news().is_none() && (!operator || message.source == sources::OPERATOR)
+        })
     }
 
     fn has_result(&self, reply: &str, call: &str) -> bool {
@@ -492,7 +494,8 @@ impl State {
             let final_reply = message.outgoing()
                 && !message.interrupted()
                 && message.message.content().requests().is_empty();
-            (message.incoming() && message.wake && !failed_result) || final_reply
+            let input = message.incoming() && message.wake && message.task_news().is_none();
+            (input && !failed_result) || final_reply
         });
         if fresh {
             return 1;

@@ -6,7 +6,10 @@ use std::{
     collections::HashMap,
     io::{self, Write},
     process::{Child, Stdio},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -49,6 +52,12 @@ pub(super) struct Live {
     ended: Mutex<Option<Option<i32>>>,
     argv: Vec<String>,
     started: Instant,
+    /// The reads waiting for output now.
+    reading: Mutex<usize>,
+    /// A read returned the end.
+    read: AtomicBool,
+    /// Told to stop, rather than ending by itself.
+    stopped: AtomicBool,
 }
 
 /// Retain bounded output long enough to collect the final poll. Running
@@ -71,7 +80,7 @@ impl Default for Sessions {
 impl LocalShell {
     /// Wait in the background for a session to end, then record how.
     fn watch(&self, owner: Owner, id: String, live: Arc<Live>, mut hold: Hold) {
-        let sessions = Arc::clone(&self.sessions);
+        let (sessions, recording) = (Arc::clone(&self.sessions), Arc::clone(&self.launching));
         thread::spawn(move || {
             loop {
                 if lock(&live.ended).is_some() {
@@ -91,7 +100,19 @@ impl LocalShell {
                     }
                 }
             }
-            let code = lock(&live.ended).flatten();
+            // Shutdown waits for the record, which the last reader of a
+            // session's own process may precede.
+            let _recording = Running::new(&recording);
+            let ended = Ended {
+                id: job_id(&owner.conversation, &id),
+                code: lock(&live.ended).flatten(),
+                timed_out: false,
+                stopped: live.stopped.load(Ordering::SeqCst),
+                elapsed: live.started.elapsed(),
+            };
+            // A model that reads the end needs no notice of it.
+            let unread = *lock(&live.reading) == 0 && !live.read.load(Ordering::SeqCst);
+            let code = ended.code;
             *lock(&live.child) = SessionChild::Exited(code);
             lock(&live.stdin).take();
             live.unread.1.notify_all();
@@ -103,12 +124,9 @@ impl LocalShell {
                 }
             }
             if hold.alive() {
-                finish_job(
-                    &owner,
-                    &job_id(&owner.conversation, &id),
-                    code,
-                    live.started.elapsed(),
-                );
+                let label = live.argv.last().map_or("command", String::as_str);
+                let notice = unread.then(|| Notice::plain(&ended, label));
+                finish_job(&owner, &ended, notice);
             }
         });
     }
@@ -204,6 +222,9 @@ impl LocalShell {
             ended: Mutex::new(None),
             argv: shell.argv.clone(),
             started,
+            reading: Mutex::default(),
+            read: AtomicBool::default(),
+            stopped: AtomicBool::default(),
         });
         let polled = settle(self, &live, started + shell.limit.duration);
         if !polled.running {
@@ -298,6 +319,7 @@ impl Live {
     pub(super) fn terminate(&self) {
         let mut child = lock(&self.child);
         if matches!(child.try_wait(), Ok(None)) {
+            self.stopped.store(true, Ordering::SeqCst);
             child.stop();
         }
         self.unread.1.notify_all();
@@ -363,6 +385,7 @@ impl shell::InteractiveSessions for LocalShell {
             live.terminate();
             return Err("Session cancelled".into());
         }
+        let _reading = Running::new(&live.reading);
         if !input.is_empty() {
             let mut stdin = lock(&live.stdin);
             let stdin = stdin.as_mut().ok_or("stdin is closed for this session")?;
@@ -371,6 +394,7 @@ impl shell::InteractiveSessions for LocalShell {
         }
         let polled = settle(self, &live, until);
         if !polled.running {
+            live.read.store(true, Ordering::SeqCst);
             let mut active = lock(&self.sessions.active);
             if active
                 .get(session)

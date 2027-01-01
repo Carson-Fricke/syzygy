@@ -1,14 +1,15 @@
 use super::*;
 
 impl shell::BackgroundJobs for LocalShell {
-    /// The command runs as a job of `owner`'s conversation, held here. When
-    /// it ends the job records how, and then `task.ended` hears of it.
     fn stop_background(&self, owner: &Owner, job: &str) -> bool {
         lock(&self.stops)
             .get(&job_key(owner, job))
             .is_some_and(|stop| stop.send(()).is_ok())
     }
 
+    /// The command runs as a job of `owner`'s conversation, held here. When
+    /// it ends the job records how, and the conversation gets the notice
+    /// `task.ended` words.
     fn background(
         &self,
         shell: &shell::Command,
@@ -72,17 +73,20 @@ impl shell::BackgroundJobs for LocalShell {
                 .map(|pipe| thread::spawn(move || stream_lines(pipe, file, send)))
         });
         self.supervise(owner, task, held, started, move |cancel| {
-            let (code, timed_out) = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break (status.code(), false),
-                    Ok(None) if Instant::now() >= deadline || cancel.try_recv().is_ok() => {
-                        stop(&mut child);
-                        let _ = child.wait();
-                        break (None, Instant::now() >= deadline);
+            let exit = loop {
+                let over = match child.try_wait() {
+                    Ok(Some(status)) => break Exit::Ended(status.code()),
+                    Ok(None) if cancel.try_recv().is_ok() => Exit::Stopped,
+                    Ok(None) if Instant::now() >= deadline => Exit::TimedOut,
+                    Ok(None) => {
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
                     }
-                    Ok(None) => thread::sleep(Duration::from_millis(50)),
-                    Err(_) => break (None, false),
-                }
+                    Err(_) => break Exit::Ended(None),
+                };
+                stop(&mut child);
+                let _ = child.wait();
+                break over;
             };
             if let Some(reader) = reader {
                 let drain = Instant::now() + DRAIN;
@@ -90,7 +94,7 @@ impl shell::BackgroundJobs for LocalShell {
                     thread::sleep(Duration::from_millis(5));
                 }
             }
-            (code, timed_out)
+            exit
         });
         Ok(())
     }

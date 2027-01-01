@@ -1883,6 +1883,56 @@ fn narrow_chat_wraps_and_keeps_rename_in_view(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn the_end_of_a_background_command_starts_its_idle_chat_once(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let script = Arc::new(support::Script::default());
+    let command = r#"{"command":"until [ -e go ]; do sleep 0.05; done","run_in_background":true}"#;
+    script.reply("r1", "", &[("c1", "Bash", command)]);
+    script.reply("r2", "Waiting.", &[]);
+    let root = dir.path().canonicalize().unwrap();
+    let home = support::home(&root);
+    let store = support::chats_with(&home);
+    let binding = support::binding(&root);
+    store.create("chat", &binding).unwrap();
+    let run = support::run(&binding, &script, &Arc::default(), true);
+    let input = Some(Prompt::new("first", "Run it"));
+    store.drive("chat", run, input).unwrap();
+    let start = Startup::load(home, ChatOptions::default(), Some("chat".into()), store).unwrap();
+    let (view, cx) = mount_desktop(cx, start);
+    cx.update(|w, cx| view.update(cx, |d, cx| d.watch(w, cx)));
+    // No provider opens in a test, so a started chat ends in an error.
+    let started = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        view.read_with(cx, |d, _| d.chats[0].busy || d.chats[0].error.is_some())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!started(cx));
+
+    std::fs::write(root.join("go"), "").unwrap();
+    let wait = |cx: &mut gpui::VisualTestContext, done: &dyn Fn(&Desktop) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if view.read_with(cx, |d, _| done(d)) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    wait(cx, &|d| d.chats[0].error.is_some() && !d.chats[0].busy);
+
+    // The failed start is not repeated when the chat changes again.
+    cx.update(|w, cx| {
+        view.update(cx, |d, cx| {
+            d.chats[0].error = None;
+            d.wake_changed(None, w, cx);
+        });
+    });
+    assert!(!started(cx));
+}
+
+#[gpui::test]
 fn background_reads_ignore_stale_titles_and_reload_evicted_tabs(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
     let home = support::home(dir.path());

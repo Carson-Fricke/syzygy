@@ -143,6 +143,15 @@ fn desktop_shell_keeps_stdin_and_exit_output_across_hosts() {
     let (id, _) = client().open(&done, &owner()).unwrap();
     let id = id.unwrap();
     std::thread::sleep(Duration::from_secs(2));
+    // Nobody waited for this end, so it wakes the chat. The two before it
+    // were read and stopped.
+    let job = syzygy_local_tools::process::session_job_id("chat", &id);
+    let messages = engine
+        .messages("chat", runtime::engine::Window::default())
+        .unwrap();
+    let woke: Vec<_> = messages.iter().filter(|m| m.wake).collect();
+    assert_eq!(woke.len(), 1);
+    assert_eq!(woke[0].data["job_wakeup"], job);
     let result = client().poll(&owner(), &id, "", Duration::ZERO).unwrap();
     assert_eq!(result.code, Some(101));
     assert_eq!(result.output.trim(), "final");

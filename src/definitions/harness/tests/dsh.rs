@@ -137,4 +137,26 @@ fn headless_calls_match_the_pinned_declarations_and_results() {
         fs::read_to_string(dir.join("example.txt")).unwrap(),
         "beta\nbravo\n"
     );
+
+    // The prompt promises a notice when a background job finishes.
+    let shell = tools.iter().find(|t| t.declaration.name() == "pwsh");
+    let arguments = serde_json::json!({
+        "command": "exit 2", "description": "Fail", "run_in_background": true,
+    });
+    ctx.call_id = "background".into();
+    let started = shell
+        .unwrap()
+        .handler
+        .call(&ctx, arguments.as_object().unwrap())
+        .unwrap();
+    assert!(started.text.starts_with("Background job "));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while ctx.engine.woken("chat").unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "no notice");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let messages = ctx.engine.messages("chat", Default::default()).unwrap();
+    let notice = &messages.last().unwrap().data;
+    assert_eq!(notice["summary"], "failed · exit 2");
+    assert_eq!(notice["tool_call_id"], "background");
 }

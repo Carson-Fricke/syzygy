@@ -1,5 +1,6 @@
 //! An approved Monitor connection. Only connect to the requested URL.
 //! No ambient cookies, client credentials or automatic redirects.
+use super::Exit;
 use super::text;
 use std::{
     fs::File,
@@ -66,16 +67,23 @@ impl Watch {
         mut send: Box<dyn FnMut(String) + Send>,
         cancel: Receiver<()>,
         deadline: Instant,
-    ) -> (Option<i32>, bool) {
+    ) -> Exit {
         loop {
-            if cancel.try_recv().is_ok() || Instant::now() >= deadline {
+            let stopped = cancel.try_recv().is_ok();
+            if stopped || Instant::now() >= deadline {
                 let _ = self.0.close(None);
-                return (None, Instant::now() >= deadline);
+                return if stopped {
+                    Exit::Stopped
+                } else {
+                    Exit::TimedOut
+                };
             }
             let line = match self.0.read() {
                 Ok(Message::Text(text)) => text.to_string(),
                 Ok(Message::Binary(data)) => format!("[binary frame: {} bytes]", data.len()),
-                Ok(Message::Close(_)) | Err(Error::ConnectionClosed) => return (Some(0), false),
+                Ok(Message::Close(_)) | Err(Error::ConnectionClosed) => {
+                    return Exit::Ended(Some(0));
+                }
                 Ok(_) => continue,
                 Err(Error::Io(e))
                     if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
@@ -84,7 +92,7 @@ impl Watch {
                 }
                 Err(e) => {
                     let _ = writeln!(file, "{e}");
-                    return (Some(1), false);
+                    return Exit::Ended(Some(1));
                 }
             };
             let _ = writeln!(file, "{line}");

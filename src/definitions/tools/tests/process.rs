@@ -9,13 +9,15 @@ use std::{
 };
 
 use runtime::{
-    engine::{Engine, Host, Job, JobStart, JobState, Settings, configuration::PermissionMode},
+    engine::{
+        Engine, Host, Job, JobStart, JobState, Settings, Window, configuration::PermissionMode,
+    },
     storage::MemoryLog,
 };
 use serde_json::{Map, json};
 use syzygy_local_tools::{
     process::{self, BACKGROUND, Interpreter, LocalShell, SESSION},
-    shell::{Background, Command, Limit, Owner},
+    shell::{Background, Command, Ended, Limit, Notice, Owner},
     shell::{BackgroundJobs, InteractiveSessions},
 };
 use tempfile::tempdir;
@@ -64,6 +66,28 @@ fn command(line: &str, cwd: &Path, duration: Duration) -> Command {
             bytes: 1024,
         },
     }
+}
+
+/// Words the notice plainly, and tells the test how the task ended.
+fn told(sender: mpsc::Sender<Ended>) -> Box<dyn FnOnce(&Ended) -> Notice + Send> {
+    Box::new(move |ended| {
+        sender.send(ended.clone()).unwrap();
+        Notice::plain(ended, "the command\nand more")
+    })
+}
+
+/// The notice about task `id`, once its job is over: its summary, and whether
+/// it wakes the conversation. None when the job ended without one.
+fn notice(engine: &Engine, id: &str) -> Option<(String, bool)> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while engine.job(id).unwrap().unwrap().state == JobState::Running {
+        assert!(Instant::now() < deadline, "{id} never ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let messages = engine.messages("chat", Window::default()).unwrap();
+    let notice = messages.iter().find(|m| m.data["job_wakeup"] == id)?;
+    assert!(engine.woken("chat").unwrap().is_some() == messages.iter().any(|m| m.wake));
+    Some((notice.data["summary"].as_str()?.to_owned(), notice.wake))
 }
 
 #[test]
@@ -131,7 +155,7 @@ fn a_background_command_is_a_job_its_runner_holds() {
                 on_line: None,
                 job: "task1".into(),
                 output: output.clone(),
-                ended: Box::new(move |end| sender.send(end).unwrap()),
+                ended: told(sender),
             },
         )
         .unwrap();
@@ -149,6 +173,8 @@ fn a_background_command_is_a_job_its_runner_holds() {
         ("task1", Some(0), false)
     );
     assert_eq!(fs::read_to_string(&output).unwrap(), "done\n");
+    let news = notice(&engine, "task1").unwrap();
+    assert_eq!(news, ("completed · the command".into(), true));
     let finished = engine.job("task1").unwrap().unwrap();
     assert_eq!(finished.state, JobState::Succeeded);
     assert_eq!(finished.end.unwrap().result["exit_code"], 0);
@@ -183,7 +209,7 @@ fn websocket_monitors_emit_frames_and_close_without_running_a_command() {
                     protocols: vec![],
                 }),
                 on_line: Some(Box::new(move |line| tx.send(line).unwrap())),
-                ended: Box::new(move |end| finished.send(end).unwrap()),
+                ended: told(finished),
             },
         )
         .unwrap();
@@ -213,7 +239,7 @@ fn a_monitor_emits_lines_before_exit_and_only_its_owner_can_stop_it() {
                 job: "watch1".into(),
                 output: dir.path().join("watch1.output"),
                 on_line: Some(Box::new(move |line| events.send(line).unwrap())),
-                ended: Box::new(move |event| sender.send(event).unwrap()),
+                ended: told(sender),
             },
         )
         .unwrap();
@@ -225,7 +251,9 @@ fn a_monitor_emits_lines_before_exit_and_only_its_owner_can_stop_it() {
     assert!(!shell.stop_background(&stranger, "watch1"));
     assert!(shell.stop_background(&owner(&engine), "watch1"));
     let result = ended.recv_timeout(wait).unwrap();
-    assert!(!result.timed_out);
+    assert!(result.stopped && !result.timed_out);
+    let news = notice(&engine, "watch1").unwrap();
+    assert_eq!(news, ("stopped · the command".into(), false));
     assert!(lines.try_recv().is_err());
     assert!(!shell.stop_background(&owner(&engine), "watch1"));
 }
@@ -399,13 +427,80 @@ fn a_background_command_past_its_limit_is_stopped() {
                 on_line: None,
                 job: "slow".into(),
                 output: dir.path().join("slow.output"),
-                ended: Box::new(move |end| sender.send(end).unwrap()),
+                ended: told(sender),
             },
         )
         .unwrap();
     let end = ended.recv_timeout(Duration::from_secs(20)).unwrap();
-    assert_eq!((end.code, end.timed_out), (None, true));
+    assert_eq!((end.code, end.timed_out, end.stopped), (None, true, false));
+    let news = notice(&engine, "slow").unwrap();
+    assert_eq!(news, ("timed out · the command".into(), true));
     assert_eq!(engine.job("slow").unwrap().unwrap().state, JobState::Failed);
+}
+
+#[test]
+fn closing_the_host_records_its_commands_and_wakes_nothing() {
+    let engine = engine();
+    let dir = tempdir().unwrap();
+    let shell = LocalShell::default();
+    let long = |line| command(line, dir.path(), Duration::from_secs(60));
+    let (sender, _ended) = mpsc::channel();
+    shell
+        .background(
+            &long("sleep 30"),
+            owner(&engine),
+            Background {
+                socket: None,
+                on_line: None,
+                job: "open".into(),
+                output: dir.path().join("open.output"),
+                ended: told(sender),
+            },
+        )
+        .unwrap();
+    shell.shutdown();
+    // The record is there when shutdown returns, as the process exits next.
+    assert_eq!(engine.job("open").unwrap().unwrap().state, JobState::Failed);
+    let news = notice(&engine, "open").unwrap();
+    assert_eq!(news, ("stopped · the command".into(), false));
+}
+
+#[test]
+fn a_session_wakes_its_conversation_only_for_an_end_nobody_read() {
+    let engine = engine();
+    let dir = tempdir().unwrap();
+    let processes = LocalShell::default();
+    let chat = owner(&engine);
+    let open = |line: &str| {
+        let command = command(line, dir.path(), Duration::ZERO);
+        let (session, first) = processes.open(&command, &chat).unwrap();
+        assert!(first.running);
+        let session = session.unwrap();
+        let job = process::session_job_id("chat", &session);
+        (session, job)
+    };
+    // Waiting for the end, or stopping it, leaves nothing to tell.
+    let (session, job) = open("sleep 0.5; echo read");
+    let read = processes
+        .poll(&chat, &session, "", Duration::from_secs(30))
+        .unwrap();
+    assert_eq!((read.code, read.output.as_str()), (Some(0), "read\n"));
+    assert_eq!(notice(&engine, &job), None);
+
+    let (session, job) = open("sleep 0.5; echo unread; exit 3");
+    let (summary, wakes) = loop {
+        if let Some(news) = notice(&engine, &job) {
+            break news;
+        }
+    };
+    assert!(summary.starts_with("failed · ") && wakes, "{summary}");
+    // The output is still there for the model that is woken.
+    let end = processes.poll(&chat, &session, "", Duration::ZERO).unwrap();
+    assert_eq!((end.code, end.output.as_str()), (Some(3), "unread\n"));
+
+    let (_, job) = open("sleep 30");
+    processes.shutdown();
+    assert!(!notice(&engine, &job).is_some_and(|(_, wakes)| wakes));
 }
 
 #[test]

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use syzygy_runtime_storage::{Entry, NewEntry, Query, Write};
 
 use crate::{
-    Engine, Error,
+    Append, Delivery, Engine, Error,
     entries::kinds::{JOB, JOB_FINISHED, JOB_STARTED},
 };
 
@@ -202,7 +202,7 @@ impl Engine {
         }
         self.conversation(conversation)?;
         let entry = NewEntry::new(submitted_id(&job.id), JOB, json!(job)).with("job", &job.id);
-        self.write(conversation, entry)?;
+        self.write(conversation, &[entry])?;
         Ok(Tracked {
             conversation: conversation.into(),
             job,
@@ -233,13 +233,24 @@ impl Engine {
             json!(start),
         )
         .with("job", &start.id);
-        self.write(&tracked.conversation, entry)?;
+        self.write(&tracked.conversation, &[entry])?;
         self.tracked(&start.id)
     }
 
     /// Record how a job ended. A job that succeeded keeps its outcome, and
     /// this returns it unchanged.
     pub fn finish_job(&self, end: JobEnd) -> Result<Tracked, Error> {
+        self.finish(end, None)
+    }
+
+    /// As `finish_job`, telling the job's conversation in the same append. A
+    /// request then sees both or neither, so the notice never wakes the
+    /// conversation for an end its model has already read.
+    pub fn finish_job_with(&self, end: JobEnd, notice: &Delivery) -> Result<Tracked, Error> {
+        self.finish(end, Some(notice))
+    }
+
+    fn finish(&self, end: JobEnd, notice: Option<&Delivery>) -> Result<Tracked, Error> {
         let tracked = self.tracked(&end.id)?;
         if tracked.state == JobState::Succeeded {
             return Ok(tracked);
@@ -256,7 +267,11 @@ impl Engine {
         )
         .with("job", &end.id)
         .answering(submitted_id(&end.id));
-        self.write(&tracked.conversation, entry)?;
+        let mut entries = vec![entry];
+        if let Some(notice) = notice {
+            entries.extend(Append::delivery(&tracked.conversation, notice)?.entries);
+        }
+        self.write(&tracked.conversation, &entries)?;
         self.tracked(&end.id)
     }
 
@@ -313,13 +328,13 @@ impl Engine {
             .ok_or_else(|| Error::NotFound(format!("job {id:?}")))
     }
 
-    fn write(&self, conversation: &str, entry: NewEntry) -> Result<(), Error> {
+    fn write(&self, conversation: &str, entries: &[NewEntry]) -> Result<(), Error> {
         self.log().append(
             self.workspace(),
             &[Write {
                 conversation,
                 after: None,
-                entries: &[entry],
+                entries,
             }],
         )?;
         Ok(())

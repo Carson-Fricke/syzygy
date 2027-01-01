@@ -10,8 +10,9 @@
 //! a chat running at a time, across processes.
 
 use std::{
+    collections::HashMap,
     error::Error as StdError,
-    sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc},
     thread,
     time::{Duration, SystemTime},
 };
@@ -22,7 +23,7 @@ use runtime::{
         Activity, Ended, Engine, Error, Settings, Turned, Window,
         read::{Event, Fact, Status},
     },
-    storage::{FileStore, Log},
+    storage::{FileStore, Log, Watch},
 };
 use serde_json::Value;
 use syzygy_app_definitions::Operator;
@@ -104,6 +105,9 @@ pub(crate) struct Chats {
     engine: Engine,
     runs: Arc<Runs>,
     home: Home,
+    /// The chats this process has driven, each with the newest input nobody
+    /// typed that it was started for.
+    driven: Mutex<HashMap<String, u64>>,
 }
 
 impl Chats {
@@ -128,7 +132,12 @@ impl Chats {
         // record how they end.
         LocalShell::sweep(&engine)?;
         engine.start_scheduler();
-        Ok(Self { engine, runs, home })
+        Ok(Self {
+            engine,
+            runs,
+            home,
+            driven: Mutex::default(),
+        })
     }
 
     /// The engine, for steering and stopping a chat that runs elsewhere in
@@ -273,6 +282,39 @@ impl Chats {
     /// delegate with any of these.
     pub(crate) fn resumable(&self, chat: &str) -> Result<bool, Error> {
         Ok(self.engine.capabilities(chat, 0)?.can_resume)
+    }
+
+    /// Chats that change, from now on.
+    pub(crate) fn watch(&self) -> Result<Box<dyn Watch>, Error> {
+        self.engine.watch()
+    }
+
+    /// Whether this process drove the chat, so that its background tasks
+    /// and their news are this process's to act on.
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn drove(&self, chat: &str) -> bool {
+        self.driven().contains_key(chat)
+    }
+
+    /// Whether to start the idle chat for input nobody typed, such as the end
+    /// of a background task. Each arrival counts once, so a start that fails
+    /// is not repeated, and never while another process runs the chat.
+    pub(crate) fn wake(&self, chat: &str) -> Result<bool, Error> {
+        let Some(started) = self.driven().get(chat).copied() else {
+            return Ok(false);
+        };
+        let Some(at) = self.engine.woken(chat)?.filter(|at| *at > started) else {
+            return Ok(false);
+        };
+        if self.claim_driver(chat)?.is_none() {
+            return Ok(false);
+        }
+        self.driven().insert(chat.to_owned(), at);
+        Ok(true)
+    }
+
+    fn driven(&self) -> MutexGuard<'_, HashMap<String, u64>> {
+        self.driven.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Stop the running turn and what it handed to other agents.

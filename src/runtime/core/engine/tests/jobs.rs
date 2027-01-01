@@ -6,10 +6,16 @@ mod support;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use support::fixture;
+use support::{Step, fixture};
+use syzygy_runtime_contracts::{
+    MessageDirection,
+    model::{ModelItem, ProviderError},
+    session::{MessageContent, SessionMessage},
+};
 use syzygy_runtime_engine::{
-    Error, Job, JobEnd, JobStart, JobState, Kind, NewConversation, Window,
+    Activity, Delivery, Error, Job, JobEnd, JobStart, JobState, Kind, NewConversation, Window,
     read::{Event, Fact},
+    sources,
 };
 use syzygy_runtime_storage::{Log, MemoryLog, Metadata};
 
@@ -32,7 +38,7 @@ fn job_facts(events: &[Event]) -> Vec<&Fact> {
 
 #[test]
 fn due_prompts_coalesce_across_hosts_and_never_become_operator_input() {
-    use syzygy_runtime_engine::{ToolContext, sources};
+    use syzygy_runtime_engine::ToolContext;
     use syzygy_runtime_storage::Write;
     let log = memory();
     let f = fixture(log.clone());
@@ -153,6 +159,108 @@ fn a_job_lives_in_its_conversation_from_submission_to_its_end() {
     let wire = serde_json::to_value(&events.last().unwrap().fact).unwrap();
     assert_eq!(wire["type"], "job_finished");
     assert_eq!(wire["detail"]["result"], json!({"sharpe": 1.2}));
+}
+
+/// A tool's notice about a background task, as the shared tools word one.
+fn task_notice(id: &str, field: &str) -> Delivery {
+    let content = MessageContent::new("news", sources::TOOL, None, None, vec![]).unwrap();
+    let direction = if field == "monitor_event" {
+        MessageDirection::Incoming
+    } else {
+        MessageDirection::Instruction
+    };
+    let message = SessionMessage::new(id, direction, Arc::new(content), 0).unwrap();
+    Delivery::new(message, sources::TOOL).data(json!({field: id}))
+}
+
+#[test]
+fn news_of_a_background_task_wakes_an_idle_conversation_once() {
+    let f = fixture(memory());
+    f.chat("chat");
+    f.script.reply("r1", "Started it.", &[]);
+    f.engine
+        .send("chat", "input-1", "Run the tests", Value::Null)
+        .unwrap();
+    f.turn("chat");
+    let idle = || {
+        assert_eq!(f.engine.activity("chat").unwrap(), Activity::Idle);
+        assert_eq!(f.engine.woken("chat").unwrap(), None);
+    };
+    idle();
+
+    // A task stopped on purpose, or any other instruction, starts nothing.
+    for id in ["stopped", "ended"] {
+        f.engine.submit("chat", Job::new(id, "shell")).unwrap();
+    }
+    let stopped = task_notice("stopped", "job_wakeup").quiet();
+    f.engine
+        .finish_job_with(JobEnd::failed("stopped", "stopped"), &stopped)
+        .unwrap();
+    f.engine
+        .deliver("chat", task_notice("instruction", "other"))
+        .unwrap();
+    idle();
+
+    // The end and its notice land together, so no request sees only one.
+    let before = f.engine.entries("chat", Window::default()).unwrap().len() as u64;
+    let end = JobEnd::succeeded("ended", Value::Null);
+    let tracked = f
+        .engine
+        .finish_job_with(end, &task_notice("ended", "job_wakeup"))
+        .unwrap();
+    assert_eq!(tracked.state, JobState::Succeeded);
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+    assert_eq!(f.engine.woken("chat").unwrap(), Some(before + 2));
+    f.script.reply("r2", "They passed.", &[]);
+    assert_eq!(f.turn("chat").requests, 1);
+    idle();
+
+    f.engine
+        .deliver("chat", task_notice("event-1", "monitor_event"))
+        .unwrap();
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+    f.script.reply("r3", "Noted.", &[]);
+    f.turn("chat");
+    idle();
+    // Claude answers only a user turn, never an instruction after its reply.
+    let asked = f.script.requests().pop().unwrap();
+    assert!(
+        matches!(asked.last(), Some(ModelItem::User(_))),
+        "{asked:?}"
+    );
+
+    // What the operator types is theirs to start.
+    f.engine
+        .send("chat", "input-2", "Thanks", Value::Null)
+        .unwrap();
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
+    assert_eq!(f.engine.woken("chat").unwrap(), None);
+}
+
+#[test]
+fn news_of_a_background_task_does_not_cut_a_retry_short() {
+    let f = fixture(memory());
+    f.chat("chat");
+    for _ in 0..8 {
+        f.script
+            .then(vec![Step::Fail(ProviderError::transient("overloaded"))]);
+    }
+    f.engine
+        .send("chat", "input-1", "Hello", Value::Null)
+        .unwrap();
+    f.turn("chat");
+    let waiting = f.engine.activity("chat").unwrap();
+    assert!(matches!(waiting, Activity::Scheduled(_)), "{waiting:?}");
+    for n in 0..3 {
+        let event = task_notice(&format!("event-{n}"), "monitor_event");
+        f.engine.deliver("chat", event).unwrap();
+    }
+    assert_eq!(f.engine.activity("chat").unwrap(), waiting);
+    assert_eq!(f.engine.woken("chat").unwrap(), None);
+    f.engine
+        .send("chat", "input-2", "Now?", Value::Null)
+        .unwrap();
+    assert_eq!(f.engine.activity("chat").unwrap(), Activity::Runnable);
 }
 
 #[test]

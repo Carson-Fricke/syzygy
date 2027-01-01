@@ -79,11 +79,7 @@ fn message(message: StoredMessage) -> Fact {
     if let Some(handle) = handle {
         return Fact::Returned(Returned::read(message, handle));
     }
-    if message.source == sources::TOOL
-        && let Some(task) = message
-            .job_wakeup()
-            .or_else(|| message.data.get("monitor_event")?.as_str())
-    {
+    if let Some(task) = message.task_news() {
         let kind = NoticeKind::BackgroundTask {
             id: task.to_owned(),
             call_id: string(message.data.get("tool_call_id")),

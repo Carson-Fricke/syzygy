@@ -134,6 +134,16 @@ impl Chat {
             .map_or(self.transcript.position, Workflow::cursor)
     }
 
+    /// A saved chat of the operator's that nothing runs or changes now.
+    fn startable(&self) -> bool {
+        !self.busy
+            && !self.configuring
+            && !self.removed
+            && !self.agent
+            && self.workflow.is_none()
+            && self.options.is_none()
+    }
+
     pub(super) fn loading(&self) -> bool {
         self.refresh.running() && self.cursor() == 0
     }
@@ -248,6 +258,44 @@ impl Desktop {
                 self.request_refresh(i, false, cx);
             }
         }
+    }
+
+    /// Start the idle chats that a change gave work nobody typed, such as the
+    /// end of a background task. A running chat reads its own news.
+    pub(super) fn wake_changed(
+        &self,
+        changed: Option<&BTreeSet<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let idle: Vec<_> = self
+            .chats
+            .iter()
+            .filter(|c| changed.is_none_or(|ids| ids.contains(&c.id)))
+            .filter(|c| c.startable() && self.store.drove(&c.id))
+            .map(|c| c.id.clone())
+            .collect();
+        if idle.is_empty() {
+            return;
+        }
+        let store = self.store.clone();
+        let task = cx.background_executor().spawn(async move {
+            idle.into_iter()
+                .filter(|id| store.wake(id).unwrap_or(false))
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let woken = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                for id in woken {
+                    let index = this.chats.iter().position(|c| c.id == id && c.startable());
+                    if let Some(index) = index {
+                        this.start(index, None, window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn request_refresh(&mut self, index: usize, settings: bool, cx: &mut Context<Self>) {

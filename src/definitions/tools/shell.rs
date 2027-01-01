@@ -6,7 +6,7 @@ use std::{path::PathBuf, time::Duration};
 
 use runtime::engine::configuration::PermissionMode;
 
-pub use crate::process::{Ended, LocalShell, Owner, Polled, Ran};
+pub use crate::process::{Ended, LocalShell, Notice, Owner, Polled, Ran};
 
 /// A command to run, under the permissions of the call that asks for it.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -34,8 +34,8 @@ pub struct Background {
     pub output: PathBuf,
     /// Optional streaming consumer for stdout. Stderr stays in the log.
     pub on_line: Option<Box<dyn FnMut(String) + Send>>,
-    /// Told how it ended.
-    pub ended: Box<dyn FnOnce(Ended) + Send>,
+    /// What to tell the conversation of how it ended.
+    pub ended: Box<dyn FnOnce(&Ended) -> Notice + Send>,
 }
 
 #[derive(serde::Deserialize)]

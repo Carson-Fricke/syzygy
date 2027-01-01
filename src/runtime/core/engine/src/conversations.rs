@@ -33,6 +33,7 @@ use crate::{
     entries::{self, Meta, PARTS, StoredMessage, kinds::*, sources},
     files::FILE_KEY,
     read::{self, Awaiting, Fact},
+    state,
 };
 
 /// A conversation to create.
@@ -418,6 +419,19 @@ impl Engine {
     /// What the conversation is doing now.
     pub fn activity(&self, conversation: &str) -> Result<Activity, Error> {
         Ok(self.schedule(conversation, self.now())?.activity())
+    }
+
+    /// The newest input nobody typed, such as the end of a background task or
+    /// a scheduled prompt, if a turn has yet to answer it and could run now.
+    /// A host starts an idle conversation for it.
+    pub fn woken(&self, conversation: &str) -> Result<Option<u64>, Error> {
+        let state = state::load(self, conversation)?;
+        let runnable = state.next(self.now()).activity() == Activity::Runnable;
+        Ok(state
+            .pending_input()
+            .filter(|message| runnable && message.source != sources::OPERATOR)
+            .map(StoredMessage::position)
+            .max())
     }
 
     /// Changed conversations, from now on.

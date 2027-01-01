@@ -58,12 +58,16 @@ impl Tool for PowerShell {
                 engine: ctx.engine.clone(),
                 conversation: ctx.conversation.clone(),
             };
+            let (call, label) = (ctx.call_id.clone(), command.to_owned());
             let task = shell::Background {
                 socket: None,
                 on_line: None,
                 job: job.clone(),
                 output: output.clone(),
-                ended: Box::new(|_| {}),
+                ended: Box::new(move |ended| shell::Notice {
+                    call: Some(call),
+                    ..shell::Notice::plain(ended, &label)
+                }),
             };
             self.shell.background(&cmd, owner, task)?;
             return Ok(ToolOutcome::ok(format!(

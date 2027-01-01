@@ -8,17 +8,14 @@ use std::{
     time::Duration,
 };
 
-use runtime::{
-    contracts::session::{MessageContent, MessageDirection, SessionMessage},
-    engine::{Delivery, ToolContext, ToolFailure, ToolOutcome, sources},
-};
+use runtime::engine::{ToolContext, ToolFailure, ToolOutcome};
 use serde_json::{Map, Value};
 
 use runtime::workspace::{Workspace, plain};
 use syzygy_local_tools::{
     Approve,
     process::{self, Interpreter},
-    shell::{Background, Command, Ended, Limit, Owner, Ran},
+    shell::{Background, Command, Ended, Limit, Notice, Owner, Ran},
 };
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -92,7 +89,7 @@ fn seconds(duration: Duration) -> String {
 }
 
 /// The notice that wakes the conversation when a detached command ends.
-fn notice(ended: &Ended, call: &str, output: &Path, description: &str) -> (String, String) {
+fn notice(ended: &Ended, call: &str, output: &Path, description: &str) -> Notice {
     let (status, summary) = match (ended.timed_out, ended.code) {
         (true, _) => ("killed", "was stopped at its time limit".to_owned()),
         (false, Some(0)) => ("completed", "completed (exit code 0)".to_owned()),
@@ -105,25 +102,10 @@ fn notice(ended: &Ended, call: &str, output: &Path, description: &str) -> (Strin
         ended.id,
         output.display()
     );
-    (text, format!("{status} · {description}"))
-}
-
-fn deliver(owner: &Owner, id: &str, text: String, data: Value) {
-    let message =
-        MessageContent::new(text, sources::TOOL, None, None, Vec::new()).and_then(|content| {
-            SessionMessage::new(
-                format!("task-notification-{id}"),
-                MessageDirection::Instruction,
-                Arc::new(content),
-                0,
-            )
-        });
-    if let Ok(message) = message {
-        // A conversation removed meanwhile has no one left to tell.
-        let _ = owner.engine.deliver(
-            &owner.conversation,
-            Delivery::new(message, sources::TOOL).data(data),
-        );
+    Notice {
+        text,
+        summary: format!("{status} · {description}"),
+        call: Some(call.to_owned()),
     }
 }
 
@@ -244,7 +226,7 @@ impl Bash {
             .and_then(Value::as_str)
             .unwrap_or(command)
             .to_owned();
-        let (notify, call, file) = (owner.clone(), context.call_id.clone(), output.clone());
+        let (call, file) = (context.call_id.clone(), output.clone());
         let on_line = monitor.then(|| {
             let call = call.clone();
             let (owner,id,description) = (owner.clone(),id.clone(),super::delegation::escape(&description));
@@ -253,7 +235,7 @@ impl Bash {
                 number+=1;
                 let text=format!("{}\n\n<task-notification>\n<task-id>{id}</task-id>\n<summary>{description}</summary>\n<result>{}</result>\n</task-notification>\n</system-reminder>",include_str!("notice.md"),super::delegation::escape(&line));
                 let event = format!("{id}-{number}");
-                deliver(&owner, &event, text, serde_json::json!({"monitor_event":event,"tool_call_id":call,"summary":description}));
+                process::report(&owner, &event, Notice { text, summary: description.clone(), call: Some(call.clone()) });
             }) as Box<dyn FnMut(String)+Send>
         });
         let task = Background {
@@ -261,15 +243,7 @@ impl Bash {
             on_line,
             job: id.clone(),
             output: output.clone(),
-            ended: Box::new(move |ended| {
-                let (text, summary) = notice(&ended, &call, &file, &description);
-                deliver(
-                    &notify,
-                    &ended.id,
-                    text,
-                    serde_json::json!({"job_wakeup":ended.id,"tool_call_id":call,"summary":summary}),
-                )
-            }),
+            ended: Box::new(move |ended| notice(ended, &call, &file, &description)),
         };
         match self.processes.background(&cmd, owner, task) {
             Ok(()) if monitor => {
