@@ -486,14 +486,18 @@ pub(super) struct Paint<'a> {
     pub fade: &'a [(usize, f32)],
 }
 
-pub(super) fn literal(value: &str, selection: Option<Range<usize>>, cx: &App) -> StyledText {
+pub(super) fn literal(
+    value: &str,
+    selection: Option<Range<usize>>,
+    cx: &App,
+) -> (SharedString, Vec<TextRun>) {
     let mut line = Line {
         text: value.to_owned().into(),
         ..Default::default()
     };
     line.push(value, 0, Style::default(), &mut Plain::default(), false);
     let runs = line.runs(FontWeight::NORMAL, &selection, &[], cx);
-    StyledText::new(line.text).with_runs(runs)
+    (line.text, runs)
 }
 
 // Use the shaped row boundaries so code can wrap without additional spaces,

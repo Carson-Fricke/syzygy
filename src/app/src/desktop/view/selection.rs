@@ -190,14 +190,14 @@ impl Message<'_> {
         }
     }
 
-    pub(super) fn prompt(self, bubble: Div, text: &str, cx: &mut Context<Desktop>) -> Div {
-        let content = inline::literal(text, self.selection.range(self.block(0), text.len()), cx);
-        let layout = content.layout().clone();
+    pub(super) fn listen_prompt(
+        self,
+        bubble: Div,
+        layout: TextLayout,
+        cx: &mut Context<Desktop>,
+    ) -> Div {
         // Keep tracking across the row when a drag crosses the edge of a
         // short bubble. The text layout clamps either side to a byte offset.
-        let bubble = bubble
-            .cursor_text()
-            .child(div().w_full().min_w_0().whitespace_normal().child(content));
         self.block(0).listen(
             row().justify_end().child(bubble),
             self.pane,

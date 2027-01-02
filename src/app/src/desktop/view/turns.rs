@@ -90,32 +90,8 @@ impl Desktop {
             None => &chat.submitted.as_ref().expect("pending prompt").prompt,
         };
         let inherited = i < chat.transcript.inherited;
-        // A max-width alone lets flex measure a one-line height before it
-        // shrinks the bubble. Give the text its final width during measurement.
         let cap = column * 0.84;
-        let mut prompt_width = cap;
         let assignment = chat.agent && turn.is_some_and(|t| !t.operator);
-        if text.len() < 256 && !assignment && !inherited {
-            let mut run = window.text_style().to_run(0);
-            run.font = font(".SystemUIFont");
-            let natural = text
-                .lines()
-                .map(|line| {
-                    run.len = line.len();
-                    window
-                        .text_system()
-                        .shape_line(
-                            line.to_owned().into(),
-                            px(15.),
-                            std::slice::from_ref(&run),
-                            None,
-                        )
-                        .width
-                })
-                .max()
-                .unwrap_or_default();
-            prompt_width = cap.min(natural.ceil() + px(32.));
-        }
         let message = |part| Message {
             pane: id,
             turn: i,
@@ -132,23 +108,6 @@ impl Desktop {
                     }
             }),
         };
-        let prompt = stack()
-            .debug_selector(|| format!("prompt-{id}-{i}"))
-            .w(prompt_width)
-            .flex_none()
-            .min_w_0()
-            .gap_1()
-            .rounded(px(15.))
-            .px(px(15.))
-            .py(px(10.))
-            .bg(rgb(if tab.jumped_to == Some(i) {
-                0x393642
-            } else {
-                HOVER
-            }))
-            .line_height(relative(1.5))
-            .when(assignment, |el| el.child(label("Assignment", MUTED)))
-            .when(inherited, |el| el.child(label("Inherited", MUTED)));
         let body = stack()
             .w(column)
             .min_w_0()
@@ -174,11 +133,17 @@ impl Desktop {
             body.child(self.agent_message(note, message(Part::Update(0)), cap, window, cx))
         } else {
             let interrupts = turn.is_some() && chat.transcript.interrupts(i);
+            let prompt = messages::UserPrompt {
+                chat: index,
+                text,
+                assignment,
+                inherited,
+            };
             body.child(
                 stack()
                     .gap_1()
                     .when(interrupts, |el| el.child(work::interrupted(id, i)))
-                    .child(message(Part::Prompt).prompt(prompt, text, cx)),
+                    .child(self.user_message(prompt, message(Part::Prompt), cap, window, cx)),
             )
         };
         if sent.is_some_and(|(turn, _)| turn.joined_message()) {
@@ -323,6 +288,7 @@ impl Desktop {
         &self,
         id: usize,
         view: &ChatView,
+        pane: Size<Pixels>,
         column: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -333,18 +299,26 @@ impl Desktop {
         let count = view.turns.len() + usize::from(chat.submitted.is_some());
         let state = &tab.turns;
         let old = state.item_count();
+        // Sample the old viewport before GPUI wraps the visible rows again.
+        // Both native resizes and divider drags come through here.
+        let resized = tab.pane_size.replace(pane) != pane;
+        let follow = (resized || (count != old && tab.jumped_to.is_none())) && tab.following();
         if count != old {
-            let follow = tab.jumped_to.is_none() && (old == 0 || tab.following());
             let from = old.min(count);
             state.splice(from..old, count - from);
-            if follow {
-                tab.scroll_to_bottom();
-            }
+        }
+        if follow {
+            tab.scroll_to_bottom();
         }
         let mut area = div().relative().overflow_hidden().min_h_0().flex_1();
         if count == 0 {
             return area.children(self.inline_runs(index, 0, column, cx));
         }
+        // GPUI rebuilds its entire height index when the list width changes.
+        // Grow the clipped scroll surface geometrically, never per pixel.
+        // Visible rows still reflow at the actual, centered column width.
+        let capacity = u32::from(pane.width.ceil()).next_power_of_two();
+        let surface = state.viewport_bounds().size.width.max(px(capacity as f32));
         let turns = list(
             state.clone(),
             cx.processor(move |this, i, window, cx| {
@@ -352,8 +326,14 @@ impl Desktop {
                     .into_any_element()
             }),
         )
-        .size_full();
-        area = area.child(turns).child(Scrollbar::vertical(state));
+        .flex_none()
+        .w(surface)
+        .h_full();
+        area = area
+            .flex()
+            .justify_center()
+            .child(turns)
+            .child(Scrollbar::vertical(state));
         area.child(tab.selector.clone())
     }
 }

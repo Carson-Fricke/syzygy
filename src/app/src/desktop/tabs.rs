@@ -45,6 +45,7 @@ pub(super) struct Tab {
     pub send_menu: Option<SendMode>,
     pub draft_target: Option<Destination>,
     pub turns: ListState,
+    pub pane_size: std::cell::Cell<Size<Pixels>>,
     pub selection: view::Selection,
     pub composer_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub strip: ScrollHandle,
@@ -52,7 +53,7 @@ pub(super) struct Tab {
     pub selector: Entity<TurnSelector>,
     pub disclosed: BTreeSet<WorkKey>,
     pub tool_details: BTreeSet<(WorkKey, usize)>,
-    /// Expanded agent messages, by chat and turn.
+    /// Expanded messages, by chat and turn.
     pub messages: BTreeSet<(usize, usize)>,
     pub confirm_close: bool,
     _subscription: Subscription,
@@ -121,6 +122,7 @@ impl Tab {
             checking_input: None,
             send_menu: None,
             turns,
+            pane_size: Default::default(),
             selection: view::Selection::new(cx),
             composer_bounds: Default::default(),
             selector,
@@ -144,9 +146,14 @@ impl Tab {
         }
     }
     pub fn following(&self) -> bool {
-        let distance = self.turns.scroll_px_offset_for_scrollbar().y
-            + self.turns.max_offset_for_scrollbar().height;
-        distance < px(40.)
+        let count = self.turns.item_count();
+        // The scrollbar estimates the height of unmeasured turns. Only a
+        // measured last turn (or an explicit end request) establishes the end.
+        self.turns.logical_scroll_top().item_ix >= count
+            || self
+                .turns
+                .bounds_for_item(count - 1)
+                .is_some_and(|last| last.bottom() < self.turns.viewport_bounds().bottom() + px(40.))
     }
 
     pub fn scroll_to_bottom(&self) {

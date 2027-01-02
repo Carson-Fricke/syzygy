@@ -50,7 +50,6 @@ pub(super) enum Divider {
 
 pub(super) struct Resize {
     divider: Divider,
-    following: Vec<Id>,
     pending: Option<Point<Pixels>>,
 }
 
@@ -349,7 +348,7 @@ impl Desktop {
         &self,
         tabs: &[Id],
         id: Id,
-        width: Pixels,
+        size: Size<Pixels>,
         top_right: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -357,6 +356,7 @@ impl Desktop {
         let t = &self.tabs[&id];
         let view = self.chat_view(id);
         let chat = &self.chats[view.index];
+        let width = size.width;
         let column = view::column_width(width);
         let mut strip = row()
             .id(("tabs", tabs[0]))
@@ -466,7 +466,7 @@ impl Desktop {
                 .flex_col()
                 .child(self.welcome(id, column, cx))
         } else {
-            let pane = self.transcript(id, &view, column, cx);
+            let pane = self.transcript(id, &view, size, column, cx);
             self.selectable_pane(pane, id, cx)
         };
         let body = stack()
@@ -512,7 +512,7 @@ impl Desktop {
             .child(pane)
             .children(embedded)
             .when(!t.is_browser() && chat.workflow.is_none(), |el| {
-                el.child(self.composer(id, column, &view, window, cx))
+                el.child(self.composer(id, column, &view, cx))
             })
             .when(cx.has_active_drag(), |el| {
                 el.when_some(self.drop_target.filter(|(i, _)| *i == id), |el, (_, p)| {
@@ -567,7 +567,7 @@ impl Desktop {
             let Layout::Group { tabs, selected } = node else {
                 unreachable!()
             };
-            return self.group_view(tabs, *selected, size.width, top_right, window, cx);
+            return self.group_view(tabs, *selected, size, top_right, window, cx);
         };
         let horizontal = *axis == Axis::Across;
         let extent = if horizontal { size.width } else { size.height };
@@ -674,7 +674,6 @@ impl Desktop {
     pub(super) fn begin_resize(&mut self, divider: Divider, cx: &mut Context<Self>) {
         self.resizing = Some(Resize {
             divider,
-            following: self.following(),
             pending: None,
         });
         cx.stop_propagation();
@@ -705,9 +704,6 @@ impl Desktop {
                 self.layout
                     .resize(path, axis.fraction(*total, width / *total));
             }
-        }
-        if let Some(drag) = &self.resizing {
-            self.follow(&drag.following);
         }
     }
 

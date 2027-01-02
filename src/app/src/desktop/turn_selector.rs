@@ -1,5 +1,11 @@
-use super::{Desktop, motion, transcript::Turn, view};
+use super::{
+    Desktop,
+    motion::{self, Button},
+    transcript::Turn,
+    view,
+};
 use gpui::{prelude::*, *};
+use gpui_component::{IconName, Sizable, button::ButtonVariants};
 
 const STEP: f32 = 12.5;
 const TICK_WIDTHS: [f32; 5] = [33., 26., 18., 13., 8.];
@@ -89,6 +95,29 @@ impl TurnSelector {
         let _ = self
             .desktop
             .update(cx, |desktop, cx| desktop.jump_to(self.tab, index, cx));
+    }
+
+    fn to_end(&self, cx: &mut Context<Self>) -> Button {
+        let id = self.tab;
+        Button::new(("to-end", id))
+            .debug_selector(|| format!("to-end-{id}"))
+            .ghost()
+            .xsmall()
+            .size(px(24.))
+            .p_0()
+            .tooltip("Scroll to the end")
+            .glyph(|t| {
+                view::icon(IconName::ArrowDown, 14.)
+                    .text_color(motion::mix(rgb(view::MUTED), rgb(0xffffff), t))
+                    .into_any_element()
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.pointer = None;
+                this.keyboard = None;
+                let _ = this
+                    .desktop
+                    .update(cx, |desktop, cx| desktop.jump_to_end(id, cx));
+            }))
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -203,7 +232,7 @@ impl TurnSelector {
 }
 
 impl Render for TurnSelector {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(parent) = self.desktop.upgrade() else {
             return div();
         };
@@ -213,24 +242,31 @@ impl Render for TurnSelector {
         };
         let view = desktop.chat_view(self.tab);
         let count = view.turns.len();
-        let current = tab
-            .jumped_to
-            .and_then(|i| i.checked_sub(view.turns.start))
-            .unwrap_or_else(|| {
-                tab.turns
-                    .logical_scroll_top()
-                    .item_ix
-                    .min(count.saturating_sub(1))
-            })
-            .min(count.saturating_sub(1));
-        if (self.count != count || self.current != current)
-            && self.pointer.is_none()
-            && self.keyboard.is_none()
-        {
-            self.scroll.scroll_to_item(current, ScrollStrategy::Center);
-        }
+        let following = tab.following();
+        let behind = motion::approach(
+            ("to-end", self.tab),
+            if following { 0. } else { 1. },
+            window,
+            cx,
+        );
+        // Scrollbar drags bypass the wheel listener that clears the last
+        // jump. Use the reading position, including a shared final viewport.
+        let last = count.saturating_sub(1);
+        self.current = if following {
+            last
+        } else {
+            tab.turns.logical_scroll_top().item_ix.min(last)
+        };
         self.count = count;
-        self.current = current;
+        self.keyboard = self.keyboard.filter(|&i| i < count);
+        // A non-strict reveal is a no-op while the tick is visible. Recheck
+        // after resizing or leaving the rail, even if the turn didn't change.
+        if count > 0 && self.pointer.is_none() {
+            self.scroll.scroll_to_item(
+                self.keyboard.unwrap_or(self.current),
+                ScrollStrategy::Center,
+            );
+        }
         let ticks = uniform_list(
             "turn-ticks",
             count,
@@ -277,6 +313,7 @@ impl Render for TurnSelector {
             .child(
                 div()
                     .id("turn-selector")
+                    .debug_selector(|| format!("turn-selector-{}", self.tab))
                     .track_focus(&self.focus)
                     .w_full()
                     .h(px(STEP * count as f32))
@@ -292,6 +329,17 @@ impl Render for TurnSelector {
                     }))
                     .on_mouse_move(cx.listener(|this, _, window, cx| this.hover(window, cx)))
                     .child(ticks),
+            )
+            // Reserve the button's slot so fading it in never moves a tick.
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(30.))
+                    .flex()
+                    .items_end()
+                    .justify_center()
+                    .when(behind > 0., |el| el.opacity(behind).child(self.to_end(cx))),
             )
     }
 }

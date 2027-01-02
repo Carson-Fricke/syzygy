@@ -345,9 +345,14 @@ agent's name and the start of its text. Click it to read the whole message, and
 choose **Open chat** to go to the agent that sent it. In an agent's own chat,
 follow-ups from the chat it works for look the same under **Primary**.
 
-Each tick on a pane's left edge
-represents one turn. Hover to preview its prompt and reply, then click to jump.
-You can also tab to the ticks, browse with the arrow keys, and press Enter to jump.
+Long prompts fade out after eight lines. Click the chevron inside the message
+to expand it or fold it back up.
+
+Each tick on a pane's left edge represents one turn. Hover to preview its prompt
+and reply, then click to jump. You can also tab to the ticks, browse with the
+arrow keys, and press Enter to jump. When you scroll up, a down arrow appears
+below the ticks. Click it to return to the latest reply.
+
 In an idle chat, Enter sends the message. Ctrl+Enter (Cmd+Enter on macOS)
 works like Enter. Shift+Enter adds a line. Workspace edits and commands
 show an approval preview in the conversation.

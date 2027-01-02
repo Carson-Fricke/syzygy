@@ -62,6 +62,138 @@ fn saved_unread(root: &std::path::Path) -> Value {
 }
 
 #[gpui::test]
+fn resizing_keeps_the_end_or_the_turn_being_read(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let (view, cx) = long_chat(cx, &dir.path().canonicalize().unwrap());
+    let list = view.read_with(cx, |d, _| d.tabs[&1].turns.clone());
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            d.chats[0].transcript.turns[119].summary = Some("A reflowing paragraph. ".repeat(60));
+            d.jump_to_end(1, cx);
+        })
+    });
+    cx.run_until_parked();
+    let wide = list.bounds_for_item(119).unwrap();
+    for (width, height) in [(740., 610.), (741., 609.), (1250., 930.), (1250., 575.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        let last = list.bounds_for_item(119).unwrap();
+        let viewport = list.viewport_bounds();
+        assert!(
+            (last.bottom() - viewport.bottom()).abs() <= px(1.),
+            "{last:?} {viewport:?}"
+        );
+        if width < 800. {
+            assert!(last.size.height > wide.size.height);
+            assert_eq!(viewport.size.width, wide.size.width);
+        }
+        assert!(cx.debug_bounds("turn-tick-1-119").is_some());
+    }
+    cx.update(|_, cx| view.update(cx, |d, cx| d.jump_to(1, 50, cx)));
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(740.), px(620.)));
+    cx.run_until_parked();
+    assert_eq!(list.logical_scroll_top().item_ix, 50);
+    assert!(cx.debug_bounds("turn-tick-1-50").is_some());
+    // Far outside the overdraw, the last row retains its cached estimate.
+    assert!(list.bounds_for_item(119).is_some());
+}
+
+#[gpui::test]
+fn scrolling_to_the_bottom_selects_the_last_visible_turn(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let (view, cx) = long_chat(cx, &dir.path().canonicalize().unwrap());
+    let list = view.read_with(cx, |d, _| d.tabs[&1].turns.clone());
+    let first = list.logical_scroll_top().item_ix;
+    assert!(first < 119);
+    cx.update(|_, cx| view.update(cx, |d, cx| d.jump_to(1, first - 1, cx)));
+    cx.run_until_parked();
+    let position = cx.debug_bounds("view-1").unwrap().center();
+    cx.simulate_event(ScrollWheelEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0., -50.)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |d, _| d.tabs[&1].following()));
+    assert_eq!(list.logical_scroll_top().item_ix, first);
+    let active = cx.debug_bounds("turn-mark-1-119").unwrap();
+    let earlier = cx.debug_bounds("turn-mark-1-118").unwrap();
+    assert!(active.size.width > earlier.size.width);
+
+    // Dragging the scrollbar doesn't dispatch a wheel event to clear a jump.
+    cx.update(|_, cx| view.update(cx, |d, cx| d.jump_to(1, 50, cx)));
+    cx.run_until_parked();
+    list.set_offset_from_scrollbar(point(px(0.), -list.max_offset_for_scrollbar().height));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |d, _| d.tabs[&1].following()));
+    assert!(cx.debug_bounds("turn-mark-1-119").unwrap().size.width > earlier.size.width);
+}
+
+#[gpui::test]
+fn long_prompts_expand_and_collapse_inside_the_bubble(cx: &mut gpui::TestAppContext) {
+    let dir = tempdir().unwrap();
+    let (view, cx) = long_chat(cx, &dir.path().canonicalize().unwrap());
+    let text = "A long prompt with 🪐 and repeated words. ".repeat(38);
+    cx.update(|_, cx| {
+        view.update(cx, |d, cx| {
+            d.chats[0].transcript.turns[50].prompt = text.clone();
+            d.chats[0].transcript.turns[51].prompt = "line\n".repeat(2000);
+            d.jump_to(1, 50, cx);
+        })
+    });
+    cx.run_until_parked();
+    let collapsed = cx.debug_bounds("prompt-1-50").unwrap();
+    let toggle = cx.debug_bounds("toggle-prompt-1-50").unwrap();
+    assert!(collapsed.size.height <= px(240.) && collapsed.contains(&toggle.center()));
+    assert!(cx.debug_bounds("prompt-1-51").unwrap().size.height <= px(240.));
+    assert!(cx.debug_bounds("toggle-prompt-1-51").is_some());
+    assert!(cx.debug_bounds("toggle-prompt-1-52").is_none());
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    let expanded = cx.debug_bounds("prompt-1-50").unwrap();
+    assert!(expanded.size.height > collapsed.size.height + px(100.));
+    let toggle = cx.debug_bounds("toggle-prompt-1-50").unwrap();
+    assert!(expanded.contains(&toggle.center()));
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("prompt-1-50").unwrap(), collapsed);
+    view.read_with(cx, |d, _| {
+        assert_eq!(d.chats[0].transcript.turns[50].prompt, text)
+    });
+
+    // Scroll through a large paste and collapse it at the far end.
+    let list = view.read_with(cx, |d, _| d.tabs[&1].turns.clone());
+    let toggle = cx.debug_bounds("toggle-prompt-1-51").unwrap();
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    let toggle = cx.debug_bounds("toggle-prompt-1-51").unwrap();
+    let offset = toggle.center().y - list.bounds_for_item(51).unwrap().top() - px(100.);
+    assert!(offset > list.viewport_bounds().size.height);
+    list.scroll_to(ListOffset {
+        item_ix: 51,
+        offset_in_item: offset,
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let toggle = cx.debug_bounds("toggle-prompt-1-51").unwrap();
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(list.logical_scroll_top().item_ix, 51);
+    assert_eq!(list.logical_scroll_top().offset_in_item, px(0.));
+    assert!(cx.debug_bounds("prompt-1-51").unwrap().size.height <= px(240.));
+}
+
+#[gpui::test]
 fn a_chat_that_ends_out_of_sight_is_unread_until_its_end_is_reached(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -83,24 +215,20 @@ fn a_chat_that_ends_out_of_sight_is_unread_until_its_end_is_reached(cx: &mut gpu
     assert!(cx.debug_bounds("chat-unread-0").is_some());
     assert_eq!(saved_unread(&root), serde_json::json!(["chat"]));
 
-    // The arrow fades in beside the composer, level with its controls.
+    // The arrow is in the selector's gutter, just under the last visible tick.
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(200));
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     let arrow = cx.debug_bounds("to-end-1").unwrap();
-    let composer = cx.debug_bounds("composer-1").unwrap();
-    let send = cx.debug_bounds("send-button-1").unwrap();
-    let pane = cx.debug_bounds("view-1").unwrap();
-    assert!(
-        pane.left() <= arrow.left() && arrow.right() <= composer.left(),
-        "{arrow:?} {composer:?}"
-    );
-    assert!((arrow.center().y - send.center().y).abs() <= px(1.));
+    let ticks = cx.debug_bounds("turn-selector-1").unwrap();
+    assert!((arrow.center().x - ticks.center().x).abs() <= px(1.));
+    assert!((px(0.)..=px(8.)).contains(&(arrow.top() - ticks.bottom())));
 
     cx.simulate_click(arrow.center(), Modifiers::default());
     cx.run_until_parked();
     assert!(following(cx));
+    assert!(cx.debug_bounds("turn-tick-1-119").is_some());
     view.read_with(cx, |d, _| assert!(!d.chats[0].unread));
     assert_eq!(saved_unread(&root), serde_json::json!([]));
 }

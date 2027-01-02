@@ -1,4 +1,4 @@
-use super::motion::{self, Button};
+use super::motion::Button;
 use super::{
     CycleSendMode, Desktop, SendPrompt, options,
     view::{ACTIVE_CHAT, LINE, MUTED, PANEL, SURFACE, TEXT, fading_label, icon, label, row, stack},
@@ -72,7 +72,6 @@ impl Desktop {
         id: usize,
         column: Pixels,
         view: &ChatView,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let tab = &self.tabs[&id];
@@ -432,42 +431,7 @@ impl Desktop {
             row().gap_2().child(location.flex_1()).child(controls)
         };
         let footer = footer.w_full().font_family(".SystemUIFont");
-        // Offer the way back once new output no longer follows. The arrow
-        // sits in the gutter, level with the controls inside the box.
-        let behind = if tab.following() { 0. } else { 1. };
-        let behind = motion::approach(("to-end", id), behind, window, cx);
-        let field = div()
-            .relative()
-            .w_full()
-            .child(box_)
-            .when(behind > 0., |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .right(relative(1.))
-                        .bottom(px(9.))
-                        .pr(px(4.))
-                        .opacity(behind)
-                        .child(
-                            Button::new(("to-end", id))
-                                .debug_selector(|| format!("to-end-{id}"))
-                                .ghost()
-                                .xsmall()
-                                .size(px(24.))
-                                .p_0()
-                                .tooltip("Scroll to the end")
-                                .glyph(|t| {
-                                    icon(IconName::ArrowDown, 14.)
-                                        .text_color(motion::mix(rgb(MUTED), rgb(0xffffff), t))
-                                        .into_any_element()
-                                })
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.jump_to_end(id, cx)),
-                                ),
-                        ),
-                )
-            });
-        container.py_2().child(panel.child(field).child(footer))
+        container.py_2().child(panel.child(box_).child(footer))
     }
 
     pub(super) fn dismiss_send_menu(&mut self, id: usize, cx: &mut Context<Self>) -> bool {

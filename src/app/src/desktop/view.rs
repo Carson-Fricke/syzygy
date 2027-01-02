@@ -131,9 +131,12 @@ impl Desktop {
         if !self.tabs.contains_key(&id) {
             return;
         }
-        let start = self.chat_view(id).turns.start;
+        let turns = self.chat_view(id).turns;
+        if index >= turns.len() {
+            return;
+        }
         let tab = self.tabs.get_mut(&id).unwrap();
-        tab.jumped_to = Some(start + index);
+        tab.jumped_to = Some(turns.start + index);
         tab.turns.scroll_to(ListOffset {
             item_ix: index,
             offset_in_item: px(0.),
