@@ -50,13 +50,14 @@ impl shell::BackgroundJobs for LocalShell {
             Stdio::from(file.try_clone().map_err(text)?)
         };
         let (argv, script) = interpreter::startable(&shell.argv).map_err(text)?;
-        let mut child = command(&argv, &shell.cwd)
+        let (mut child, tree) = command(&argv, &shell.cwd)
             .and_then(|mut command| {
-                command
-                    .stdin(Stdio::null())
-                    .stdout(stdout)
-                    .stderr(Stdio::from(err))
-                    .spawn()
+                tree::spawn(
+                    command
+                        .stdin(Stdio::null())
+                        .stdout(stdout)
+                        .stderr(Stdio::from(err)),
+                )
             })
             .map_err(text)?;
         let job = Job::new(&task.job, BACKGROUND).with_detail(json!({
@@ -64,7 +65,7 @@ impl shell::BackgroundJobs for LocalShell {
             "output": task.output.to_string_lossy(),
         }));
         if let Err(error) = start_job(&owner, job, Some(child.id())) {
-            stop(&mut child);
+            tree.stop(&mut child);
             return Err(text(error));
         }
         let reader = task.on_line.take().and_then(|send| {
@@ -85,7 +86,7 @@ impl shell::BackgroundJobs for LocalShell {
                     }
                     Err(_) => break Exit::Ended(None),
                 };
-                stop(&mut child);
+                tree.stop(&mut child);
                 let _ = child.wait();
                 break over;
             };

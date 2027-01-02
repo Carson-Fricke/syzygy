@@ -85,7 +85,7 @@ impl LocalShell {
         id: String,
         live: Arc<Live>,
         mut hold: Hold,
-        script: Option<tempfile::TempPath>,
+        script: Option<tempfile::NamedTempFile>,
     ) {
         let (sessions, recording) = (Arc::clone(&self.sessions), Arc::clone(&self.launching));
         thread::spawn(move || {
@@ -192,19 +192,21 @@ impl LocalShell {
             readers.push(pump(reader, vec![unread.clone(), stdout.clone()]));
             (
                 SessionChild::Terminal {
+                    tree: child.process_id().map(Tree::of),
                     child,
                     master: Some(pair.master),
                 },
                 writer,
             )
         } else {
-            let mut child = command(&argv, &shell.cwd)
+            let (mut child, tree) = command(&argv, &shell.cwd)
                 .and_then(|mut command| {
-                    command
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn()
+                    tree::spawn(
+                        command
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped()),
+                    )
                 })
                 .map_err(text)?;
             if let Some(out) = child.stdout.take() {
@@ -216,7 +218,7 @@ impl LocalShell {
 
             let stdin = child.stdin.take().ok_or("missing stdin")?;
             (
-                SessionChild::Pipes(child),
+                SessionChild::Pipes(child, tree),
                 Box::new(stdin) as Box<dyn Write + Send>,
             )
         };
@@ -422,8 +424,9 @@ impl shell::InteractiveSessions for LocalShell {
 
 enum SessionChild {
     Exited(Option<i32>),
-    Pipes(Child),
+    Pipes(Child, Tree),
     Terminal {
+        tree: Option<Tree>,
         child: Box<dyn portable_pty::Child + Send + Sync>,
         master: Option<Box<dyn portable_pty::MasterPty + Send>>,
     },
@@ -433,15 +436,15 @@ impl SessionChild {
     fn id(&self) -> Option<u32> {
         match self {
             Self::Exited(_) => None,
-            Self::Pipes(child) => Some(child.id()),
+            Self::Pipes(child, _) => Some(child.id()),
             Self::Terminal { child, .. } => child.process_id(),
         }
     }
     fn try_wait(&mut self) -> io::Result<Option<Option<i32>>> {
         match self {
             Self::Exited(code) => Ok(Some(*code)),
-            Self::Pipes(child) => Ok(child.try_wait()?.map(|s| s.code())),
-            Self::Terminal { child, master } => {
+            Self::Pipes(child, _) => Ok(child.try_wait()?.map(|s| s.code())),
+            Self::Terminal { child, master, .. } => {
                 let exit = child.try_wait()?;
                 if exit.is_some() {
                     master.take();
@@ -453,13 +456,17 @@ impl SessionChild {
     fn stop(&mut self) {
         match self {
             Self::Exited(_) => {}
-            Self::Pipes(child) => {
-                stop(child);
+            Self::Pipes(child, tree) => {
+                tree.stop(child);
                 let _ = child.wait();
             }
-            Self::Terminal { child, master } => {
-                if let Some(id) = child.process_id() {
-                    stop_tree(id);
+            Self::Terminal {
+                tree,
+                child,
+                master,
+            } => {
+                if let Some(tree) = tree {
+                    tree.stop_all();
                 }
                 let _ = child.kill();
                 master.take();

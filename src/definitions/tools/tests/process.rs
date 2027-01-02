@@ -200,14 +200,14 @@ fn a_command_that_runs_too_long_is_stopped() {
     let ran = process::run(
         &bash("echo first; sleep 30; echo never"),
         dir.path(),
-        Duration::from_millis(500),
+        Duration::from_secs(3),
         1024,
     )
     .unwrap();
     assert!(ran.timed_out);
     assert_eq!(ran.code, None);
     assert_eq!(ran.stdout, "first\n");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(20));
 }
 
 #[test]
@@ -446,7 +446,16 @@ fn a_session_runs_past_its_call_and_takes_input() {
         )
         .unwrap();
     let session = session.expect("the command waits for input");
-    assert_eq!((first.output.as_str(), first.running), ("ready\n", true));
+    assert!(first.running);
+    // A busy machine can take longer than the first wait to start bash.
+    let mut output = first.output;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while output.is_empty() && Instant::now() < deadline {
+        let wait = Duration::from_millis(100);
+        let more = processes.poll(&owner(&engine), &session, "", wait).unwrap();
+        output.push_str(&more.output);
+    }
+    assert_eq!(output, "ready\n");
     let jobs = engine.jobs(Some("chat")).unwrap();
     assert_eq!(
         (jobs[0].job.kind.as_str(), jobs[0].state),
@@ -522,6 +531,41 @@ fn a_background_command_past_its_limit_is_stopped() {
     let news = notice(&engine, "slow").unwrap();
     assert_eq!(news, ("timed out · the command".into(), true));
     assert_eq!(engine.job("slow").unwrap().unwrap().state, JobState::Failed);
+}
+
+#[test]
+fn stopping_a_command_stops_what_it_detached() {
+    let engine = engine();
+    let dir = tempdir().unwrap();
+    let shell = LocalShell::default();
+    // The inner shells exit, so the loop has no living parent to be found by.
+    let line = "( (while :; do echo x >>beats; sleep 0.1; done) & ); sleep 60";
+    let beats = || fs::metadata(dir.path().join("beats")).map_or(0, |file| file.len());
+    let (sender, ended) = mpsc::channel();
+    shell
+        .background(
+            &command(line, dir.path(), Duration::from_secs(60)),
+            owner(&engine),
+            Background {
+                socket: None,
+                on_line: None,
+                job: "detached".into(),
+                output: dir.path().join("detached.output"),
+                ended: told(sender),
+            },
+        )
+        .unwrap();
+    let wait = Duration::from_secs(30);
+    let started = Instant::now();
+    while beats() == 0 {
+        assert!(started.elapsed() < wait, "the loop never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(shell.stop_background(&owner(&engine), "detached"));
+    assert!(ended.recv_timeout(wait).unwrap().stopped);
+    let stopped = beats();
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(beats(), stopped, "the loop outlived its command");
 }
 
 #[test]

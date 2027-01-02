@@ -1,5 +1,5 @@
 use super::*;
-use tempfile::TempPath;
+use tempfile::NamedTempFile;
 
 /// Has bash run the file named by its argument, as if the file's text had
 /// been the argument: `$0`, `$#`, line numbers and standard input are the same.
@@ -12,22 +12,37 @@ const RUN_FILE: &str = r#"IFS= read -rd "" __line <"$1"; eval "shift; unset -v _
 /// follows about 8,000 characters, and every later line of one without spaces.
 /// It also halves backslashes. None of this is an error, so a cut command can
 /// even succeed. From a file it reads the line as it is.
-pub(super) fn startable(argv: &[String]) -> io::Result<(Vec<String>, Option<TempPath>)> {
+pub(super) fn startable(argv: &[String]) -> io::Result<(Vec<String>, Option<NamedTempFile>)> {
     let [program, flag, line] = argv else {
         return Ok((argv.to_vec(), None));
     };
     if !cfg!(windows) || !matches!(flag.as_str(), "-c" | "-lc") || !git_bash(Path::new(program)) {
         return Ok((argv.to_vec(), None));
     }
-    let mut file = tempfile::Builder::new()
-        .prefix("syzygy-")
-        .suffix(".sh")
-        .tempfile()?;
+    let mut file = script_file()?;
     file.write_all(line.as_bytes())?;
-    let file = file.into_temp_path();
-    let path = file.to_string_lossy().replace('\\', "/");
+    let path = file.path().to_string_lossy().replace('\\', "/");
     let argv = [program, flag, RUN_FILE, "/usr/bin/bash", &path];
     Ok((argv.map(str::to_owned).to_vec(), Some(file)))
+}
+
+/// Windows deletes the file once it is closed, so a host that is killed leaves
+/// no commands behind.
+fn script_file() -> io::Result<NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix("syzygy-")
+        .suffix(".sh")
+        .make(|path| {
+            let mut options = File::options();
+            options.write(true).create_new(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+                options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+            }
+            options.open(path)
+        })
 }
 
 /// Whether this is a bash built for Windows. WSL's reads other paths and
@@ -139,5 +154,23 @@ impl Interpreter {
                 argv
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_killed_host_leaves_no_script_behind() {
+        let argv = Interpreter::bash().unwrap().argv("echo secret", false);
+        let (started_as, file) = startable(&argv).unwrap();
+        let (file, path) = file.unwrap().into_parts();
+        assert_eq!(started_as[4], path.to_string_lossy().replace('\\', "/"));
+        // Windows closes a dead process's files. Nothing else runs for it.
+        let path = path.keep().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "echo secret");
+        drop(file);
+        assert!(!path.exists());
     }
 }

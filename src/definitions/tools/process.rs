@@ -18,7 +18,7 @@ use std::{
     hash::{BuildHasher, RandomState},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
@@ -36,10 +36,12 @@ use crate::shell::{self, Background};
 mod notice;
 mod sessions;
 mod socket;
+pub(crate) mod tree;
 
 pub use notice::{Notice, report};
 use sessions::{Live, Sessions};
 pub use sessions::{Polled, SESSION, job_id as session_job_id};
+use tree::Tree;
 
 /// The job kinds of processes that outlive their call.
 pub const BACKGROUND: &str = "shell.background";
@@ -157,34 +159,6 @@ pub(crate) fn program_command(program: &str, cwd: &Path) -> Command {
     command
 }
 
-/// Stop a process and everything it started.
-pub(crate) fn stop(child: &mut Child) {
-    stop_tree(child.id());
-    let _ = child.kill();
-}
-fn stop_tree(pid: u32) {
-    let pid = pid.to_string();
-    let mut tree = if cfg!(windows) {
-        let mut taskkill = Command::new("taskkill");
-        taskkill.args(["/T", "/F", "/PID", &pid]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            taskkill.creation_flags(0x0800_0000);
-        }
-        taskkill
-    } else {
-        let mut kill = Command::new("kill");
-        kill.args(["-KILL", "--", &format!("-{pid}")]);
-        kill
-    };
-    let _ = tree
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
 /// Read `source` into each of `sinks` until it ends.
 fn pump(
     mut source: impl Read + Send + 'static,
@@ -250,11 +224,12 @@ pub(crate) fn run_until(
     }
     let started = Instant::now();
     let (started_as, _script) = interpreter::startable(argv)?;
-    let mut child = command(&started_as, cwd)?
-        .stdin(input)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let (mut child, tree) = tree::spawn(
+        command(&started_as, cwd)?
+            .stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
     let stdout = Arc::new((Mutex::new(Kept::new(limit)), Condvar::new()));
     let stderr = Arc::new((Mutex::new(Kept::new(limit)), Condvar::new()));
     let readers = [
@@ -273,12 +248,12 @@ pub(crate) fn run_until(
             break (status.code(), false);
         }
         if stopped() {
-            stop(&mut child);
+            tree.stop(&mut child);
             let _ = child.wait();
             return Err(io::Error::other("Command cancelled"));
         }
         if Instant::now() >= deadline {
-            stop(&mut child);
+            tree.stop(&mut child);
             let _ = child.wait();
             break (None, true);
         }

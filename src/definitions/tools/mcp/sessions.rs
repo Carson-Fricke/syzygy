@@ -158,22 +158,28 @@ impl Transport {
 type Request = (Value, mpsc::Sender<Result<Value, String>>);
 struct Process {
     child: Child,
+    tree: process::tree::Tree,
     requests: mpsc::Sender<Request>,
 }
 impl Process {
     fn start(root: &Path, argv: &[String]) -> Result<Self, String> {
-        let mut child = process::command(argv, root)
+        let (mut child, tree) = process::command(argv, root)
             .and_then(|mut c| {
-                c.stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
+                process::tree::spawn(
+                    c.stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null()),
+                )
             })
             .map_err(|e| e.to_string())?;
         let mut input = child.stdin.take().expect("piped MCP stdin");
         let mut output = BufReader::new(child.stdout.take().expect("piped MCP stdout"));
         let (requests, incoming) = mpsc::channel::<Request>();
-        let session = Self { child, requests };
+        let session = Self {
+            child,
+            tree,
+            requests,
+        };
         std::thread::Builder::new()
             .name("mcp-stdio".into())
             .spawn(move || {
@@ -199,7 +205,7 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            process::stop(&mut self.child);
+            self.tree.stop(&mut self.child);
         }
         let _ = self.child.wait();
     }
