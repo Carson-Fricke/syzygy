@@ -1122,13 +1122,20 @@ fn agents_report_how_they_ended_on_their_own_row() {
         let script = Arc::new(Script::default());
         let task = r#"{"description":"Count files","prompt":"Count.","subagent_type":"helper","run_in_background":true}"#;
         script.reply("r1", "Delegating.", &[("a", "Agent", task)]);
-        script.reply("r2", "Started.", &[]);
+        // An agent that ended before the second request would be part of it,
+        // and leave nothing for a third.
+        let asked = support::Gate::new();
+        script.then(vec![
+            Step::Release(Arc::clone(&asked)),
+            Step::Complete(support::reply("r2", "Started.", &[])),
+        ]);
         script.reply("r3", "All done.", &[]);
-        script.child(vec![if fails {
+        let end = if fails {
             Step::Refuse(ProviderError::rejected("no such\n model").with_status(404))
         } else {
             Step::Complete(support::reply("child", "Four.", &[]))
-        }]);
+        };
+        script.child(vec![Step::Gate(asked), end]);
         let run = support::run(&binding, &script, &Arc::default(), false);
         let input = Some(Prompt::new("in", "Delegate"));
         assert_eq!(chats.drive("chat", run, input).unwrap(), Finish::Done);
