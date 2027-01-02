@@ -5,7 +5,7 @@ use gpui_component::tooltip::Tooltip;
 
 const EDGE: u32 = 0x3b3b3f;
 const FILL: u32 = 0x1f1f21;
-const PROMPT_LINES: usize = 8;
+const PROMPT_LINES: usize = 16;
 const PROMPT_FONT: Pixels = px(15.);
 const PROMPT_PADDING: Pixels = px(15.);
 

@@ -143,21 +143,37 @@ fn scrolling_to_the_bottom_selects_the_last_visible_turn(cx: &mut gpui::TestAppC
 fn long_prompts_expand_and_collapse_inside_the_bubble(cx: &mut gpui::TestAppContext) {
     let dir = tempdir().unwrap();
     let (view, cx) = long_chat(cx, &dir.path().canonicalize().unwrap());
-    let text = "A long prompt with 🪐 and repeated words. ".repeat(38);
+    cx.simulate_resize(size(px(1480.), px(1400.)));
+    let text = "A long prompt with 🪐 and repeated words. ".repeat(48);
     cx.update(|_, cx| {
         view.update(cx, |d, cx| {
             d.chats[0].transcript.turns[50].prompt = text.clone();
             d.chats[0].transcript.turns[51].prompt = "line\n".repeat(2000);
-            d.jump_to(1, 50, cx);
+            d.chats[0].transcript.turns[52].prompt = ["line"; 16].join("\n");
+            d.chats[0].transcript.turns[53].prompt = ["line"; 17].join("\n");
+            d.jump_to(1, 52, cx);
         })
     });
     cx.run_until_parked();
+    let max_height = cx.debug_bounds("prompt-1-52").unwrap().size.height;
+    assert!(cx.debug_bounds("toggle-prompt-1-52").is_none());
+    assert!(cx.debug_bounds("toggle-prompt-1-53").is_some());
+    assert_eq!(
+        cx.debug_bounds("prompt-1-53").unwrap().size.height,
+        max_height
+    );
+
+    cx.update(|_, cx| view.update(cx, |d, cx| d.jump_to(1, 50, cx)));
+    cx.run_until_parked();
     let collapsed = cx.debug_bounds("prompt-1-50").unwrap();
     let toggle = cx.debug_bounds("toggle-prompt-1-50").unwrap();
-    assert!(collapsed.size.height <= px(240.) && collapsed.contains(&toggle.center()));
-    assert!(cx.debug_bounds("prompt-1-51").unwrap().size.height <= px(240.));
+    assert_eq!(collapsed.size.height, max_height);
+    assert!(collapsed.contains(&toggle.center()));
+    assert_eq!(
+        cx.debug_bounds("prompt-1-51").unwrap().size.height,
+        max_height
+    );
     assert!(cx.debug_bounds("toggle-prompt-1-51").is_some());
-    assert!(cx.debug_bounds("toggle-prompt-1-52").is_none());
     cx.simulate_click(toggle.center(), Modifiers::default());
     cx.run_until_parked();
     let expanded = cx.debug_bounds("prompt-1-50").unwrap();
@@ -190,7 +206,10 @@ fn long_prompts_expand_and_collapse_inside_the_bubble(cx: &mut gpui::TestAppCont
     cx.run_until_parked();
     assert_eq!(list.logical_scroll_top().item_ix, 51);
     assert_eq!(list.logical_scroll_top().offset_in_item, px(0.));
-    assert!(cx.debug_bounds("prompt-1-51").unwrap().size.height <= px(240.));
+    assert_eq!(
+        cx.debug_bounds("prompt-1-51").unwrap().size.height,
+        max_height
+    );
 }
 
 #[gpui::test]

@@ -345,7 +345,7 @@ agent's name and the start of its text. Click it to read the whole message, and
 choose **Open chat** to go to the agent that sent it. In an agent's own chat,
 follow-ups from the chat it works for look the same under **Primary**.
 
-Long prompts fade out after eight lines. Click the chevron inside the message
+Long prompts fade out after 16 lines. Click the chevron inside the message
 to expand it or fold it back up.
 
 Each tick on a pane's left edge represents one turn. Hover to preview its prompt
